@@ -3,9 +3,7 @@ begin
     a ~ Normal(0, 5)
     sigma ~ Exponential(1)
     w = x .* z
-    mu = a .+ ranef(g)
+    r ~ varying_effect(g, [1, w])
+    mu = a .+ r
     y .~ Normal.(mu, sigma)
-    ranef_bucket(g) do
-        mu => [1, w]
-    end
 end
