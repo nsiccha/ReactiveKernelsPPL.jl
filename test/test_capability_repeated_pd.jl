@@ -1,5 +1,5 @@
 using DifferentiationInterface, Distributions, Enzyme, LinearAlgebra, ReactiveKernels, ReactiveKernelsPPL, Test
-include(joinpath(@__DIR__, "../../../examples/rkppl_repeated_pd.jl"))
+include(joinpath(@__DIR__, "..", "examples", "rkppl_repeated_pd.jl"))
 
 function _cap_repeated_pd(groups)
     data = RepeatedPDExample.synthetic_data(groups)

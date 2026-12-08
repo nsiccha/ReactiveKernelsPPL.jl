@@ -404,7 +404,7 @@ _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir
     files = vcat(_jl_files(joinpath(rk, "src")), _jl_files(joinpath(rk, "ext")),
                  _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "src")),
                  _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
-                 _jl_files(joinpath(rk, "packages", "ReactiveKernelsDistributionKernels", "src")))
+                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL.DistributionKernelSources), "src")))
     throwing = filter(f -> occursin(r"throw\(\s*(ReactiveKernels\.)?ODESolveFailure\(", read(f, String)),
                       files)
     @test basename.(throwing) == ["ReactiveKernelsSciMLODEExt.jl"]

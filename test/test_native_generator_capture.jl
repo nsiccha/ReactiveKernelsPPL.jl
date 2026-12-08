@@ -2,7 +2,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme, Distributions
 using DifferentiationInterface: AutoEnzyme
 
 # The same ordinary functions serve the standalone backend and PPL probes.
-include(joinpath(@__DIR__, "../../../benchmark/repro_enzyme_generator_const_array_capture.jl"))
+include(joinpath(pkgdir(ReactiveKernels), "benchmark", "repro_enzyme_generator_const_array_capture.jl"))
 const _NGC = NativeGeneratorCaptureRepro
 
 @testset "ordinary array reader native reverse boundary" begin

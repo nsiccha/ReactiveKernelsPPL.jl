@@ -2,7 +2,7 @@ module OwnedDensityGraphTests
 using Test, ReactiveKernels, ReactiveKernelsPPL
 import DifferentiationInterface as DI
 import Enzyme
-include(joinpath(@__DIR__,"..","..","..","examples","rkppl_owned_density_graph.jl"))
+include(joinpath(@__DIR__, "..", "examples", "rkppl_owned_density_graph.jl"))
 
 # A normalized triangular Gaussian law, owned entirely by this caller. Identity
 # coordinates do not make its density independent across adjacent coordinates.
