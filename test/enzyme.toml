@@ -1,0 +1,13 @@
+# The Enzyme that test/environment.jl puts in the test environment: the
+# `dogfood` line of nsiccha/Enzyme.jl, which carries Enzyme repairs that no
+# registered release has yet, with the native libEnzyme build its
+# deps/dogfood_libenzyme.toml declares. Registered Enzyme fails this suite on
+# Julia 1.13 in ways those repairs address (make_zero writing a GlobalRef's
+# Core.Binding, among others). Move `rev` forward like any other pin; `dogfood`
+# only moves forward, so every earlier commit stays reachable.
+#
+# This file is not the package's [sources]: Julia 1.13 also reads a
+# dependency's [sources], so a pin there would hand this Enzyme, without its
+# native build, to every environment that adds ReactiveKernelsPPL.
+url = "https://github.com/nsiccha/Enzyme.jl"
+rev = "c04728b3c26c185c5f709e48006e9f81b382ea2f"

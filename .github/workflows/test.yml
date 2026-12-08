@@ -38,6 +38,8 @@ jobs:
         with:
           # The shards share one environment; one cache entry serves them all.
           include-matrix: false
+      # Also clones the Enzyme commit test/enzyme.toml names, downloads the
+      # native libEnzyme build it declares and checks it before precompiling.
       - name: Resolve the test environment
         run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test shard

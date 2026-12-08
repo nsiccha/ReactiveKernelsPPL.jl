@@ -69,7 +69,13 @@ reference. ReactiveKernels' own site covers the graph compiler:
 
 The suite is long, so CI runs it as eight parallel shards on Julia 1, in the
 flat environment `test/environment.jl` writes: the package, its dependencies
-and its test dependencies, with their compat bounds and `[sources]`.
+and its test dependencies, with their compat bounds and `[sources]`. Its
+Enzyme is the `dogfood` line of
+[nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl) at the commit
+`test/enzyme.toml` names, which carries repairs no registered Enzyme release
+has yet, with the native libEnzyme build that commit declares. The script
+provisions that build, which exists for official Julia 1.10 and 1.13 on x86_64
+Linux.
 
 ```sh
 julia --startup-file=no test/environment.jl /tmp/rkppl-env
@@ -84,7 +90,7 @@ test or test file does not stop the suite: every later file still runs, and
 the run then fails, listing each recorded failure.
 
 `julia --project=. -e 'using Pkg; Pkg.test()'` runs the whole suite in one
-process and reads the same `[sources]`.
+process and reads the same `[sources]`, but with registered Enzyme.
 
 ## Contributing
 
