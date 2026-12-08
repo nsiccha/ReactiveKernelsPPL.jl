@@ -45,7 +45,17 @@ unregistered packages together in one call:
 pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/ReactiveKernels.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl
 ```
 
-`Project.toml`'s `[sources]` names the revisions the tests run against.
+`Project.toml`'s `[sources]` names the revisions the tests run against,
+including the forks that carry numerical repairs not yet released
+(Distributions, SpecialFunctions, StatsFuns).
+
+The WarmupHMC extensions need WarmupHMC 0.2.21 or later, which is not in
+General. Add it from its `dev` branch; on Julia 1.13 its own `[sources]` bring
+the forks it needs:
+
+```julia-repl
+pkg> add https://github.com/nsiccha/WarmupHMC.jl#dev
+```
 
 ## Documentation
 
@@ -57,10 +67,13 @@ reference. ReactiveKernels' own site covers the graph compiler:
 
 ## Tests
 
-The suite is long, so CI runs it as parallel shards. Locally:
+The suite is long, so CI runs it as eight parallel shards on Julia 1, in the
+flat environment `test/environment.jl` writes: the package, its dependencies
+and its test dependencies, with their compat bounds and `[sources]`.
 
 ```sh
-julia --project=. -e 'using Pkg; Pkg.test()'
+julia --startup-file=no test/environment.jl /tmp/rkppl-env
+RKPPL_TEST_SHARD=1/8 julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
 ```
 
 `RKPPL_TEST_SHARD=k/N` runs the k-th of N groups of test files, balanced by
@@ -70,14 +83,8 @@ load, with their tests removed, for the helpers later files use. A failing
 test or test file does not stop the suite: every later file still runs, and
 the run then fails, listing each recorded failure.
 
-`test/environment.jl <dir>` writes a flat environment with the package, its
-dependencies and its test dependencies, in which `test/runtests.jl` runs
-directly, as the `rkppl-current` CI job does:
-
-```sh
-julia --startup-file=no test/environment.jl /tmp/rkppl-env
-RKPPL_TEST_FILES=test_contract.jl,test_layout.jl julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
-```
+`julia --project=. -e 'using Pkg; Pkg.test()'` runs the whole suite in one
+process and reads the same `[sources]`.
 
 ## Contributing
 

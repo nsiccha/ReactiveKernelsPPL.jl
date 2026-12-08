@@ -1,10 +1,10 @@
 using Pkg
 using TOML
 
-# A flat environment for running test/runtests.jl directly (the
-# `rkppl-current` CI job, a fleet run of the whole suite): this package by
-# path, its dependencies, its test extras, their compat bounds and their
-# [sources], which Julia 1.11 and later read. It replaces ReactiveKernels.jl's
+# A flat environment for running test/runtests.jl directly (the CI test
+# shards, a fleet run of the whole suite): this package by path, its
+# dependencies, its test extras, their compat bounds and their [sources], which
+# Julia 1.11 and later read. It replaces ReactiveKernels.jl's
 # packages/setup_ppl_native.jl, which developed the monorepo's packages by path.
 length(ARGS) == 1 || error("usage: julia test/environment.jl <environment>")
 root = normpath(joinpath(@__DIR__, ".."))
