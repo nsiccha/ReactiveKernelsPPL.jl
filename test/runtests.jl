@@ -37,6 +37,7 @@ const _PPL_TEST_FILES = (
     "test_definition_arithmetic.jl",
     "test_categorical_matrix_columns.jl",
     "test_changelog.jl",
+    "test_sources.jl",
     "test_parse_hygiene.jl",
     "test_macro_dependencies.jl",
     "test_host_draw_queries.jl",
