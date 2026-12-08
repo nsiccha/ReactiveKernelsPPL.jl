@@ -170,7 +170,7 @@ rkppl_source(present_model)
 wren_source(from_wren(present_model); name = :present)
 ```
 
-```@docs
+```@docs; canonical=false
 ReactiveKernelsPPL.from_wren
 ReactiveKernelsPPL.rkppl_source
 ReactiveKernelsPPL.to_wren
