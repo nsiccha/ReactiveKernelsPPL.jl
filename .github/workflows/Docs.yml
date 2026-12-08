@@ -1,0 +1,40 @@
+name: Docs
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, dev]
+    tags: '*'
+  pull_request:
+
+permissions:
+  contents: write       # deploydocs pushes to gh-pages
+  pages: write          # GitHub Pages deploy
+  id-token: write       # Pages OIDC
+  statuses: write       # commit status updates
+  actions: write        # let julia-actions/cache evict its own caches
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Keep main/tag deploys atomic, but retain only the newest pending run per ref.
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      JULIA_LOAD_PATH: '@:@stdlib'
+    steps:
+      - uses: actions/checkout@v7
+      # docs/Project.toml names its unregistered packages in [sources], which
+      # Julia 1.11 and later read; it commits no Manifest.
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Install documentation dependencies
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+      - name: Build and deploy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: julia --project=docs docs/make.jl
