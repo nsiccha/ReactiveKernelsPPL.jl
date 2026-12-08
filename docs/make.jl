@@ -14,7 +14,7 @@ makedocs(
     format = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/ReactiveKernelsPPL.jl",
         devurl = "dev",
-        devbranch = "main",
+        devbranch = "master",
     ),
     pages = SITE_PAGES,
     checkdocs = :exports,
@@ -23,6 +23,6 @@ makedocs(
 
 DocumenterVitepress.deploydocs(
     repo = "github.com/nsiccha/ReactiveKernelsPPL.jl",
-    devbranch = "main",
+    devbranch = "master",
     push_preview = true,
 )
