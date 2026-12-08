@@ -44,8 +44,15 @@ ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
 ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
+# Unregistered dependencies, read by Julia 1.11 and later. ReactiveKernels and
+# ReactiveKernelsDistributionKernels come from the ReactiveKernels.jl
+# repository at one commit; Julia 1.13 also reads their own [sources] (for
+# example OutputSignatures). WarmupHMC 0.2.21 and later are not in General.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279", subdir = "packages/ReactiveKernelsDistributionKernels"}
+WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}
 
 [compat]
 CategoricalArrays = "0.10, 1"

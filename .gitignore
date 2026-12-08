@@ -1,0 +1,5 @@
+/Manifest.toml
+/test/Manifest.toml
+*.cov
+/docs/build/
+__pycache__/
