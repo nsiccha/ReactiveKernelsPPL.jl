@@ -31,12 +31,13 @@ WarmupHMC = "0.2.21, 0.3"
 WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
 
-# The pins of ReactiveKernels, ReactiveKernelsDistributionKernels and
-# WarmupHMC are the root Project.toml's (test/test_sources.jl checks it): Pkg
-# reads the package's own [sources] only for packages this environment does
-# not name directly.
+# Pkg reads a dependency's [sources] only for packages this environment does
+# not name directly, so the root Project.toml's pins of the packages named here
+# (ReactiveKernels, ReactiveKernelsDistributionKernels, WarmupHMC,
+# Distributions) are repeated; test/test_sources.jl checks they agree.
 [sources]
 ReactiveKernelsPPL = {path = ".."}
+Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279", subdir = "packages/ReactiveKernelsDistributionKernels"}
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}

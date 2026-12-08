@@ -44,14 +44,30 @@ ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
 ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
-# Unregistered dependencies, read by Julia 1.11 and later. ReactiveKernels and
-# ReactiveKernelsDistributionKernels come from the ReactiveKernels.jl
-# repository at one commit; Julia 1.13 also reads their own [sources] (for
-# example OutputSignatures). WarmupHMC 0.2.21 and later are not in General.
+# Read by Julia 1.11 and later. ReactiveKernels and
+# ReactiveKernelsDistributionKernels come from the ReactiveKernels.jl repository
+# at one commit, WarmupHMC 0.2.21 and later and MutatingFunctions are not in
+# General. A package an environment names directly takes its source from that
+# environment only, never from a dependency's [sources]: the test environment
+# names Distributions, SpecialFunctions, StatsFuns (ReactiveKernels pins their
+# forks) and PrecompileTools, SciMLBase (WarmupHMC pins theirs), so they are
+# pinned here at the same revisions. test/test_sources.jl checks that every pin
+# a dependency gives a directly named package is this one.
+#
+# LinearSolve is a test extra only to carry its fork: ReactiveKernels' ODE
+# solves load it through SciMLSensitivity, every registered 5.x caps
+# DocStringExtensions at 0.9, and WarmupHMC's sources need 0.10.2. The fork's
+# `dogfood` branch allows 0.10 ("Allow DocStringExtensions 0.10", 2b9a4378).
 [sources]
+Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
+LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333b02512afdfa9d788106f8c5daa506b870d4d5"}
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
+PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d0b534247966f69faf0b44c81fab7e7f777d5279", subdir = "packages/ReactiveKernelsDistributionKernels"}
+SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}
+SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
+StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}
 
 [compat]
@@ -62,6 +78,7 @@ DifferentiationInterface = "0.7"
 Distributions = "0.25"
 Enzyme = "0.13"
 ExpressionExplorer = "1"
+LinearSolve = "5.19.0"
 LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
 OrdinaryDiffEqLowOrderRK = "2.2"
@@ -116,6 +133,7 @@ Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ExpressionExplorer = "21656369-7473-754a-2065-74616d696c43"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+LinearSolve = "7ed4a6bd-45f5-4d41-b270-4a48e9bafcae"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
 Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
@@ -134,4 +152,4 @@ WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
 WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 
 [targets]
-test = ["CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "ExpressionExplorer", "InteractiveUtils", "LogDensityProblems", "OrdinaryDiffEqLowOrderRK", "Profile", "Random", "SHA", "SciMLBase", "SciMLSensitivity", "Serialization", "SparseArrays", "StaticArrays", "StatsFuns", "Test", "TOML", "WarmupHMC", "WrenCore", "WrenDists"]
+test = ["CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "ExpressionExplorer", "InteractiveUtils", "LinearSolve", "LogDensityProblems", "OrdinaryDiffEqLowOrderRK", "Profile", "Random", "SHA", "SciMLBase", "SciMLSensitivity", "Serialization", "SparseArrays", "StaticArrays", "StatsFuns", "Test", "TOML", "WarmupHMC", "WrenCore", "WrenDists"]
