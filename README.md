@@ -1,0 +1,98 @@
+# ReactiveKernelsPPL.jl
+
+ReactiveKernelsPPL adds probabilistic models, parameter declarations,
+coordinate transformations and log-density queries to
+[ReactiveKernels](https://github.com/nsiccha/ReactiveKernels.jl). An `@rkppl`
+model lowers to ordinary ReactiveKernels graphs, so its queries, gradients and
+JAX or C++ sources come from the graph compiler. It does not choose an
+inference algorithm.
+
+```julia
+using ReactiveKernelsPPL
+
+model = @rkppl begin
+    a ~ Normal(prior_location, prior_scale)
+    b ~ Normal(prior_location, prior_scale)
+    sigma ~ Exponential(noise_scale)
+    mu = a .+ b .* x
+    y .~ Normal.(mu, sigma)
+end
+
+x = [-1.0, 0.0, 1.0]
+y = [-0.8, 1.1, 2.9]
+bound = model(; x, prior_location=0.0, prior_scale=2.0, noise_scale=1.0) | (; y)
+built = build_kernel(bound)
+u = unconstrain(built.layout, (; a=1.0, b=2.0, sigma=0.3))
+density = prepare_query(built, bound, :sampler)
+density(u)
+```
+
+## Installation
+
+ReactiveKernelsPPL and several of its dependencies are not registered, so it
+is installed from its repository. On Julia 1.13 and later, Pkg reads the
+`[sources]` of `Project.toml`, and those of the packages they name, so one
+command installs it:
+
+```julia-repl
+pkg> add https://github.com/nsiccha/ReactiveKernelsPPL.jl
+```
+
+Julia 1.10 to 1.12 do not follow a dependency's `[sources]`. Add the
+unregistered packages together in one call:
+
+```julia-repl
+pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/ReactiveKernels.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl
+```
+
+`Project.toml`'s `[sources]` names the revisions the tests run against.
+
+## Documentation
+
+[nsiccha.github.io/ReactiveKernelsPPL.jl](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/)
+has the guides (models, laws, integer parameters, coordinate updates, JAX and
+C++ sources of a model, Wren models), two worked examples and the API
+reference. ReactiveKernels' own site covers the graph compiler:
+[nsiccha.github.io/ReactiveKernels.jl](https://nsiccha.github.io/ReactiveKernels.jl/dev/).
+
+## Tests
+
+The suite is long, so CI runs it as parallel shards. Locally:
+
+```sh
+julia --project=. -e 'using Pkg; Pkg.test()'
+```
+
+`RKPPL_TEST_SHARD=k/N` runs the k-th of N groups of test files, balanced by
+the minutes each file took in hosted CI (`test/shard_minutes.toml`).
+`RKPPL_TEST_FILES=a.jl,b.jl` runs only the named files; earlier files still
+load, with their tests removed, for the helpers later files use. A failing
+test or test file does not stop the suite: every later file still runs, and
+the run then fails, listing each recorded failure.
+
+`test/environment.jl <dir>` writes a flat environment with the package, its
+dependencies and its test dependencies, in which `test/runtests.jl` runs
+directly, as the `rkppl-current` CI job does:
+
+```sh
+julia --startup-file=no test/environment.jl /tmp/rkppl-env
+RKPPL_TEST_FILES=test_contract.jl,test_layout.jl julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
+```
+
+## Contributing
+
+Read the [core constraints](CONTRIBUTING.md) before changing a lowering,
+extension or example. Every change to public API bumps the patch version and
+adds an entry to [CHANGELOG.md](CHANGELOG.md).
+
+## History
+
+Until version 0.1.377 the package lived in
+[ReactiveKernels.jl](https://github.com/nsiccha/ReactiveKernels.jl) under
+`packages/ReactiveKernelsPPL`. This repository carries that directory's full
+history (`git filter-repo --subdirectory-filter`), so `git log` and
+`git blame` reach back to its first commit.
+
+## License
+
+[MIT](LICENSE)
