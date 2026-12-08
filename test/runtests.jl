@@ -451,6 +451,10 @@ const _PPL_TEST_FILES = (
     "test_logistic_values.jl",
     "test_plate_reverse.jl",
     "test_density_kernel_reductions.jl",
+    # Moved from ReactiveKernels.jl at the split; each is self-contained.
+    "test_ppl_nonallocating_sampler.jl",
+    "test_ppl_design_product_nonallocating_ad.jl",
+    "test_ppl_jax_ode_rejection.jl",
 )
 
 include("sharding.jl")
