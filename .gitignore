@@ -3,3 +3,4 @@
 *.cov
 /docs/build/
 __pycache__/
+/docs/Manifest.toml
