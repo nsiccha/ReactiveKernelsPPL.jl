@@ -100,7 +100,7 @@ adds an entry to [CHANGELOG.md](CHANGELOG.md).
 
 ## History
 
-Until version 0.1.379 the package lived in
+Until version 0.1.380 the package lived in
 [ReactiveKernels.jl](https://github.com/nsiccha/ReactiveKernels.jl) under
 `packages/ReactiveKernelsPPL`. This repository carries that directory's full
 history (`git filter-repo --subdirectory-filter`), so `git log` and
