@@ -46,9 +46,13 @@ const _NGC = NativeGeneratorCaptureRepro
                 # RKPPL passes `b` as a reshaped view of the sampler
                 # coordinates; the inline-collect control differentiates a
                 # `Matrix` or a plain view but not a reshaped view
-                # (Enzyme 0.13.210 and 0.13.216; decision 0lmzc6p).
-                @test_broken result !== nothing && result[1] ≈ expected_value &&
-                    g ≈ expected_gradient
+                # (Enzyme 0.13.210 and 0.13.216; decision 0lmzc6p). Enzyme's
+                # dogfood repair `const_array_reshape`, which the test
+                # environment carries (test/enzyme.toml), differentiates them.
+                repaired = isdefined(Enzyme, :has_dogfood_repair) &&
+                    Enzyme.has_dogfood_repair(:const_array_reshape)
+                @test result !== nothing && result[1] ≈ expected_value &&
+                    g ≈ expected_gradient broken = !repaired
             else
                 @test result[1] ≈ expected_value
                 @test g ≈ expected_gradient
