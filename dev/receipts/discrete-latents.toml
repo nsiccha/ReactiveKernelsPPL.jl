@@ -1,4 +1,4 @@
-reactivekernelsppl_version = "0.1.395"
+reactivekernelsppl_version = "0.1.396"
 page = "discrete-latents"
 source_sha256 = "8264ec835f6dc75d7e5572791a10aaf127bf8b0483ccc90739dadfcdad9b38fc"
 reactivekernels_version = "0.1.625"
