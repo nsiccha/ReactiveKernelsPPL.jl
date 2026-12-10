@@ -365,11 +365,18 @@ _ccd_grouped_data(n) = (; group = ["g$g" for g in 1:n],
         end
     end
     if all(!isnothing, measured)
-        # Under `--check-bounds=yes` this cell still copies the packed base once
-        # per call (Enzyme todo `0t6ufcp`, above).
+        # Under `--check-bounds=yes` this cell copied the packed base once per
+        # call (Enzyme todo `0t6ufcp`, above). On Julia 1.13.1 under the dogfood
+        # Enzyme of test/enzyme.toml, whose repair `const_active_select_nested`
+        # covers such reads in nested modes under forced bounds, it makes no
+        # copy (dogfood `c04728b3` and `aed601d3`, fleet jobs da89c502d2184ebd
+        # and a7fb62600ea44151). Julia 1.10 and 1.12, and registered Enzyme,
+        # were not measured again and keep the old expectation.
         forced_bounds = Base.JLOptions().check_bounds == 1
-        @test measured[2].hvp_bytes <= measured[1].hvp_bytes + 1024 broken = forced_bounds
-        @test measured[2].third_bytes <= measured[1].third_bytes + 1024 broken = forced_bounds
+        repaired = VERSION >= v"1.13" && isdefined(Enzyme, :has_dogfood_repair) &&
+            Enzyme.has_dogfood_repair(:const_active_select_nested)
+        @test measured[2].hvp_bytes <= measured[1].hvp_bytes + 1024 broken = forced_bounds && !repaired
+        @test measured[2].third_bytes <= measured[1].third_bytes + 1024 broken = forced_bounds && !repaired
     end
 end
 
