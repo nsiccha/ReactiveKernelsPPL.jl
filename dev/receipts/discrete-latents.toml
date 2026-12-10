@@ -1,0 +1,10 @@
+reactivekernelsppl_version = "0.1.395"
+page = "discrete-latents"
+source_sha256 = "8264ec835f6dc75d7e5572791a10aaf127bf8b0483ccc90739dadfcdad9b38fc"
+reactivekernels_version = "0.1.625"
+julia_version = "1.13.4"
+
+[checks]
+minimum_probability = 7.567350976110723e-6
+row_sum_error = 2.19824158875781e-14
+valid_states = true

@@ -1,0 +1,11 @@
+reactivekernelsppl_version = "0.1.395"
+page = "eight-schools"
+source_sha256 = "2acd8f399cd8dd4232e47ab9bf05b8cf493dfd86bd431ea1201dfb1d7e37a4f2"
+reactivekernels_version = "0.1.625"
+julia_version = "1.13.4"
+
+[checks]
+likelihood_error = 0.0
+decomposition = true
+prior_error = 7.105427357601002e-15
+roundtrip_error = 4.440892098500626e-16
