@@ -1,0 +1,52 @@
+name: Run tests
+on:
+  push:
+    branches: [master, main, dev]
+  pull_request:
+    # `synchronize` fires on new commits pushed to a PR (unlike `edited`, which
+    # only fires on title/body edits), so a pushed fix re-runs the suite.
+    types: [opened, synchronize, reopened]
+permissions:
+  actions: write       # let julia-actions/cache evict its own caches
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Branch runs finish; only PR runs give way to a newer push.
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+jobs:
+  test:
+    name: test (${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    # One job cannot finish the suite inside GitHub's 360-minute job limit:
+    # ReactiveKernels.jl's run 37575292025 spent 141 minutes on its first 51 of
+    # 228 test files. The shards split the files into N groups of about equal
+    # measured minutes (test/sharding.jl, test/shard_minutes.toml); N is the
+    # matrix length. The 443 files measure about 3,600 minutes on gordito, or
+    # roughly 1,460 on hosted runners at that run's rate: about 90 minutes of
+    # tests per shard at N = 16, where N = 8 would leave no room under the
+    # timeout below.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v7
+      # Julia 1.11 and later read [sources], which name the unregistered
+      # dependencies; Julia 1.13 and later also read the [sources] of those.
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          # The shards share one environment; one cache entry serves them all.
+          include-matrix: false
+      # Also clones the Enzyme commit test/enzyme.toml names, downloads the
+      # native libEnzyme build it declares and checks it before precompiling.
+      - name: Resolve the test environment
+        run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
+      - name: Test shard
+        env:
+          RKPPL_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        # --check-bounds=yes, as Pkg.test runs it.
+        run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
