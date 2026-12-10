@@ -17,15 +17,17 @@ jobs:
   test:
     name: test (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    # One job cannot finish the suite inside GitHub's 360-minute job limit:
-    # ReactiveKernels.jl's run 37575292025 spent 141 minutes on its first 51 of
-    # 228 test files. The shards split the files into N groups of about equal
-    # measured minutes (test/sharding.jl, test/shard_minutes.toml); N is the
-    # matrix length. The 443 files measure about 3,600 minutes on gordito, or
-    # roughly 1,460 on hosted runners at that run's rate: about 90 minutes of
-    # tests per shard at N = 16, where N = 8 would leave no room under the
-    # timeout below.
-    timeout-minutes: 180
+    # One job cannot finish the suite inside GitHub's 360-minute job limit,
+    # so the shards split the files into N groups of about equal measured
+    # minutes (test/sharding.jl, test/shard_minutes.toml); N is the matrix
+    # length. The 443 files measure about 3,600 minutes on gordito. This
+    # repository's first hosted run, 48506622438, ran them at about two thirds
+    # of those minutes (median of 298 files), so about 2,600 minutes in all,
+    # and on a cold cache each shard also spent 30 to 45 minutes resolving the
+    # test environment and 17 to 35 minutes starting the tests before its
+    # first file. A shard needs about 150 to 300 minutes at N = 16, so the
+    # timeout is GitHub's maximum: 180 cancelled 15 of that run's 16 shards.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
