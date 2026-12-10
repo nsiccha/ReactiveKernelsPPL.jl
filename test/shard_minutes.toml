@@ -5,9 +5,9 @@
 # it, or were added after it, take their minutes from the re-run at RK main
 # c9013b38f (fleet job a7fb62600ea44151). `sharding.jl` balances the `rkppl`
 # shards by these weights, so only their ratios matter; an unlisted file weighs
-# the median. GitHub's hosted runners took roughly 0.4 times these minutes:
-# ReactiveKernels.jl run 37575292025 spent 141 minutes on its first 51 test
-# files, and the 49 of those that finished in the run above took 348 minutes.
+# the median. GitHub's hosted runners took a median 0.67 times these minutes
+# (quartiles 0.51 and 0.85) over the 298 files that finished in this
+# repository's first hosted run, 48506622438.
 # Refresh from a later run's `took` lines when files are added or grow.
 
 "test_covariance_cholesky.jl" = 18.5
