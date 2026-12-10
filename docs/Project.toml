@@ -36,10 +36,10 @@ WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
 
 # Pkg reads a dependency's [sources] only for packages this environment does
-# not name directly, so the root Project.toml's pins of the packages named here
+# not name directly, so test/Project.toml's pins of the packages named here
 # (ReactiveKernels, ReactiveKernelsDistributionKernels, WarmupHMC,
 # Distributions) are repeated; test/test_sources.jl checks they agree.
-# SpecialFunctions and StatsFuns are named only to take the root's pins: the
+# SpecialFunctions and StatsFuns are named only to take the test pins: the
 # Distributions fork pins both at its `dogfood` branch, so without them the
 # site would compute with a StatsFuns other than the one the tests pin, and
 # SpecialFunctions would have two declared sources.

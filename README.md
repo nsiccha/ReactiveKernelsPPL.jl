@@ -45,9 +45,10 @@ unregistered packages together in one call:
 pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/ReactiveKernels.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl
 ```
 
-`Project.toml`'s `[sources]` names the revisions the tests run against,
-including the forks that carry numerical repairs not yet released
-(Distributions, SpecialFunctions, StatsFuns).
+`Project.toml`'s `[sources]` names the package's runtime source requirements.
+`test/Project.toml` adds the test dependencies and their source pins, including
+the Distributions and StatsFuns numerical repairs and WarmupHMC's dependency
+forks. Those test pins do not become requirements of downstream consumers.
 
 The WarmupHMC extensions need WarmupHMC 0.2.21 or later, which is not in
 General. Add it from its `dev` branch; on Julia 1.13 its own `[sources]` bring
@@ -69,8 +70,8 @@ reference. ReactiveKernels' own site covers the graph compiler:
 
 The suite is long, so CI runs it as eight parallel shards on Julia 1, in the
 flat environment `test/environment.jl` writes: the package, its dependencies
-and its test dependencies, with their compat bounds and `[sources]`. Its
-Enzyme is the `dogfood` line of
+and its test dependencies from `test/Project.toml`, with their compat bounds
+and `[sources]`. Its Enzyme is the `dogfood` line of
 [nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl) at the commit
 `test/enzyme.toml` names, which carries repairs no registered Enzyme release
 has yet, with the native libEnzyme build that commit declares. The script
