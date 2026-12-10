@@ -17,6 +17,8 @@ const RK_FALLBACKS = ExternalFallbacks(
         "@extref ReactiveKernels :jl:method:`ReactiveKernels.partition_footprint-Tuple{PreparedKernel, Vararg{Any}}`",
     "ReactiveKernels.plate_cell" =>
         "@extref ReactiveKernels :jl:method:`ReactiveKernels.plate_cell-Tuple{KernelSpec, Symbol}`",
+    "cpp_source" =>
+        "@extref ReactiveKernels :jl:method:`ReactiveKernels.cpp_source-Tuple{KernelSpec}`",
 )
 
 makedocs(
