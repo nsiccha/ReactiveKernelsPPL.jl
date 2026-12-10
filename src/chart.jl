@@ -41,7 +41,7 @@ function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
     for (name, cell) in pairs(cells)
         cell isa NamedTuple && haskey(cell, :source) && throw(ContractValidationError(
             "[chart] `$name.source`: a charted program takes its chart as a runtime " *
-            "argument; give only `location`, `log_scale` and `target`"))
+            "argument; omit `source` and pass the chart at runtime"))
     end
     isempty(cells) && throw(ContractValidationError(
         "[chart] `cells` names no latent; omit it for the model-coordinate program"))

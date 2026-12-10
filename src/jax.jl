@@ -43,6 +43,8 @@ terms, nested cells read their parents' model values, and one compiled
 function serves every chart value. `to_model` returns the packed model
 coordinates, `endpoints` each cell's location and log-scale at the model
 point, and the constant `CELLS` the cells' names, targets and levels.
+Optional Boolean `coupled` sampler metadata is accepted without changing
+the emitted module.
 
 `structure = true` adds the model's structure read-out, and leaves the module
 otherwise as it is. The constant `STRUCTURE` lists, under `statements`, each
