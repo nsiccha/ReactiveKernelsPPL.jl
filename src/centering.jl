@@ -43,6 +43,11 @@ non-centered, one is centered. Both default to `0.0`. `target` describes the
 model's fixed coordinates; WarmupHMC adapts `source`. Unselected coordinates
 pass through, and sampling returns the original model coordinates.
 
+An optional Boolean `coupled` is sampler metadata, describing effects that
+the likelihood identifies in combination. It lets callers share cells with
+samplers such as PreWarmupHMC; it does not change this affine map or its
+endpoint dependency checks.
+
 The selected latent's support transform must act on each coordinate alone:
 identity, positive or bounded. Locations and log-scales are on the packed
 (unconstrained) scale, where the map acts: for `LR .~ LogNormal.(mu, sd)` the
@@ -227,8 +232,10 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
         cell isa NamedTuple && haskey(cell, :location) && haskey(cell, :log_scale) ||
             throw(ContractValidationError("[centering] `$name` needs " *
                 "(location = :graph_name, log_scale = :graph_name)"))
-        all(k -> k in (:location, :log_scale, :target, :source), keys(cell)) ||
+        all(k -> k in (:location, :log_scale, :target, :source, :coupled), keys(cell)) ||
             throw(ContractValidationError("[centering] unknown field in cell `$name`"))
+        get(cell, :coupled, false) isa Bool ||
+            throw(ContractValidationError("[centering] `$name.coupled` must be a Bool"))
         target = _centering_endpoint(get(cell, :target, 0.0), name, :target)
         source = _centering_endpoint(get(cell, :source, 0.0), name, :source)
         shape, element_shapes = _parameter_shape(layout, entry, entry.size)

@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.396
+
+Affine cells accept an optional Boolean `coupled` sampler hint, so callers
+can pass the same cell specifications to PreWarmupHMC and
+`jax_source(built, plan; cells)` without removing metadata. Both `true` and
+`false` leave the coordinate map, density, emitted JAX module and endpoint
+dependency checks unchanged. A non-Boolean hint is refused with a diagnostic
+naming the cell and field.
+
 ## 0.1.395
 
 A program that applies a function of a generated namespace to numbers, such
