@@ -23,9 +23,12 @@ const _DESIGN_XB = hcat(_DESIGN_X1, _DESIGN_X2)
 
 # Lowering/prepare run at top level: defining the generated closures and
 # calling them from inside one function frame trips Julia world-age gating.
+# Each case is a top-level `let`, not a `begin`: the runner includes every
+# test file into Main, where a global such as `pdf` would collide with a name
+# an earlier file imports (`using Distributions: pdf`).
 const _DESIGN_CASES = Any[]
 
-begin
+let
     nast = :(begin
         X = hcat(x1, x2)
         alpha ~ Normal(0, 5)
@@ -51,7 +54,7 @@ begin
     push!(_DESIGN_CASES, ("normal-id", ndf, nna, un, noracle))
 end
 
-begin
+let
     bast = :(begin
         X = hcat(x1, x2)
         alpha ~ Normal(0, 5)
@@ -77,7 +80,7 @@ begin
     push!(_DESIGN_CASES, ("bernoulli-logit", bdf, bna, ub, boracle))
 end
 
-begin
+let
     past = :(begin
         X = hcat(x1, x2)
         alpha ~ Normal(0, 5)
