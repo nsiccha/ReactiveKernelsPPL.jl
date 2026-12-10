@@ -3,9 +3,10 @@ using TOML
 
 # A flat environment for running test/runtests.jl directly (the CI test
 # shards, a fleet run of the whole suite): this package by path, its
-# dependencies, its test extras, their compat bounds and their [sources], which
-# Julia 1.11 and later read. It replaces ReactiveKernels.jl's
-# packages/setup_ppl_native.jl, which developed the monorepo's packages by path.
+# dependencies and test dependencies from test/Project.toml, with their compat
+# bounds and [sources], which Julia 1.11 and later read. It replaces
+# ReactiveKernels.jl's packages/setup_ppl_native.jl, which developed the
+# monorepo's packages by path.
 #
 # Enzyme and EnzymeCore come from one checkout of the commit test/enzyme.toml
 # names, cloned into the environment and developed by path. Before anything
@@ -13,19 +14,13 @@ using TOML
 # the native libEnzyme build the commit declares and canaries.jl checks it
 # (supported: official Julia 1.10 and 1.13 on x86_64 Linux).
 length(ARGS) == 1 || error("usage: julia test/environment.jl <environment>")
-root = normpath(joinpath(@__DIR__, ".."))
-project = TOML.parsefile(joinpath(root, "Project.toml"))
-deps = copy(project["deps"])
-for name in project["targets"]["test"]
-    deps[name] = project["extras"][name]
+project = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
+deps, compat, sources = project["deps"], project["compat"], project["sources"]
+# The copied project lives elsewhere; path sources are relative to test/ here.
+for source in values(sources)
+    haskey(source, "path") || continue
+    source["path"] = normpath(joinpath(@__DIR__, source["path"]))
 end
-deps[project["name"]] = project["uuid"]
-deps["EnzymeCore"] = project["weakdeps"]["EnzymeCore"]
-compat = Dict(name => bound for (name, bound) in project["compat"]
-    if name == "julia" || haskey(deps, name))
-sources = Dict{String,Any}(name => source for (name, source) in get(project, "sources", Dict())
-    if haskey(deps, name))
-sources[project["name"]] = Dict("path" => root)
 env = abspath(only(ARGS))
 mkpath(env)
 

@@ -1,9 +1,9 @@
 # A package an environment names directly takes its source from that
 # environment only, never from a dependency's [sources] (measured on Julia
 # 1.13; earlier versions read no dependency's [sources] at all). The test
-# environment names this package's deps and test extras, and docs/Project.toml
-# names the docs' packages, so where a dependency pins one of them, this
-# package pins it too, at the same revision. Otherwise the tests or the site
+# environment names its dependencies in test/Project.toml, and docs/Project.toml
+# names the docs' packages, so where a dependency pins one of them, that
+# environment pins it too, at the same revision. Otherwise the tests or the site
 # would run against other code than the dependency pins, or not resolve. A
 # dependency that pins a branch (Distributions' fork pins SpecialFunctions and
 # StatsFuns at `dogfood`) leaves the revision open; this package then pins a
@@ -27,10 +27,31 @@ function _source_key(source, owner = nothing)
     return (_source_url(source["url"]), source["rev"], _source_subdir(get(source, "subdir", "")))
 end
 
-@testset "a dependency's pin of a directly named package is this package's pin" begin
+@testset "test source requirements stay in the test environment" begin
     project = TOML.parsefile(joinpath(_SOURCES_ROOT, "Project.toml"))
+    tests = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
+    # Regression: these test-closure pins previously leaked through the root,
+    # even when the consumer did not use WarmupHMC or Distributions.
+    for name in ("Distributions", "LinearSolve", "PrecompileTools", "SciMLBase",
+            "StatsFuns", "WarmupHMC")
+        @test !haskey(project["sources"], name)
+        @test haskey(tests["sources"], name)
+        @test haskey(tests["deps"], name)
+    end
+    for name in keys(project["deps"])
+        @test tests["deps"][name] == project["deps"][name]
+    end
+    for (name, source) in project["sources"]
+        @test tests["sources"][name] == source
+    end
+    @test tests["deps"][project["name"]] == project["uuid"]
+    @test normpath(joinpath(@__DIR__, tests["sources"][project["name"]]["path"])) == _SOURCES_ROOT
+end
+
+@testset "a dependency's pin of a directly named test dependency is the test pin" begin
+    project = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
     pins = project["sources"]
-    direct = Set(keys(project["deps"])) ∪ Set(project["targets"]["test"])
+    direct = Set(keys(project["deps"]))
     manifest_file = Base.project_file_manifest_path(Base.active_project())
     @test manifest_file !== nothing
     manifest = TOML.parsefile(manifest_file)["deps"]
@@ -66,7 +87,7 @@ end
 end
 
 @testset "docs/Project.toml repeats each pin of a package it names" begin
-    package = TOML.parsefile(joinpath(_SOURCES_ROOT, "Project.toml"))["sources"]
+    package = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))["sources"]
     docs = TOML.parsefile(joinpath(_SOURCES_ROOT, "docs", "Project.toml"))
     for name in sort!(collect(keys(docs["deps"])))
         haskey(package, name) || continue
