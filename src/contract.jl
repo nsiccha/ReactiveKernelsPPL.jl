@@ -1749,6 +1749,8 @@ const SAMPLED_ARITY = Dict{Symbol,Int}(
     :logistic => 2,
     :uniform => 2,
     :weibull => 2,
+    :chi => 1,
+    :chi_squared => 1,
     :flat => 0,
 )
 
@@ -1774,6 +1776,8 @@ const SAMPLED_SUPPORT = Dict{Symbol,Symbol}(
     :beta => :unit,
     :uniform => :interval,
     :weibull => :positive,
+    :chi => :positive,
+    :chi_squared => :positive,
     # A law chosen by a condition: its own support override is its arms' one
     # support, given on the real line.
     :branch => :real,

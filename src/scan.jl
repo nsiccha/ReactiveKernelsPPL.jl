@@ -112,7 +112,7 @@ function _scan_parse_law(call, what)
         _scan_bound, fam -> _scan_fail("$what: unknown distribution " *
             "`$(repr(fam))` (admitted: Normal, Cauchy, Exponential, Gamma, " *
             "LogNormal, Beta, InverseGamma, StudentT, TDist, Laplace, " *
-            "Logistic, Uniform, Weibull, HalfNormal, HalfCauchy, Flat, " *
+            "Logistic, Uniform, Weibull, Chi, Chisq, HalfNormal, HalfCauchy, Flat, " *
             "truncated, restricted)"))
     return p.family, collect(Any, values(p.args)), p.support_override
 end

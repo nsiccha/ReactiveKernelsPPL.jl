@@ -20,7 +20,7 @@ ReactiveKernelsPPL.sampling_draw(rng, d::Distributions.Distribution) = rand(rng,
 # A qualified external constructor remains a call to its author's binding.
 for head in (:Normal, :LogNormal, :Cauchy, :Exponential, :Gamma, :Beta,
         :InverseGamma, :TDist, :Laplace, :Logistic, :Uniform, :Weibull,
-        :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Dirichlet,
+        :Chi, :Chisq, :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Dirichlet,
         :MvNormal, :MvTDist, :truncated)
     @eval ReactiveKernelsPPL._generation_constructor(::Val{$(QuoteNode(head))}) =
         Distributions.$head

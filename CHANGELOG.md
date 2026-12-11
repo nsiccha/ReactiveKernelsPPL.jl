@@ -16,6 +16,37 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.399
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `Chi(nu)` and `Chisq(nu)` are sampled-parameter priors, as `Gamma` and
+  `Weibull` are: `s ~ Chisq(nu)`, a declared array `d[1:n] .~ Chi.(df)` with
+  one degrees-of-freedom value per entry, a per-cell `@plate` prior, and
+  `truncated(Chi(nu), lo, hi)` or `restricted(...)`. Each takes one argument,
+  the degrees of freedom `nu > 0`, in Distributions.jl's order, and its value
+  is positive, packed through a log transform. The density is the
+  distribution kernels' `chi(nu)` or `chi_squared(nu)`, and `prepare_prior`
+  draws from Distributions.jl's `Chi` or `Chisq`. These priors were lowered as
+  an external sampling right-hand side and refused with "sampling RHS `x`
+  calls `Chi`, which is not defined in module ..." or, with Distributions
+  loaded in the model's module, "sampling RHS Distributions.Chi needs
+  sampling_geometry for parameter use".
+- Observed data from a built-in prior family that has no response lowering
+  (`Chi`, `Chisq`, `InverseGamma`, `Uniform`, `DiscreteUniform`), such as
+  `y .~ Chi.(nu)`, `y[i] ~ Chi(nu)` in a `@plate` cell, or a submodel stream
+  whose body observes one, is scored by the law the model module (or the
+  submodel's module) binds under that name, through the open sampling
+  protocol. With `using Distributions: Chi`, observed `Chi` and `Chisq` data
+  keep the scoring they had before, and observed `InverseGamma` and `Uniform`
+  data, refused until now, are scored by Distributions.jl's laws. Parameter
+  use of these families stays built in, as does a conditioned declaration
+  such as `s ~ Chisq(nu)` with `s` observed. A module that binds no law of
+  that name gets "response y: `Chi` is a built-in prior family with no
+  response lowering; observed data uses the law the model module binds under
+  that name".
+
 ## 0.1.398
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
