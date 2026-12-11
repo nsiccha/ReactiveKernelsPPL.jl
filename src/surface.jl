@@ -12671,7 +12671,16 @@ function _lower_location(lhs, loc, pred_link, ctx, predictors, pred_idx,
     if loc isa Symbol && loc in ctx.plate_names
         return _latent_predictor!(lhs, loc, pred_link, ctx, predictors, pred_idx)
     end
-    if loc isa Symbol && haskey(ctx.detmap, loc) && _derived_reads_latent(loc, ctx) &&
+    # A LatentTerm reads a plate latent or a derived column, and only a
+    # per-observation definition becomes a derived column. So this arm takes
+    # such a definition, or a pure alias of a plate latent (read as that
+    # latent). A model-level value reading latents (`total = sum(paths)`
+    # over a plate of trajectories) is one named value, lowered below as its
+    # inline twin is: naming it never changes whether the program is legal.
+    if loc isa Symbol && haskey(ctx.detmap, loc) &&
+            (get(ctx.detshape, loc, :scalar) === :vector ||
+                _symbol_in(_alias_target(loc, ctx), ctx.plate_names)) &&
+            _derived_reads_latent(loc, ctx) &&
             !_is_design_shaped(loc, ctx) && !_scalar_location_value(loc, ctx)
         return _latent_predictor!(lhs, loc, pred_link, ctx, predictors, pred_idx)
     end
