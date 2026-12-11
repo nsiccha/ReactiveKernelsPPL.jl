@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.401
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `Poisson.(stock)`, `Bernoulli.(q)`, and `Binomial.(n, q)` read a bare
+  model-scope `@scan` carried array, `@plate` latent parameter (outside or
+  inside its `@plate`), or bound data value on its own rate/probability scale
+  (`IdentityLink`), matching every other response family, declared arrays, and
+  named definitions (`rate = stock .+ 0.0`). Previously, `_bare_slot_name`
+  excluded only deterministic definitions and declared arrays, so `@scan`
+  carried arrays and `@plate` latents entered the bare-scalar-parameter
+  `LogLink`/`LogitLink` branch without matching `_is_bare_param_location`,
+  silently evaluating `Poisson.(exp.(stock))` / `Bernoulli.(logistic.(q))` /
+  `Binomial.(n, logistic.(q))`, while bare bound data columns were refused at
+  lowering. Explicit inverse-link spellings (`Poisson.(exp.(h))`,
+  `Bernoulli.(logistic.(h))`, `Binomial.(n, logistic.(h))`) and fused heads
+  (`PoissonLog.(h)`, `BernoulliLogit.(h)`, `BinomialLogit.(n, h)`) keep their
+  link-scale semantics, and bare sampled scalar parameters keep their existing
+  lowering.
+
 ## 0.1.400
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels

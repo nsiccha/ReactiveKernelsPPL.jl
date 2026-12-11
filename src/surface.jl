@@ -11615,12 +11615,13 @@ struct _BareSlot
     name::Symbol
 end
 
-# A bare name such a slot marks: a sampled scalar (or a data column, which
-# `_lower_location` refuses with the link guidance). A declared array
-# (`Poisson.(lam)` with `lam[axes(y, 1)] .~ …`) is an ordinary value read
-# under the identity link, exactly as its named twin `r = lam` is.
+# A bare name such a slot marks: a sampled scalar parameter only (never a
+# definition, declared array, plate latent, scan carried array, or data value).
+# Every other bare name (`Poisson.(stock)`, `Poisson.(lam)`, `Poisson.(rate)`)
+# lowers as an ordinary value under the identity link, exactly as its named
+# twin `r = ...` does.
 _bare_slot_name(arg, ctx) = arg isa Symbol && !haskey(ctx.detmap, arg) &&
-    !_is_declared_array(arg, ctx)
+    _symbol_in(arg, ctx.prior_names) && !_is_declared_array(arg, ctx)
 
 # StatsFuns is optional. Look up its actual normcdf binding only when the
 # package has already been loaded by the model, including through a re-export.
@@ -11775,11 +11776,10 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         length(args) == 1 || _sfail("response $lhs: `Bernoulli` takes " *
                                     "`Bernoulli.(logistic.(eta))` (or `normcdf`/`cexpexp` for the inverse link)")
         if _bare_slot_name(args[1], ctx)
-            # Bare sampled parameter (constrained-scale, no link
-            # inversion): the mixture bare-mean triple. A deterministic
-            # definition is a predictor, not a parameter — it falls
-            # through to link lowering, which throws the link-required
-            # error (bare predictors keep their link).
+            # Bare sampled scalar parameter (constrained-scale, no link
+            # inversion): the mixture bare-mean triple. Every other bare value
+            # (definitions, declared arrays, plate latents, scan carried
+            # arrays, data) falls through to link lowering under IdentityLink.
             return BernoulliLogitFam, LogitLink, IdentityLink,
             _BareSlot(args[1]), nothing, nothing, nothing, nothing, nothing
         end
@@ -11790,11 +11790,9 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         length(args) == 2 || _sfail("response $lhs: `Binomial` takes " *
                                     "`Binomial.(n, logistic.(mu))` (or `normcdf`/`cexpexp` for the inverse link)")
         if _bare_slot_name(args[2], ctx)
-            # Bare sampled parameter (constrained-scale): the mixture
-            # bare-mean triple. A deterministic definition is a
-            # predictor, not a parameter — it falls through to link
-            # lowering, which throws the link-required error (bare
-            # predictors keep their link).
+            # Bare sampled scalar parameter (constrained-scale): the mixture
+            # bare-mean triple. Every other bare value falls through to link
+            # lowering under IdentityLink.
             return BinomialLogitFam, LogitLink, IdentityLink,
             _BareSlot(args[2]), nothing, _lower_trials(lhs, args[1], ctx),
             nothing, nothing, nothing
@@ -11872,8 +11870,7 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
                                     "`ZeroInflatedBinomial.(n, p, zi)`")
         link, loc = _lower_slot_link(lhs,
             _dot2call_nested_link(lhs, args[2], :Binomial))
-        args[2] isa Symbol && _symbol_in(loc, ctx.prior_names) &&
-            !_is_declared_array(loc, ctx) && (loc = _BareSlot(loc))
+        _bare_slot_name(args[2], ctx) && (loc = _BareSlot(loc))
         return ZeroInflatedBinomialFam, link, IdentityLink, loc,
         nothing, _lower_trials(lhs, args[1], ctx), nothing, args[3], nothing
     elseif fam === :InverseGaussian
@@ -11904,11 +11901,9 @@ function _lower_response_base(lhs, rhs::Expr, ctx)
         length(args) == 1 || _sfail("response $lhs: `Poisson` takes " *
                                     "`Poisson.(exp.(eta))`")
         if _bare_slot_name(args[1], ctx)
-            # Bare sampled parameter (constrained-scale): the mixture
-            # bare-mean triple. A deterministic definition is a
-            # predictor, not a parameter — it falls through to link
-            # lowering, which throws the link-required error (bare
-            # predictors keep their link).
+            # Bare sampled scalar parameter (constrained-scale): the mixture
+            # bare-mean triple. Every other bare value falls through to link
+            # lowering under IdentityLink.
             return PoissonLogFam, LogLink, LogLink, _BareSlot(args[1]),
             nothing, nothing, nothing, nothing, nothing
         end
@@ -13009,10 +13004,6 @@ end
 
 function _lower_location_symbol_error(lhs, loc, ctx; bare::Bool = false,
         value::Bool = false)
-    bare && loc in ctx.data && _sfail("response $lhs location is the data " *
-        "column $loc written bare — a bare Bernoulli/Binomial/Poisson " *
-        "location is a sampled probability or rate; read data under its " *
-        "link (`Poisson.(exp.($loc))`, `Bernoulli.(logistic.($loc))`)")
     !value && _is_value_location(loc, ctx) && _sfail("response $lhs " *
         "location $loc: this response's locations are predictor " *
         "definitions (`eta = a .+ b .* x`); a scalar parameter or data " *
