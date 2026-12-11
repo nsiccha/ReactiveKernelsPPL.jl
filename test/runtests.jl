@@ -387,6 +387,7 @@ const _PPL_TEST_FILES = (
     "test_lazy_branch_values.jl",
     "test_reduction_calls.jl",
     "test_cell_call_index.jl",
+    "test_cell_matrix_entries.jl",
     "test_rebinding_rows.jl",
     "test_rebinding_preparation.jl",
     "test_structural_cache.jl",

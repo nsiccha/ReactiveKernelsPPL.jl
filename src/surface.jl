@@ -6395,7 +6395,8 @@ end
 # whatever operators the cell applies to it), or when it applies an
 # authored broadcast, indexing or a reduction to a per-index value, or
 # calls a module function or kernel on one. Indexing a shared or computed
-# value also retains the cell: its result need not be scalar.
+# value also retains the cell: its result need not be scalar. So does a read
+# at the loop index with further positions (`M[i, 2]`).
 function _plate_needs_retained_cells(cells, ivar::Symbol)
     perlocals = Set{Symbol}()
     for c in cells
@@ -6521,6 +6522,11 @@ function _retained_cell_expr(ex::Expr, ivar, perlocals)
         # literal index can select an array, e.g. `columns(W)[2]`.
         (!_expr_has_sym(ex, ivar) || !(base isa Symbol) || base in perlocals) &&
             return true
+        # An entry read at the loop index with further positions (`M[i, 2]`,
+        # `M[g[i], 2]`, `M[2, i]`) is one number per index, as in Julia, but
+        # whole columns have no spelling for it: they read `v[i]` as `v` and
+        # `v[g[i]]` as `v[g]` only.
+        length(ex.args) > 2 && return true
     elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         any(per, ex.args[2].args) && return true
