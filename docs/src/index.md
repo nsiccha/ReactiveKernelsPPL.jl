@@ -14,8 +14,8 @@ them for Julia 1.10 to 1.12:
 julia -e 'using Pkg; Pkg.add(url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl")'
 ```
 
-A model declares parameters with `~`, binds its inputs with a call and its
-observations with `|`, and prepares the log density a sampler needs:
+A model declares parameters with `~`. Call it with the inputs and use `|`
+to observe `y`. This gives you a bound plan ready for `build_kernel`.
 
 ```@example start
 using ReactiveKernelsPPL
@@ -36,6 +36,34 @@ u = unconstrain(built.layout, (; a=1.0, b=2.0, sigma=0.3))
 density = prepare_query(built, bound, :sampler)
 density(u)
 ```
+
+## Preparing a sampler target
+
+The `:sampler` query returns a function that evaluates the log density.
+For a sampler that needs gradients, use `prepare_sampler` once you have
+`built`, `bound` and `u`. You can skip the separate density query above.
+
+For this example, add `DifferentiationInterface`, `Enzyme` and
+`LogDensityProblems` to your Julia environment. Importing `Enzyme` loads
+the differentiation backend. Importing `LogDensityProblems` enables the
+sampler interface.
+
+```@example start
+using DifferentiationInterface: AutoEnzyme
+import Enzyme, LogDensityProblems
+
+backend = AutoEnzyme(; mode = Enzyme.Reverse)
+target = prepare_sampler(built, bound, u; backend)
+value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
+@assert isfinite(value) # hide
+@assert length(gradient) == LogDensityProblems.dimension(target) == length(u) # hide
+@assert all(isfinite, gradient) # hide
+(; value, gradient)
+```
+
+Pass `target` to a sampler that supports the first-order LogDensityProblems
+interface. Choose a packed point `u` where the model evaluates so that
+preparation can allocate reusable buffers.
 
 The [probabilistic-graph guide](rkppl.md) explains declarations, binding,
 coordinates and queries. ReactiveKernelsPPL prepares densities; it does not
