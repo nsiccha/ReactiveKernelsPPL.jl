@@ -819,6 +819,21 @@ ReactiveKernels._metadata_function(::typeof(PPLGeneratedModels._ppl_logistic)) =
 _position_metadata(i) = i === :(:) ? _OS.known_info(Colon()) :
     i isa Int ? _OS.known_info(i) : _OS.scalar_info(Int)
 
+# A literal range reads a vector of positions (`_is_range_position`). Its
+# length is known when its endpoints are literal integers or the axis `ax`
+# it reads has a known length (`2:end` of a 4-vector reads 3 positions).
+function _range_metadata(i::Expr, ax)
+    n = ax isa Base.OneTo ? length(_range_value(i, 1, length(ax))) :
+        all(a -> a isa Int, i.args[2:end]) ? length(_range_value(i, 0, 0)) :
+        nothing
+    return _OS.array_info(Int, n)
+end
+# The linear axis of an array with axes `axs`, where their lengths are known.
+function _linear_extent(axs)
+    all(a -> a isa Base.OneTo, axs) || return nothing
+    return Base.OneTo(prod(length, axs; init = 1))
+end
+
 # The rank of the arrays a dotted cell's response holds per index, inferred
 # from the law arguments the cell reads per index (`plan.cell_broadcasts`):
 # a collected location, scale or shape parameter, a cell local included
@@ -1124,14 +1139,19 @@ end
 function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bool)
     base = meta(ex.args[1])
     idx = ex.args[2:end]
-    if all(i -> _is_index_position(plan, i) || _is_integer_position(plan, i), idx)
+    if all(i -> _is_slice_index(plan, i), idx)
         # One index into an array of any rank is Julia's linear index: one
         # position reads one element (`Z[end]` of a matrix is a scalar).
         length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
             return _OS.ValueInfo()
-        position(i) = _is_integer_position(plan, i) ? meta(i) : _position_metadata(i)
+        axs = _OS.value_axes(base)
+        position(k, i) = _is_integer_position(plan, i) ? meta(i) :
+            _is_range_position(i) ? _range_metadata(i, axs === nothing ? nothing :
+                length(idx) == 1 ? _linear_extent(axs) : axs[k]) :
+            _position_metadata(i)
         return _metadata_result(_OS.infer_call(getindex,
-            _OS.ValueInfo[base; map(position, idx)]), ex, throw_conflicts)
+            _OS.ValueInfo[base; [position(k, i) for (k, i) in enumerate(idx)]]),
+            ex, throw_conflicts)
     end
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
@@ -1280,6 +1300,37 @@ _is_scalar_position(i) = (i isa Int && i >= 1) || _is_endpoint_position(i)
 # A literal position or a whole axis.
 _is_position(i) = _is_scalar_position(i) || i === :(:)
 
+# A literal range of positions (`2:3`, `2:end`, `1:2:5`) reads those
+# positions of its axis, as in Julia: a slice, like `:`. Its endpoints are
+# literal integers or endpoint arithmetic (`end - 1`) and its step a literal
+# integer. A `:` spelled through a module binding of `Base.:(:)` (BRM's
+# `Colon_(2, 3)`) reads the same. Binding checks it against the axis it
+# reads (`_range_position_check`), as it checks a literal position.
+function _is_range_position(i)
+    Meta.isexpr(i, :call) && 3 <= length(i.args) <= 4 || return false
+    fn = i.args[1]
+    fn === :(:) || (fn isa GlobalRef && isdefined(fn.mod, fn.name) &&
+        getfield(fn.mod, fn.name) === Base.:(:)) || return false
+    endpoint(a) = a isa Int || _is_endpoint_position(a)
+    endpoint(i.args[2]) && endpoint(i.args[end]) || return false
+    return length(i.args) == 3 || (i.args[3] isa Int && i.args[3] != 0)
+end
+
+# The positions a literal range reads on an axis `first:last`.
+_range_value(i::Expr, first::Int, last::Int) =
+    (:)((_endpoint_value(a, first, last) for a in i.args[2:end])...)
+
+# Binding checks a literal range as Julia indexing would: every position
+# it reads lies inside the axis `1:last`.
+function _range_position_check(label, ex, i, last::Int)
+    _is_range_position(i) || return true
+    r = _range_value(i, 1, last)
+    isempty(r) || (1 <= minimum(r) && maximum(r) <= last) ||
+        _fail(label, "`$(repr(ex))` is out of bounds: $(repr(i)) reads " *
+            "positions $(repr(r)), outside 1:$last")
+    return true
+end
+
 # A per-observation index: a column name (data or derived), including a
 # definition computed from data only (`i = positions(g)`), which binding
 # evaluates into a column. A bound number is a position instead.
@@ -1349,6 +1400,10 @@ _is_one_position(plan::StructuralPlan, i) =
 # One element or a whole axis.
 _is_index_position(plan::StructuralPlan, i) =
     _is_position(i) || _is_value_position(plan, i)
+# An index of a slice read: one element, a whole axis, a literal range of
+# positions, or a scalar integer parameter.
+_is_slice_index(plan::StructuralPlan, i) = _is_index_position(plan, i) ||
+    _is_range_position(i) || _is_integer_position(plan, i)
 
 # The value of a position at bind, on an axis `first:last`: `missing` when a
 # bound number it reads is not bound here, `nothing` when one is not an
@@ -1399,7 +1454,7 @@ function _array_index_kind(plan::StructuralPlan, ex::Expr)
     idx = ex.args[2:end]
     isempty(idx) && return :invalid
     all(i -> _is_one_position(plan, i) || _is_integer_position(plan, i), idx) && return :scalar
-    all(i -> _is_index_position(plan, i) || _is_integer_position(plan, i), idx) && return :slice
+    all(i -> _is_slice_index(plan, i), idx) && return :slice
     count(i -> _is_row_index(plan, i), idx) == 1 &&
         all(i -> _is_index_position(plan, i) || _is_row_index(plan, i), idx) &&
         return :gather
@@ -1413,15 +1468,16 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
     base = ex.args[1]
     if _is_array_assignment(plan, base)
         idx = ex.args[2:end]
-        if !isempty(idx) && all(i -> _is_index_position(plan, i) || _is_integer_position(plan, i), idx)
+        if !isempty(idx) && all(i -> _is_slice_index(plan, i), idx)
             push!(refs, base)
             return true
         end
         _array_index_kind(plan, ex) === :gather || _fail(label,
-            "`$(repr(ex))` reads the array value $base by positions or " *
-            "`:` (`$base[1]`, `$base[:, 1]`, `$base[N]` with a number `N` " *
-            "bound as data) or, in a per-observation expression, by one " *
-            "data column (`$base[g]`, `$base[g, 1]`)")
+            "`$(repr(ex))` reads the array value $base by positions, " *
+            "literal ranges or `:` (`$base[1]`, `$base[:, 1]`, `$base[2:3]`, " *
+            "`$base[N]` with a number `N` bound as data) or, in a " *
+            "per-observation expression, by one data column (`$base[g]`, " *
+            "`$base[g, 1]`)")
         g = ex.args[1 + _gather_index_axis(plan, ex)]
         allow_gather || _model_level_gather(plan, g) || _fail(label,
             "`$(repr(ex))` gathers per observation — write it in a vector " *
@@ -1462,7 +1518,8 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
     kind = _array_index_kind(plan, ex)
     kind === :invalid && _fail(label, "indexing `$(repr(ex))` reads array " *
         "$(base) by positions (`$(base)[1]`, `$(base)[2, 1]`, " *
-        "`$(base)[:, 1]`, `$(base)[N - 1]` with a number `N` bound as data) " *
+        "`$(base)[:, 1]`, `$(base)[2:3]`, `$(base)[N - 1]` with a number `N` " *
+        "bound as data) " *
         "or, in a per-observation expression, by one data column (`$(base)[g]`)")
     kind === :gather && !allow_gather &&
         !_model_level_gather(plan, ex.args[1 + _gather_index_axis(plan, ex)]) &&
@@ -1493,13 +1550,15 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
             dims = _array_dims(plan, p)
             idx = ex.args[2:end]
             inbounds(i, d) = _value_position_check(plan, label, ex, i, d) &&
+                _range_position_check(label, ex, i, d) &&
                 (!_is_scalar_position(i) || 1 <= _endpoint_value(i, 1, d) <= d)
             if length(idx) == length(dims)
                 for (i, d) in zip(idx, dims)
                     inbounds(i, d) || _fail(label, "`$(repr(ex))` is out of " *
                         "bounds: $(base) has size $(repr(Tuple(dims)))")
                 end
-            elseif !(length(idx) == 1 && _is_one_position(plan, idx[1]) &&
+            elseif !(length(idx) == 1 && (_is_one_position(plan, idx[1]) ||
+                        _is_range_position(idx[1])) &&
                     inbounds(idx[1], prod(dims)))
                 _fail(label, "`$(repr(ex))` indexes $(length(idx)) axes of the " *
                     "$(length(dims))-axis array $(base)")
