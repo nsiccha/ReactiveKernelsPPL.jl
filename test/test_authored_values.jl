@@ -100,6 +100,48 @@ end
     p = ReactiveKernelsPPL._PositiveProof(Dict{Symbol,Any}(:r => :(exp(mu))), Set{Symbol}(),
         bound_model(), @__MODULE__, Dict{Symbol,Bool}(), Set{Symbol}())
     @test ReactiveKernelsPPL._proven_positive(p, :r)
+    @test !ReactiveKernelsPPL._proven_positive(p, Expr(:call, GlobalRef(OwnExp, :exp), :mu))
+end
+
+@testset "positivity distinguishes matrix operations from broadcast" begin
+    M = [0.0 -1.0; 1.0 0.0]
+    A = [2.0 1.0; 1.0 2.0]
+    @test minimum(exp(M)) < 0 < minimum(exp.(M))
+    @test minimum(inv(A)) < 0 < minimum(inv.(A))
+    data = (; M, A, y = [0.2, 0.4])
+    ast = quote
+        mu ~ Normal(0, 1)
+        _offset = mu + 1
+        y .~ Normal.(_offset, 1)
+    end
+    plan = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+    R = ReactiveKernelsPPL
+    proof = R._PositiveProof(Dict{Symbol,Any}(), Set{Symbol}(), plan,
+        @__MODULE__, Dict{Symbol,Bool}(), Set{Symbol}())
+    for expr in (:(exp(M)), :(inv(A)), :(A ^ -1), :(sqrt(A)), :(A / A))
+        @test !R._proven_positive(proof, expr)
+    end
+    for expr in (:(exp.(M)), :(inv.(A)), :(A .^ -1), :(sqrt.(A)), :(A ./ A))
+        @test R._proven_positive(proof, expr)
+    end
+    records = authored_values(build_kernel(plan), plan)
+    @test [r.name for r in records] == [:mu, :_offset]
+end
+
+@testset "a rebound model uses its current coordinate count" begin
+    model = @rkppl begin
+        z[1:n] .~ Normal.(0, 1)
+        y .~ Normal.(z, 1)
+    end
+    small = model(; n = 2) | (; y = zeros(2))
+    built = build_kernel(small)
+    large = bind_data(small, (; n = 5, y = zeros(5)))
+    for (plan, n) in ((small, 2), (large, 5))
+        z = only(authored_values(built, plan))
+        @test z.name === :z
+        @test z.shape == (n,)
+        @test z.reads == collect(1:n)
+    end
 end
 
 @testset "authored_values needs a bound plan" begin
