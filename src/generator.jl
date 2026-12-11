@@ -94,14 +94,14 @@ build_kernel(plan::StructuralPlan; cache::Union{KernelBuildCache,Nothing}=nothin
 
 # A bound plan is a finished binding, so its structural analyses are computed
 # once here too, and the ones `bind_data` computed for this plan are reused
-# (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
+# (`_with_build_structural_cache`). The plan is validated once: `_kernel_definition`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     validate_plan(plan)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    def = _kernel_expr(plan, layout; validated = true)
+    def = _kernel_definition(plan, layout; validated = true)
     if cache !== nothing
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
@@ -117,7 +117,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     return (; spec, layout, program = _program_identity(def))
 end
 
-_fresh_build_spec(def, layout) = _register_packed_check!(_eval_kernel_def(def), layout)
+_fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
 
 # The program must consist of package code and scalar literals. In particular,
 # a missingness mask, a caller's global or a captured callable gets an ordinary
@@ -375,7 +375,7 @@ end
 
 function _build_with_current_operands(cache, def, template)
     mod = PPLGeneratedModels
-    _current_build_source!(Dict{Tuple{Module,Symbol},Any}(), template) || return _eval_kernel_def(def)
+    _current_build_source!(Dict{Tuple{Module,Symbol},Any}(), template) || return _eval_declared_kernel_def(def)
     local constructor, operands
     try
         form, operands = ReactiveKernels._current_build_form(mod, def)
@@ -391,7 +391,7 @@ function _build_with_current_operands(cache, def, template)
         end
     catch err
         err isa ReactiveKernels._UnsupportedConstructor || rethrow()
-        return _eval_kernel_def(def)
+        return _eval_declared_kernel_def(def)
     end
     ReactiveKernels._run_build_steps(constructor.steps, constructor.local_count, operands)
 end
@@ -425,7 +425,7 @@ function _cached_build_spec(cache, def)
             _BuildReplay(entry, calls, Any[_call_revision(f) for (_, f) in calls])
     catch err
         err isa ReactiveKernels._UnsupportedConstructor || rethrow()
-        _eval_kernel_def(def), nothing
+        _eval_declared_kernel_def(def), nothing
     end
 end
 
@@ -606,7 +606,13 @@ be a binding with nothing left to observe (`model(; x)`), read as
 `bind_data(binding)`, exactly as [`build_kernel`](@ref) reads it.
 """
 kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model) =
-    _kernel_expr(plan, layout; name)
+    _kernel_definition(plan, layout; name)
+
+# The pre-build definition and the cached and fresh constructors all see
+# the same declarations. Charts and structure still need the assignments
+# before this step, since they inspect or change the signature and body.
+_kernel_definition(plan, layout; kwargs...) =
+    _declare_alternative_producers(_kernel_expr(plan, layout; kwargs...))
 
 # `validated`: the caller has run `validate_plan(plan)` on this plan.
 function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model,
@@ -1553,7 +1559,57 @@ end
 
 # The module fixes how unqualified names in the constructor resolve.
 const _kernel_constructors = ReactiveKernels._KernelConstructors(PPLGeneratedModels)
-_eval_kernel_def(def::Expr) = ReactiveKernels._kernel_eval_definition(_kernel_constructors, def)
+_eval_kernel_def(def::Expr) =
+    _eval_declared_kernel_def(_declare_alternative_producers(def))
+_eval_declared_kernel_def(def::Expr) =
+    ReactiveKernels._kernel_eval_definition(_kernel_constructors, def)
+
+# ReactiveKernels 0.2 reads a kernel body in order, as Julia reads a function
+# body: a plain assignment to an argument, or to a name a statement above
+# assigns, is refused, and a second producer of a name is written
+# `@recipe name = …` (accepted since RK 0.1.674). A generated program defines
+# some supplied names on purpose: `T = _bound_value(_rkppl_value_T)` beside
+# the data column `T`, the checked values of an observed `@scan` array. Such a
+# statement is declared an alternative producer here, which is what a plain
+# second assignment meant before 0.2, so the kernel is unchanged. Model code
+# never reaches this with a second definition of its own: lowering refuses
+# one (single assignment, definition before use).
+function _declare_alternative_producers(def::Expr)
+    Meta.isexpr(def, :(=), 2) && Meta.isexpr(def.args[1], :call) &&
+        Meta.isexpr(def.args[2], :block) || return def
+    defined = Set{Symbol}()
+    for a in def.args[1].args[2:end]
+        names = _bound_target_names(a)
+        names === nothing || union!(defined, names)
+    end
+    body = Any[]
+    changed = false
+    for s in def.args[2].args
+        if Meta.isexpr(s, :(=), 2) && (targets = _bound_target_names(s.args[1])) !== nothing
+            if any(in(defined), targets)
+                s = Expr(:macrocall, Symbol("@recipe"), LineNumberNode(0, :none), s)
+                changed = true
+            end
+            union!(defined, targets)
+        elseif Meta.isexpr(s, :(::), 2) && s.args[1] isa Symbol
+            push!(defined, s.args[1])
+        end
+        push!(body, s)
+    end
+    return changed ? Expr(:(=), def.args[1], Expr(:block, body...)) : def
+end
+
+# The names an assignment target or a signature argument binds: `x`,
+# `x::T`, `(a, b)`; `nothing` for any other target (`x[i]`, `x.f`).
+_bound_target_names(x::Symbol) = Symbol[x]
+function _bound_target_names(x::Expr)
+    Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && return Symbol[x.args[1]]
+    Meta.isexpr(x, :tuple) || return nothing
+    parts = map(_bound_target_names, x.args)
+    any(isnothing, parts) && return nothing
+    return reduce(vcat, parts; init = Symbol[])
+end
+_bound_target_names(_) = nothing
 
 # An elementwise cell can take its scalar arguments and selected columns as
 # plate operands. Strict indexing remains a gather even for singleton and

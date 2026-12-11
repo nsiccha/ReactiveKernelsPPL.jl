@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.405
+
+Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- Generated kernels declare a second producer with `@recipe name = …`.
+  This includes the bound value of a supplied scalar such as `T` and the
+  checked values of an observed `@scan` array. The same declaration appears
+  in `kernel_expr` and in fresh and cached builds. ReactiveKernels 0.2
+  requires this spelling for an assignment to an argument or to a name
+  assigned earlier in the kernel.
+- The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
+  release that accepts `@recipe` without options. The source pin is
+  `ff3dda017`.
+
 ## 0.1.404
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
