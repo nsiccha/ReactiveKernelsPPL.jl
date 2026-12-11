@@ -94,14 +94,14 @@ build_kernel(plan::StructuralPlan; cache::Union{KernelBuildCache,Nothing}=nothin
 
 # A bound plan is a finished binding, so its structural analyses are computed
 # once here too, and the ones `bind_data` computed for this plan are reused
-# (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
+# (`_with_build_structural_cache`). The plan is validated once: `_kernel_definition`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     validate_plan(plan)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    def = _kernel_expr(plan, layout; validated = true)
+    def = _kernel_definition(plan, layout; validated = true)
     if cache !== nothing
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
@@ -117,7 +117,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     return (; spec, layout, program = _program_identity(def))
 end
 
-_fresh_build_spec(def, layout) = _register_packed_check!(_eval_kernel_def(def), layout)
+_fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
 
 # The program must consist of package code and scalar literals. In particular,
 # a missingness mask, a caller's global or a captured callable gets an ordinary
@@ -375,7 +375,7 @@ end
 
 function _build_with_current_operands(cache, def, template)
     mod = PPLGeneratedModels
-    _current_build_source!(Dict{Tuple{Module,Symbol},Any}(), template) || return _eval_kernel_def(def)
+    _current_build_source!(Dict{Tuple{Module,Symbol},Any}(), template) || return _eval_declared_kernel_def(def)
     local constructor, operands
     try
         form, operands = ReactiveKernels._current_build_form(mod, def)
@@ -391,7 +391,7 @@ function _build_with_current_operands(cache, def, template)
         end
     catch err
         err isa ReactiveKernels._UnsupportedConstructor || rethrow()
-        return _eval_kernel_def(def)
+        return _eval_declared_kernel_def(def)
     end
     ReactiveKernels._run_build_steps(constructor.steps, constructor.local_count, operands)
 end
@@ -425,7 +425,7 @@ function _cached_build_spec(cache, def)
             _BuildReplay(entry, calls, Any[_call_revision(f) for (_, f) in calls])
     catch err
         err isa ReactiveKernels._UnsupportedConstructor || rethrow()
-        _eval_kernel_def(def), nothing
+        _eval_declared_kernel_def(def), nothing
     end
 end
 
@@ -606,7 +606,13 @@ be a binding with nothing left to observe (`model(; x)`), read as
 `bind_data(binding)`, exactly as [`build_kernel`](@ref) reads it.
 """
 kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model) =
-    _kernel_expr(plan, layout; name)
+    _kernel_definition(plan, layout; name)
+
+# The pre-build definition and the cached and fresh constructors all see
+# the same declarations. Charts and structure still need the assignments
+# before this step, since they inspect or change the signature and body.
+_kernel_definition(plan, layout; kwargs...) =
+    _declare_alternative_producers(_kernel_expr(plan, layout; kwargs...))
 
 # `validated`: the caller has run `validate_plan(plan)` on this plan.
 function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model,
@@ -1554,7 +1560,9 @@ end
 # The module fixes how unqualified names in the constructor resolve.
 const _kernel_constructors = ReactiveKernels._KernelConstructors(PPLGeneratedModels)
 _eval_kernel_def(def::Expr) =
-    ReactiveKernels._kernel_eval_definition(_kernel_constructors, _declare_alternative_producers(def))
+    _eval_declared_kernel_def(_declare_alternative_producers(def))
+_eval_declared_kernel_def(def::Expr) =
+    ReactiveKernels._kernel_eval_definition(_kernel_constructors, def)
 
 # ReactiveKernels 0.2 reads a kernel body in order, as Julia reads a function
 # body: a plain assignment to an argument, or to a name a statement above

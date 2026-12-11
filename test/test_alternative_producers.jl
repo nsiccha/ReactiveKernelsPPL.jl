@@ -59,12 +59,20 @@ end
     data = (; y = [0.1, 0.3, -0.2, 0.4], T = 4, s = 0.7)
     bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
     built = build_kernel(bound)
-    q = prepare_query(built, bound, :sampler)
-    for mu in (-0.4, 0.0, 1.3)
-        y, s = data.y, data.s
-        expected = logpdf(Normal(0, 1), mu) + logpdf(Normal(mu, s), y[1]) +
-            sum(logpdf(Normal(y[t - 1], s), y[t]) for t in 2:4)
-        @test Base.invokelatest(q, [mu]) ≈ expected
+    def = kernel_expr(bound, built.layout)
+    @test any(declared, statements(def))
+    @test R._declare_alternative_producers(def) === def
+    program = R._program_identity(def)
+    cache = KernelBuildCache()
+    for model in (built, build_kernel(bound; cache), build_kernel(bound; cache))
+        @test R._same_program(model.program, program)
+        q = prepare_query(model, bound, :sampler)
+        for mu in (-0.4, 0.0, 1.3)
+            y, s = data.y, data.s
+            expected = logpdf(Normal(0, 1), mu) + logpdf(Normal(mu, s), y[1]) +
+                sum(logpdf(Normal(y[t - 1], s), y[t]) for t in 2:length(y))
+            @test Base.invokelatest(q, [mu]) ≈ expected
+        end
     end
 end
 
