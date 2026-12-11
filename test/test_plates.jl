@@ -104,10 +104,25 @@ end
         end
         _check_model_math(built, bound, u, oracle)
     end
-    # Other cross-index reads stay refused.
-    # refused: reads `g[i - 1]`, out of bounds at i = 1 in the Julia loop (P3)
-    @test_throws "cross-index reads" lower_rkppl(Expr(:block, head...,
-        _pl_plate(:(eachindex(y)), :(y[i] ~ Normal(c[g[i - 1]], s)))), data; conditioned = data)
+    # `c[g[i - 1]]` reads `g` at `i - 1`, as the Julia loop does: over
+    # `eachindex(y)` it reads out of bounds at i = 1, so evaluating the density
+    # throws there (P3), and over `2:3` the density is the loop's.
+    shifted(R) = lower_rkppl(Expr(:block, head...,
+        _pl_plate(R, :(y[i] ~ Normal(c[g[i - 1]], s)))), data; conditioned = data)
+    bound = bind_data(shifted(:(eachindex(y))), cols)
+    @test_throws BoundsError begin
+        built = build_kernel(bound)
+        _pl_q(built, bound, :sampler, zeros(built.layout.total))
+    end
+    bound = bind_data(shifted(:(2:3)), cols)
+    built = build_kernel(bound)
+    u = unconstrain(built.layout, (; s = 1.1, c = [-0.2, 0.4]))
+    oracle = v -> begin
+        q = constrain(built.layout, v)
+        sum(logpdf.(Normal(0, 2), q.c)) + logpdf(Exponential(), q.s) + log(q.s) +
+            sum(logpdf(Normal(q.c[cols[:g][i - 1]], q.s), cols[:y][i]) for i in 2:3)
+    end
+    _check_model_math(built, bound, u, oracle)
 end
 
 @testset "responses observe their own rows" begin
