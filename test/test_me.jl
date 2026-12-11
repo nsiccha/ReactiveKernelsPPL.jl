@@ -133,17 +133,27 @@ end
         :(mu = a .+ b .* x_true .+ c .* x_true), plate,
         :(y .~ Normal.(mu, sigma))), Dn; conditioned = Dn)
     @test [t.options.parameter for t in only(p for p in twice.predictors if p.name === :mu).terms] == [:a, :b, :c]
-    # A latent is not a factor index: the surface screens the inline
-    # spelling, and the contract screens indexing in a named derived.
+    # A latent is not a factor index. With `c` undeclared, `a .+ c[x_true]`
+    # has no observation axis, so its named form is a model-level value and
+    # lowers, and is refused, as its inline twin is (snag
+    # named-model-scop-ac12f2bb).
     # refused: real-valued latent as an index c[x_true] (non-integer index; c also undeclared, P6)
     @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
         :(a ~ Normal(0, 1)), :(sigma ~ Exponential(1)), plate,
         :(y .~ Normal.(a .+ c[x_true], sigma))), Dn; conditioned = Dn)
-    # refused: real-valued latent as an index in a named derived (non-integer index; c also undeclared, P6)
-    @test_throws ContractValidationError lower_rkppl(Expr(:block,
-        :(a ~ Normal(0, 1)), :(sigma ~ Exponential(1)),
-        :(mu = a .+ c[x_true]), plate,
-        :(y .~ Normal.(mu, sigma))), Dn; conditioned = Dn)
+    # refused: the same index in a named definition (non-integer index; c also undeclared, P6)
+    err = try
+        lower_rkppl(Expr(:block,
+            :(a ~ Normal(0, 1)), :(sigma ~ Exponential(1)),
+            :(mu = a .+ c[x_true]), plate,
+            :(y .~ Normal.(mu, sigma))), Dn; conditioned = Dn)
+        nothing
+    catch e
+        e
+    end
+    @test err isa SurfaceLoweringError
+    @test occursin("factor index x_true must be a data column",
+        sprint(showerror, err))
 end
 
 @testset "surface me lowering: unscaled latent stays a transform" begin
