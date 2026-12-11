@@ -226,7 +226,7 @@ end
     _parameter_prior_check(quote
         nu ~ Exponential(1)
         w ~ Beta(2, 2)
-        y .~ MixtureModel.(vcat.(Chi.(nu), Chisq.(nu)), vcat.(1 .- w, w))
+        y .~ MixtureModel.(vcat.(Chi.(nu), Chisq.(nu)), Ref([1 - w, w]))
     end, Dict{Symbol,Any}(:y => y), (nu = 1.7, w = 0.3),
         q -> D.logpdf(D.Exponential(1), q.nu) + D.logpdf(D.Beta(2, 2), q.w) +
             sum(D.logpdf.(Ref(D.MixtureModel([D.Chi(q.nu), D.Chisq(q.nu)],
