@@ -53,8 +53,11 @@ Refused now, with what to write:
   the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as
   they were for data operands. They failed at the first evaluation with
   Julia's `MethodError`, `DimensionMismatch` or `UndefKeywordError` on
-  internal array types. This covers a function of a number that takes an
-  array (`vec(t)`, `diff(t)`, `sort(t)`), a call that needs `dims`
+  internal array types. This includes indexed definitions in a `@plate`
+  cell. For vector entries of `mm` and scalar `x`, write
+  `r[i] = exp.(mm[i]) .* x` or `r[i] = mm[i] .+ x`. The shape check covers
+  interior cells of a ragged plate too. Other refusals include passing a
+  number where an array is required (`vec(t)`, `diff(t)`, `sort(t)`), a call that needs `dims`
   (`cumsum(B)`, `diff(B)`), a solve of mismatched sizes (`B \ c`), and a law
   built from a matrix (`q ~ Normal(inv(B), 1)`, `y .~ Normal.(B / B, s)`):
   binding now evaluates the program on a generic point instead of the

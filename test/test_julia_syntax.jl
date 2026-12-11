@@ -442,6 +442,47 @@ end
     @test occursin(".*", message)
 end
 
+@testset "indexed definitions in ragged cells use Julia's operators" begin
+    data = (; N = 3, s = 0.8, mm = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]],
+        yy = [[0.1, 0.2], [0.3], [0.4, 0.5, 0.6]])
+    model(rhs) = quote
+        x ~ Normal(0, 1)
+        @plate for i in 1:N
+            r[i] = $rhs
+            yy[i] .~ Normal.(r[i], s)
+        end
+    end
+    bind_cell(rhs, d) = bind_data(lower_rkppl(model(rhs), d;
+        conditioned = (:yy,), mod = @__MODULE__), d)
+    x = 0.25
+    for (rhs, native, hint) in (
+            (:(exp(mm[i]) .* x), v -> exp(v) .* x, "exp.("),
+            (:(mm[i] + x), v -> v + x, ".+"),
+            (:(mm[i] * mm[i] .+ x), v -> v * v .+ x, ".*"))
+        @test_throws MethodError native(first(data.mm))
+        # Decision 0qvzfus applies to an indexed definition just as to a
+        # bare name. No kernel has to be built or called to get the error.
+        err = try
+            bind_cell(rhs, data)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ContractValidationError
+        message = sprint(showerror, err)
+        @test occursin("r[i]", message) && occursin(hint, message)
+    end
+    rhs = :(mm[i] .* mm[i] .+ x)
+    bound = bind_cell(rhs, data)
+    q = prepare_query(build_kernel(bound), bound, :likelihood)
+    expected = sum(sum(nl.(y, m .* m .+ x, data.s)) for (y, m) in zip(data.yy, data.mm))
+    @test Base.invokelatest(q, [x]) ≈ expected
+    # Only the middle cell is wider than its destination (0ydpxx9).
+    wider = merge(data, (; mm = [data.mm[1], [3.0, 3.5], data.mm[3]]))
+    @test_throws DimensionMismatch similar(data.yy[2]) .= wider.mm[2] .* wider.mm[2] .+ x
+    @test_throws ContractValidationError bind_cell(rhs, wider)
+end
+
 # ── `.~` broadcasts to its left side's shape ──────────────────────────
 # User decision `ReactiveKernels:julia-syntax/decisions/
 # 2026-12-11T16-24-31-780-0ydpxx9`, "Refuse it": a right side whose broadcast

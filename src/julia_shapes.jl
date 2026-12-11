@@ -91,26 +91,26 @@ end
 
 _shape_known(v) = v !== _SHAPE_UNKNOWN
 
-function _shape_walk!(env::Dict{Symbol,Any}, stmts, lookup, mod, names)
+function _shape_walk!(env::Dict{Symbol,Any}, stmts, lookup, mod, names, source = stmts)
     line = nothing
-    for st in stmts
+    for (st, authored) in zip(stmts, source)
         st isa LineNumberNode && (line = st; continue)
-        _shape_statement!(env, st, line, lookup, mod, names)
+        _shape_statement!(env, st, authored, line, lookup, mod, names)
     end
     return env
 end
 
-function _shape_statement!(env, st, line, lookup, mod, names)
+function _shape_statement!(env, st, authored, line, lookup, mod, names)
     loop = _plate_loop(st)
     if loop !== nothing
         _shape_plate!(env, loop, line, lookup, mod, names)
     elseif st isa Expr && Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
         name = st.args[1]
-        env[name] = _shape_value(st.args[2], st, line, lookup, mod, names)
+        env[name] = _shape_value(st.args[2], authored, line, lookup, mod, names)
     elseif st isa Expr && _is_broadcast_sample(st)
-        _shape_broadcast_sample(st, line, lookup, mod, names)
+        _shape_broadcast_sample(st, authored, line, lookup, mod, names)
     elseif st isa Expr
-        _is_sample(st) && _shape_one_law(st.args[3], st, line, lookup, mod, names)
+        _is_sample(st) && _shape_one_law(st.args[3], authored, line, lookup, mod, names)
         # A sample, a `@scan`, a submodel's remnant: its sampled sites already
         # hold their stand-ins; any other name it binds has no value here.
         for n in _collect_binders!(Set{Symbol}(), st)
@@ -138,11 +138,11 @@ function _shape_one_law(law, st, line, lookup, mod, names)
         return nothing
     end
     f in _SHAPE_SCALAR_LAWS || return nothing
-    for a in args
+    for (position, a) in enumerate(args)
         v = _shape_value(a, st, line, lookup, mod, names)
         _shape_known(v) && !(v isa Number) || continue
-        throw(_ShapeRefusal("$(_shape_where(st, line)) constructs `$f` from " *
-            "`$(_shape_source(a))`, a $(summary(v)): Julia's `$f` takes numbers " *
+        throw(_ShapeRefusal("$(_shape_where(st, line)) passes a $(summary(v)) " *
+            "as argument $position of `$f`: Julia's `$f` takes numbers " *
             "(`MethodError`). " * (v isa AbstractArray ? "Score each entry against " *
             "its own law with `.~` and `$f.(…)`, or reduce the argument to a number" :
             "Pass the number it holds") * " (decision `0qvzfus`)"))
@@ -150,16 +150,29 @@ function _shape_one_law(law, st, line, lookup, mod, names)
     return nothing
 end
 
-# A plate's cells, the first and the last, each with its own locals.
+# An indexed definition r[i] is local to this cell. Give its same-index
+# reads the same local, as in a native draw. A read of r as a whole or at
+# another index cannot use that value. Keep the source for diagnostics.
 function _shape_plate!(env, loop, line, lookup, mod, names)
     index, domain = loop.args[1].args
     cells = _shape_value(_draw_axis_expr(domain), loop, line, lookup, mod, names)
     _shape_known(cells) && cells isa AbstractVector && !isempty(cells) || return nothing
-    body = loop.args[2].args
-    for i in unique!([first(cells), last(cells)])
+    source = loop.args[2]
+    columns = Dict{Symbol,Symbol}()
+    for st in source.args
+        Meta.isexpr(st, :(=), 2) || continue
+        lhs = st.args[1]
+        Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === index && lhs.args[1] isa Symbol ||
+            continue
+        columns[lhs.args[1]] = gensym(lhs.args[1])
+    end
+    body = isempty(columns) ? source : _draw_cell_refs(source, index, columns)
+    cellnames = union(names, (index,), values(columns))
+    # The lengths of ragged inputs can differ in any interior cell.
+    for i in cells
         locals = Dict{Symbol,Any}()
         cell(n::Symbol) = n === index ? i : haskey(locals, n) ? locals[n] : lookup(n)
-        _shape_walk!(locals, body, cell, mod, union(names, (index,)))
+        _shape_walk!(locals, body.args, cell, mod, cellnames, source.args)
     end
     return nothing
 end
@@ -247,8 +260,8 @@ _shape_where(st, line) = (line === nothing ? "" : "line $(line.line): ") *
 _shape_source(st) = sprint(Base.show_unquoted, st)
 
 # A `.~` keeps its left side's shape: the laws' arguments broadcast to it.
-function _shape_broadcast_sample(st, line, lookup, mod, names)
-    lhs, rhs = st.args[2], st.args[3]
+function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
+    lhs, rhs = sample.args[2], sample.args[3]
     target = _shape_value(lhs, st, line, lookup, mod, names)
     _shape_known(target) || return nothing
     arguments = _shape_law_arguments(rhs, st, line, lookup, mod, names)
