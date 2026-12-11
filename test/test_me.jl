@@ -135,7 +135,8 @@ end
     @test [t.options.parameter for t in only(p for p in twice.predictors if p.name === :mu).terms] == [:a, :b, :c]
     # A latent is not a factor index. With `c` undeclared, `a .+ c[x_true]`
     # has no observation axis, so its named form is a model-level value and
-    # lowers, and is refused, as its inline twin is (CHANGELOG 0.1.404).
+    # lowers, and is refused, as its inline twin is (snag
+    # named-model-scop-ac12f2bb).
     # refused: real-valued latent as an index c[x_true] (non-integer index; c also undeclared, P6)
     @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
         :(a ~ Normal(0, 1)), :(sigma ~ Exponential(1)), plate,
