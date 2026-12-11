@@ -107,6 +107,7 @@ end
     end, cols, (p, l, nt, u) -> nt.theta; slots = (:plate_parameters, :derived))
     _ma_check(quote
         phi ~ Normal(0, 0.5)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -117,6 +118,7 @@ end
     end, cols, (p, l, nt, u) -> nt.h; slots = (:scans,))
     _ma_check(quote
         phi ~ Normal(0, 0.5)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -255,6 +257,11 @@ end
         y .~ Normal.(h, 1)
         other .~ Normal.(h, 1)
     end
-    @test_throws "reads or feeds different row counts" bind_data(
-        lower_rkppl(ambiguous, cols; conditioned=keys(cols)), cols)
+    # refused: neither response supplies the missing T (0qvzfus).
+    @test_throws "nothing supplies `T`" lower_rkppl(ambiguous, cols; conditioned=keys(cols))
+    # refused: the explicit four-step trajectory cannot broadcast to the
+    # three entries in other (0ydpxx9).
+    sized = Expr(:block, :(T = length(y)), ambiguous.args...)
+    @test_throws ContractValidationError bind_data(
+        lower_rkppl(sized, cols; conditioned=keys(cols)), cols)
 end

@@ -204,7 +204,7 @@ end
         y = cumsum(0.3 .* randn(rng, n))
         w = 0.5 .+ rand(rng, n)
         se = 0.1 .+ 0.2 .* rand(rng, n)
-        plan = marginalize(AR(; w, se), :h) | (; y)
+        plan = marginalize(AR(; w, se, T = n), :h) | (; y)
         built = build_kernel(plan)
         @test coordinate_names(built.layout) == [:m0, :s0, :phi, :drift, :sigma, :noise]
         check_density(built, plan, function (u)
@@ -220,7 +220,7 @@ end
                 pointwise = sequential_logpdfs(mu, S, y))
         end)
 
-        plan = marginalize(WALK(), :x) | (; y)
+        plan = marginalize(WALK(; T = n), :x) | (; y)
         built = build_kernel(plan)
         @test coordinate_names(built.layout) == [:a, :s, :noise]
         check_density(built, plan, function (u)
@@ -551,7 +551,7 @@ end
     catch e
         sprint(showerror, e)
     end
-    @test occursin("the length `T` of its `@scan` is not supplied", unsized)
+    @test occursin("nothing supplies `T`", unsized)
     ym = Vector{Union{Missing,Float64}}(d.y)
     ym[3] = missing
     @test occursin("without missing entries", try
@@ -1070,7 +1070,7 @@ end
     catch e
         sprint(showerror, e)
     end
-    @test occursin("the length `T` of its `@scan` is not supplied", unsized)
+    @test occursin("nothing supplies `T`", unsized)
     # A plan is already lowered.
     d = ou_data(1, 3)
     @test_throws SurfaceLoweringError marginalize(OU(; d.inputs...) | (; y = d.y), :ou)
@@ -1361,11 +1361,11 @@ end
     @test only(grad) ≈ prod(y) / 2
 end
 
-# An observed AR(1) series whose length is the response's own: the check
-# without a supplied length.
+# An observed AR(1) series with its length defined from the response.
 const OBSERVED_AR = @rkppl begin
     phi ~ Uniform(-1, 1)
     sigma ~ Exponential(1)
+    T = length(y)
     @scan begin
         y[1] ~ Normal(0, sigma / sqrt(1 - phi^2))
         for t in 2:T

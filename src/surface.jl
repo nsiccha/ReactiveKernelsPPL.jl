@@ -1052,7 +1052,7 @@ function _merge_check_lhs(override, base)
 end
 
 function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
-    _submodel_body_parts(sm) # validate the trailing return and statement forms
+    _submodel_body_parts(sm; check_order = false) # validate forms before applying edits
     source = Any[a for a in sm.body.args if !(a isa LineNumberNode)]
     stmts, ret = source[1:end-1], last(source)
     model = Base.merge(RKPPLModel(Expr(:block, stmts...), sm.mod,
@@ -1101,7 +1101,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
-    ast = Expr(:block, _desugar_destructuring(source.args)...)
+    ast = _authored_statements(source, data, m.mod)
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
@@ -1137,6 +1137,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     setdiff!(data, observed_parameters)
     # Response LHSs are data only through the explicit conditioning set.
     _check_observed_inputs(expanded.ast, data, observing)
+    _check_scan_bounds_supplied(expanded.ast, union(data, observing))
     # A recurrence a submodel holds is named by its author path (`z.x`) and
     # lowers under the local's private identifier.
     marginalized = Symbol[_marginalized_identifier(x, ctx) for x in m.marginalized]
@@ -1144,7 +1145,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     marginalized = setdiff(marginalized, integer_marginals)
     # Filter values a `marginalize` call names (`predictive`, `filtered`).
     marginal_requests = _marginal_value_requests(m.marginal_values, ctx, used, values)
-    _marginalized_lengths!(values, data, expanded.ast, marginalized)
+    _marginalized_events!(values, data, expanded.ast, marginalized)
     array_entries = _value_array_entries(expanded.ast, data, values, m.mod)
     ast, data = _scalar_value_definitions(expanded.ast, data,
         Set{Symbol}(k for (k, v) in values if v isa Number && !_symbol_in(k, observed_parameters));
@@ -1534,6 +1535,15 @@ Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::S
     end
 end
 
+# Apply the same Julia semantics to an expression and to a model call,
+# before either lowering expands scopes or synthesizes definitions.
+function _authored_statements(source, data, mod)
+    ast = Expr(:block, _desugar_destructuring(source.args)...)
+    ast = _module_own_heads(_julia_surface_forms(ast), mod)
+    _check_definition_order(ast, data)
+    return ast
+end
+
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         observing::Set{Symbol}, values, cache)::StructuralPlan
     data = Set{Symbol}()
@@ -1544,9 +1554,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    ast = Expr(:block, _desugar_destructuring(ast.args)...)
-    ast = _module_own_heads(_julia_surface_forms(ast), mod)
-    _check_definition_order(ast, data)
+    ast = _authored_statements(ast, data, mod)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
@@ -1592,23 +1600,22 @@ function _check_definition_order(ast::Expr, data)
     return nothing
 end
 
+# A statement-level `begin` introduces no scope. Keep its statements at
+# their original position so reads across a block boundary see the same
+# earlier definitions and later source lines as in the enclosing block.
+function _statement_sequence!(out, stmts)
+    for st in stmts
+        Meta.isexpr(st, :block) ? _statement_sequence!(out, st.args) : push!(out, st)
+    end
+    return out
+end
+
 function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
         outer::Set{Symbol}, where::String)
     entries = Tuple{Any,Any,Vector{Symbol},Set{Symbol}}[]
     line = nothing
-    for st in stmts
+    for st in _statement_sequence!(Any[], stmts)
         st isa LineNumberNode && (line = st; continue)
-        if Meta.isexpr(st, :block)
-            # A `begin … end` at statement level is its statements.
-            nested = Any[a for a in st.args]
-            line === nothing || pushfirst!(nested, line)
-            _definition_order!(nested, defined, outer, where)
-            for a in nested
-                a isa LineNumberNode && continue
-                union!(defined, _statement_definitions(a, outer))
-            end
-            continue
-        end
         push!(entries, (st, line, Symbol[], Set{Symbol}()))
     end
     assigned = Set{Symbol}()
@@ -1839,10 +1846,7 @@ _check_scan_bounds_supplied(ast::Expr, data) =
 
 function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
     supplied = copy(outer)
-    flat = Any[]
-    for st in stmts
-        Meta.isexpr(st, :block) ? append!(flat, st.args) : push!(flat, st)
-    end
+    flat = _statement_sequence!(Any[], stmts)
     for st in flat
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
             push!(supplied, st.args[1])
@@ -9916,9 +9920,15 @@ end
 # per-cell): all of them read `ret` from here. Statements are any top-level
 # program statement — the downstream lowering owns their gates, exactly as
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
-function _submodel_body_parts(sm::RKPPLSubmodel)
+function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
     source = _module_own_heads(_julia_surface_forms(source), sm.mod)
+    # Check the final authored body at the call site, before local names
+    # are replaced with private identifiers and source lines are stripped.
+    if check_order
+        inputs = union(Set{Symbol}(_submodel_args(sm)), keys(sm.fixed))
+        _check_definition_order(Expr(:block, _desugar_destructuring(source.args)...), inputs)
+    end
     items = Any[a for a in source.args if !(a isa LineNumberNode)]
     isempty(items) && _sfail("submodel `$(sm.name)` has an empty body")
     ret = last(items)

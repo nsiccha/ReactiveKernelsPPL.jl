@@ -64,7 +64,7 @@ end
     xx = 1
     return xx
 end
-@rkppl _sc_scan_drawnames(beta, sigma) = begin
+@rkppl _sc_scan_drawnames(beta, sigma, T) = begin
     _ppl_scan_z_level ~ Normal(0, 1)
     _ppl_scan_z_level_1 ~ Normal(0, 1)
     @scan begin
@@ -344,7 +344,8 @@ end
 @testset "scoped submodels: generated draw aliases preserve author names" begin
     data = (; y = [0.1, -0.2, 0.3])
     bound, built, u = _sc_build(quote
-        x ~ _sc_scan_drawnames(0.4, 0.2)
+        T = length(y)
+        x ~ _sc_scan_drawnames(0.4, 0.2, T)
         y .~ Normal.(x, 1)
     end, data)
     nt = constrain(built.layout, u)

@@ -43,7 +43,7 @@ function _scan_cap_deterministic(n, sampled)
             y .~ Normal.(h, 1.0)
         end
         y = [0.3sin(t) for t in 1:n]
-        f = _scan_cap_sampler(program, Dict{Symbol,Any}(:y => y))
+        f = _scan_cap_sampler(program, Dict{Symbol,Any}(:y => y, :T => n))
         function oracle(u)
             phi = u[1]
             h = sampled ? u[2] : phi
@@ -86,7 +86,7 @@ const _SCAN_CAP_RESPONSES = Dict(
 
 # `steps` supplies the trajectory length `T`; otherwise it is the response's
 # rows. A one-entry trajectory broadcasts over every observation.
-function _scan_cap_values(n, form; response = :normal, steps = nothing)
+function _scan_cap_values(n, form; response = :normal, steps = n)
     expression = Dict(
         :bare => :(h), :literal => :(2.0 .* h), :data => :(x .* h),
         :computed => :(c .* h), :coefficient => :(b .* h),
@@ -110,8 +110,7 @@ function _scan_cap_values(n, form; response = :normal, steps = nothing)
     end
     y = [ydata(t) for t in 1:n]
     x = [0.2cos(t) for t in 1:n]
-    data = Dict{Symbol,Any}(:x => x, :y => y)
-    steps === nothing || (data[:T] = steps)
+    data = Dict{Symbol,Any}(:x => x, :y => y, :T => steps)
     f = _scan_cap_sampler(program, data)
     parameter(u, name) = u[only(e for e in f.built.layout.entries
         if e.name === name).offset]

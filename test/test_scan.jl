@@ -304,7 +304,7 @@ end
         end
         mu = a .+ b .* x
         y .~ Normal.(mu, sigma)
-    end, (:x, :y); conditioned = (:x, :y))
+    end, (:x, :y, :T); conditioned = (:x, :y))
     @test length(plan.scans) == 1
     @test plan.scans[1].states == [:h]
     @test plan.scans[1].maxlag == 1
@@ -324,7 +324,7 @@ end
             end
         end
         y .~ Normal.(mu, 1.0)
-    end, (:y,); conditioned = (:y,))
+    end, (:y, :T); conditioned = (:y,))
 
     # an invalid @scan block (no trailing recurrence `for`) still errors loudly
     # refused: @scan with no recurrence `for`; `h` has no declared extent (P6)
@@ -399,7 +399,7 @@ end
             end
         end
         y .~ Normal.(h, sigma)
-    end, (:y,); conditioned = (:y,))
+    end, (:y, :T); conditioned = (:y,))
     r = only(plan.responses)
     @test r.predictor === :h            # the location IS the scan state
     @test r.family === GaussianFam
@@ -569,7 +569,7 @@ end
         end
         mu = a .+ beta_ar .* u
         y .~ Normal.(mu, sigma)
-    end, (:y,); conditioned = (:y,))
+    end, (:y, :T); conditioned = (:y,))
     terms = only(plan.predictors).terms
     @test length(terms) == 2
     st = terms[2]
@@ -590,6 +590,7 @@ end
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
         phi = tanh(phi_raw)
+        T = length(y)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -636,7 +637,7 @@ end
         end
         mu = a .+ b .* x .+ b .* u
         y .~ Normal.(mu, sigma)
-    end, (:x, :y); conditioned = (:x, :y))
+    end, (:x, :y, :T); conditioned = (:x, :y))
     @test any(p -> p.name === :b, both.parameters)
 end
 
@@ -678,6 +679,7 @@ end
             :(b ~ Normal(0, 1)),
             :(s ~ Exponential(1)),
             :(sigma ~ Exponential(1)),
+            :(T = length(y)),
             scan_block(stmts...),
             :(y .~ Normal.(h, sigma))), (:y,); conditioned = (:y,)),
         Dict{Symbol,AbstractVector}(:y => [0.1, 0.2, 0.3])))
@@ -913,6 +915,7 @@ end
         s1 ~ Exponential(1)
         s2 ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] = h0
             for t in 2:T

@@ -159,17 +159,20 @@ end
             (:(exp(a)), x -> 7.0 + 0.3),
             (:(exp(x)), x -> 7.0 + x),
             (:(sum(exp.(x .+ mu))), x -> 7.0 + x + 0.2))
-        plan = lower_rkppl(quote
+        ast = quote
             x ~ Normal(0, 1)
             out = $ex
             y .~ Normal.(x, 1)
-        end, data; conditioned = (:y,), mod = OwnExp)
-        bound = bind_data(plan, data)
-        built = build_kernel(bound)
-        u = [0.25]
-        x = prepare_query(built, bound, (:x,))(u)
-        # Julia's `exp` in `OwnExp` is `OwnExp.exp`: 7 + x, not e^x (0qvzfus).
-        @test prepare_query(built, bound, (:out,))(u) ≈ julia(x)
+        end
+        for plan in (lower_rkppl(ast, data; conditioned = (:y,), mod = OwnExp),
+                lower_rkppl(RKPPLModel(ast, OwnExp), data; conditioned = (:y,)))
+            bound = bind_data(plan, data)
+            built = build_kernel(bound)
+            u = [0.25]
+            x = prepare_query(built, bound, (:x,))(u)
+            # Julia's `exp` in `OwnExp` is `OwnExp.exp` (0qvzfus).
+            @test prepare_query(built, bound, (:out,))(u) ≈ julia(x)
+        end
     end
 end
 
@@ -201,6 +204,11 @@ end
     @test err isa SurfaceLoweringError
     @test occursin("nothing supplies `T`", err.message)
     @test occursin("T = length(y)", err.message)
+    # The model and its marginalized form have the same authored bound
+    # (0qvzfus). Integrating out u cannot supply a missing name.
+    m = RKPPLModel(SCAN, @__MODULE__)
+    @test_throws SurfaceLoweringError (m() | data)
+    @test_throws SurfaceLoweringError (marginalize(m(), :u) | data)
 
     # Supplied as data, or defined from the series: the same density.
     defined = Expr(:block, :(T = length(y)), SCAN.args...)
@@ -485,6 +493,12 @@ end
 # ── Definition before use ─────────────────────────────────────────────
 # User decision `ReactiveKernels:julia-syntax/decisions/
 # 2026-12-11T16-24-21-679-1c6l3c5`, "Require definition before use".
+@rkppl forward_call(x) = begin
+    mu = x .+ shift
+    shift ~ Normal(0, 1)
+    return mu
+end
+
 @testset "a statement reads only names defined above it" begin
     data = (; x = [0.1, 0.2, 0.3], y = [0.0, 0.5, 1.0])
     forward = quote
@@ -503,6 +517,25 @@ end
     @test err isa SurfaceLoweringError
     @test occursin("reads `mu` before line", err.message)
     @test occursin("UndefVarError", err.message)
+    # The public model call checks the same statement order (1c6l3c5).
+    m = RKPPLModel(forward, @__MODULE__)
+    @test_throws SurfaceLoweringError (m(; x = data.x) | (; y = data.y))
+    # refused: neither a submodel call nor a `begin` defines a later
+    # binding at the point where Julia reads it (1c6l3c5).
+    called = quote
+        mu ~ forward_call(x)
+        y .~ Normal.(mu, 1)
+    end
+    @test_throws "reads `shift` before line" lower_rkppl(called, data;
+        conditioned = (:y,), mod = @__MODULE__)
+    nested = quote
+        y .~ Normal.(mu, 1)
+        begin
+            mu = x .+ 1
+        end
+    end
+    @test_throws "reads `mu` before line" lower_rkppl(nested, data;
+        conditioned = (:y,), mod = @__MODULE__)
     # Its own statement.
     own = quote
         s ~ Exponential(1)

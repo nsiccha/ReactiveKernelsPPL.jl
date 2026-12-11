@@ -805,30 +805,15 @@ end
 
 # ── The rewrite ───────────────────────────────────────────────────────────
 
-# An unsupplied length name (`for t in 2:T`) is the observed array's length
-# (rkppl-use §5). The filter observes that array, but the transition scan for
-# the draws observes nothing, so the length is bound to the observation's
-# length here, before data definitions are formed, as a supplied `T` is.
-function _marginalized_lengths!(values, data, ast::Expr, marginalized)
+# Bind event counts before data definitions are formed. The authored scan
+# already has its own bound, which can differ from the observation count.
+function _marginalized_events!(values, data, ast::Expr, marginalized)
     for x in marginalized
         stmts = ast.args
         k = findfirst(st -> _is_scan_of(st, x), stmts)
         k === nothing && continue
         hi = _scan_upper_bound(stmts[k].args[end])
         _marginalized_events!(values, data, stmts, k, x, hi)
-        (hi isa Symbol && !haskey(values, hi)) || continue
-        inlined, _ = _inline_latent_definitions(stmts, k, x)
-        for st in inlined
-            (Meta.isexpr(st, :call, 3) && st.args[1] === :.~ && st.args[2] isa Symbol &&
-                _mentions_symbol(st.args[3], x)) || continue
-            _observation_gather(st, x) === nothing || break
-            v = get(values, st.args[2], nothing)
-            if v isa AbstractVector
-                values[hi] = length(v)
-                push!(data, hi)
-            end
-            break
-        end
     end
     return values
 end

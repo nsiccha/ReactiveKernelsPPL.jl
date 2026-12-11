@@ -118,6 +118,7 @@ using Test
                 phi ~ Normal(0.0, 1.0)
                 the ~ Normal(0.0, 1.0)
                 sigma ~ Exponential(1.0)
+                T = length(y)
                 @scan begin
                     e[1] = y[1] - mu
                     for t in 2:T
@@ -137,6 +138,7 @@ using Test
                 a1 ~ Beta(1.0, 1.0)
                 b1 ~ Beta(1.0, 1.0)
                 sigma ~ Exponential(1.0)
+                T = length(y)
                 @scan begin
                     s2[1] = a0 + a1 * (y[1] - m)^2 + b1
                     for t in 2:T

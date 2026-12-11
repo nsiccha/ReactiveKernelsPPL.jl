@@ -668,6 +668,7 @@ end
     head = quote
         k ~ Normal(0, 1)
         m = exp.(k) .* x
+        T = length(y)
         @scan begin
             lev[1] ~ Normal(0, 1)
             for t in 2:T
@@ -705,6 +706,7 @@ end
     ahead = quote
         k ~ Normal(0, 1); a ~ Normal(0, 1); b ~ Normal(0, 1)
         m = exp.(k) .* x
+        T = length(y)
         @scan begin
             lev[1] ~ Normal(0, 1)
             for t in 2:T
@@ -740,6 +742,7 @@ end
     dhead = quote
         k ~ Normal(0, 1)
         m = exp.(k) .* x
+        T = length(y)
         @scan begin
             d[1] = 0.0
             for t in 2:T
