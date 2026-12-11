@@ -16,6 +16,35 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.403
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A `@plate` cell reads a position inside a position it computes per index,
+  as the Julia loop does: `haz[g[c - 1]]` reads `g` at `c - 1` and then that
+  entry of `haz`, and `haz[win[c - 1][2]]` reads entry 2 of `win[c - 1]`, in
+  any cell statement and in a `@scan` step. The cell binds the inner position
+  first (`k = c - 1`, then `w = g[k]`) and reads `haz[w]`, so the program, its
+  density and its gradient are those of that spelling, which lowered before.
+  These reads were refused with "cell reads index the loop variable (`v[i]`)
+  or gather through an index column (`v[g[i]]`) — got :(g[c - 1])
+  (cross-index reads need `@scan`)", inside a `@scan` too. As in Julia, a
+  plate over `eachindex(y)` that reads `g[i - 1]` reads out of bounds at
+  `i = 1`, and evaluating the density throws a `BoundsError` there.
+- A cell that reads what the plate's own cells define per index (an indexed
+  output `x[i] = …` or a per-cell latent `z[i] ~ …`) at another index, such as
+  `x[i - 1]`, is refused with a message that names the recurrence: "cell reads
+  `x[i - 1]`, an entry of `x` other than its own: `x` is defined in this
+  `@plate`'s cells, and each cell reads its own entry, `x[i]`. A cell that
+  reads another cell's entry makes the cells a recurrence over `i`, which a
+  `@plate` does not express: write the loop over `i` as a top-level `@scan`."
+  When the plate's cells hold a `@scan`, the message adds "The `@scan` inside
+  the cell recurs over its own loop, not over `i`." The refusal ended in
+  "(cross-index reads need `@scan`)", which a cell whose read already sat in
+  its own `@scan` could not act on. The other cell-read refusals keep their
+  message without that hint.
+
 ## 0.1.402
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels

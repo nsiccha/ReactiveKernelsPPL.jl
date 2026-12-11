@@ -5897,9 +5897,10 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         push!(pidx, indexname)
         cells = Any[_cell_index_values(c, ivar, indexname) for c in cells]
     end
+    own = _cell_indexed_names(cells, ivar, data)
     for c in cells
         push!(out, _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx,
-            params, pidx)...)
+            params, pidx; own)...)
     end
     return out, ctx, params
 end
@@ -6122,6 +6123,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
             c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], data) &&
             c.args[2].args[2] === ivar)
+    own = _cell_indexed_names(cells, ivar, data)
+    scanned = any(_is_cell_scan_fold, cells)
     function checkrefs(ex)
         ex isa Expr || return
         base = ex.head === :ref ? ex.args[1] : nothing
@@ -6133,7 +6136,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                     index.args[1] in data || index.args[1] in cell_latents ||
                         _sfail("cell gather indexes through `$(index.args[1])`, which is not bound data")
                 elseif _expr_has_sym(index, ivar)
-                    _cell_lhs_error(ex, ivar)
+                    _cell_read_error(ex, ivar, own; scanned)
                 end
             end
         end
@@ -7049,7 +7052,7 @@ end
 # (visible model-wide — documented looseness: desugared locals leak like
 # any top-level det).
 function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
-        pidx::Set{Symbol})
+        pidx::Set{Symbol}; own = ())
     c isa Expr || _sfail("cells hold `~` observations and `=` " *
                          "assignments only")
     if c.head === :macrocall && !isempty(c.args) &&
@@ -7062,7 +7065,7 @@ function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
         data)
     if _is_sample(c) || _is_broadcast_sample(c)
         return _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs,
-            ctx, params, pidx)
+            ctx, params, pidx; own)
     end
     if c.head === :(=) && length(c.args) == 2
         # A deterministic cell binds a bare local (`t = expr`) or an i-indexed
@@ -7081,7 +7084,7 @@ function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
         end
         _symbol_in(col, data) && _sfail("cell assignment `$col = ...` redefines " *
                               "bound data")
-        bares = _cell_bares(c.args[2], ivar, data)
+        bares = _cell_bares(c.args[2], ivar, data; own)
         setdiff!(bares, plate_defs)
         push!(ctx, (col, line, bares))
         rhs, per = _dotify_cell(c.args[2], ivar, pidx, false)
@@ -7409,7 +7412,7 @@ _expr_has_sym(ex, s::Symbol) = ex === s ||
 # Returns the spliced top-level statement(s); a per-cell parameter records its
 # spec in `params` and emits no top-level statement.
 function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
-        params, pidx::Set{Symbol})
+        params, pidx::Set{Symbol}; own = ())
     lhs = c.args[2]
     lhs isa Symbol && _sfail("bare per-cell sample `$lhs ~ ...` does not " *
                              "lower — index the latent (`$lhs[$ivar] ~ ...`) " *
@@ -7432,7 +7435,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         # a varying prior mean/scale). Preserve the authored selection: a prior
         # may read a prefix of a longer column, and an indexed singleton is
         # not a shared scalar that can broadcast to every cell.
-        bares = _cell_bares(obj, ivar, data)
+        bares = _cell_bares(obj, ivar, data; own)
         setdiff!(bares, plate_defs)
         # A Categorical cell reads its probabilities as one whole vector
         # shared by every cell (`z[i] ~ Categorical(p)`), as in Julia.
@@ -7453,7 +7456,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
             _plate_param_range(col, rkind, data), line))
         return Expr[]
     end
-    bares = _cell_bares(obj, ivar, data;
+    bares = _cell_bares(obj, ivar, data; own,
         whole_arguments = _external_rhs(obj) && Meta.isexpr(obj, :call))
     setdiff!(bares, plate_defs)
     push!(ctx, (col, line, bares))
@@ -7558,7 +7561,44 @@ function _cell_lhs_error(lhs, ivar)
         "cell refs index a bare column (`v[$ivar]`) — got $(repr(lhs))")
     return _sfail("cell reads index the loop variable (`v[$ivar]`) or " *
                   "gather through an index column (`v[g[$ivar]]`) — got " *
-                  "$(repr(lhs)) (cross-index reads need `@scan`)")
+                  "$(repr(lhs))")
+end
+
+# A read the cell checks refuse (`_cell_bares!`, `_desugar_selected_plate`):
+# its position reads the loop variable other than as the position itself
+# (`v[i]`) or as a gather through an index column (`v[g[i]]`), and it is not
+# a position `_hoist_cell_composed_reads` binds once per cell. `own` holds
+# what the plate's cells define per index (`_cell_indexed_names`): reading one
+# of those at another position reads another cell's entry, so the cells
+# would form a recurrence over the plate's index, which a `@plate` does not
+# express. `scanned` says that a cell holds a `@scan`, whose loop is its own,
+# not the plate's.
+function _cell_read_error(read, ivar, own = (); scanned::Bool = false)
+    base = Meta.isexpr(read, :ref) && length(read.args) >= 2 ? read.args[1] : nothing
+    base isa Symbol && _symbol_in(base, own) || return _cell_lhs_error(read, ivar)
+    note = scanned ? " The `@scan` inside the cell recurs over its own loop, " *
+        "not over `$ivar`." : ""
+    return _sfail("cell reads `$read`, an entry of `$base` other than its own: " *
+        "`$base` is defined in this `@plate`'s cells, and each cell reads its own " *
+        "entry, `$base[$ivar]`. A cell that reads another cell's entry makes the " *
+        "cells a recurrence over `$ivar`, which a `@plate` does not express: write " *
+        "the loop over `$ivar` as a top-level `@scan`." * note)
+end
+
+# The names a plate's cells define per index, other than bound data: indexed
+# outputs (`x[i] = …`) and per-cell latents (`z[i] ~ …`). Reading one at a
+# position computed from `i` reads another cell's entry (`_cell_read_error`).
+function _cell_indexed_names(cells, ivar, data)
+    names = Set{Symbol}()
+    for c in cells
+        c isa Expr || continue
+        lhs = Meta.isexpr(c, :(=), 2) ? c.args[1] :
+            _is_sample(c) || _is_broadcast_sample(c) ? c.args[2] : nothing
+        Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 && lhs.args[1] isa Symbol &&
+            lhs.args[2] === ivar && !_symbol_in(lhs.args[1], data) &&
+            push!(names, lhs.args[1])
+    end
+    return names
 end
 
 # A cell statement on entries of an indexed array, `v[i][k] ~ …`, that
@@ -7616,9 +7656,12 @@ end
 # function arguments) is bound once per cell before the statement, and the
 # position reads it there: `w = win[c]` then `haz[w[2]]`, the spelling cells
 # already lower, as the observed cell scan reads `mu[rows[g][t]]`
-# (`_observed_scan_plate_reads`). Positions the cell checks admit, and reads of
-# what the cell itself binds (its locals and outputs, a `@scan`'s trajectories,
-# its latents: `x[i - 1]` is a recurrence, `@scan`), are unchanged. A `levels`
+# (`_observed_scan_plate_reads`). A position inside such a part is bound first
+# the same way: `haz[g[c - 1]]` binds `k = c - 1`, then `w = g[k]`, and reads
+# `haz[w]`. Positions the cell checks admit, and reads of what the cell itself
+# binds (its locals and outputs, a `@scan`'s trajectories, its latents), are
+# unchanged: `x[c - 1]` of the cell's own output reads another cell's entry,
+# which `_cell_read_error` refuses. A `levels`
 # plate declares per-level priors and is unchanged. Each bound name joins
 # `taken` and the program's value names (`names`), as an authored cell local
 # would.
@@ -7647,11 +7690,16 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
     hoisted = Dict{Any,Symbol}()
     cells = Any[]
     function rewrite(ex, bound)
-        hoist(part) = get!(hoisted, part) do
+        function hoist(part)
+            haskey(hoisted, part) && return hoisted[part]
+            # A position inside the part is bound before it: `h[g[i - 1]]`
+            # binds `k = i - 1`, then `w = g[k]`, and reads `h[w]`, as the
+            # cell lowers that spelling.
+            value = walk(part)
             name = _cell_scan_fresh!(taken, :_rkppl_cell_read)
             push!(names, name)
-            push!(cells, Expr(:(=), name, part))
-            name
+            push!(cells, Expr(:(=), name, value))
+            return hoisted[part] = name
         end
         part(e) = e === ivar ? hoist(e) : !(e isa Expr) ? e :
             _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound) ? hoist(e) :
@@ -7689,34 +7737,35 @@ end
 # through a data index column `g`, and `i` appears only as an index.
 # Shared refs keep ordinary Julia indexing of their whole value.
 # Function heads and kw names are positions, not refs.
-function _cell_bares(ex, ivar, data::Set{Symbol}; whole_arguments::Bool = false)
+function _cell_bares(ex, ivar, data::Set{Symbol}; whole_arguments::Bool = false,
+        own = ())
     bares = Set{Symbol}()
     if whole_arguments
         for argument in ex.args[2:end]
             _expr_has_sym(argument, ivar) || continue
-            _cell_bares!(argument, ivar, bares, data)
+            _cell_bares!(argument, ivar, bares, data, own)
         end
     else
-        _cell_bares!(ex, ivar, bares, data)
+        _cell_bares!(ex, ivar, bares, data, own)
     end
     return bares
 end
 
-function _cell_bares!(ex::Symbol, ivar, bares, data)
+function _cell_bares!(ex::Symbol, ivar, bares, data, own = ())
     ex === ivar && _sfail("loop variable `$ivar` appears only as an " *
                           "index (`v[$ivar]`)")
     push!(bares, ex)
     return nothing
 end
-_cell_bares!(ex, ivar, bares, data) = nothing
-function _cell_bares!(ex::Expr, ivar, bares, data)
+_cell_bares!(ex, ivar, bares, data, own = ()) = nothing
+function _cell_bares!(ex::Expr, ivar, bares, data, own = ())
     if ex.head === :ref
         # Shared indices select from a whole value; they are not lane reads.
         _expr_has_sym(ex, ivar) || return nothing
         length(ex.args) == 2 && ex.args[1] isa Symbol &&
             ex.args[2] === ivar && return nothing
         g = _cell_gather_index(ex, ivar)
-        g === nothing && _cell_lhs_error(ex, ivar)
+        g === nothing && _cell_read_error(ex, ivar, own)
         _symbol_in(g, data) || _sfail("cell gather `$(repr(ex))` indexes through " *
                             "`$g`, which is not bound data (index columns " *
                             "are integer data columns)")
@@ -7734,14 +7783,14 @@ function _cell_bares!(ex::Expr, ivar, bares, data)
             # A shared slice is one whole argument, not a cell-index read.
             # Reads involving the loop index still obey the ordinary checks.
             whole && !_expr_has_sym(a, ivar) && continue
-            _cell_bares!(a, ivar, reads, data)
+            _cell_bares!(a, ivar, reads, data, own)
         end
         return nothing
     end
     if ex.head === :.
         start = length(ex.args) >= 1 && ex.args[1] isa Symbol ? 2 : 1
         for a in ex.args[start:end]
-            _cell_bares!(a, ivar, bares, data)
+            _cell_bares!(a, ivar, bares, data, own)
         end
         return nothing
     end
@@ -7750,12 +7799,12 @@ function _cell_bares!(ex::Expr, ivar, bares, data)
         # indexed keyword still obeys the authored cell-index checks.
         for a in ex.args[2:end]
             _expr_has_sym(a, ivar) || continue
-            _cell_bares!(a, ivar, bares, data)
+            _cell_bares!(a, ivar, bares, data, own)
         end
         return nothing
     end
     for a in ex.args
-        _cell_bares!(a, ivar, bares, data)
+        _cell_bares!(a, ivar, bares, data, own)
     end
     return nothing
 end

@@ -7,7 +7,11 @@
 # cells lowered before. Before, the cell refused such a read: "cell reads index
 # the loop variable (`v[i]`) or gather through an index column (`v[g[i]]`) …
 # (cross-index reads need `@scan`)", inside a `@scan` too (snag
-# `rkppl-determinis-09ba7a5f`, from BRM's cohort-by-lag model).
+# `rkppl-determinis-09ba7a5f`, from BRM's cohort-by-lag model). A position
+# inside such a part reads the same way (`haz[g[c - 1]]`). A read of what the
+# plate's own cells define, at another cell's index, stays refused, and the
+# refusal names that recurrence instead of asking for a `@scan` the cell may
+# already hold (snag `rkppl-scan-hint-7af2c505`).
 module CellComposedReadsTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions
 import DifferentiationInterface as DI
@@ -189,6 +193,119 @@ end
                 end)
             check(build(program, d), oracle, ([0.1], [-0.7], [1.3]))
         end
+    end
+end
+
+@testset "a cell reads a position inside a position computed per index" begin
+    n, L = 6, 4
+    d = cohort_data(n, L)
+    d[:y] = [0.5 + 0.1c for c in 1:n]
+    # The previous cohort's entries; the first cohort reads its own.
+    prev(c) = max(c - 1, 1)
+    for (read, entry) in ((:(haz[start[max(c - 1, 1)]]), c -> d[:start][prev(c)]),
+            (:(haz[win[max(c - 1, 1)][2]]), c -> d[:win][prev(c)][2]))
+        oracle(u) = let b = u[1], haz = _logistic.(u[1] .* d[:hx] .- 2)
+            logpdf(Normal(0, 1), b) +
+                sum(logpdf(Normal(haz[entry(c)], 1), d[:y][c]) for c in 1:n)
+        end
+        for program in (quote
+                    b ~ Normal(0, 1)
+                    haz = logistic.(b .* hx .- 2)
+                    @plate for c in eachindex(adm)
+                        loc[c] = $read
+                    end
+                    y .~ Normal.(loc, 1)
+                end, quote
+                    b ~ Normal(0, 1)
+                    haz = logistic.(b .* hx .- 2)
+                    @plate for c in eachindex(adm)
+                        loc[c] = $read
+                        y[c] ~ Normal(loc[c], 1)
+                    end
+                end)
+            check(build(program, d), oracle, ([0.1], [-0.7], [1.3]))
+        end
+    end
+    # In a `@scan` step, beside the step's own loop variable, and the spelling
+    # that binds the inner part first.
+    L = 9
+    d = cohort_data(40, L)
+    composed = build(cohort_program((c, j) -> :(haz[win[max($c - 1, 1)][$j - 1]]), L), d)
+    bound_first = build(cohort_program((c, j) -> :(haz[w[$j - 1]]), L;
+        pre = (:(w = win[max(c - 1, 1)]),)), d)
+    @test composed.names == bound_first.names == [:kappa, :b]
+    for u in POINTS
+        v1, g1 = value_gradient(composed, u)
+        v2, g2 = value_gradient(bound_first, u)
+        @test v1 ≈ v2 rtol = 1e-14
+        @test g1 ≈ g2 rtol = 1e-13
+    end
+end
+
+# The message `lower_rkppl` refuses `program` with.
+function refusal(program, data)
+    try
+        lower_rkppl(program, Tuple(keys(data)); mod = @__MODULE__, conditioned = (:y,))
+    catch err
+        err isa ReactiveKernelsPPL.SurfaceLoweringError || rethrow()
+        return sprint(showerror, err)
+    end
+    return "lowered"
+end
+
+@testset "a cell reading another cell's entry is refused as a recurrence" begin
+    d = cohort_data(6, 4)
+    recurrence(name) = ["cell reads `$name", "`$(first(name))` is defined in this " *
+        "`@plate`'s cells", "write the loop over `c` as a top-level `@scan`"]
+    in_scan = "The `@scan` inside the cell recurs over its own loop, not over `c`"
+    # The plate's output read at the previous index inside the cell's own
+    # `@scan`: the `@scan` there recurs over `j`, not over `c`.
+    msg = refusal(quote
+        b ~ Normal(0, 1)
+        @plate for c in eachindex(adm)
+            @scan begin
+                s[1] = b * adm[c]
+                for j in 2:4
+                    s[j] = s[j - 1] + (c > 1 ? x[c - 1] : 0.0)
+                end
+            end
+            x[c] = s[4]
+        end
+        y .~ Normal.(x, 1)
+    end, d)
+    @test all(m -> occursin(m, msg), recurrence("x[c - 1]"))
+    @test occursin(in_scan, msg)
+    @test !occursin("cross-index reads need", msg)
+    # A per-cell latent read at the previous index from the cell's `@scan`.
+    msg = refusal(quote
+        @plate for c in eachindex(adm)
+            z[c] ~ Normal(0, 1)
+            @scan begin
+                s[1] = z[c]
+                for j in 2:4
+                    s[j] = s[j - 1] + z[max(c - 1, 1)]
+                end
+            end
+            x[c] = s[4]
+        end
+        y .~ Normal.(x, 1)
+    end, d)
+    @test all(m -> occursin(m, msg), recurrence("z[max(c - 1, 1)]"))
+    @test occursin(in_scan, msg)
+    # Without a `@scan` in the cell, the message names only the plate's loop.
+    for cells in ((:(x[c] = b * adm[c]), :(loc[c] = x[max(c - 1, 1)])),
+            (:(z[c] ~ Normal(b, 1)), :(loc[c] = z[max(c - 1, 1)])))
+        name = string(cells[2].args[2])
+        msg = refusal(quote
+            b ~ Normal(0, 1)
+            @plate for c in eachindex(adm)
+                $(cells...)
+            end
+            y .~ Normal.(loc, 1)
+        end, d)
+        @test all(m -> occursin(m, msg), recurrence(name))
+        @test !occursin("@scan` inside the cell", msg)
+        @test !occursin("cross-index reads need", msg)
     end
 end
 end
