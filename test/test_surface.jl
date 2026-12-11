@@ -3696,10 +3696,10 @@ end
             @test_throws SurfaceLoweringError lower_rkppl(program, Dn; conditioned = Dn)
         end
     end
-    # Cell violations: broadcast, cross/lag index, bare loop var,
+    # Cell forms: broadcast, cross/lag index, bare loop var,
     # scalar cells, non-data sampled, bare priors, gathers through a
     # non-data index (data-column gathers lower: test_plates.jl).
-    badcells = Any[
+    cells = Any[
         :(y[i] .~ Normal.(mu[i], s)),
         :(y[j] ~ Normal.(mu[j], s)),
         :(y[i] ~ Normal.(x[i - 1], s)),
@@ -3710,23 +3710,47 @@ end
         :(y[i] ~ Normal.(c[mu[i]], s)),
         :(y[i, 1] ~ Normal.(mu[i], s)),
     ]
-    for (i, bad) in enumerate(badcells)
-        program = Expr(:block,
-            :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)), :(s ~ Exponential(1)),
-            :(mu = a .+ b .* x),
-            Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
-                Expr(:for, Expr(:(=), :i, :(eachindex(y))), Expr(:block, bad))))
+    cell_cols = Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1],
+        :x => [0.3, 0.5, 0.8], :g => [1, 2, 1])
+    cell_program(domain, stmt) = Expr(:block,
+        :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)), :(s ~ Exponential(1)),
+        :(mu = a .+ b .* x),
+        Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
+            Expr(:for, Expr(:(=), :i, domain), Expr(:block, stmt))))
+    for (i, stmt) in enumerate(cells)
+        program = cell_program(:(eachindex(y)), stmt)
         if i in (1, 4, 6)
             admitted = lower_rkppl(program, Dn; conditioned=Dn)
             @test i == 6 ? length(admitted.plate_parameters) == 1 : length(admitted.responses) == 1
+        elseif i == 3
+            # x is input data. The domain determines whether x[i - 1]
+            # is in bounds, exactly as in the Julia loop (0sf5lsf).
+            u = [0.1, -0.2, 0.3]
+            bound = bind_data(lower_rkppl(program, Dn; conditioned = Dn), cell_cols)
+            err = try
+                ll = prepare_query(build_kernel(bound), bound, :likelihood)
+                Base.invokelatest(ll, u)
+                nothing
+            catch e
+                e
+            end
+            # refused: eachindex(y) starts at 1, so the first read is x[0].
+            @test err isa BoundsError && err.a == cell_cols[:x] && only(err.i) == 0
+            valid = lower_rkppl(cell_program(:(2:3), stmt), Dn; conditioned = Dn)
+            bound = bind_data(valid, cell_cols)
+            built = build_kernel(bound)
+            s = constrain(built.layout, u).s
+            expected = sum(logpdf(Normal(cell_cols[:x][j - 1], s), cell_cols[:y][j])
+                for j in 2:3)
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ expected
         elseif i == 9
             admitted = lower_rkppl(program, Dn; conditioned=Dn)
             bound = bind_data(admitted, Dict(:y => reshape([0.2, 0.4, 0.1], 3, 1), :x => [0.3, 0.5, 0.8]))
             @test bound.n_obs == 3
             @test size(Base.invokelatest(prepare_query(build_kernel(bound), bound, :pointwise), [0.2, -0.1, 0.0]).y) == (3,)
         else
-            # refused: undeclared j/c, index 0 at the first iteration,
-            # observing y[3] repeatedly or redefining scalar s (P3/P6, single assignment; 05oe96l).
+            # refused: undeclared j/c, observing y[3] repeatedly or
+            # redefining scalar s (P3/P6, single assignment; 05oe96l).
             @test_throws SurfaceLoweringError lower_rkppl(program, Dn; conditioned = Dn)
         end
     end
@@ -3734,8 +3758,6 @@ end
     # lowering does not know that `x` or `mu` holds a vector, so the cell
     # checks the argument where the graph computes it (CHANGELOG 0.1.291)
     # and names the element read, at the plate's line.
-    cell_cols = Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1],
-        :x => [0.3, 0.5, 0.8], :g => [1, 2, 1])
     for (bad, name) in ((:(y[i] ~ Normal.(x, s)), "x"), (:(y[i] ~ Normal.(mu, s)), "mu"))
         # refused: loop: scalar cell ~ vector of distributions (P3)
         @test _refused(_surface_refusal(Expr(:block,
