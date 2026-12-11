@@ -1553,7 +1553,55 @@ end
 
 # The module fixes how unqualified names in the constructor resolve.
 const _kernel_constructors = ReactiveKernels._KernelConstructors(PPLGeneratedModels)
-_eval_kernel_def(def::Expr) = ReactiveKernels._kernel_eval_definition(_kernel_constructors, def)
+_eval_kernel_def(def::Expr) =
+    ReactiveKernels._kernel_eval_definition(_kernel_constructors, _declare_alternative_producers(def))
+
+# ReactiveKernels 0.2 reads a kernel body in order, as Julia reads a function
+# body: a plain assignment to an argument, or to a name a statement above
+# assigns, is refused, and a second producer of a name is written
+# `@recipe name = …` (accepted since RK 0.1.674). A generated program defines
+# some supplied names on purpose: `T = _bound_value(_rkppl_value_T)` beside
+# the data column `T`, the checked values of an observed `@scan` array. Such a
+# statement is declared an alternative producer here, which is what a plain
+# second assignment meant before 0.2, so the kernel is unchanged. Model code
+# never reaches this with a second definition of its own: lowering refuses
+# one (single assignment, definition before use).
+function _declare_alternative_producers(def::Expr)
+    Meta.isexpr(def, :(=), 2) && Meta.isexpr(def.args[1], :call) &&
+        Meta.isexpr(def.args[2], :block) || return def
+    defined = Set{Symbol}()
+    for a in def.args[1].args[2:end]
+        names = _bound_target_names(a)
+        names === nothing || union!(defined, names)
+    end
+    body = Any[]
+    changed = false
+    for s in def.args[2].args
+        if Meta.isexpr(s, :(=), 2) && (targets = _bound_target_names(s.args[1])) !== nothing
+            if any(in(defined), targets)
+                s = Expr(:macrocall, Symbol("@recipe"), LineNumberNode(0, :none), s)
+                changed = true
+            end
+            union!(defined, targets)
+        elseif Meta.isexpr(s, :(::), 2) && s.args[1] isa Symbol
+            push!(defined, s.args[1])
+        end
+        push!(body, s)
+    end
+    return changed ? Expr(:(=), def.args[1], Expr(:block, body...)) : def
+end
+
+# The names an assignment target or a signature argument binds: `x`,
+# `x::T`, `(a, b)`; `nothing` for any other target (`x[i]`, `x.f`).
+_bound_target_names(x::Symbol) = Symbol[x]
+function _bound_target_names(x::Expr)
+    Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && return Symbol[x.args[1]]
+    Meta.isexpr(x, :tuple) || return nothing
+    parts = map(_bound_target_names, x.args)
+    any(isnothing, parts) && return nothing
+    return reduce(vcat, parts; init = Symbol[])
+end
+_bound_target_names(_) = nothing
 
 # An elementwise cell can take its scalar arguments and selected columns as
 # plate operands. Strict indexing remains a gather even for singleton and

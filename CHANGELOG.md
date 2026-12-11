@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.405
+
+Requires ReactiveKernels 0.1.674 or 0.2, and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- ReactiveKernelsPPL works with ReactiveKernels 0.2, which reads a `@kernel`
+  body in order, as Julia reads a function body: it refuses a plain
+  assignment to a kernel argument or to a name an earlier statement assigns,
+  and a second producer of a name is declared `@recipe name = …`. A generated
+  kernel statement that defines a supplied name (`T = _bound_value(…)` beside
+  the data column `T`, the checked values of an observed `@scan` array) is now
+  declared that way, which is what the plain statement meant before, so every
+  model, its density and its gradient are unchanged. Model code is not
+  affected: a model already defines each name once, before its first read.
+- The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
+  release that accepts `@recipe` without options; `[sources]` pins
+  ReactiveKernels `ff3dda017`.
+
 ## 0.1.403
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
