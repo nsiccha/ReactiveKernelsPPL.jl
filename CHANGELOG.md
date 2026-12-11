@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.400
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A `@plate` definition cell reads one entry of an array at the loop index
+  together with other positions, as the Julia loop does: `M[i, 2]`,
+  `M[idx[i], 2]` through an integer data column, `M[2, i]` over a plate of
+  columns, `M[i, end]`, and a label gather into an array declared over
+  `levels(…)`, `z[g[i], 1]`. This holds inline (`r[i] = c[i] * log(M[i, 2])`)
+  and through a cell local (`e = M[i, 2]`), for a model value such as
+  `M = reshape(exp.(z), n, 3)` and for a data matrix. Such a plate now runs its
+  cells as retained RK plate cells, as one reading `M[i, :]` or applying a
+  reduction already did, and as observation and prior cells already read
+  these entries. Until now it was refused at lowering with "one-dimensional
+  cell refs only (`v[i]`)".
+
 ## 0.1.399
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
