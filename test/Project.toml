@@ -72,8 +72,8 @@ Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = 
 LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333b02512afdfa9d788106f8c5daa506b870d4d5"}
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "085ec9f82a19e3895ba2af6e78e8a83fdd4257f8"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "085ec9f82a19e3895ba2af6e78e8a83fdd4257f8", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4f3c3beb6cd16427810e9c258aec51a32504ea20"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4f3c3beb6cd16427810e9c258aec51a32504ea20", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
