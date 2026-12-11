@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.404
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27, as 0.1.403 does.
+
+- `authored_values(built, plan; u0, args)` lists a bound model's authored
+  values, one record each in authoring order: `name` (what
+  `prepare_query(built, plan, (name,))` takes), `shape` at the bound data,
+  `reads` (the query's `ReactiveKernels.partition_footprint` over the
+  unconstrained coordinates, both branch arms and zero-derivative reads
+  included) and `positive` (`true` only when the program proves the value
+  strictly positive: a positive support, `exp(.)`, sums, products and
+  quotients of proven positives, …). Definitions, sampled values on their
+  value scale, declared arrays and `@plate`/`@scan` arrays are listed; data,
+  observed names and internal `_ppl_…` names are not. For PreWarmupHMC's
+  automatic centre candidates (todo `09cvrd1`), which read only public API.
+
 ## 0.1.403
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels

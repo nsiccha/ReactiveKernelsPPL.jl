@@ -85,6 +85,7 @@ export coordinate_read, block_read, transform_statements, jacobian_term
 export design_name, offset_name, design_recipe, offset_recipe
 export preprocessing_recipes
 export PPL_NODES, WORKFLOW_WANTS, workflow_wants
+export authored_values
 export prepare_query, prepare_sampler, SamplerQuery, sampler_value_and_gradient!,
     sampler_value_gradient_and_retained!
 # Public but not exported: BayesianRegressionModels exports a different
@@ -181,6 +182,7 @@ include("smc_coordinates.jl")
 include("filter.jl")
 include("filter_smc.jl")
 include("display.jl")
+include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
