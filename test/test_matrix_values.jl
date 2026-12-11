@@ -9,22 +9,22 @@ function _ma_surface_case(kind, n)
     coords = Symbol[]
     scale = q -> 1.0
     if kind == :empty
-        ast = quote b[axes(X,2)] .~ Normal.(0,1); X=hcat(); mu=X*b; y .~ Normal.(mu,1) end
+        ast = quote X=hcat(); b[axes(X,2)] .~ Normal.(0,1); mu=X*b; y .~ Normal.(mu,1) end
         loc = q -> Float64[]
     elseif kind == :empty_matrix
-        ast = quote b[axes(X,2)] .~Normal.(0,1); X=hcat(x1); mu=X*b; y .~Normal.(mu,1) end
+        ast = quote X=hcat(x1); b[axes(X,2)] .~Normal.(0,1); mu=X*b; y .~Normal.(mu,1) end
         coords=[Symbol("b.1")]
         loc = q -> Float64[]
     elseif kind == :nested
-        ast = quote b[axes(Y,2)] .~ Normal.(0,1); X=hcat(ones(length(x1)),x1); Y=hcat(X,x1); mu=Y*b; y .~Normal.(mu,1) end
+        ast = quote X=hcat(ones(length(x1)),x1); Y=hcat(X,x1); b[axes(Y,2)] .~ Normal.(0,1); mu=Y*b; y .~Normal.(mu,1) end
         coords = Symbol.("b." .* string.(1:3))
         loc = q -> [q[Symbol("b.1")] + t*(q[Symbol("b.2")]+q[Symbol("b.3")]) for t in x]
     elseif kind in (:assigned_scalar, :sampled_scalar, :literal_scalar)
         ast = kind == :assigned_scalar ?
-            quote b[axes(X,2)] .~Normal.(0,1); s=1.0; X=hcat(s,x1); mu=X*b; y .~Normal.(mu,1) end :
+            quote s=1.0; X=hcat(s,x1); b[axes(X,2)] .~Normal.(0,1); mu=X*b; y .~Normal.(mu,1) end :
             kind == :sampled_scalar ?
-            quote b[axes(X,2)] .~Normal.(0,1); s~Normal(0,1); X=hcat(s,x1); mu=X*b; y .~Normal.(mu,1) end :
-            quote b[axes(X,2)] .~Normal.(0,1); X=hcat(2,x1); mu=X*b; y .~Normal.(mu,1) end
+            quote s~Normal(0,1); X=hcat(s,x1); b[axes(X,2)] .~Normal.(0,1); mu=X*b; y .~Normal.(mu,1) end :
+            quote X=hcat(2,x1); b[axes(X,2)] .~Normal.(0,1); mu=X*b; y .~Normal.(mu,1) end
         coords = [Symbol("b.1"),Symbol("b.2")]
         kind == :sampled_scalar && push!(coords,:s)
         loc = q -> [(kind == :sampled_scalar ? q[:s] : kind == :literal_scalar ? 2.0 : 1.0)*q[Symbol("b.1")] + t*q[Symbol("b.2")] for t in x]
@@ -37,7 +37,7 @@ function _ma_surface_case(kind, n)
     elseif kind in (:unused, :unused_b)
         ast = kind == :unused ?
             quote X=hcat(ones(length(x1)),x1); mu=a.+c.*x1; a~Normal(0,1); c~Normal(0,1); y .~Normal.(mu,1) end :
-            quote b[axes(X,2)] .~Normal.(0,1); X=hcat(ones(length(x1)),x1); mu=a.+c.*x1; a~Normal(0,1); c~Normal(0,1); y .~Normal.(mu,1) end
+            quote X=hcat(ones(length(x1)),x1); b[axes(X,2)] .~Normal.(0,1); a~Normal(0,1); c~Normal(0,1); mu=a.+c.*x1; y .~Normal.(mu,1) end
         coords=[:a,:c]
         kind==:unused_b && append!(coords,[Symbol("b.1"),Symbol("b.2")])
         loc = q ->[q[:a]+q[:c]*t for t in x]
@@ -73,12 +73,12 @@ function _ma_surface_case(kind, n)
         coords=[:a]
         loc = q ->[q[:a]+(j==1 ? 1.0 : x[i]) for i in 1:n,j in 1:2]
     elseif kind == :broadcast_b
-        ast=quote b[axes(X,2)] .~Normal.(0,1); X=hcat(ones(length(x1)),x1); mu=X.*b; y .~Normal.(mu,1) end
+        ast=quote X=hcat(ones(length(x1)),x1); b[axes(X,2)] .~Normal.(0,1); mu=X.*b; y .~Normal.(mu,1) end
         coords=[Symbol("b.1"),Symbol("b.2")]
         # Julia broadcasts a vector along rows, rather than scaling columns.
         loc = q ->[q[Symbol("b.$i")]*(j==1 ? 1.0 : x[n==1 ? 1 : i]) for i in 1:2,j in 1:2]
     elseif kind == :matrix_scale
-        ast=quote b[axes(X,2)] .~Normal.(0,1); X=hcat(ones(length(x1)),x1); mu=X*b; y .~Normal.(mu,X) end
+        ast=quote X=hcat(ones(length(x1)),x1); b[axes(X,2)] .~Normal.(0,1); mu=X*b; y .~Normal.(mu,X) end
         coords=[Symbol("b.1"),Symbol("b.2")]
         loc = q ->[q[Symbol("b.1")]+t*q[Symbol("b.2")] for t in x]
         scale = q ->[j==1 ? 1.0 : x[i] for i in 1:n,j in 1:2]
@@ -292,8 +292,8 @@ end
 @testset "matrix location through a submodel keeps the unused coefficient prior" begin
     case=_ma_surface_case(:raw_location,5)
     ast=quote
-        b[axes(X,2)] .~Normal.(0,1)
         X=hcat(ones(length(x1)),x1)
+        b[axes(X,2)] .~Normal.(0,1)
         mu=X*b
         y~_ma_stream(X,1.0)
     end

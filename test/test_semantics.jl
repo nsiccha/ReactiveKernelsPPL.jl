@@ -115,8 +115,8 @@ end
     x1, x2 = [-1.0, 0.0, 1.0], [0.5, -0.5, 0.2]
     data = Dict{Symbol,Any}(:x1 => x1, :x2 => x2, :y => [0.2, 0.4, -0.1])
     ast = quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1, x2)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ Normal.(mu, 1)
     end
@@ -125,8 +125,8 @@ end
     # The intercept can instead be a scalar outside the matrix product.
     outside = quote
         a ~ Normal(0, 1)
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(x1, x2)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = a .+ X * b
         y .~ Normal.(mu, 1)
     end
@@ -135,8 +135,8 @@ end
     # refused: a scalar hcat column cannot match three-row vectors (0tz0qfu,
     # matrix prong). Ordinary syntax lowers; binding checks its dimensions.
     bad = quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(1, x1, x2)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ Normal.(mu, 1)
     end

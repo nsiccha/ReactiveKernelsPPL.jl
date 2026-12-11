@@ -1842,6 +1842,7 @@ end
         phi ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1880,6 +1881,7 @@ end
         b ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             h[2] ~ Normal(0, 1)
@@ -1917,6 +1919,7 @@ end
         phi ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1959,6 +1962,8 @@ end
         beta_ar ~ Normal(0, 2)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
+        T = length(y)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1966,7 +1971,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         mu = a .+ beta_ar .* u
         y .~ Normal.(mu, sigma)
     end

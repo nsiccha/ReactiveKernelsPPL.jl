@@ -7,14 +7,116 @@ Every landing that adds or changes public API (an export, a macro, a keyword,
 a method, or documented behaviour a dependant can rely on) bumps the patch
 digit in `Project.toml` and adds its entry under a new heading at the top of
 this file. An entry that breaks something a dependant relies on says
-**Breaking:** and what to change. The minor digit, the breaking one in
-[semantic versioning](https://semver.org/) before 1.0, has not moved yet.
+**Breaking:** and what to change. The minor digit is the breaking one in
+[semantic versioning](https://semver.org/) before 1.0: 0.2.0 moved it.
 A package or app that calls that API states the version as its floor, for
 example `[compat] ReactiveKernelsPPL = "0.1.1"`. An environment that pins an
 older ReactiveKernelsPPL commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package ReactiveKernelsPPL`, instead
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
+
+## 0.2.0
+
+**Breaking.** Julia syntax in a model means what it means in Julia, and
+nothing else (user decision `0qvzfus`, "Do it now", for RKPPL as well as BRM;
+with decisions `1c6l3c5`, "Require definition before use", and `0ydpxx9`,
+"Refuse it", on `.~` shapes). A model that relied on one of the readings
+below no longer lowers or binds, and the refusal says what to write instead;
+the forms under "Julia's value" change from a refusal or an internal error to
+Julia's value. Requires ReactiveKernels 0.1.674 or 0.2 and
+ReactiveKernelsDistributionKernels 0.1.27, as in 0.1.405.
+
+Refused now, with what to write:
+
+- **Statements run in order.** A statement that reads a name a later
+  statement defines or declares, or its own, is refused at lowering: "the
+  statement at line 4 reads `mu` before line 5 defines it: in Julia this is
+  an `UndefVarError`". This holds in `@plate` cells. Move each definition
+  above its first read: `m ~ Normal(0, 1); mu = x .+ m; y .~ Normal.(mu, s)`.
+  A cycle (`a = b; b = a`) is this refusal too.
+- **A scan's loop bound is supplied.** `for t in 2:T` with `T` neither data
+  nor a definition is refused at lowering, in a `@plate` cell too. It took
+  the observed series' length; write `T = length(y)` above the scan, or bind
+  `T` as data. A bound written as an expression (`for t in 2:length(y)`)
+  stays refused, and the refusal now names `T = length(y)` and
+  `for t in 2:T`.
+- **`.~` broadcasts to its left side's shape.** A right side whose broadcast
+  is larger than the left side is refused at binding:
+  `z[1:4] .~ Normal.(m', 1)` scored four coordinates under sixteen laws, and
+  `y .~ Normal.(v', s)` each of three observations under three laws. Scalars
+  and singleton axes still expand (`Y .~ Normal.(v .+ m, s)` for a matrix
+  `Y` with one row per entry of `v`). Write the right side at the left side's
+  shape. A row of a data vector beside a matrix response (`c'`) is not read
+  across its columns yet: the refusal names `C = repeat(c', size(Y, 1))`.
+- **Forms Julia rejects, on sampled operands,** are refused at binding with
+  the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as
+  they were for data operands. They failed at the first evaluation with
+  Julia's `MethodError`, `DimensionMismatch` or `UndefKeywordError` on
+  internal array types. This covers a function of a number that takes an
+  array (`vec(t)`, `diff(t)`, `sort(t)`), a call that needs `dims`
+  (`cumsum(B)`, `diff(B)`), a solve of mismatched sizes (`B \ c`), and a law
+  built from a matrix (`q ~ Normal(inv(B), 1)`, `y .~ Normal.(B / B, s)`):
+  binding now evaluates the program on a generic point instead of the
+  origin, where every sampled matrix was singular.
+- **A Bool mask index** (`v[bv]`, `z[bv]`) is refused at binding: in Julia
+  it selects the entries where `bv` is `true`, which RKPPL does not compute;
+  the refusal names `v[findall(bv)]`, which gathers those positions.
+- **`big(x)`** is refused at lowering, naming `Float64(x)`: a model computes
+  with `Float64` values, not `BigInt` or `BigFloat`. In a law argument it
+  failed at evaluation.
+- **A scalar law built from an array** (`q ~ Normal(z, 1)`, a NamedTuple
+  `(; x = a)` in a law) is refused at binding: Julia's `Normal` takes numbers
+  (`MethodError`) and its broadcast refuses a NamedTuple (`ArgumentError`).
+  The refusal names `Normal.(…)` with `.~`.
+- **A definition that is not a number:** `x = im`, `'c'`, `"s"`, `:sym`,
+  `nothing` or `missing` is refused at lowering, naming what to write
+  instead. It crashed lowering with `MethodError: no method matching
+  _symbols_in(::Char)`.
+- **`@. m = ex`** is Julia's in-place `m .= …` into an existing `m`, which a
+  model has not made: it is refused, naming `m = @. ex`.
+- **Comprehensions and blocks RKPPL does not compute** are refused at
+  lowering with what to write: a comprehension over several iterators or
+  with a filter (`[f(x) for x in z]` is `f.(z)`), a `let` block of several
+  statements, an anonymous function of several statements.
+- **Messages that were not true of Julia now are, and name a spelling:**
+  `exp(B)` of a sampled matrix (the matrix function, which RKPPL computes
+  for data: `exp.(B)` elementwise, `rk_expm(collect(B))` for the matrix
+  exponential); a row of data beside a matrix response; a range in a law
+  argument (`r = 1:3`, then read `r`); a slice of data in a law (bind
+  `r = M[1, :]` as data); an entry of data at a bound number in a law
+  (`r = v[n]`, then read `r`).
+
+Changed value:
+
+- **A function the model's module defines under a standard name is that
+  function.** With `exp(x::Real) = 7.0 + x` in the module passed as `mod`,
+  `exp(a)`, `exp(x)` of a sampled `x` and `exp.(x .+ mu)` call it, as in
+  Julia; they called Base's `exp`. A module that binds the standard
+  function, or nothing, under the name keeps the built-in meaning.
+
+Julia's value now (refused or an internal error before):
+
+- postfix `'` in every position: `v' * w`, `z' * w`, `X' * X`, `v .+ w'`;
+- an inline literal power of integer data, `y .~ Normal.(n ^ -1, s)`, is
+  `Base.literal_pow`, `1 / n` (a `DomainError`);
+- chained comparisons `a < b < 2` and `z .< 2 .< w`, `@. v + w * 2`,
+  `ifelse.(z .> 1, 1.0, 0.0)` of a sampled `z`;
+- matrix functions of a square data matrix (`exp(M)`, `sqrt(M)`, `M ^ 2`);
+  of a vector they are refused, naming `exp.(v)`, as Julia has no method;
+- dotted operators outside the elementwise vocabulary, as Julia's broadcast
+  of the operator: `iv .÷ 2`, `.!bv`, `a .& b`; a dotted call of a function
+  value, `(x -> x ^ 2).(z)`, is `broadcast`;
+- comprehensions and generators over one iterator, `[x ^ 2 for x in z]` and
+  `sum(x ^ 2 for x in z)` (Julia's `map`), and `map(x -> x ^ 2, v)`, also as
+  an array prior's argument;
+- a `let` block of one expression, and an anonymous function applied in
+  place, `(x -> 2x)(t)`;
+- `B[:]`, every entry in linear order (`vec(B)`); a field of a NamedTuple
+  literal, `(; x = a).x`; a block used as a value, `begin a; b end` (its last
+  expression), also as an array prior's argument;
+- one entry of data at fixed positions in a definition a response reads:
+  `loc = M[2, 3]`, `M[end, end]`, `v[n - 1]` for a bound number `n`.
 
 ## 0.1.405
 

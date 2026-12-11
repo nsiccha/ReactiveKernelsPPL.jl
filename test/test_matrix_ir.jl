@@ -221,9 +221,9 @@ end
 
 @testset "matrix surface happy path" begin
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         sigma ~ Exponential(1)
         X = hcat(ones(length(x1)), x1, x2)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ Normal.(mu, sigma)
     end, (:y, :x1, :x2); conditioned = (:y, :x1, :x2))
@@ -243,8 +243,8 @@ end
     @test only(plan.array_parameters).args == (arg1 = 0, arg2 = 1)
     # Per-element literal priors (real broadcast semantics).
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.([0, 0, 0], [1, 2, 3])
         X = hcat(ones(length(x1)), x1, x2)
+        b[axes(X, 2)] .~ Normal.([0, 0, 0], [1, 2, 3])
         mu = X * b
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1, :x2); conditioned = (:y, :x1, :x2))
@@ -253,17 +253,17 @@ end
     @test repr(only(plan.array_parameters).args.arg2) == repr(:([1, 2, 3]))
     # Sized declarations keep their ordinary array priors.
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1); conditioned = (:y, :x1))
     @test isempty(plan.population_priors)
     # Dotted subtraction changes the use, preserving the declared prior.
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(1.0, 2.0)
         a ~ Normal(0, 1)
         X = hcat(x1)
+        b[axes(X, 2)] .~ Normal.(1.0, 2.0)
         mu = a .- X * b
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1); conditioned = (:y, :x1))
@@ -273,16 +273,16 @@ end
     @test only(plan.predictors).terms[2].options.sign == -1
     # Dotted negation, disjoint matrices, reuse, factor combo.
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = .-(X * b)
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1); conditioned = (:y, :x1))
     @test isempty(plan.population_priors)
     # Undotted negation folds the sign (affine unary-minus precedent).
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(1.0, 2.0)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(1.0, 2.0)
         mu = -(X * b)
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1); conditioned = (:y, :x1))
@@ -290,19 +290,19 @@ end
     @test only(plan.array_parameters).args == (arg1 = 1.0, arg2 = 2.0)
     @test only(only(plan.predictors).terms).options.sign == -1
     plan = lower_rkppl(quote
-        b1[axes(X, 2)] .~ Normal.(0, 1)
-        b2[axes(Y, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b1[axes(X, 2)] .~ Normal.(0, 1)
         Y = hcat(x2)
+        b2[axes(Y, 2)] .~ Normal.(0, 1)
         mu = X * b1 .+ Y * b2
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1, :x2); conditioned = (:y, :x1, :x2))
     @test length(plan.matrices) == 2
     @test isempty(plan.population_priors)
     plan = lower_rkppl(quote
-        b1[axes(X, 2)] .~ Normal.(0, 1)
-        b2[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b2[axes(X, 2)] .~ Normal.(0, 1)
+        b1[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b1
         nu = X * b2
         y .~ Normal.(mu, 1.0)
@@ -311,9 +311,9 @@ end
     @test length(plan.matrices) == 1
     @test length(plan.predictors) == 2
     plan = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         c[levels(g)] .~ Normal.(0, 2)
         X = hcat(x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b .+ c[g]
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1, :g); conditioned = (:y, :x1, :g))
@@ -321,25 +321,25 @@ end
     @test only(plan.predictors).terms[2].kind === FactorTerm
     # Links, inline locations, leveled responses, submodel streams.
     for ast in (quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ Bernoulli.(logistic.(mu))
     end, quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         y .~ Normal.(X * b, 1.0)
     end, quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y .~ CategoricalLogit.(mu)
     end)
         @test lower_rkppl(ast, (:y, :x1); conditioned = (:y, :x1)) isa StructuralPlan
     end
     m = @rkppl begin
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x)), x)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y ~ _mx_stream(mu, 1.0)
     end
@@ -349,15 +349,15 @@ end
 @testset "matrix surface definition errors" begin
     D = (:y, :x1)
     cases = [
-        ("no columns", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(); mu = X * b; y .~ Normal.(mu, 1.0) end),
-        ("nests matrix", quote b[axes(Y, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); Y = hcat(X, x1); mu = Y * b; y .~ Normal.(mu, 1.0) end),
-        ("which is scalar", quote b[axes(X, 2)] .~ Normal.(0, 1); s = 1.0; X = hcat(s, x1); mu = X * b; y .~ Normal.(mu, 1.0) end),
-        ("over sampled parameter", quote b[axes(X, 2)] .~ Normal.(0, 1); s ~ Normal(0, 1); X = hcat(s, x1); mu = X * b; y .~ Normal.(mu, 1.0) end),
-        ("over unknown name", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(foo)), foo); mu = X * b; y .~ Normal.(mu, 1.0) end),
-        ("non-column argument", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(2, x1); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        ("no columns", quote X = hcat(); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        ("nests matrix", quote X = hcat(ones(length(x1)), x1); Y = hcat(X, x1); b[axes(Y, 2)] .~ Normal.(0, 1); mu = Y * b; y .~ Normal.(mu, 1.0) end),
+        ("which is scalar", quote s = 1.0; X = hcat(s, x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        ("over sampled parameter", quote s ~ Normal(0, 1); X = hcat(s, x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        ("over unknown name", quote X = hcat(ones(length(foo)), foo); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        ("non-column argument", quote X = hcat(2, x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end),
         ("outside a matrix definition", quote b[1:2] .~ Normal.(0, 1); mu = hcat(ones(length(x1)), x1) * b; y .~ Normal.(mu, 1.0) end),
-        ("never used in a predictor matmul", quote X = hcat(ones(length(x1)), x1); mu = a .+ c .* x1; a ~ Normal(0, 1); c ~ Normal(0, 1); y .~ Normal.(mu, 1.0) end),
-        ("never used in a predictor", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = a .+ c .* x1; a ~ Normal(0, 1); c ~ Normal(0, 1); y .~ Normal.(mu, 1.0) end),
+        ("never used in a predictor matmul", quote X = hcat(ones(length(x1)), x1); a ~ Normal(0, 1); c ~ Normal(0, 1); mu = a .+ c .* x1; y .~ Normal.(mu, 1.0) end),
+        ("never used in a predictor", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); a ~ Normal(0, 1); c ~ Normal(0, 1); mu = a .+ c .* x1; y .~ Normal.(mu, 1.0) end),
     ]
     for (msg, ast) in cases
         err = _mx_err(ast, D)
@@ -382,13 +382,13 @@ end
         (D, "is a sampled name", quote b ~ Normal(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Normal.(mu, 1.0) end),
         (D, "is a design matrix", quote X = hcat(ones(length(x1)), x1); Y = hcat(x2); y .~ Normal.(X * Y, 1.0) end),
         (D, "got 2", quote X = hcat(ones(length(x1)), x1); y .~ Normal.(X * 2, 1.0) end),
-        (D, "has 2 elements (sized by `S`) but matrix `X` has 3 columns", quote b[axes(S, 2)] .~ Normal.(0, 1); S = hcat(ones(length(x1)), x1); X = hcat(ones(length(x1)), x1, x2); mu = X * b; y .~ Normal.(mu, 1.0) end),
+        (D, "has 2 elements (sized by `S`) but matrix `X` has 3 columns", quote S = hcat(ones(length(x1)), x1); b[axes(S, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1, x2); mu = X * b; y .~ Normal.(mu, 1.0) end),
         (D, "sized by `Z`, which is not a design matrix", quote b[axes(Z, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Normal.(mu, 1.0) end),
-        (Dz, "shared across predictors", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; nu = X * b; y .~ Normal.(mu, 1.0); z .~ Normal.(nu, 1.0) end),
-        (D, "literal scaling of a matmul", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = 2 * (X * b); y .~ Normal.(mu, 1.0) end),
-        (D, "composes a matmul outside a term", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = x2 .* (X * b); y .~ Normal.(mu, 1.0) end),
-        (D, "composes a matmul outside a term", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = exp.(X * b); y .~ Normal.(mu, 1.0) end),
-        (D, "composes a matmul outside a term", quote b[axes(X, 2)] .~ Normal.(0, 1); s ~ Exponential(1); X = hcat(ones(length(x1)), x1); mu = s .* (X * b); y .~ Normal.(mu, 1.0) end),
+        (Dz, "shared across predictors", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; nu = X * b; y .~ Normal.(mu, 1.0); z .~ Normal.(nu, 1.0) end),
+        (D, "literal scaling of a matmul", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = 2 * (X * b); y .~ Normal.(mu, 1.0) end),
+        (D, "composes a matmul outside a term", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = x2 .* (X * b); y .~ Normal.(mu, 1.0) end),
+        (D, "composes a matmul outside a term", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = exp.(X * b); y .~ Normal.(mu, 1.0) end),
+        (D, "composes a matmul outside a term", quote s ~ Exponential(1); X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = s .* (X * b); y .~ Normal.(mu, 1.0) end),
     ]
     for (data, msg, ast) in cases
         err = _mx_err(ast, data)
@@ -420,16 +420,16 @@ end
         (D, "location X is a design matrix", quote X = hcat(ones(length(x1)), x1); y .~ Normal.(X, 1.0) end),
         (D, "calls `hcat` outside a matrix definition", quote b[1:2] .~ Normal.(0, 1); y .~ Normal.(hcat(ones(length(x1)), x1) * b, 1.0) end),
         (D, "outside a predictor matmul", quote X = hcat(ones(length(x1)), x1); mu = X; y .~ Normal.(mu, 1.0) end),
-        (D, "combines a matrix outside a matmul", quote X = hcat(ones(length(x1)), x1); mu = a .+ X; a ~ Normal(0, 1); y .~ Normal.(mu, 1.0) end),
-        (D, "combines a matrix outside a matmul", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X .* b; y .~ Normal.(mu, 1.0) end),
+        (D, "combines a matrix outside a matmul", quote X = hcat(ones(length(x1)), x1); a ~ Normal(0, 1); mu = a .+ X; y .~ Normal.(mu, 1.0) end),
+        (D, "combines a matrix outside a matmul", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X .* b; y .~ Normal.(mu, 1.0) end),
         # `sum(X)` already reads the matrix as a scalar value.
-        (D, "is a scalar summand", quote X = hcat(ones(length(x1)), x1); w = sum(X); mu = a .+ w; a ~ Normal(0, 1); y .~ Normal.(mu, 1.0) end),
-        (D, "combines a matrix outside a matmul", quote X = hcat(ones(length(x1)), x1); w = X; mu = a .+ w; a ~ Normal(0, 1); y .~ Normal.(mu, 1.0) end),
-        (D, "scale X is a design matrix", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Normal.(mu, X) end),
-        (D, "argument X is a design matrix", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); s ~ Normal(X, 1); mu = X * b; y .~ Normal.(mu, s) end),
-        (D, "argument X is a design matrix", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); s ~ HalfNormal(X); mu = X * b; y .~ Normal.(mu, s) end),
-        (Dm, "multinomial probs X is a design matrix", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; eachrow(hcat(c1, c2)) .~ Multinomial.(10, Ref(X)) end),
-        (D, "categorical probs X is a design matrix", quote b[axes(X, 2)] .~ Normal.(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Categorical(X) end),
+        (D, "is a scalar summand", quote X = hcat(ones(length(x1)), x1); w = sum(X); a ~ Normal(0, 1); mu = a .+ w; y .~ Normal.(mu, 1.0) end),
+        (D, "combines a matrix outside a matmul", quote X = hcat(ones(length(x1)), x1); w = X; a ~ Normal(0, 1); mu = a .+ w; y .~ Normal.(mu, 1.0) end),
+        (D, "scale X is a design matrix", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Normal.(mu, X) end),
+        (D, "argument X is a design matrix", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); s ~ Normal(X, 1); mu = X * b; y .~ Normal.(mu, s) end),
+        (D, "argument X is a design matrix", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); s ~ HalfNormal(X); mu = X * b; y .~ Normal.(mu, s) end),
+        (Dm, "multinomial probs X is a design matrix", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; eachrow(hcat(c1, c2)) .~ Multinomial.(10, Ref(X)) end),
+        (D, "categorical probs X is a design matrix", quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, 1); mu = X * b; y .~ Categorical(X) end),
     ]
     for (data, msg, ast) in cases
         err = _mx_err(ast, data)
@@ -463,8 +463,8 @@ end
     end
     # Submodel inlining routes matrices to the same arms.
     m = @rkppl begin
-        b[axes(X, 2)] .~ Normal.(0, 1)
         X = hcat(ones(length(x)), x)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b
         y ~ _mx_stream(X, 1.0)
     end
@@ -490,12 +490,12 @@ end
     # the admitted hierarchical spelling (see "matrix hierarchical
     # prior values vs oracle" below), so the arg-gate rejection case
     # moves to an unknown hyper name.
-    ast = quote b[axes(X, 2)] ~ Normal(0, 1); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Normal.(mu, 1.0) end
+    ast = quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] ~ Normal(0, 1); mu = X * b; y .~ Normal.(mu, 1.0) end
     err = _mx_err(ast, D)
     # refused: a vector prior requires .~ (scalar/broadcast arity, P3).
     @test err isa SurfaceLoweringError && occursin("is a vector — use `.~`", err.message)
-    for ast in (quote b[axes(X, 2)] .~ Normal.(0, nope); X = hcat(ones(length(x1)), x1); mu = X * b; y .~ Normal.(mu, 1.0) end,
-            quote b[axes(X, 2)] .~ Normal.([0, 0], [1, 1]); X = hcat(ones(length(x1)), x1, x2); mu = X * b; y .~ Normal.(mu, 1.0) end)
+    for ast in (quote X = hcat(ones(length(x1)), x1); b[axes(X, 2)] .~ Normal.(0, nope); mu = X * b; y .~ Normal.(mu, 1.0) end,
+            quote X = hcat(ones(length(x1)), x1, x2); b[axes(X, 2)] .~ Normal.([0, 0], [1, 1]); mu = X * b; y .~ Normal.(mu, 1.0) end)
         plan = lower_rkppl(ast, D; conditioned = D)
         # refused: unresolved prior name nope or width 2 against 3 coefficients (P3/P6).
         @test_throws ContractValidationError bind_data(plan, _mx_cols())
@@ -543,8 +543,8 @@ end
     # bit-for-bit and moves with the hyper).
     prog = quote
         s ~ Exponential(1)
-        b[axes(X, 2)] .~ Normal.(0, s)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, s)
         mu = X * b
         y .~ Normal.(mu, s)
     end
@@ -585,9 +585,9 @@ end
 @testset "matrix twin parity" begin
     cols = _mx_cols()
     mmat = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.([0.0, 0.0], [1.0, 2.0])
         sigma ~ Exponential(1.0)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.([0.0, 0.0], [1.0, 2.0])
         mu = X * b
         y .~ Normal.(mu, sigma)
     end, (:y, :x1); conditioned = (:y, :x1))
@@ -616,9 +616,9 @@ end
     cols = _mx_cols()
     sub = Dict{Symbol,AbstractVector}(:y => cols[:y], :x1 => cols[:x1])
     plan = bind_data(lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.([0.0, 0.0], [1.0, 2.0])
         sigma ~ Exponential(1.0)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.([0.0, 0.0], [1.0, 2.0])
         mu = X * b
         y .~ Normal.(mu, sigma)
     end, (:y, :x1); conditioned = (:y, :x1)), sub)
@@ -633,10 +633,10 @@ end
         :c => [1, 2, 1, 3, 2, 3],
     )
     mmat = lower_rkppl(quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         s ~ Dirichlet([1.0, 2.0])
         d ~ Normal(0, 1)
         X = hcat(ones(length(x1)), x1)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b .+ d .* cumsum(vcat(0.0, s))[c]
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1, :c); conditioned = (:y, :x1, :c))

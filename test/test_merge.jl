@@ -115,9 +115,9 @@ end
     hand = @rkppl begin
         a ~ Normal(0, 5)
         s ~ merge_latent_normal(1.0)
+        b ~ Normal(0, 2)
         mu = a .+ b .* x
         y ~ merge_normal_stream(mu, s)
-        b ~ Normal(0, 2)
     end
     @test _plans_equal(got, _merge_lower(hand))
 end
@@ -145,8 +145,8 @@ end
     end)
     hand_used = @rkppl begin
         mu ~ Normal(0, 1)
-        y .~ Normal.(mu .+ sum(z), 1)
         z[1:3] .~ Normal.(0, 1)
+        y .~ Normal.(mu .+ sum(z), 1)
     end
     @test _plans_equal(_lower_y(used), _lower_y(hand_used))
     bu, bh = used() | (; y = Y), hand_used() | (; y = Y)
@@ -170,13 +170,13 @@ end
     end)
     hand_scanned = @rkppl begin
         mu ~ Normal(0, 1)
-        y .~ Normal.(mu .+ h[3], 1)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:3
                 h[t] ~ Normal(0.5 * h[t - 1], 1)
             end
         end
+        y .~ Normal.(mu .+ h[3], 1)
     end
     @test _plans_equal(_lower_y(scanned), _lower_y(hand_scanned))
     bs, bhs = scanned() | (; y = Y), hand_scanned() | (; y = Y)
@@ -263,11 +263,11 @@ end
         hand = @rkppl begin
             a ~ Normal(0, 5)
             sg ~ HalfNormal(1)
-            c = sg .* z
             sigma ~ Exponential(1)
+            z[levels(g)] .~ Normal.(0, 1)
+            c = sg .* z
             mu = a .+ c[g]
             y .~ Normal.(mu, sigma)
-            z[levels(g)] .~ Normal.(0, 1)
         end
         _merge_respelled_checks(centred, overlay, hand, :c, d -> d.sg, g, y)
     end
@@ -288,10 +288,10 @@ end
             mu_alpha ~ Normal(0, 10)
             sigma_alpha ~ Exponential(1)
             s ~ Exponential(1)
+            z[levels(g)] .~ Normal.(0, 1)
             c = mu_alpha .+ sigma_alpha .* z
             mu = c[g]
             y .~ Normal.(mu, s)
-            z[levels(g)] .~ Normal.(0, 1)
         end
         _merge_respelled_checks(centred, overlay, hand, :c, d -> d.sigma_alpha, g, y)
     end
@@ -314,10 +314,10 @@ end
             m ~ Normal(0, 1)
             t ~ Exponential(1)
             s ~ Exponential(1)
+            z[levels(g)] .~ Normal.(0, 1)
             r = exp.(m .+ t .* z)
             mu = r[g]
             y .~ Normal.(mu, s)
-            z[levels(g)] .~ Normal.(0, 1)
         end
         _merge_respelled_checks(centred, overlay, hand, :r, d -> d.t, g, y)
     end
@@ -339,8 +339,8 @@ end
 
 @rkppl merge_scoped_effects_noncentred(g) = begin
     tau[1:1] .~ LogNormal.(0, 1)
-    b = z .* tau[1]
     z[1:length(levels(g)), 1:1] .~ Normal.(0, 1)
+    b = z .* tau[1]
     return b
 end
 
@@ -356,9 +356,9 @@ end)
 end
 
 @rkppl merge_scoped_missing_noncentred(rows) = begin
-    filled = centre .+ sigma_x .* z
     centre = mu_x[missing_rows]
     z[axes(rows, 1)] .~ Normal.(0, 1)
+    filled = centre .+ sigma_x .* z
     return filled
 end
 
@@ -368,8 +368,8 @@ end
 end
 
 @rkppl merge_scoped_scale_noncentred() = begin
-    t = exp(w)
     w ~ Normal(0, 1)
+    t = exp(w)
     t
 end
 
@@ -525,8 +525,8 @@ end
 
 @rkppl merge_cell_levels_noncentred(n) = begin
     tau ~ Exponential(1)
-    b = z .* tau
     z[1:n] .~ Normal.(0, 1)
+    b = z .* tau
     return sum(b)
 end
 
@@ -626,8 +626,8 @@ end
 
 @rkppl merge_cell_column_declared_last(n) = begin
     tau ~ HalfNormal(1)
-    b = z .* tau
     z[1:n, 1:1] .~ Normal.(0, 1)
+    b = z .* tau
     return sum(b)
 end
 
@@ -955,8 +955,8 @@ end
     reversed = @rkppl begin
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
-        t ~ Normal(0, width)
         t = sum(x)
+        t ~ Normal(0, width)
     end
     _merge_factor_compare(Base.merge(reversed, :(@remove_factor t)), removed,
         (; n = 3, width = 0.4); output = :t, oracle = _merge_field_logdensity)

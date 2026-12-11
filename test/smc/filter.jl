@@ -202,6 +202,7 @@ end
 
 @rkppl filter_ar(T) = begin
     phi_raw ~ Normal()
+    phi=tanh(phi_raw)
     @scan begin
         state[1] ~ Normal()
         for t in 2:T
@@ -209,7 +210,6 @@ end
             state[t]=phi*state[t-1]+eps
         end
     end
-    phi=tanh(phi_raw)
     state
 end
 

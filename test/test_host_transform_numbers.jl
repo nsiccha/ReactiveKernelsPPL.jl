@@ -85,6 +85,7 @@ const _HOST_MODELS = [
     end, Dict(:k => [1, 2, 2, 1], :s => [1, 1, 2, 2], :y => _HOST_Y)),
     "scans and plates" => (quote
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Exponential(1)
             for t in 2:T

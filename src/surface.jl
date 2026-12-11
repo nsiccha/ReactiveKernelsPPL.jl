@@ -1052,7 +1052,7 @@ function _merge_check_lhs(override, base)
 end
 
 function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
-    _submodel_body_parts(sm) # validate the trailing return and statement forms
+    _submodel_body_parts(sm; check_order = false) # validate forms before applying edits
     source = Any[a for a in sm.body.args if !(a isa LineNumberNode)]
     stmts, ret = source[1:end-1], last(source)
     model = Base.merge(RKPPLModel(Expr(:block, stmts...), sm.mod,
@@ -1101,7 +1101,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
-    ast = Expr(:block, _desugar_destructuring(source.args)...)
+    ast = _authored_statements(source, data, m.mod)
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
@@ -1137,6 +1137,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     setdiff!(data, observed_parameters)
     # Response LHSs are data only through the explicit conditioning set.
     _check_observed_inputs(expanded.ast, data, observing)
+    _check_scan_bounds_supplied(expanded.ast, union(data, observing))
     # A recurrence a submodel holds is named by its author path (`z.x`) and
     # lowers under the local's private identifier.
     marginalized = Symbol[_marginalized_identifier(x, ctx) for x in m.marginalized]
@@ -1144,7 +1145,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     marginalized = setdiff(marginalized, integer_marginals)
     # Filter values a `marginalize` call names (`predictive`, `filtered`).
     marginal_requests = _marginal_value_requests(m.marginal_values, ctx, used, values)
-    _marginalized_lengths!(values, data, expanded.ast, marginalized)
+    _marginalized_events!(values, data, expanded.ast, marginalized)
     array_entries = _value_array_entries(expanded.ast, data, values, m.mod)
     ast, data = _scalar_value_definitions(expanded.ast, data,
         Set{Symbol}(k for (k, v) in values if v isa Number && !_symbol_in(k, observed_parameters));
@@ -1534,6 +1535,15 @@ Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::S
     end
 end
 
+# Apply the same Julia semantics to an expression and to a model call,
+# before either lowering expands scopes or synthesizes definitions.
+function _authored_statements(source, data, mod)
+    ast = Expr(:block, _desugar_destructuring(source.args)...)
+    ast = _module_own_heads(_julia_surface_forms(ast), mod)
+    _check_definition_order(ast, data)
+    return ast
+end
+
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         observing::Set{Symbol}, values, cache)::StructuralPlan
     data = Set{Symbol}()
@@ -1544,7 +1554,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    ast = Expr(:block, _desugar_destructuring(ast.args)...)
+    ast = _authored_statements(ast, data, mod)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
@@ -1562,6 +1572,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
     _check_observed_inputs(ast, data, observing)
+    _check_scan_bounds_supplied(ast, union(data, observing))
     array_entries = values === nothing ? Set{Symbol}() :
         _value_array_entries(ast, data, values, mod)
     ast, data = _scalar_value_definitions(ast, data, setdiff(scalars, observed_parameters))
@@ -1575,6 +1586,310 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
             conditioned = observed_parameters, array_entries, observing)
     end
     return _with(plan; documentation, draw_source)
+end
+
+# ── Definition before use ─────────────────────────────────────────────
+# A model's statements run in order, as Julia's do: a statement may read
+# data, and names that earlier statements define (`=`) or declare (`~`,
+# `.~`, a `@plate` or `@scan` that writes them). Reading a name a later
+# statement defines, or the statement's own, is Julia's `UndefVarError` and is
+# refused here, naming both lines (user decision `1c6l3c5`). Inside a
+# `@plate` body the same holds for its cells' statements.
+function _check_definition_order(ast::Expr, data)
+    _definition_order!(Any[a for a in ast.args], Set{Symbol}(data), Set{Symbol}(), "")
+    return nothing
+end
+
+# A statement-level `begin` introduces no scope. Keep its statements at
+# their original position so reads across a block boundary see the same
+# earlier definitions and later source lines as in the enclosing block.
+function _statement_sequence!(out, stmts)
+    for st in stmts
+        Meta.isexpr(st, :block) ? _statement_sequence!(out, st.args) : push!(out, st)
+    end
+    return out
+end
+
+function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
+        outer::Set{Symbol}, where::String)
+    entries = Tuple{Any,Any,Vector{Symbol},Set{Symbol}}[]
+    line = nothing
+    for st in _statement_sequence!(Any[], stmts)
+        st isa LineNumberNode && (line = st; continue)
+        push!(entries, (st, line, Symbol[], Set{Symbol}()))
+    end
+    assigned = Set{Symbol}()
+    for (st, _, _, _) in entries
+        Meta.isexpr(st, :(=), 2) && _definition_base(st.args[1]) isa Symbol &&
+            push!(assigned, _definition_base(st.args[1]))
+    end
+    union!(assigned, outer)
+    for (k, e) in enumerate(entries)
+        st, line, defs, reads = e
+        append!(defs, _statement_definitions(st, assigned))
+        _statement_reads!(reads, st, assigned, defined)
+    end
+    later = Dict{Symbol,Any}()
+    for (st, line, defs, _) in Iterators.reverse(entries), d in defs
+        later[d] = line === nothing ? st : line
+    end
+    for (st, line, defs, reads) in entries
+        for r in sort!(collect(reads))
+            r in defined && continue
+            haskey(later, r) || continue
+            own = r in defs
+            at = own ? "its own statement" : _order_where(later[r])
+            _definition_order_failure(r, st, line, at, where)
+        end
+        union!(defined, defs)
+    end
+    return nothing
+end
+
+_order_where(l::LineNumberNode) = "line $(l.line)"
+_order_where(st) = "`$(repr(st))`"
+
+function _definition_order_failure(r, st, line, at, where)
+    here = line === nothing ? "`$(repr(st))`" : "the statement at line $(line.line)"
+    _sfail("$where$here reads `$r` before $at defines it: in Julia this is an " *
+        "`UndefVarError`. Define `$r` above its first read")
+end
+
+_definition_base(lhs::Symbol) = lhs
+_definition_base(lhs::Expr) = Meta.isexpr(lhs, :ref) ? _definition_base(lhs.args[1]) : nothing
+_definition_base(lhs) = nothing
+
+_order_macro(st) = Meta.isexpr(st, :macrocall) && !isempty(st.args) &&
+    _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@scan")))
+
+# The names a statement defines: an assignment's name, a `~`/`.~` left side
+# that no assignment defines (a declaration; observing an assigned name
+# reads it), and what a `@plate` or `@scan` body writes.
+function _statement_definitions(st, assigned::Set{Symbol})
+    out = Symbol[]
+    if Meta.isexpr(st, :(=), 2)
+        b = _definition_base(st.args[1])
+        b isa Symbol && push!(out, b)
+    elseif st isa Expr && (_is_sample(st) || _is_broadcast_sample(st))
+        b = _definition_base(st.args[2])
+        b isa Symbol && !(b in assigned) && push!(out, b)
+    elseif _order_macro(st)
+        _macro_definitions!(out, last(st.args))
+    end
+    return out
+end
+
+function _macro_definitions!(out::Vector{Symbol}, ex)
+    ex isa Expr || return out
+    if Meta.isexpr(ex, :(=), 2) || ex isa Expr && (_is_sample(ex) || _is_broadcast_sample(ex))
+        b = _definition_base(ex.head === :(=) ? ex.args[1] : ex.args[2])
+        b isa Symbol && !(b in out) && push!(out, b)
+        return out
+    end
+    Meta.isexpr(ex, :for) && return _macro_definitions!(out, ex.args[2])
+    for a in ex.args
+        _macro_definitions!(out, a)
+    end
+    return out
+end
+
+function _statement_reads!(reads::Set{Symbol}, st, assigned::Set{Symbol}, defined::Set{Symbol})
+    if Meta.isexpr(st, :(=), 2)
+        lhs = st.args[1]
+        lhs isa Expr && _lhs_index_reads!(reads, lhs)
+        _value_reads!(reads, st.args[2])
+    elseif st isa Expr && (_is_sample(st) || _is_broadcast_sample(st))
+        lhs = st.args[2]
+        b = _definition_base(lhs)
+        b isa Symbol && b in assigned && push!(reads, b)
+        lhs isa Expr && _lhs_index_reads!(reads, lhs)
+        _value_reads!(reads, st.args[3])
+    elseif _order_macro(st) && st.args[1] === Symbol("@plate")
+        _plate_order_reads!(reads, last(st.args), assigned, defined)
+    elseif _order_macro(st)
+        # A scan checks its own order (`_scan_check_order`); it reads what
+        # its body does not write, its loop variable aside.
+        inner = Set{Symbol}()
+        _value_reads!(inner, last(st.args))
+        own = _macro_definitions!(Symbol[], last(st.args))
+        for a in last(st.args).args
+            Meta.isexpr(a, :for) || continue
+            for v in _for_variables(a.args[1])
+                push!(own, v)
+            end
+        end
+        union!(reads, setdiff(inner, own))
+    else
+        _value_reads!(reads, st)
+    end
+    return reads
+end
+
+_lhs_index_reads!(reads, lhs) = Meta.isexpr(lhs, :ref) &&
+    (foreach(i -> _value_reads!(reads, i), lhs.args[2:end]);
+     _lhs_index_reads!(reads, lhs.args[1]))
+
+function _for_variables(head)
+    Meta.isexpr(head, :block) && return reduce(vcat, map(_for_variables, head.args); init = Symbol[])
+    Meta.isexpr(head, :(=), 2) || return Symbol[]
+    v = head.args[1]
+    v isa Symbol && return [v]
+    Meta.isexpr(v, :tuple) && return Symbol[a for a in v.args if a isa Symbol]
+    return Symbol[]
+end
+
+function _for_ranges(head)
+    Meta.isexpr(head, :block) && return reduce(vcat, map(_for_ranges, head.args); init = Any[])
+    Meta.isexpr(head, :(=), 2) || return Any[]
+    return Any[head.args[2]]
+end
+
+# A `@plate for i in r … end` reads `r`, and its body's statements in order:
+# a cell reads names its earlier statements define, its loop variables and the
+# model's names; reading a later one is refused as at model level.
+function _plate_order_reads!(reads, forx, assigned, defined)
+    Meta.isexpr(forx, :for) || return _value_reads!(reads, forx)
+    foreach(r -> _value_reads!(reads, r), _for_ranges(forx.args[1]))
+    vars = Set{Symbol}(_for_variables(forx.args[1]))
+    body = forx.args[2]
+    stmts = Meta.isexpr(body, :block) ? Any[a for a in body.args] : Any[body]
+    inner_assigned = copy(assigned)
+    for a in stmts
+        Meta.isexpr(a, :(=), 2) && _definition_base(a.args[1]) isa Symbol &&
+            push!(inner_assigned, _definition_base(a.args[1]))
+    end
+    inner_defs = Set{Symbol}()
+    for a in stmts
+        a isa LineNumberNode || union!(inner_defs, _statement_definitions(a, inner_assigned))
+    end
+    _definition_order!(stmts, union(defined, vars), inner_assigned, "in a `@plate` cell, ")
+    for a in stmts
+        a isa LineNumberNode && continue
+        r = Set{Symbol}()
+        _statement_reads!(r, a, inner_assigned, defined)
+        union!(reads, setdiff(r, vars, inner_defs))
+    end
+    return reads
+end
+
+# The names an expression reads: not a call's keyword names, a field name,
+# a NamedTuple's field names, quoted code, nor names a function, `let`,
+# comprehension or generator binds.
+function _value_reads!(out::Set{Symbol}, ex)
+    ex isa Symbol && return push!(out, ex)
+    ex isa Expr || return out
+    h = ex.head
+    _symbol_in(h, (:quote, :inert, :meta, :line)) && return out
+    if h === :kw
+        return _value_reads!(out, ex.args[2])
+    elseif h === :parameters
+        for a in ex.args
+            a isa Symbol ? push!(out, a) : Meta.isexpr(a, :kw, 2) ?
+                _value_reads!(out, a.args[2]) : _value_reads!(out, a)
+        end
+        return out
+    elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return _value_reads!(out, ex.args[1])
+    elseif h === :tuple
+        for a in ex.args
+            Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol ?
+                _value_reads!(out, a.args[2]) : _value_reads!(out, a)
+        end
+        return out
+    elseif h === :macrocall
+        foreach(a -> _value_reads!(out, a), ex.args[2:end])
+        return out
+    elseif h in (:->, :function, :let, :comprehension, :generator, :do, :for)
+        inner = Set{Symbol}()
+        foreach(a -> _value_reads!(inner, a), ex.args)
+        bound = Set{Symbol}()
+        _scope_bound!(bound, ex)
+        return union!(out, setdiff(inner, bound))
+    elseif h === :(=) && length(ex.args) == 2
+        # A local inside a value (`if c; t = 2a; t - a; …`).
+        _value_reads!(out, ex.args[2])
+        return out
+    end
+    foreach(a -> _value_reads!(out, a), ex.args)
+    return out
+end
+
+function _scope_bound!(bound::Set{Symbol}, ex)
+    ex isa Symbol && return push!(bound, ex)
+    ex isa Expr || return bound
+    h = ex.head
+    if h === :->
+        _bound_params!(bound, ex.args[1])
+        _scope_bound!(bound, ex.args[2])
+    elseif h === :(=) && length(ex.args) == 2
+        _bound_params!(bound, ex.args[1])
+    elseif h in (:generator, :comprehension, :let, :for, :block, :filter)
+        foreach(a -> Meta.isexpr(a, (:(=), :generator, :block, :filter, :let, :for)) &&
+            _scope_bound!(bound, a), ex.args)
+    end
+    return bound
+end
+_bound_params!(bound, p::Symbol) = push!(bound, p)
+_bound_params!(bound, p::Expr) = (foreach(a -> _bound_params!(bound, a),
+    p.head === :(::) ? p.args[1:1] : p.args); bound)
+_bound_params!(bound, p) = bound
+
+# A `@scan` loop `for t in 2:T` reads `T` as Julia does: a name the program
+# supplies, as data or as a definition (`T = length(y)`). A name nothing
+# supplies is Julia's `UndefVarError`, refused here rather than read as the
+# length of the series the scan writes (user decision `0qvzfus`: Julia syntax
+# in a model means what it means in Julia).
+# A scan in a `@plate` cell reads the cell's loop variables and definitions
+# too (`T = length(y[g])`).
+_check_scan_bounds_supplied(ast::Expr, data) =
+    _scan_bounds_supplied(Any[a for a in ast.args], Set{Symbol}(data), data)
+
+function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
+    supplied = copy(outer)
+    flat = _statement_sequence!(Any[], stmts)
+    for st in flat
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+            push!(supplied, st.args[1])
+        elseif st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
+                st.args[2] isa Symbol
+            push!(supplied, st.args[2])
+        end
+    end
+    for st in flat
+        Meta.isexpr(st, :macrocall) && !isempty(st.args) || continue
+        if _symbol_in(st.args[1], (Symbol("@plate"),)) && Meta.isexpr(last(st.args), :for)
+            forx = last(st.args)
+            body = forx.args[2]
+            _scan_bounds_supplied(Meta.isexpr(body, :block) ? Any[a for a in body.args] : Any[body],
+                union(supplied, _for_variables(forx.args[1])), data)
+            continue
+        end
+        _symbol_in(st.args[1], (Symbol("@scan"),)) || continue
+        block = last(st.args)
+        Meta.isexpr(block, :block) || continue
+        forx = findlast(a -> Meta.isexpr(a, :for), block.args)
+        forx === nothing && continue
+        head = block.args[forx].args[1]
+        Meta.isexpr(head, :(=), 2) && Meta.isexpr(head.args[2], :call, 3) &&
+            head.args[2].args[1] === :(:) || continue
+        hi = head.args[2].args[3]
+        hi isa Symbol && !(hi in supplied) || continue
+        carried = Symbol[]
+        for a in block.args[1:forx-1]
+            Meta.isexpr(a, (:(=), :call)) || continue
+            lhs = a.head === :(=) ? a.args[1] : length(a.args) == 3 ? a.args[2] : nothing
+            Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
+                !(lhs.args[1] in carried) && push!(carried, lhs.args[1])
+        end
+        observed = filter(in(data), carried)
+        example = isempty(observed) ? "`$hi = length(y)` with the observed series `y` " *
+            "the recurrence is compared with" : "`$hi = length($(first(observed)))`"
+        _sfail("`@scan` runs `for $(head.args[1]) in $(head.args[2])`, but nothing " *
+            "supplies `$hi`: it is neither data nor defined in the model, so " *
+            "Julia would throw `UndefVarError`. Bind `$hi` as data, or define " *
+            "it, as $example")
+    end
+    return nothing
 end
 
 # A data-indexed observation is an ordinary gather followed by an
@@ -3463,7 +3778,23 @@ _canon_shape(ex, data, detmap, detshape, env) =
 _canon_shape(ex, ctx) =
     _canon_shape(ex, ctx.data, ctx.detmap, ctx.detshape, ctx.shape_env)
 
+# Julia's unary functions with a method for a square matrix (`exp`, `log`,
+# `sqrt`, `tanh`, …): of a matrix they are matrix functions, never
+# elementwise, and of a vector they have no method.
+_julia_matrix_function(fn::Symbol) = isdefined(Base, fn) &&
+    hasmethod(getglobal(Base, fn), Tuple{Matrix{Float64}}) &&
+    !hasmethod(getglobal(Base, fn), Tuple{Vector{Float64}})
+
 function _julia_mismatch_msg(fn::Symbol, where, ex, argshapes)
+    if length(argshapes) == 1 && only(argshapes) in (:array, :matrix) &&
+            _julia_matrix_function(fn)
+        arg = sprint(Base.show_unquoted, ex.args[2])
+        alt = fn === :exp ? ", or `rk_expm(collect($arg))` for the matrix exponential" : ""
+        return "$where reads `$(sprint(Base.show_unquoted, ex))`: in Julia `$fn` of a " *
+            "square matrix is the matrix function, not elementwise, which RKPPL " *
+            "computes for a data matrix but not for a sampled one, and `$fn` of a " *
+            "vector has no method. Write `$fn.($arg)` for the elementwise value$alt"
+    end
     if :array in argshapes
         :vector in argshapes && return "$where combines an array value " *
             "with a per-observation column: `$(repr(ex))` — read the " *
@@ -3632,6 +3963,11 @@ function _reject_unknown_calls(where, rhs; composed_maps::Bool = false)
             fn in _DIST_VALUE_FNS && _sfail(
                 "$where calls `$fn`, which lowers only under `~`/`.~`, " *
                 "not as a value")
+            fn === :(:) && _sfail("$where reads the range " *
+                "`$(sprint(Base.show_unquoted, rhs))`, which in Julia broadcasts as " *
+                "the vector of its entries; RKPPL does not read a range in a law " *
+                "argument yet: define it first, as `r = " *
+                "$(sprint(Base.show_unquoted, rhs))`, and read `r`")
             _sfail("$where calls `$fn`, which is neither a built-in " *
                    "value function nor defined in the model module — " *
                    "define the function there (or import it) before " *
@@ -3690,6 +4026,298 @@ _builtin_value_head(fn::Symbol) =
 
 _builtin_dotted_head(f::Symbol) =
     f === :ifelse || f in ELEMENTWISE_FNS || f in _COMPOSED_UNARY
+
+# ── A module's own binding of a standard name ─────────────────────────
+# Julia reads a call through the binding the calling module has for its
+# head. A model module that binds a name the vocabulary knows (`exp`,
+# `logistic`, `+`, `mean`) to a function of its own means that function:
+# with `exp(x::Real) = 7.0 + x` there, `m = exp(a)`, `exp(x)` on a sampled
+# `x` and `exp.(x .+ mu)` all call it, as they do in Julia. So before any
+# pass reads a head as built-in syntax, each head the module binds to
+# something other than the standard function of that name becomes that
+# binding (`GlobalRef`), which every pass reads as a module call. A head
+# the module binds to the standard function, or does not bind at all,
+# keeps the vocabulary's meaning; distribution constructors and RKPPL's own
+# syntax (`~`, `.~`, `@plate`, `@scan`) are not standard names here.
+const _STANDARD_NAME_MODULES = (Base, Statistics, LinearAlgebra, LogExpFunctions,
+    SpecialFunctions)
+
+_standard_name(fn::Symbol) = !(fn in (:~, :.~)) &&
+    (any(m -> isdefined(m, fn), _STANDARD_NAME_MODULES) ||
+     fn in ELEMENTWISE_FNS || fn in _COMPOSED_UNARY)
+
+# `v` is the standard function named `fn`: the one a standard library binds
+# under that name, or a StatsFuns function of it (`normcdf`), which RKPPL
+# does not load.
+function _standard_binding(v, fn::Symbol)
+    for m in _STANDARD_NAME_MODULES
+        isdefined(m, fn) && getglobal(m, fn) === v && return true
+    end
+    v isa Function && nameof(v) === fn || return false
+    return nameof(parentmodule(v)) in (:StatsFuns, :LogExpFunctions, :SpecialFunctions)
+end
+
+# The module's own binding of standard name `fn`, or `nothing` where the
+# module binds the standard function or nothing under that name.
+function _module_own_binding(mod::Module, fn::Symbol)
+    _standard_name(fn) && isdefined(mod, fn) || return nothing
+    _standard_binding(getglobal(mod, fn), fn) && return nothing
+    return GlobalRef(mod, fn)
+end
+
+# The undotted operator of a dotted one (`:.+` → `:+`), or `nothing`.
+function _undotted_operator(fn::Symbol)
+    s = String(fn)
+    length(s) > 1 && startswith(s, ".") || return nothing
+    op = Symbol(s[2:end])
+    return Base.isoperator(op) ? op : nothing
+end
+
+# ── Julia's own spellings of broadcasts and comparison chains ─────────
+# `@. ex` is Julia's syntactic rewrite of `ex` into dotted calls
+# (`Base.Broadcast.__dot__`); a chain `a < b < c` is `(a < b) && (b < c)`, and
+# `(a .< b) .& (b .< c)` when any of its comparisons is dotted. Both are
+# rewritten here, before any pass reads the model, so every later pass sees
+# the calls Julia evaluates (user decision `0qvzfus`).
+function _julia_surface_forms(ex, value::Bool = true)
+    ex isa Expr || return ex
+    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
+    if ex.head === :macrocall && !isempty(ex.args) &&
+            _symbol_in(ex.args[1], (Symbol("@__dot__"), Symbol("@.")))
+        body = last(ex.args)
+        if Meta.isexpr(body, :(=), 2) && !Meta.isexpr(body.args[1], :call)
+            # `@.` dots the assignment too: `m .= x .+ 1` writes into an
+            # existing `m`, which a model has not made.
+            _sfail("`$(repr(ex))` is Julia's in-place `$(body.args[1]) .= …`, " *
+                "which writes into an existing `$(body.args[1])`; define it with the " *
+                "macro on the right side, `$(body.args[1]) = @. $(repr(body.args[2]))`")
+        end
+        return _julia_surface_forms(_undot_operators(Base.Broadcast.__dot__(body)), value)
+    end
+    # The left side of a definition or a sample names what it writes; its
+    # index expressions are values.
+    if ex.head === :(=) && length(ex.args) == 2
+        return Expr(:(=), _julia_surface_target(ex.args[1]),
+            _julia_surface_forms(_value_block(ex.args[2])))
+    end
+    if ex.head === :call && length(ex.args) == 3 && _symbol_in(ex.args[1], (:~, :.~))
+        return Expr(:call, ex.args[1], _julia_surface_target(ex.args[2]),
+            _julia_surface_forms(ex.args[3]))
+    end
+    lifted = _julia_scope_form(ex)
+    lifted === nothing || return _julia_surface_forms(lifted, value)
+    operands = ex.head === :call ? Any[ex.args[1]; map(_value_block, ex.args[2:end])] :
+        _is_dotted_call(ex) ? Any[ex.args[1], Expr(:tuple, map(_value_block, ex.args[2].args)...)] :
+        ex.args
+    args = Any[_julia_surface_forms(a, value) for a in operands]
+    ex.head === :comparison && return _comparison_chain(args)
+    if value && ex.head === :ref && length(args) == 2 && args[2] === :(:)
+        # `x[:]` is every entry in linear order: Julia's `vec(x)`.
+        return Expr(:call, :vec, args[1])
+    end
+    if ex.head === :call && !isempty(args) && args[1] isa Symbol
+        op = _undotted_operator(args[1])
+        if op !== nothing && !(args[1] in ELEMENTWISE_OPS) && op !== :~
+            # A dotted operator outside the elementwise vocabulary (`.÷`,
+            # `.!`, `.&`) is Julia's broadcast of the operator's function.
+            return Expr(:., op, Expr(:tuple, args[2:end]...))
+        end
+    end
+    if _is_dotted_call(ex) && Meta.isexpr(args[1], :->)
+        # `(x -> 2x).(z)` is `broadcast(x -> 2x, z)`.
+        return Expr(:call, :broadcast, args[1], args[2].args...)
+    end
+    if ex.head === :. && length(args) == 2 && args[2] isa QuoteNode
+        # A field of a NamedTuple literal, `(; x = a).x`, is its value.
+        v = _literal_field(args[1], args[2].value)
+        v === nothing || return v
+    end
+    return Expr(ex.head, args...)
+end
+
+function _literal_field(nt, f)
+    Meta.isexpr(nt, :tuple) || return nothing
+    named = length(nt.args) == 1 && Meta.isexpr(nt.args[1], :parameters)
+    for a in (named ? nt.args[1].args : nt.args)
+        Meta.isexpr(a, (:kw, :(=)), 2) && a.args[1] === f && return a.args[2]
+        named && a === f && return f
+    end
+    return nothing
+end
+
+function _julia_surface_target(lhs)
+    Meta.isexpr(lhs, :ref) || return lhs
+    return Expr(:ref, _julia_surface_target(lhs.args[1]),
+        Any[_julia_surface_forms(a) for a in lhs.args[2:end]]...)
+end
+
+# A comprehension or generator over one iterator is Julia's `map` of its
+# body; a `let` and an applied anonymous function with a one-expression body
+# are that expression with their names replaced by the values bound to them.
+# Each is rewritten to that form; any other is refused, naming what to write
+# (user decision `0qvzfus`). `nothing` for every other expression.
+function _julia_scope_form(ex::Expr)
+    if ex.head in (:comprehension, :generator)
+        gen = ex.head === :comprehension ? only(ex.args) : ex
+        if Meta.isexpr(gen, :generator) && length(gen.args) == 2 &&
+                Meta.isexpr(gen.args[2], :(=), 2) && gen.args[2].args[1] isa Symbol
+            x, itr = gen.args[2].args
+            return Expr(:call, :map, Expr(:->, x, gen.args[1]), itr)
+        end
+        _sfail("`$(repr(ex))` is a $(ex.head) over several iterators or with a " *
+            "filter, which a model does not compile; write it with dotted calls " *
+            "over arrays (`[f(x) for x in z]` is `f.(z)`), or as a function in the " *
+            "model's module")
+    elseif ex.head === :let && length(ex.args) == 2
+        names, values = _let_bindings(ex.args[1])
+        body = _single_expression(ex.args[2])
+        if names !== nothing && body !== nothing
+            out = body
+            for (n, v) in Iterators.reverse(zip(names, values))
+                out = _substitute_name(out, n, v)
+                out === nothing && break
+            end
+            out === nothing || return out
+        end
+        _sfail("`$(repr(ex))` is a `let` block, which a model does not compile " *
+            "unless its body is one expression over simple names; define its " *
+            "names as definitions above the statement instead")
+    elseif ex.head === :call && !isempty(ex.args) && Meta.isexpr(ex.args[1], :->)
+        f = ex.args[1]
+        params = Meta.isexpr(f.args[1], :tuple) ? f.args[1].args : Any[f.args[1]]
+        body = _single_expression(f.args[2])
+        args = ex.args[2:end]
+        if all(p -> p isa Symbol, params) && length(params) == length(args) &&
+                body !== nothing
+            # Each argument is evaluated once in Julia; a model's values are
+            # pure, so reading it at each use is the same value.
+            out = body
+            for (p, a) in zip(params, args)
+                out = _substitute_name(out, p, a)
+                out === nothing && break
+            end
+            out === nothing || return out
+        end
+        _sfail("`$(repr(ex))` applies an anonymous function, which a model does " *
+            "not compile unless its body is one expression over its arguments; " *
+            "write the body with the arguments in place, or define the function " *
+            "in the model's module")
+    end
+    return nothing
+end
+
+function _let_bindings(head)
+    items = Meta.isexpr(head, :block) ? Any[a for a in head.args if !(a isa LineNumberNode)] :
+        Any[head]
+    names, values = Symbol[], Any[]
+    for b in items
+        Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || return nothing, nothing
+        push!(names, b.args[1])
+        push!(values, b.args[2])
+    end
+    return names, values
+end
+
+function _single_expression(body)
+    Meta.isexpr(body, :block) || return body
+    items = Any[a for a in body.args if !(a isa LineNumberNode)]
+    return length(items) == 1 && !Meta.isexpr(only(items), (:(=), :block)) ? only(items) : nothing
+end
+
+# `ex` with `name` read as `value`, or `nothing` where an inner scope binds
+# `name` again (the rewrite would change what it reads).
+function _substitute_name(ex, name::Symbol, value)
+    ex === name && return value
+    ex isa Expr || return ex
+    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
+    if ex.head in (:->, :let, :comprehension, :generator, :for, :function, :do)
+        bound = Set{Symbol}()
+        _scope_bound!(bound, ex)
+        name in bound && return nothing
+    end
+    if ex.head === :kw && length(ex.args) == 2
+        v = _substitute_name(ex.args[2], name, value)
+        return v === nothing ? nothing : Expr(:kw, ex.args[1], v)
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        v = _substitute_name(ex.args[1], name, value)
+        return v === nothing ? nothing : Expr(:., v, ex.args[2])
+    end
+    args = Any[]
+    for a in ex.args
+        v = _substitute_name(a, name, value)
+        v === nothing && return nothing
+        push!(args, v)
+    end
+    return Expr(ex.head, args...)
+end
+
+# `Base.Broadcast.__dot__` spells a dotted operator `(+).(a, b)`; the parser
+# spells it `a .+ b`, which every pass reads. An operator outside the
+# elementwise vocabulary keeps the broadcast of its function.
+function _undot_operators(ex)
+    ex isa Expr || return ex
+    args = Any[_undot_operators(a) for a in ex.args]
+    if ex.head === :. && length(args) == 2 && args[1] isa Symbol &&
+            Base.isoperator(args[1]) && Meta.isexpr(args[2], :tuple) &&
+            Symbol(".", args[1]) in ELEMENTWISE_OPS
+        return Expr(:call, Symbol(".", args[1]), args[2].args...)
+    end
+    return Expr(ex.head, args...)
+end
+
+# A `begin … end` block used as a value is its last expression, as in
+# Julia; the names and numbers before it compute nothing.
+function _value_block(ex)
+    Meta.isexpr(ex, :block) || return ex
+    items = Any[a for a in ex.args if !(a isa LineNumberNode)]
+    length(items) >= 2 && all(a -> a isa Union{Symbol,Number}, items[1:end-1]) ||
+        return ex
+    return _value_block(last(items))
+end
+
+function _comparison_chain(args)
+    pairs = Any[]
+    dotted = false
+    for k in 2:2:length(args)-1
+        op = args[k]
+        dotted |= op isa Symbol && _undotted_operator(op) !== nothing
+        push!(pairs, Expr(:call, op, args[k-1], args[k+1]))
+    end
+    # A dotted chain is `(a .< b) .& (b .< c)`, the broadcast of `&`.
+    dotted && return foldl((a, b) -> Expr(:., :&, Expr(:tuple, a, b)), pairs)
+    return foldr((a, b) -> Expr(:&&, a, b), pairs)
+end
+
+function _module_own_heads(ex, mod::Module)
+    ex isa Expr || return ex
+    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
+    recur(a) = _module_own_heads(a, mod)
+    if ex.head === :macrocall
+        return Expr(:macrocall, ex.args[1], Any[recur(a) for a in ex.args[2:end]]...)
+    end
+    if ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol
+        fn = ex.args[1]
+        args = Any[recur(a) for a in ex.args[2:end]]
+        own = _module_own_binding(mod, fn)
+        own === nothing || return Expr(:call, own, args...)
+        fn === :big && _sfail("`$(sprint(Base.show_unquoted, ex))` is Julia's " *
+            "arbitrary-precision number (`BigInt` or `BigFloat`), which a model does " *
+            "not compute with: its values are `Float64`. Write the number itself, " *
+            "`$(sprint(Base.show_unquoted, Expr(:call, :Float64, args...)))`")
+        op = _undotted_operator(fn)
+        if op !== nothing
+            own = _module_own_binding(mod, op)
+            own === nothing || return Expr(:., own, Expr(:tuple, args...))
+        end
+        return Expr(:call, fn, args...)
+    end
+    if _is_dotted_call(ex) && ex.args[1] isa Symbol
+        own = _module_own_binding(mod, ex.args[1])
+        args = Any[recur(a) for a in ex.args[2].args]
+        return Expr(:., own === nothing ? ex.args[1] : own, Expr(:tuple, args...))
+    end
+    return Expr(ex.head, Any[recur(a) for a in ex.args]...)
+end
 
 # A dotted built-in scalar function (`var.(cols)`, `tanh.(v)`) broadcasts
 # the vocabulary's own binding — the one undotted `var(x)` means.
@@ -5149,6 +5777,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 continue
             end
             _reject_target(st.args[2], lhs)
+            _reject_non_number_definition(lhs, st.args[2], data)
             push!(det, lhs => st.args[2])
         else
             _reject_statement(st)
@@ -8006,7 +8635,9 @@ function _claim!(seen::Set{Symbol}, seelines::Dict{Symbol,Int}, nm::Symbol,
     if nm in seen
         first = get(seelines, nm, 0)
         at = first > 0 ? " (first at line $first)" : ""
-        _sfail("single assignment: $nm is defined twice at model level$at")
+        _sfail("single assignment: $nm is defined twice at model level$at. " *
+            "In Julia the second assignment rebinds `$nm`; a model defines each " *
+            "name once: give the second value its own name")
     end
     push!(seen, nm)
     seelines[nm] = line
@@ -9289,8 +9920,15 @@ end
 # per-cell): all of them read `ret` from here. Statements are any top-level
 # program statement — the downstream lowering owns their gates, exactly as
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
-function _submodel_body_parts(sm::RKPPLSubmodel)
+function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
+    source = _module_own_heads(_julia_surface_forms(source), sm.mod)
+    # Check the final authored body at the call site, before local names
+    # are replaced with private identifiers and source lines are stripped.
+    if check_order
+        inputs = union(Set{Symbol}(_submodel_args(sm)), keys(sm.fixed))
+        _check_definition_order(Expr(:block, _desugar_destructuring(source.args)...), inputs)
+    end
     items = Any[a for a in source.args if !(a isa LineNumberNode)]
     isempty(items) && _sfail("submodel `$(sm.name)` has an empty body")
     ret = last(items)
@@ -10304,6 +10942,37 @@ function _symbols_collect!(out::Set{Symbol}, ex)
         _symbols_collect!(out, a)
     end
     return nothing
+end
+
+# A model computes with numbers, arrays of them and the NamedTuples and
+# tuples that hold them. A definition whose whole value is a character, a
+# string, a symbol, `nothing`, `missing` or the complex unit `im` is valid
+# Julia that no model statement can read as a number, so lowering refuses it
+# here, naming what to write instead (user decision `0qvzfus`).
+function _reject_non_number_definition(lhs::Symbol, rhs, data)
+    rhs isa Symbol && _symbol_in(rhs, data) && return nothing
+    what, fix = if rhs isa AbstractChar
+        "the character $(repr(rhs))", "a model's values are numbers and arrays of " *
+            "them; write the number the character stands for"
+    elseif rhs isa AbstractString || Meta.isexpr(rhs, :string)
+        "a string", "a model's values are numbers and arrays of them; a label " *
+            "is a factor's level (`levels(g)` over data `g`)"
+    elseif rhs isa QuoteNode || Meta.isexpr(rhs, :quote)
+        "the symbol $(repr(rhs))", "a model's values are numbers and arrays of " *
+            "them; a label is a factor's level (`levels(g)` over data `g`)"
+    elseif rhs === :nothing
+        "`nothing`", "a definition names a value the model computes; remove " *
+            "the definition, or omit an input from the data to leave it unset"
+    elseif rhs === :missing
+        "`missing`", "an absent value is a `missing` entry of bound data, " *
+            "which an observation skips; a definition cannot be absent"
+    elseif rhs === :im
+        "the complex unit `im`", "a model's values are real; keep the real " *
+            "and imaginary parts as two real definitions"
+    else
+        return nothing
+    end
+    _sfail("definition `$lhs = $(repr(rhs))` is $what, not a number: $fix")
 end
 
 function _reject_statement(st::Expr)
@@ -14411,6 +15080,28 @@ function _classify_product(pname, core::Expr, sign::Int, ctx)
         Symbol(col, "_term")), (coef, col, inner)
 end
 
+# A fixed position: `2`, `end`, `end - 1`, a bound number `n`, `n - 1`.
+_literal_position(i) = i isa Integer || i === :end || i === :begin ||
+    _is_bound_value_call(i) ||
+    (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
+        all(_literal_position, i.args[2:end]))
+
+# A read of data that the predictor analysis has no column for: a slice
+# (`M[1, :]`), or an entry at a bound number written in the law (`v[n]`,
+# which a definition `r = v[n]` reads as a value).
+function _data_read_in_definition(pname, core)
+    read = sprint(Base.show_unquoted, core)
+    base = core.args[1]
+    slice = any(i -> i === :(:) || Meta.isexpr(i, :call) && i.args[1] === :(:),
+        core.args[2:end])
+    slice && _sfail("predictor $pname reads `$read`, a slice of data `$base`, " *
+        "which RKPPL does not read in a law yet (Julia's value is that slice); " *
+        "bind it as data under its own name, `r = $read` in the data, and read `r`")
+    _sfail("predictor $pname reads `$read`, an entry of data `$base`, which " *
+        "RKPPL does not read in a law argument yet (Julia's value is that " *
+        "entry); define it first, as `r = $read`, and read `r`")
+end
+
 function _strip_sign(ex)
     sign = 1
     while ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
@@ -14456,6 +15147,12 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
+    # One entry of data at fixed positions (`M[2, 3]`, `M[end, end]`,
+    # `v[n - 1]` for a bound number `n`) is a value, as in Julia.
+    _symbol_in(core.args[1], ctx.data) &&
+        all(i -> _literal_position(i), core.args[2:end]) &&
+        return _extract_summand(pname, core, sign, ctx)
+    _symbol_in(core.args[1], ctx.data) && _data_read_in_definition(pname, core)
     length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
         "factor indexing takes `coefficients[group]` exactly, got $(repr(core))")
     base, idx = core.args
@@ -15132,6 +15829,29 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             # The bounds of a declared array's or a vector definition's
             # broadcast wrapper; a response's bounds stay its own values.
             rhs = hoist_bounds(s.lhs, rhs)
+        elseif s.broadcast && s.dims !== nothing && !(s.lhs in factor_names) &&
+                s.levels === nothing && s.matrix === nothing &&
+                Meta.isexpr(rhs, :., 2) && Meta.isexpr(rhs.args[2], :tuple) &&
+                _symbol_in(rhs.args[1], _HOIST_FAMILIES)
+            # A declared array's elementwise prior (`q[1:3] .~ Normal.(m .+
+            # v, 1)`) reads each computed argument whole, as Julia's
+            # broadcast does: it is its named definition (`q_location`),
+            # resolved by the same rules as any definition (user decision
+            # `0qvzfus`). Literal arrays, `zeros`/`fill` and the `Ref` /
+            # `eachrow` / `eachcol` wrappers keep their spelling.
+            args = rhs.args[2].args
+            nargs = count(a -> !Meta.isexpr(a, :parameters), args)
+            new = Any[]
+            j = 0
+            for a in args
+                Meta.isexpr(a, :parameters) && (push!(new, a); continue)
+                j += 1
+                r = _distribution_role(rhs.args[1], j, nargs)
+                stem = r === nothing ? Symbol(s.lhs, :_arg, j) : Symbol(s.lhs, :_, r)
+                push!(new, whole_value(s.lhs, stem, a, true, s.dims))
+            end
+            new == args && continue
+            rhs = Expr(:., rhs.args[1], Expr(:tuple, new...))
         elseif s.broadcast
             # Only sized coefficient-vector priors and density factors on
             # vector definitions (`d .~ Normal.(0, 2 .* s)`, whose computed
@@ -15821,6 +16541,12 @@ function _one_distribution_number(what, call::Expr, a, whole, ::Nothing;
         a, QuoteNode(Symbol(refusal)))
 end
 
+# A product led by an adjoint, `x' * y`: Julia's inner product when both are
+# vectors.
+_adjoint_product(ex) = Meta.isexpr(ex, :call) && length(ex.args) >= 3 &&
+    _symbol_in(ex.args[1], (:*,)) && (Meta.isexpr(ex.args[2], Symbol("'"), 1) ||
+        Meta.isexpr(ex.args[2], :call, 2) && _symbol_in(ex.args[2].args[1], (:adjoint, :transpose)))
+
 _one_distribution_refusal(what, call, a, whole) = _author_names(
     "$what: the constructor `$call` must produce one distribution for every " *
     "element, so its arguments must be numbers; `$a` is not one. " *
@@ -15848,7 +16574,10 @@ function _one_distribution_number(what, call::Expr, a, whole, ctx; named::Bool)
         argument_env, where)
     shape = _canon_shape(value, ctx.data, ctx.detmap, argument_shapes, argument_env)
     refusal = _one_distribution_refusal(what, call, a, whole)
-    shape === :scalar || _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")
+    # `z' * w` is a number in Julia when `z` and `w` are vectors; the shape
+    # analysis knows only "an array", so the result check settles it.
+    shape === :scalar || _adjoint_product(value) ||
+        _sfail("$refusal (`$a` is $(_shape_phrase(shape)))")
     leaves = Symbol[]
     checked = _number_checked(value, ctx, leaves, QuoteNode(Symbol(refusal)))
     for name in leaves

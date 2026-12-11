@@ -5,6 +5,7 @@ begin
     phi2 ~ Normal(0, 0.5)
     s ~ Exponential(1)
     sigma ~ Exponential(1)
+    T = length(y)
     @scan begin
         h[1] ~ Normal(0, 1)
         h[2] ~ Normal(0, 1)

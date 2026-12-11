@@ -89,9 +89,9 @@ end
         jac = sum(log((c + 2) * (2 - c) / 4) for c in q.c)))
 
     matrix = quote
-        b[axes(X, 2)] .~ Normal.(0, 1)
         c[levels(g)] .~ Normal.(0, 2)
         X = hcat(ones(length(x)), x)
+        b[axes(X, 2)] .~ Normal.(0, 1)
         mu = X * b .+ c[g]
         y .~ Normal.(mu, 1)
     end
@@ -142,8 +142,8 @@ end
     ast = quote
         R2 ~ Beta(1, 1)
         phi ~ Dirichlet([1.0, 1.0])
-        mu = a .+ c[g]
         a ~ Normal(0, 1)
+        mu = a .+ c[g]
         c[1:length(levels(g))] .~ Normal.(0, sqrt.(phi .* R2 ./ (1 / 3)))
         y .~ Normal.(mu, 1)
     end

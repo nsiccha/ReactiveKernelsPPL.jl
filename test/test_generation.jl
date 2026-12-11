@@ -40,8 +40,8 @@ end
 center(x) = 2x
 positions(xs) = eachindex(xs)
 @rkppl readings(mu, xs) = begin
-    delta ~ Shift(offset)
     offset ~ Normal(center(mu), 1)
+    delta ~ Shift(offset)
     @plate for j in positions(xs)
         reading[j] = xs[j] * delta + offset
     end
