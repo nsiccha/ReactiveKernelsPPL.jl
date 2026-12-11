@@ -4570,10 +4570,13 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
                 "column, aligned level values or level codes")
         end
     end
-    # The cell reads every other model value whole, by closing over it.
+    # A captured model value is a dependency just like a lane input. A
+    # bound column is already available in the kernel signature.
     for nm in _plate_column_captures(ex)
-        bound && !haskey(plan.columns, nm) && !(nm in known) &&
+        bound && haskey(plan.columns, nm) && continue
+        bound && !(nm in known) &&
             _fail(label, "array plate column reads unknown name $nm")
+        push!(refs, nm)
     end
     return nothing
 end
