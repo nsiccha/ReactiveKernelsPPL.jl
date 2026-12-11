@@ -68,7 +68,7 @@ reference. ReactiveKernels' own site covers the graph compiler:
 
 ## Tests
 
-The suite is long, so CI runs it as eight parallel shards on Julia 1, in the
+The suite is long, so CI runs it as sixteen parallel shards on Julia 1, in the
 flat environment `test/environment.jl` writes: the package, its dependencies
 and its test dependencies from `test/Project.toml`, with their compat bounds
 and `[sources]`. Its Enzyme is the `dogfood` line of
@@ -80,11 +80,12 @@ Linux.
 
 ```sh
 julia --startup-file=no test/environment.jl /tmp/rkppl-env
-RKPPL_TEST_SHARD=1/8 julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
+RKPPL_TEST_SHARD=1/16 julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
 ```
 
 `RKPPL_TEST_SHARD=k/N` runs the k-th of N groups of test files, balanced by
-the minutes each file took in hosted CI (`test/shard_minutes.toml`).
+the minutes each file took in one whole-suite run (`test/shard_minutes.toml`;
+only their ratios matter).
 `RKPPL_TEST_FILES=a.jl,b.jl` runs only the named files; earlier files still
 load, with their tests removed, for the helpers later files use. A failing
 test or test file does not stop the suite: every later file still runs, and
