@@ -302,8 +302,9 @@ function _parse_scan_for_head(forx, m)
     lo == m + 1 || _scan_fail(
         "loop must start at $(m + 1) (one past the $(m) seed fill(s)), got $(lo)")
     (hi isa Int || hi isa Symbol) || _scan_fail(
-        "loop bound must be a literal integer or a data length name, " *
-        "got $(repr(hi))")
+        "loop bound must be a literal integer or a name, got " *
+        "`$(sprint(Base.show_unquoted, hi))`; define the name above the scan, " *
+        "as `T = $(sprint(Base.show_unquoted, hi))`, and write `for $loopvar in $lo:T`")
     return loopvar, lo, hi
 end
 

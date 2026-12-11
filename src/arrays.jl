@@ -1624,6 +1624,10 @@ end
 function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
         label, g::Symbol, K::Union{Int,Nothing})
     col = _gather_index_column(plan, name, label, g)
+    eltype(col) <: Bool && _fail(label, "`$name[$g]`: $g holds `Bool`s, a " *
+        "mask, which in Julia selects the entries of $name where it is `true`; " *
+        "write `$name[findall($g)]`, which gathers those positions " *
+        "(decision `0qvzfus`)")
     _holds_integers(col) || _fail(label,
         "`$name[$g]` indexes $name by position, but $g does not hold " *
         "integers — declare an axis `levels($g)` to look values up by level")
@@ -1797,7 +1801,8 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
             ex.args[2] isa Expr && ex.args[2].head === :tuple || _fail(label,
             "field access does not lower in array expressions")
-        (ex.args[1] isa GlobalRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS)) ||
+        (ex.args[1] isa GlobalRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS) ||
+            ex.args[1] === :ifelse) ||
             _fail(label, "`$(ex.args[1]).` " *
             "is not in the elementwise vocabulary")
         for a in ex.args[2].args

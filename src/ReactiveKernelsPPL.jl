@@ -27,6 +27,7 @@ import SpecialFunctions
 using SpecialFunctions: erfc, loggamma
 import LogExpFunctions
 using LogExpFunctions: logaddexp, log1pexp, logit, logsumexp
+import Statistics, LinearAlgebra
 using Statistics: mean, std, var
 using SparseArrays: sparsevec
 using PrecompileTools: @setup_workload, @compile_workload
@@ -186,6 +187,7 @@ include("lowering_cache.jl")
 include("surface.jl")
 include("vector_observations.jl")
 include("generation.jl")
+include("julia_shapes.jl")
 include("scan.jl")
 include("cell_scan.jl")
 include("cell_latent.jl")

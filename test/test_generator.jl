@@ -1959,6 +1959,7 @@ end
         beta_ar ~ Normal(0, 2)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1966,7 +1967,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         mu = a .+ beta_ar .* u
         y .~ Normal.(mu, sigma)
     end

@@ -513,10 +513,11 @@ end
     catch e
         e
     end
-    # refused: the first case calls an undeclared function; the later case has a cyclic graph (P6/P3, 05oe96l).
+    # refused: a cycle reads a name before its definition, which Julia
+    # rejects (ReactiveKernels decision `1c6l3c5`, "Require definition before
+    # use"; formerly the acyclic-graph rule, P3).
     @test err isa SurfaceLoweringError
-    # refused: a static value graph must be acyclic (single assignment, P3).
-    @test occursin("cyclic definition", err.message)
+    @test occursin("reads `r2` before line", err.message)
     # Data-only definitions reached twice stay data-only, so a module call
     # over their observation-aligned result binds once instead of being
     # refused as parameter-dependent.

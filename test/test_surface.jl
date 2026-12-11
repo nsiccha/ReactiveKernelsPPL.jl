@@ -1599,11 +1599,11 @@ end
     # Named endpoints are ordinary scalar values.
     # capability: named CircularVonMises endpoints (todo `0fkd9yk`)
     @test (lower_rkppl(quote
-        mu = a .+ b .* x
         lo = -pi
         hi = pi
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
+        mu = a .+ b .* x
         y .~ CircularVonMises.(mu, 1.7, lo, hi)
     end, Dn2; conditioned = Dn2); true)
     # The location may be an exponentiated predictor value.
@@ -2553,26 +2553,26 @@ end
     @test (lower_rkppl(quote
         a ~ Normal(0, 1)
         sg ~ Exponential(1)
+        z = x .+ 1
         c[levels(z)] .~ Normal.(0, sg)
         mu = a .+ c[z]
         y .~ Normal.(mu, 1.0)
-        z = x .+ 1
     end, (:y, :x); conditioned = (:y, :x)); true)
     # capability: derived weights column (todo `15lq8iu`)
     @test (lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ weighted.(Normal.(mu, 1.0), w)
         w = x .+ 1
+        y .~ weighted.(Normal.(mu, 1.0), w)
     end, (:y, :x); conditioned = (:y, :x)); true)
     # admitted: derived evidence (truncation bound) column (todo `0ze68k8`)
     @test (lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, 1.0), lo, 5.0)
         lo = x .+ 1
+        y .~ truncated.(Normal.(mu, 1.0), lo, 5.0)
     end, (:y, :x); conditioned = (:y, :x)); true)
     # A coefficient a derived column also reads is an ordinary parameter
     # (its summand becomes a derived column too — test_fallback.jl).
@@ -3090,8 +3090,8 @@ end
     expr = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
-        s ~ Normal(0, 2 * m)
         m ~ Normal(0, 1)
+        s ~ Normal(0, 2 * m)
         mu = a .+ b .* x
         y .~ Normal.(mu, 1.0)
     end, Dn; conditioned = Dn)

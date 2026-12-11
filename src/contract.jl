@@ -3391,9 +3391,14 @@ function _observation_axes(plan::StructuralPlan)
                         "which an observation statement reads beside it " *
                         "(one observation axis): " * sprint(showerror, e))
                 end
-                _fail(c, "column shape $(size(plan.columns[c])) is not " *
-                    "broadcast-compatible with response $(r.response): " *
-                    sprint(showerror, e))
+                y = r.response
+                _fail(c, "RKPPL reads data column $c beside response $y " *
+                    "one entry per observation, along $y's axes, and $c's shape " *
+                    "$(size(plan.columns[c])) does not broadcast with $y's " *
+                    "$(size(plan.columns[y])) (" * sprint(showerror, e) * "). " *
+                    "A value of $c that Julia broadcasts across $y's columns, such " *
+                    "as the row `$c'`, is not read that way yet: define it at $y's " *
+                    "shape first (`C = repeat($c', size($y, 1))`) and read `C`")
             end
         end
         domains[r.label] = domain
@@ -4244,7 +4249,8 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     # do. A derived vector remains a vector when placed in a record.
     head === :tuple &&
         return _collect_opaque_refs!(refs, ex, plan, label, bound)
-    if head === :vect
+    if head === :vect || head === Symbol("'") && length(ex.args) == 1
+        # Postfix `'` is Julia's `adjoint` of its operand's value.
         for a in ex.args
             _collect_assignment_refs!(refs, a, plan, label, bound)
         end
@@ -4395,7 +4401,11 @@ function _check_gather_index(ex::Expr, plan::StructuralPlan, label,
                 "gather `$(repr(ex))` cannot index by. " * _array_entry_lowering_hint(idx))
         if haskey(plan.columns, idx) && !(idx in names)
             col = _vector_column(plan.columns, idx, label, "gather index")
-            (eltype(col) <: Integer && eltype(col) !== Bool) || _fail(label,
+            eltype(col) <: Bool && _fail(label, "`$(repr(ex))`: $idx holds " *
+                "`Bool`s, a mask, which in Julia selects the entries where it is " *
+                "`true`; write `$(ex.args[1])[findall($idx)]`, which gathers those " *
+                "positions (decision `0qvzfus`)")
+            eltype(col) <: Integer || _fail(label,
                 "gather index $idx must hold integer positions, got eltype " *
                 "$(eltype(col))")
         end
@@ -10025,7 +10035,15 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     cached = h === :call && calls !== nothing &&
         ex.args[1] isa Union{GlobalRef,ReactiveKernels.KernelSpec}
     cached && haskey(calls, ex) && return calls[ex]
-    if h === :call
+    if h === :call && _literal_power(ex)
+        # Julia lowers a literal integer exponent to `Base.literal_pow`:
+        # `n ^ -1` is `inv(n)` for an integer `n`, where `^(n, -1)` throws.
+        f = _eval_callee(ex.args[1], label)
+        p = Val(ex.args[3])
+        ex.args[1] === Symbol(".^") || return Base.invokelatest(Base.literal_pow, f, ev(ex.args[2]), p)
+        g = _eval_callee(:^, label)
+        return Base.invokelatest(broadcast, x -> Base.literal_pow(g, x, p), ev(ex.args[2]))
+    elseif h === :call
         f = _eval_callee(ex.args[1], label)
         pos = Any[]
         kws = Pair{Symbol,Any}[]
@@ -10088,10 +10106,36 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         return _eval_value_block(ex, lookup, label; calls, kernels)
     elseif h === :curly
         return _eval_type_application(ex, ev)
+    elseif h === Symbol("'") && length(ex.args) == 1
+        # Postfix `'` is Julia's `adjoint`.
+        return adjoint(ev(ex.args[1]))
+    elseif h === :-> && length(ex.args) == 2
+        # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
+        # arguments, and every other name as the definition does.
+        params = _lambda_parameters(ex.args[1])
+        params === nothing || return _eval_lambda(params, ex.args[2], lookup, label, kernels)
     end
     throw(ContractValidationError(
         "[bind] $label: unsupported expression head $h in a data definition"))
 end
+
+_lambda_parameters(p::Symbol) = (p,)
+_lambda_parameters(p) = Meta.isexpr(p, :tuple) && all(a -> a isa Symbol, p.args) ?
+    Tuple(p.args) : nothing
+
+function _eval_lambda(params, body, lookup, label, kernels)
+    return function (xs...)
+        # Julia's own error for a call with the wrong number of arguments.
+        length(xs) == length(params) || throw(MethodError(_eval_lambda, xs))
+        inner(n::Symbol) = (i = findfirst(==(n), params); i === nothing ? lookup(n) : xs[i])
+        # No call cache: the same call reads other arguments on every entry.
+        return _eval_value_expr(body, inner, label; kernels)
+    end
+end
+
+# `x ^ 2`, `x .^ -1`: a power whose exponent is an integer literal.
+_literal_power(ex::Expr) = length(ex.args) == 3 && ex.args[3] isa Integer &&
+    (ex.args[1] in (:^, Symbol(".^")) || ex.args[1] == GlobalRef(Base, :^))
 
 # Index `i` at position `d` of `n` into the value `a`, with Julia's `end` and
 # `begin` as `a`'s last and first index there (along all of `a` for a single
@@ -10491,9 +10535,18 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
         n_obs = n, roles = merged, levelmaps = maps,
         vector_parameters = vectors2, frozen = frozen)
     _size_absent_conditioned_arrays!(bound)
-    _validate_conditioned_values(bound)
-    validate_data(bound)
-    _validate_cell_gathers(bound)
+    try
+        _validate_conditioned_values(bound)
+        validate_data(bound)
+        _validate_cell_gathers(bound)
+    catch e
+        # Where Julia itself rejects the program (a `.~` wider than its left
+        # side, a method Julia does not define), that is the reason given.
+        e isa ContractValidationError && _check_julia_shapes(bound)
+        rethrow()
+    end
+    # Julia's shapes, on the bound data and stand-ins for sampled values.
+    _check_julia_shapes(bound)
     return bound
 end
 

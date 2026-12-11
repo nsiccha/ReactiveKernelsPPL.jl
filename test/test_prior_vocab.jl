@@ -268,9 +268,9 @@ end
 
 @testset "prior vocab coefficient admission" begin
     plan = lower_rkppl(quote
+            a ~ StudentT(4, 0, 2)
             mu = a .+ b .* x
             y .~ Normal.(mu, s)
-            a ~ StudentT(4, 0, 2)
             b ~ Laplace(0, 1)
             s ~ Exponential(1)
         end, (:y, :x); conditioned = (:y, :x))
@@ -282,9 +282,9 @@ end
     @test (pb.location, pb.scale) == (0.0, 1.0)
     @testset "cauchy, logistic, and flat coefficients" begin
         plan = lower_rkppl(quote
+                a ~ Cauchy(0, 1)
                 mu = a .+ b .* x
                 y .~ Normal.(mu, s)
-                a ~ Cauchy(0, 1)
                 b ~ Flat()
                 s ~ Exponential(1)
             end, (:y, :x); conditioned = (:y, :x))
@@ -323,8 +323,8 @@ end
     end
     @testset "matrix broadcast families" begin
         plan = lower_rkppl(quote
-                b[axes(X, 2)] .~ Laplace.(0, 1)
                 X = hcat(ones(length(x1)), x1, x2)
+                b[axes(X, 2)] .~ Laplace.(0, 1)
                 mu = X * b
                 y .~ Normal.(mu, 1.0)
             end, (:y, :x1, :x2); conditioned = (:y, :x1, :x2))

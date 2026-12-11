@@ -559,6 +559,7 @@ end
         beta_ar ~ Normal(0, 2)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -566,7 +567,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         mu = a .+ beta_ar .* u
         y .~ Normal.(mu, sigma)
     end, (:y,); conditioned = (:y,))
@@ -589,6 +589,7 @@ end
         b ~ Normal(0, 1)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -596,7 +597,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         $(loc)
         y .~ Normal.(mu, sigma)
     end
@@ -626,6 +626,7 @@ end
         b ~ Normal(0, 1)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -633,7 +634,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         mu = a .+ b .* x .+ b .* u
         y .~ Normal.(mu, sigma)
     end, (:x, :y); conditioned = (:x, :y))
@@ -644,9 +644,9 @@ end
     plan = lower_rkppl(quote
         phi_raw ~ Normal(0, 1)
         a ~ Normal(0, 1)
-        s ~ Normal(phi, 1.0)
         sigma ~ Exponential(1)
         phi = tanh(phi_raw)
+        s ~ Normal(phi, 1.0)
         mu = a
         y .~ Normal.(mu, sigma)
     end, (:y,); conditioned = (:y,))
@@ -741,8 +741,8 @@ end
     accepted(
         :(h[1] ~ Normal(0, 1)),
         :(for t in 2:T
-            eps ~ Normal(0, exp(h[t - 1]))
             h[t] = phi * h[t - 1] + eps
+            eps ~ Normal(0, exp(h[t - 1]))
         end))
     # a data column read inside the recurrence
     accepted(
@@ -821,8 +821,8 @@ end
     reject(quote
         x[1] = 0.0
         for t in 2:T
-            w ~ Normal(0, 1)
             w = 2 * w
+            w ~ Normal(0, 1)
             x[t] = x[t - 1] + w
         end
     end)

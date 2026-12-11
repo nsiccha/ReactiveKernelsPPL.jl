@@ -15,8 +15,8 @@ function _scan_cap_recurrence(n, kind; lag = 2)
         end), :h)
     elseif kind === :volatile
         (:(h[1] ~ Normal(0, 1)), :(for t in 2:T
-            e ~ Normal(0, exp(h[t - 1]))
             h[t] = phi * h[t - 1] + e
+            e ~ Normal(0, exp(h[t - 1]))
         end), :h)
     else
         (:(h[1] ~ Normal(0, 1)), :(for t in 2:T
