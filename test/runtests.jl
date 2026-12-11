@@ -379,6 +379,7 @@ const _PPL_TEST_FILES = (
     "test_vector_plate_outputs.jl",
     "test_invariant_plate_outputs.jl",
     "test_plate_column_compositions.jl",
+    "test_named_model_level_locations.jl",
     "test_plate_cell_once.jl",
     "test_cell_value_cuts.jl",
     "test_cell_binding.jl",

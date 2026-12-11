@@ -16,22 +16,42 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.405
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `authored_values(built, plan; u0, args)` lists queryable model values in
+  authoring order. Each record gives the name accepted by `prepare_query`,
+  the shape for the current binding, and the structural footprint in
+  unconstrained coordinates. The footprint includes both arms of a branch
+  and reads whose derivative is zero at `u0`.
+- The record's `positive` field indicates whether the support or expression
+  proves strict positivity. For example, `exp.(M)` is positive entrywise
+  for a real matrix, while the matrix exponential `exp(M)` can contain
+  negative entries. PreWarmupHMC uses this flag to select centre candidates.
+
 ## 0.1.404
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
-0.1.27, as 0.1.403 does.
+0.1.27.
 
-- `authored_values(built, plan; u0, args)` lists a bound model's authored
-  values, one record each in authoring order: `name` (what
-  `prepare_query(built, plan, (name,))` takes), `shape` at the bound data,
-  `reads` (the query's `ReactiveKernels.partition_footprint` over the
-  unconstrained coordinates, both branch arms and zero-derivative reads
-  included) and `positive` (`true` only when the program proves the value
-  strictly positive: a positive support, `exp(.)`, sums, products and
-  quotients of proven positives, …). Definitions, sampled values on their
-  value scale, declared arrays and `@plate`/`@scan` arrays are listed; data,
-  observed names and internal `_ppl_…` names are not. For PreWarmupHMC's
-  automatic centre candidates (todo `09cvrd1`), which read only public API.
+- A response location may name a model-level value that reads per-cell
+  latents, as its inline twin may. `total = sum(paths)` over a `@plate` of
+  `@scan` trajectories whose start is a latent with a sampled scale, then
+  `y .~ Normal.(total, 1.0)`, builds with the coordinates and density of
+  `y .~ Normal.(sum(paths), 1.0)`, and so do a trajectory seeded with a
+  sampled scalar (`x[1] = s * start_i`) and `total = sum(paths) ./ 3`. The
+  named forms were refused when lowered (for an `@rkppl` model, at
+  `build_kernel`) with "latent term over total needs a per-cell latent
+  parameter (a `PlateParameter`) or a derived column that transforms one".
+  BRM emits this shape for a cell read whole at model scope
+  (`y ~ Normal(sum(series), 1.0)`). A per-observation definition reading a
+  plate latent, and a pure alias of one, still lower through the latent
+  location as before. A named definition indexing an undeclared name by a
+  latent (`mu = a .+ c[x_true]`) is still refused, now as its inline twin is
+  ("factor index x_true must be a data column", a `SurfaceLoweringError`)
+  instead of by the contract.
 
 ## 0.1.403
 
