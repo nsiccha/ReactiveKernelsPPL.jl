@@ -1,7 +1,7 @@
-reactivekernelsppl_version = "0.1.397"
+reactivekernelsppl_version = "0.1.398"
 page = "eight-schools"
 source_sha256 = "2acd8f399cd8dd4232e47ab9bf05b8cf493dfd86bd431ea1201dfb1d7e37a4f2"
-reactivekernels_version = "0.1.636"
+reactivekernels_version = "0.1.657"
 julia_version = "1.13.5"
 
 [checks]
