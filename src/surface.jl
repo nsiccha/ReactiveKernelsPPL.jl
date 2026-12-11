@@ -3192,7 +3192,14 @@ function _obs_axis(ex, data, detmap, memo, active, env)
         # either axis, including definitions such as `b = z * M`.
         array_base = _is_array_value_ref(ex, data, detmap, memo, active, env)
         array_base || _is_gather(ex, data, detmap, env) || return false
-        any(_literal_row_range, ex.args[2:end]) && return true
+        # Literal rows of data or of an observation-aligned value keep its
+        # observation axis (`y[1:2]`). Of a model-level array (a declared
+        # array, an array-valued definition, a module call's result) a
+        # literal range is a model-level slice (`v[2:3]`), as in Julia.
+        any(_literal_row_range, ex.args[2:end]) &&
+            (_symbol_in(ex.args[1], data) ||
+                _obs_axis(ex.args[1], data, detmap, memo, active, env)) &&
+            return true
         array_base && return _array_ref_shape(ex, data, detmap, memo,
             active, env) in (:vector, :matrix)
         return any(i -> _obs_axis(i, data, detmap, memo, active, env),

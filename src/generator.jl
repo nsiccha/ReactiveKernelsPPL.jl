@@ -1928,7 +1928,14 @@ function _split_data_calls!(stmts::Vector{Expr}, name::Symbol, ex,
                 Expr(:tuple, map(walk, node.args[2].args)...))
         elseif node.head === :kw && length(node.args) == 2
             return Expr(:kw, node.args[1], walk(node.args[2]))
-        elseif node.head in (:ref, :parameters, :tuple, :vect)
+        elseif node.head === :ref
+            # A literal range index (`v[2:3]`, `M[:, 2:end]`) is positions of
+            # the array it indexes, as `:` is (`_is_range_position`): it stays
+            # in place, so the read remains that array's slice, never a gather
+            # by a bind-time column.
+            return Expr(:ref, Any[k > 1 && _is_range_position(a) ? a : walk(a)
+                for (k, a) in enumerate(node.args)]...)
+        elseif node.head in (:parameters, :tuple, :vect)
             return Expr(node.head, map(walk, node.args)...)
         end
         return node

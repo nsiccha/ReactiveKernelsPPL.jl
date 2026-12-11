@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.400
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A literal range of positions reads a slice of the axis it indexes, as in
+  Julia: `sum(M[2:3, :])`, `sum(M[:, 2:3])`, `M[2:3, 1:2]` and
+  `R = M[2:3, :]` of a model matrix, `sum(v[2:3])`, `v[2:end]`,
+  `v[1:(end - 1)]` and `v[1:2:4]` of a declared vector, `B[1:1, :]`,
+  `B[2:end, 2]` and the linear `B[2:5]` of a declared matrix, and
+  `full[1:2]` or `spread(b)[1:2]` of a computed vector. A `:` written
+  through a module binding of `Base.:(:)` (BRM's `Colon_(2, 3)`) reads the
+  same. Each read equals the same positions with the endpoints bound as
+  data (`M[a:b, :]`, `full[1:K]`), in value and gradient, in the
+  likelihood, in a prior and as a density factor's value. These reads were
+  refused at validation with "reads the array value M by positions or `:`
+  …" (or "reads array v by positions …"), although a range is positions;
+  binding also no longer turns a literal range into a bind-time index
+  column, which made a single range a gather and refused two ranges or a
+  linear range of a matrix. Binding refuses a literal range outside a
+  declared array's axis (`v[2:5]` of a 4-vector), as it refuses a position
+  there; Julia's own `BoundsError` covers an array-valued definition at
+  evaluation.
+
 ## 0.1.399
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
