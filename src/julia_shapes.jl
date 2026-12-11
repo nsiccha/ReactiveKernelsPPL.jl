@@ -185,14 +185,36 @@ function _shape_value(ex, st, line, lookup, mod, names)
     catch
         return _SHAPE_UNKNOWN
     end
-    all(n -> _shape_known(_shape_read(lookup, n)), _value_symbols(resolved)) ||
+    # A lambda parameter in map(x -> x^2, z) is local. Only the free
+    # names, here z, need a value in the model environment.
+    all(n -> _shape_known(_shape_read(lookup, n)), _expr_value_symbols(resolved)) ||
         return _SHAPE_UNKNOWN
     try
         return _eval_value_expr(resolved, lookup, "shape")
     catch e
+        _shape_matrix_argument(e, resolved, lookup, st, line)
         _shape_rejected(e, st, line)
         return _SHAPE_UNKNOWN
     end
+end
+
+# Julia 1.10 rejects tr(vector) by dispatch, 1.13 while reading the
+# second dimension. Only classify the failed matrix call on a known vector.
+# An index into model data can instead fail at a particular runtime value.
+function _shape_matrix_argument(e, ex, lookup, st, line)
+    e isa Union{ArgumentError,BoundsError,MethodError} || return
+    Meta.isexpr(ex, :call, 2) || return
+    head, arg = ex.args
+    arg isa Symbol || return
+    head isa Symbol && (head = GlobalRef(PPLGeneratedModels, head))
+    head isa GlobalRef && isdefined(head.mod, head.name) || return
+    f = getglobal(head.mod, head.name)
+    f === LinearAlgebra.tr || f === LinearAlgebra.diag || return
+    _shape_read(lookup, arg) isa AbstractVector || return
+    hint = f === LinearAlgebra.tr ? "use `sum($arg)` for the trace of its diagonal matrix" :
+        "use `diagm($arg)` to construct a diagonal matrix"
+    throw(_ShapeRefusal("$(_shape_where(st, line)) calls `$(nameof(f))` on a vector. " *
+        "Pass a matrix, or $hint (decision `0qvzfus`)"))
 end
 
 _shape_read(lookup, n::Symbol) = try

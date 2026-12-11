@@ -326,6 +326,17 @@ end
     @test occursin("not a number", sprint(showerror, rk.error))
 end
 
+@testset "law arguments reject non-real literals and vector-valued maps early" begin
+    # Decision 0qvzfus. A Normal location must be real. A scalar Normal
+    # requires one location even when a map's body returns a scalar.
+    for ex in (:im, 'c', "s", QuoteNode(:sym))
+        @test julia_class(ex, :observation) === :refused
+    end
+    for ex in (:(map(x -> x^2, z)), :([x^2 for x in z]))
+        @test julia_class(ex, :scalar_prior) === :refused
+    end
+end
+
 @testset "a NamedTuple in a law argument" begin
     # refused: Julia's broadcast refuses a NamedTuple, and `Normal` takes
     # numbers (0qvzfus).
@@ -411,7 +422,7 @@ const REJECTED = (
         :(z + 1), :(t + z), :(z - a), :(B * w'), :(B + z), :(z + c2),
         :(B * c2), :(tanh(z)), :(vec(t)), :(diff(t)), :(sort(t)), :(reverse(t)),
         :(diag(t)), :(cumsum(B)), :(diff(B)), :(sort(B)), :(B \ c2), :(floor(z)),
-        :(round(B)), :(z ÷ a), :(div(z, w))],
+        :(round(B)), :(z ÷ a), :(div(z, w)), :(diag(z)), :(tr(z))],
     :observation => [:(z * w), :(exp(z)), :(z + 1), :(z ^ 2), :(B + z), :(vec(t)),
         :(B \ c2), :(cumsum(B)), :(inv(B)), :(B / B), :(B \ M), :(t ^ B), :(B ^ -1)],
     :scalar_prior => [:(z * w), :(exp(z)), :(z + 1), :(sum(z) + w), :(B / B), :(inv(B)),

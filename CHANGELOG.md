@@ -74,8 +74,12 @@ Refused now, with what to write:
   The refusal names `Normal.(…)` with `.~`.
 - **A definition that is not a number:** `x = im`, `'c'`, `"s"`, `:sym`,
   `nothing` or `missing` is refused at lowering, naming what to write
-  instead. It crashed lowering with `MethodError: no method matching
-  _symbols_in(::Char)`.
+  instead. A non-real literal in a Normal location also gets a diagnostic.
+  For a scalar Normal, reduce a vector-valued map to a number or use
+  `.~ Normal.(...)` for a vector of draws.
+- `diag(z)` and `tr(z)` with a vector `z` are refused at binding. Use a
+  matrix argument. To form a diagonal matrix from `z` use `diagm(z)`,
+  and for that matrix's trace use `sum(z)`.
 - **`@. m = ex`** is Julia's in-place `m .= …` into an existing `m`, which a
   model has not made: it is refused, naming `m = @. ex`.
 - **Comprehensions and blocks RKPPL does not compute** are refused at

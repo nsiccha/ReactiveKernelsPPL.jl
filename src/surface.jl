@@ -12964,6 +12964,15 @@ function _lower_argument_value(lhs, slot, value, ctx; whole::Bool = false)
     return _named_argument_value(rhs, ctx)
 end
 
+# Both a named argument and a leaf of a composed location become an
+# AssignmentSpec. Diagnose a non-real literal before constructing one.
+function _law_argument_assignment(name, rhs)
+    rhs isa Union{Expr,Symbol,Real} || _sfail(
+        "a law argument cannot use $(repr(rhs)) as a real value. " *
+        "Supply a real number or a real-valued expression (decision `0qvzfus`)")
+    return AssignmentSpec(name, rhs, name)
+end
+
 function _named_argument_value(rhs, ctx)
     return get!(ctx.leaf_exprs, rhs) do
         while true
@@ -12971,7 +12980,7 @@ function _named_argument_value(rhs, ctx)
             name = Symbol(:_rkppl_arg_, ctx.synth[])
             name in ctx.taken && continue
             push!(ctx.taken, name)
-            push!(ctx.synth_assigns, AssignmentSpec(name, rhs, name))
+            push!(ctx.synth_assigns, _law_argument_assignment(name, rhs))
             return name
         end
     end
@@ -14377,8 +14386,7 @@ function _composed_scalar_leaf!(pname, node, ctx, scalars)
         end
         push!(ctx.taken, n)
         v = _fold_literal(node)
-        push!(ctx.synth_assigns, AssignmentSpec(n,
-            v === nothing ? node : v, n))
+        push!(ctx.synth_assigns, _law_argument_assignment(n, v === nothing ? node : v))
         n
     end
     nm in scalars || push!(scalars, nm)
