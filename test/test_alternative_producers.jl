@@ -58,11 +58,18 @@ end
     end
     data = (; y = [0.1, 0.3, -0.2, 0.4], T = 4, s = 0.7)
     bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
-    built = build_kernel(bound)
-    def = kernel_expr(bound, built.layout)
+    # The seed plate closes over h. Check both the plan and the actual
+    # kernel before RK expands it, even on versions allowing forward reads.
+    seed = :_rkppl_scan_seed_1_y
+    order = R.topological_order(bound)
+    @test findfirst(==(:h), order) < findfirst(==(seed), order)
+    def = kernel_expr(bound, assign_layout(bound))
+    emitted = R._assigned_name.(statements(def))
+    @test findfirst(==(:h), emitted) < findfirst(==(seed), emitted)
     @test any(declared, statements(def))
     @test R._declare_alternative_producers(def) === def
     program = R._program_identity(def)
+    built = build_kernel(bound)
     cache = KernelBuildCache()
     for model in (built, build_kernel(bound; cache), build_kernel(bound; cache))
         @test R._same_program(model.program, program)

@@ -27,6 +27,9 @@ Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
   in `kernel_expr` and in fresh and cached builds. ReactiveKernels 0.2
   requires this spelling for an assignment to an argument or to a name
   assigned earlier in the kernel.
+- A generated plate now follows the definitions of values its cell captures.
+  For example, an observed `@scan` whose first distribution uses `h = mu + T`
+  emits `h` before the plate that scores the first observation.
 - The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
   release that accepts `@recipe` without options. The source pin is
   `ff3dda017`.
