@@ -60,6 +60,7 @@ const _DISTRIBUTION_ROLES = Dict{Symbol,Tuple{Vararg{Symbol}}}(
     :HalfNormal => (:scale,), :HalfCauchy => (:scale,),
     :Gamma => (:shape, :scale), :InverseGamma => (:shape, :scale),
     :Weibull => (:shape, :scale), :Beta => (:alpha, :beta),
+    :Chi => (:nu,), :Chisq => (:nu,),
     :Uniform => (:lower, :upper), :Poisson => (:rate,), :Bernoulli => (:p,),
     :Binomial => (:n, :p), :NegativeBinomial => (:r, :p),
     :InverseGaussian => (:location, :shape),

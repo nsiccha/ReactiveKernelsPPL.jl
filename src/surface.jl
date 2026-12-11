@@ -1106,11 +1106,12 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     # Observations the call leaves without a value bind absent.
-    union!(data, _conditioned_without_value(ast, observing, data,
-        _conditioned_parameters(ast, observing, m.mod)))
+    primitive = _conditioned_parameters(ast, observing, m.mod)
+    union!(data, _conditioned_without_value(ast, observing, data, primitive))
     unsupplied = _unsupplied_responses(ast, data)
     union!(data, unsupplied)
     union!(observing, unsupplied)
+    ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
     scoped_values = Dict{Symbol,ColumnData}()
     ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true,
         rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation)
@@ -1551,6 +1552,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     primitive = _conditioned_parameters(ast, observing, mod)
     setdiff!(data, primitive)
     union!(data, _conditioned_without_value(ast, observing, data, primitive))
+    ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), mod)
     ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
@@ -9672,7 +9674,8 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     observes = Set{Symbol}(a for a in _submodel_args(sm)
         if get(submap, a, nothing) isa Symbol && _symbol_in(submap[a], data))
     observed && ret isa Symbol && push!(observes, ret)
-    out = Any[_hsubst(_resolve_submodel_stmt(_hsubst(st, functions),
+    out = Any[_hsubst(_resolve_submodel_stmt(_hsubst(
+        _module_observation_laws(st, observes, sm.mod), functions),
         sm, bodynames; observes), submap)
         for st in stmts]
     stream && !observed && (out = _generative_stream_stmts(out, submap[ret], data))
@@ -11694,6 +11697,39 @@ _location_scale_response(head, mod) = nothing
 _external_observation_rhs(rhs, mod) = _external_rhs(rhs) &&
     !(_is_dotted_call(rhs) && _location_scale_response(rhs.args[1], mod) !== nothing)
 
+# Built-in prior families that `_lower_response_base` does not observe by
+# name. Every other `_PARAM_FAMILIES` head is a location-scale law, one of
+# `_SCALAR_RESPONSE_HEADS`, or `Categorical` (its own observation route).
+const _PRIOR_ONLY_FAMILIES = (:InverseGamma, :Uniform, :DiscreteUniform, :Chi, :Chisq)
+
+# Built-in vocabulary covers a prior-only family's parameter use. Observed
+# data from that family uses the law the model module binds under its name
+# (`using Distributions: Chi`), through the open sampling protocol, as an
+# observation of any other law does; the module-qualified head marks it so
+# for every later pass. A statement that observes no such law is unchanged.
+function _module_observation_law(st::Expr, mod::Module)
+    rhs = st.args[3]
+    _is_dotted_call(rhs) || Meta.isexpr(rhs, :call) || return st
+    head = rhs.args[1]
+    head isa Symbol && _symbol_in(head, _PRIOR_ONLY_FAMILIES) &&
+        isdefined(mod, head) || return st
+    return Expr(:call, st.args[1], st.args[2],
+        Expr(rhs.head, GlobalRef(mod, head), rhs.args[2:end]...))
+end
+
+# `observed`: the names an observation's left-hand side reads. Statements
+# nest in plates and scans; a sampling RHS holds no statement.
+function _module_observation_laws(ex, observed::Set{Symbol}, mod::Module)
+    ex isa Expr || return ex
+    if _is_sample(ex) || _is_broadcast_sample(ex)
+        names = _sampled_lhs_names!(Set{Symbol}(), ex.args[2])
+        !isempty(names) && issubset(names, observed) || return ex
+        return _module_observation_law(ex, mod)
+    end
+    args = Any[_module_observation_laws(a, observed, mod) for a in ex.args]
+    return args == ex.args ? ex : Expr(ex.head, args...)
+end
+
 # The scalar response families `_lower_response_base` lowers by name, beside
 # the location-scale laws (`_location_scale_response`).
 const _SCALAR_RESPONSE_HEADS = (:Bernoulli, :Poisson, :Binomial,
@@ -12024,6 +12060,9 @@ function _lower_response_base_error(lhs, rhs, fam)
         "per entry: one vector with `$lhs[axes(...)] ~ MvNormal(mu, Sigma)`, " *
         "or one vector per index with `$lhs[i] ~ MvNormal(mu, Sigma)` in a " *
         "`@plate` cell")
+    _symbol_in(fam, _PRIOR_ONLY_FAMILIES) && _sfail("response $lhs: `$fam` is " *
+        "a built-in prior family with no response lowering; observed data uses " *
+        "the law the model module binds under that name (`using Distributions: $fam`)")
     return _sfail("response $lhs: unknown distribution `$(repr(fam))` " *
                   "(admitted: location-scale density kernels, Bernoulli, Poisson, Binomial, " *
                   "NegativeBinomial2, NegativeBinomial, Weibull, " *
@@ -15103,7 +15142,7 @@ const _PARAM_FAMILIES = Dict{Symbol,Symbol}(
     :LogNormal => :lognormal, :Beta => :beta,
     :InverseGamma => :inverse_gamma, :StudentT => :student_t, :TDist => :student_t,
     :Laplace => :laplace, :Logistic => :logistic, :Uniform => :uniform,
-    :Weibull => :weibull,
+    :Weibull => :weibull, :Chi => :chi, :Chisq => :chi_squared,
 )
 
 # Every head `_parse_prior` reads as a scalar prior object: the families,
@@ -16074,6 +16113,7 @@ function _lower_parameter(lhs, rhs, coefuse, matrices; choice::Bool = false)
         fam -> _sfail("parameter $lhs: unknown distribution `$(repr(fam))` " *
             "(admitted: Normal, Cauchy, Exponential, Gamma, LogNormal, " *
             "Beta, InverseGamma, StudentT, TDist, Laplace, Logistic, Uniform, Weibull, " *
+            "Chi, Chisq, " *
             "HalfNormal, HalfCauchy, Flat, Binomial, Bernoulli, Categorical, DiscreteUniform, " *
             "Poisson, NegativeBinomial, " *
             "Dirichlet, LKJCholesky, truncated, restricted). If `$fam` is " *

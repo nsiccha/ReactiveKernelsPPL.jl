@@ -3,13 +3,14 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme
 import ReactiveKernels
 import Distributions as D
+using Random: Xoshiro
 
 # Independent constrained-density oracle; the layout supplies only the
 # change-of-variables term and must round-trip the authored values.
-function _parameter_prior_check(expr, columns, q, density)
+function _parameter_prior_check(expr, columns, q, density; mod::Module = Main)
     names = ReactiveKernelsPPL._value_symbols(expr)
     columns = Dict(k => v for (k, v) in columns if k in names)
-    plan = lower_rkppl(expr, columns; conditioned = columns)
+    plan = lower_rkppl(expr, columns; conditioned = columns, mod)
     bound = bind_data(plan, columns)
     built = build_kernel(bound)
     u = unconstrain(built.layout, q)
@@ -100,7 +101,9 @@ end
         (:(Laplace(a, s)), D.Laplace(2, 4), -1, 5, 0.4),
         (:(Logistic(a, s)), D.Logistic(2, 4), -1, 5, 0.4),
         (:(Uniform(a, s)), D.Uniform(2, 4), 2, 3, 2.4),
-        (:(Weibull(a, s)), D.Weibull(2, 4), 0, 5, 0.4)]
+        (:(Weibull(a, s)), D.Weibull(2, 4), 0, 5, 0.4),
+        (:(Chi(s)), D.Chi(4), 0, 5, 0.4),
+        (:(Chisq(s)), D.Chisq(4), 0, 5, 0.4)]
     for (ctor, dist, lo, hi, x) in families, truncated in (false, true)
         prior = truncated ? :(truncated($ctor, lo, hi)) : ctor
         data = Dict{Symbol,Any}(:a=>2, :s=>4, :lo=>lo, :hi=>hi, :y=>[0.2])
@@ -133,7 +136,9 @@ end
         (:(Laplace(0.3, 1.2)), D.Laplace(0.3, 1.2), -1.0, 2.0, 0.4),
         (:(Logistic(0.3, 1.2)), D.Logistic(0.3, 1.2), -1.0, 2.0, 0.4),
         (:(Uniform(-1, 3)), D.Uniform(-1, 3), -0.5, 2.0, 0.4),
-        (:(Weibull(2.3, 1.2)), D.Weibull(2.3, 1.2), 0.1, 2.0, 0.4)]
+        (:(Weibull(2.3, 1.2)), D.Weibull(2.3, 1.2), 0.1, 2.0, 0.4),
+        (:(Chi(2.3)), D.Chi(2.3), 0.1, 2.0, 0.4),
+        (:(Chisq(2.3)), D.Chisq(2.3), 0.1, 2.0, 0.4)]
     for (ctor, dist, lower, upper, value) in families
         for (lo, hi) in ((lower, upper), (lower, Inf), (-Inf, upper), (-Inf, Inf))
             expr = quote
@@ -145,6 +150,160 @@ end
                     sum(D.logpdf.(D.Normal(q.x, 1), columns[:y])))
         end
     end
+end
+
+# Chi and Chisq are sampled-parameter families with positive support (snag
+# `rkppl-chi-and-ch-c6deaa1a`). The reporter's use is the Bartlett factor of a
+# Wishart(k, I) shape, whose diagonal entries are A[j, j] ~ Chi(k - j + 1): a
+# declared vector whose degrees of freedom are a data vector.
+function _chi_reverse_check(model, data, y, q)
+    plan = model(; data...) | (; y)
+    built = build_kernel(plan)
+    u = collect(Float64, unconstrain(built.layout, q))
+    sampler = prepare_sampler(built, plan, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse), warm = true)
+    g = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, g, u)
+    @test value ≈ Base.invokelatest(prepare_query(built, plan, :sampler), u) rtol = 1e-12
+    @test all(isfinite, g)
+    for j in eachindex(u)
+        h = 1e-5
+        plus, minus = copy(u), copy(u)
+        plus[j] += h
+        minus[j] -= h
+        @test g[j] ≈ (sampler(plus) - sampler(minus)) / (2h) rtol = 1e-6 atol = 1e-7
+    end
+    return built, u
+end
+
+@testset "Chi and Chisq priors" begin
+    df, y = [3.0, 2.0, 1.0], [0.5, 1.0, 2.0]
+    q = (bd = [1.2, 0.7, 0.3], s = 2.5)
+    density(q) = sum(D.logpdf.(D.Chi.(df), q.bd)) + D.logpdf(D.Chisq(4), q.s) +
+        sum(D.logpdf.(D.Normal.(q.bd, q.s), y))
+    _parameter_prior_check(quote
+        bd[1:n3] .~ Chi.(df)
+        s ~ Chisq(nu)
+        y .~ Normal.(bd, s)
+    end, Dict{Symbol,Any}(:df => df, :n3 => 3, :nu => 4, :y => y), q, density)
+
+    # Native reverse agrees with the primal's central differences.
+    model = @rkppl begin
+        bd[1:n3] .~ Chi.(df)
+        s ~ Chisq(nu)
+        y .~ Normal.(bd, s)
+    end
+    built, u = _chi_reverse_check(model, (; df, n3 = 3, nu = 4), y, q)
+    @test length(u) == 4
+    @test constrain(built.layout, u).bd ≈ q.bd
+    # A sampled degrees of freedom reaches both laws' normalizers.
+    sampled = @rkppl begin
+        nu ~ Exponential(1)
+        x ~ Chi(nu)
+        w ~ Chisq(nu)
+        y .~ Normal.(x, w)
+    end
+    _chi_reverse_check(sampled, NamedTuple(), y, (nu = 1.7, x = 0.9, w = 1.3))
+    _parameter_prior_check(quote
+        nu ~ Exponential(1)
+        x ~ Chi(nu)
+        w ~ Chisq(nu)
+        y .~ Normal.(x, w)
+    end, Dict{Symbol,Any}(:y => y), (nu = 1.7, x = 0.9, w = 1.3),
+        q -> D.logpdf(D.Exponential(1), q.nu) + D.logpdf(D.Chi(q.nu), q.x) +
+            D.logpdf(D.Chisq(q.nu), q.w) + sum(D.logpdf.(D.Normal(q.x, q.w), y)))
+
+    # A per-cell plate prior reads the cell's degrees of freedom.
+    _parameter_prior_check(quote
+        @plate for i in eachindex(y)
+            x[i] ~ Chi(df[i])
+            y[i] ~ Normal(x[i], 1)
+        end
+    end, Dict{Symbol,Any}(:df => df, :y => y), (x = [1.2, 0.7, 0.3],),
+        q -> sum(D.logpdf.(D.Chi.(df), q.x)) + sum(D.logpdf.(D.Normal.(q.x, 1), y)))
+
+    # Mixture components use the same kernels, behind their `nu > 0` guard.
+    _parameter_prior_check(quote
+        nu ~ Exponential(1)
+        w ~ Beta(2, 2)
+        y .~ MixtureModel.(vcat.(Chi.(nu), Chisq.(nu)), vcat.(1 .- w, w))
+    end, Dict{Symbol,Any}(:y => y), (nu = 1.7, w = 0.3),
+        q -> D.logpdf(D.Exponential(1), q.nu) + D.logpdf(D.Beta(2, 2), q.w) +
+            sum(D.logpdf.(Ref(D.MixtureModel([D.Chi(q.nu), D.Chisq(q.nu)],
+                [1 - q.w, q.w])), y)))
+
+    # Prior draws use Distributions' laws, in declaration order.
+    d = prepare_prior(model(; df, n3 = 3, nu = 4) | (; y))(Xoshiro(5))
+    r = Xoshiro(5)
+    @test d.bd == [rand(r, D.Chi(nu)) for nu in df]
+    @test d.s == rand(r, D.Chisq(4))
+end
+
+# Built-in vocabulary has no response family for a prior-only law (Chi,
+# Chisq, InverseGamma, Uniform, DiscreteUniform). Observed data from one is
+# scored by the law the model module binds under its name, through the open
+# sampling protocol, as observed `Chi` data was before RKPPL 0.1.399 made
+# `Chi` a built-in prior.
+module _PriorOnlyObservedBound
+using Distributions: Chi, Chisq, InverseGamma
+using ReactiveKernelsPPL
+@rkppl chi_stream(nu) = begin
+    slot .~ Chi.(nu)
+    return slot
+end
+end
+module _PriorOnlyObservedUnbound end
+
+@testset "observed data from a prior-only family uses the module's law" begin
+    df, y = [3.0, 2.0, 1.0], [0.5, 1.0, 2.0]
+    columns = Dict{Symbol,Any}(:df => df, :y => y)
+    q = (nu = 1.7,)
+    prior(q) = D.logpdf(D.Exponential(1), q.nu)
+    for (expr, density) in (
+            (quote
+                nu ~ Exponential(1)
+                y .~ Chi.(nu)
+            end, q -> prior(q) + sum(D.logpdf.(D.Chi(q.nu), y))),
+            (quote
+                nu ~ Exponential(1)
+                y .~ Chisq.(nu .+ df)
+            end, q -> prior(q) + sum(D.logpdf.(D.Chisq.(q.nu .+ df), y))),
+            (quote
+                nu ~ Exponential(1)
+                @plate for i in eachindex(y)
+                    y[i] ~ Chi(nu + df[i])
+                end
+            end, q -> prior(q) + sum(D.logpdf.(D.Chi.(q.nu .+ df), y))),
+            (quote
+                nu ~ Exponential(1)
+                y ~ chi_stream(nu)
+            end, q -> prior(q) + sum(D.logpdf.(D.Chi(q.nu), y))),
+            (quote
+                nu ~ Exponential(1)
+                y .~ InverseGamma.(nu, 2.0)
+            end, q -> prior(q) + sum(D.logpdf.(D.InverseGamma(q.nu, 2.0), y))))
+        _parameter_prior_check(expr, columns, q, density; mod = _PriorOnlyObservedBound)
+    end
+    # The same module's laws leave parameter use built in: a declared vector
+    # of Chi priors keeps its native coordinates and log transform.
+    _parameter_prior_check(quote
+        bd[1:n3] .~ Chi.(df)
+        y .~ Normal.(bd, 1.0)
+    end, Dict{Symbol,Any}(:df => df, :n3 => 3, :y => y), (bd = [1.2, 0.7, 0.3],),
+        q -> sum(D.logpdf.(D.Chi.(df), q.bd)) + sum(D.logpdf.(D.Normal.(q.bd, 1.0), y));
+        mod = _PriorOnlyObservedBound)
+    # refused: no built-in response lowering scores Chi data, and a module
+    # binding no `Chi` law offers none; the message names the module route.
+    err = try
+        lower_rkppl(quote
+            nu ~ Exponential(1)
+            y .~ Chi.(nu)
+        end, (:y,); conditioned = (:y,), mod = _PriorOnlyObservedUnbound)
+    catch e
+        e
+    end
+    @test err isa SurfaceLoweringError
+    @test occursin("`Chi` is a built-in prior family", sprint(showerror, err))
 end
 
 @testset "bounds read data, definitions and sampled values" begin

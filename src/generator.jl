@@ -1497,7 +1497,7 @@ import ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     normal, bernoulli, poisson, cauchy, exponential, gamma, lognormal,
     beta, inverse_gamma, binomial, negative_binomial2, beta_binomial,
-    negative_binomial, weibull, inverse_gaussian,
+    negative_binomial, weibull, inverse_gaussian, chi, chi_squared,
     uniform, laplace, logistic,
     student_t, zero_inflated_poisson, zero_inflated_binomial,
     zero_inflated_binomial_logit_zi,
@@ -6339,7 +6339,7 @@ const _PRIOR_ENDPOINTS = Dict{Symbol,Symbol}(
     :lognormal => :lognormal, :beta => :beta,
     :inverse_gamma => :inverse_gamma, :student_t => :student_t,
     :laplace => :laplace, :logistic => :logistic, :uniform => :uniform,
-    :weibull => :weibull,
+    :weibull => :weibull, :chi => :chi, :chi_squared => :chi_squared,
 )
 
 # Shared `<endpoint>(remapped args…).logpdf(x)` splice for a variate
