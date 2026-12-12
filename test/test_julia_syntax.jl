@@ -505,13 +505,47 @@ end
     @test julia_class(:((; x = a).x), :observation) === :same
 end
 
+@testset "comma-separated generator ranges read the outer scope" begin
+    # BRM supplies the comprehension as an explicit Base.collect call.
+    # In both spellings the second range reads the input i (0qvzfus).
+    for expr in (:([i + j + a for i in 1:2, j in 1:i]),
+                 Expr(:call, GlobalRef(Base, :collect), :((i + j + a for i in 1:2, j in 1:i))),
+                 Expr(:call, GlobalRef(Base, :collect), :((k + j + a for k in 1:2, j in 1:i))))
+        ast = quote
+            a ~ Normal(0, 1)
+            M = $expr
+            y .~ Normal.(vec(M), 1)
+        end
+        plan = lower_rkppl(ast, Set([:i, :y]); conditioned = (:y,), mod = @__MODULE__)
+        for i in (3, 1)
+            y = collect(1:(2i)) ./ 3
+            bound = bind_data(plan, (; i, y))
+            built = build_kernel(bound)
+            matrix = prepare_query(built, bound, (:M,))
+            likelihood = prepare_query(built, bound, :likelihood)
+            for a in (-0.4, 0.7)
+                expected = [k + j + a for k in 1:2, j in 1:i]
+                @test matrix([a]) == expected
+                @test likelihood([a]) ≈ sum(nl.(y, vec(expected), 1))
+            end
+        end
+    end
+    @test julia_class(:([x * y for x in z, y in w]), :definition) === :same
+    # The range cannot use a later definition of i (1c6l3c5).
+    forward = quote
+        a ~ Normal(0, 1)
+        M = [i + j + a for i in 1:2, j in 1:i]
+        i = n + 1
+    end
+    @test_throws "reads `i` before line" lower_rkppl(forward, (; n = 2); mod = @__MODULE__)
+end
+
 # Valid Julia that RKPPL does not compute: a refusal that is true of Julia
 # and names what to write (0qvzfus).
 @testset "a refusal names Julia's spelling: $ex" for (ex, needles) in (
         (:(z[bv]), ["mask", "z[findall(bv)]"]),
         (:(exp(B)), ["matrix function", "exp.(B)", "rk_expm(collect(B))"]),
         (:(tanh(B)), ["matrix function", "tanh.(B)"]),
-        (:([x * y for x in z, y in w]), ["several iterators", "f.(z)"]),
         (:([x for x in z if x > 1]), ["filter"]),
         (:(let c = 2a; d = c; c + d end), ["define its names as definitions"]),
         (:((x -> begin y = 2x; y + 1 end)(t)), ["anonymous function"]),

@@ -1890,7 +1890,11 @@ function _value_reads!(out::Set{Symbol}, ex)
     elseif h === :macrocall
         foreach(a -> _value_reads!(out, a), ex.args[2:end])
         return out
-    elseif h in (:->, :function, :let, :comprehension, :generator, :do, :for)
+    elseif h === :generator
+        # Comma-separated ranges see the enclosing scope, even when a
+        # previous iterator spells the same name as a model input.
+        return _generator_symbols!(_value_reads!, out, ex)
+    elseif h in (:->, :function, :let, :do, :for)
         inner = Set{Symbol}()
         foreach(a -> _value_reads!(inner, a), ex.args)
         bound = Set{Symbol}()
@@ -1916,8 +1920,8 @@ function _scope_bound!(bound::Set{Symbol}, ex)
         ex.args[2] isa Expr && _scope_bound!(bound, ex.args[2])
     elseif h === :(=) && length(ex.args) == 2
         _bound_params!(bound, ex.args[1])
-    elseif h in (:generator, :comprehension, :let, :for, :block, :filter)
-        foreach(a -> Meta.isexpr(a, (:(=), :generator, :block, :filter, :let, :for)) &&
+    elseif h in (:let, :for, :block)
+        foreach(a -> Meta.isexpr(a, (:(=), :block, :let, :for)) &&
             _scope_bound!(bound, a), ex.args)
     end
     return bound
@@ -4255,20 +4259,26 @@ end
 @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
 # Outside scans, a one-iterator comprehension or generator uses map.
+# A rectangular comprehension collects a single Julia generator. Its
+# ranges are independent and its result keeps one axis per range.
 # Lower each sequential let binding to a call around the remaining body.
 # Return nothing for other expressions.
 function _julia_scope_form(ex::Expr)
     if ex.head in (:comprehension, :generator)
         gen = ex.head === :comprehension ? only(ex.args) : ex
-        if Meta.isexpr(gen, :generator) && length(gen.args) == 2 &&
-                Meta.isexpr(gen.args[2], :(=), 2) && gen.args[2].args[1] isa Symbol
+        if Meta.isexpr(gen, :generator) && length(gen.args) >= 2 &&
+                all(c -> Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol, gen.args[2:end])
+            if length(gen.args) > 2
+                # Leave generator arguments to the enclosing function.
+                ex.head === :generator && return nothing
+                return Expr(:call, GlobalRef(Base, :collect), gen)
+            end
             x, itr = gen.args[2].args
             return Expr(:call, :map, Expr(:->, x, gen.args[1]), itr)
         end
-        _sfail("`$(repr(ex))` is a $(ex.head) over several iterators or with a " *
-            "filter, which a model does not compile; write it with dotted calls " *
-            "over arrays (`[f(x) for x in z]` is `f.(z)`), or as a function in the " *
-            "model's module")
+        _sfail("`$(repr(ex))` is a $(ex.head) with a filter, nested iteration or " *
+            "a compound binding. Use a simple name per range or define a function " *
+            "in the model's module.")
     elseif ex.head === :let && length(ex.args) == 2
         names, values = _let_bindings(ex.args[1])
         body = _single_expression(ex.args[2])

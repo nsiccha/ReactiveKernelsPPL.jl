@@ -3251,6 +3251,8 @@ function _statement_value_reads!(out::Set{Symbol}, ex::Expr)
             (ex.args[2]::Expr).args)
     elseif ex.head === :kw
         _statement_value_reads!(out, ex.args[2])
+    elseif ex.head === :generator
+        _generator_symbols!(_statement_value_reads!, out, ex)
     elseif ex.head === :(->)
         union!(out, _closure_reads(ex))
     else
@@ -3274,7 +3276,7 @@ end
 
 # Locals a body assigns, outside its nested cells.
 function _assigned_names!(out::Set{Symbol}, ex)
-    ex isa Expr && ex.head !== :(->) || return out
+    ex isa Expr && !(ex.head in (:->, :generator)) || return out
     if ex.head === :tuple
         # `(y = value,)` names a field of a NamedTuple; it assigns no local,
         # so the body still reads an enclosing `y`.

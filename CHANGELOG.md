@@ -95,10 +95,9 @@ Refused now, with what to write:
   before evaluation. Write an integer position such as `v[1]`.
 - **`@. m = ex`** is Julia's in-place `m .= …` into an existing `m`, which a
   model has not made: it is refused, naming `m = @. ex`.
-- **Comprehensions and blocks RKPPL does not compute** are refused at
-  lowering with what to write: a comprehension over several iterators or
-  with a filter (`[f(x) for x in z]` is `f.(z)`), a `let` block of several
-  statements, an anonymous function of several statements.
+- Lowering explains how to replace a comprehension with a filter, nested
+  iteration or destructuring, a `let` block of several statements or an
+  anonymous function of several statements.
 - **Messages that were not true of Julia now are, and name a spelling:**
   `exp(B)` of a sampled matrix (the matrix function, which RKPPL computes
   for data: `exp.(B)` elementwise, `rk_expm(collect(B))` for the matrix
@@ -136,6 +135,9 @@ Julia's value now (refused or an internal error before):
   an array prior's argument. In a `@scan`, a generator such as
   `sum(y[k] for k in 1:(t - 1))` retains its range so the scan can verify
   that every read is in the history.
+- Rectangular comprehensions and generator arguments preserve Julia's
+  iterator scope. With input `i = 3`, both `[i + j for i in 1:2, j in 1:i]`
+  and `collect(i + j for i in 1:2, j in 1:i)` produce a 2 by 3 matrix.
 - a one-expression `let` block and an anonymous function called in place.
   Arguments are evaluated once in caller scope, including unused arguments.
   In `((x, t) -> x + t)(t, 2t)` the first argument reads the outer `t`,
