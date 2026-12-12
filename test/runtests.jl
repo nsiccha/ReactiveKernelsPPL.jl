@@ -106,6 +106,7 @@ const _PPL_TEST_FILES = (
     "test_integer_marginal_jax.jl",
     "test_js_query.jl",
     "test_jax_module_doc.jl",
+    "test_jax_runtime_checks.jl",
     "test_jax_submodel_functions.jl",
     "test_jax_named_helpers.jl",
     "test_jax_law_forms.jl",
