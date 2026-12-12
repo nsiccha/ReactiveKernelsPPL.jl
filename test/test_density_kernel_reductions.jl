@@ -12,12 +12,8 @@ using SpecialFunctions: loggamma
 #   Enzyme's reverse, and so the gradient, slower than before.
 # - Bernoulli-logit rows whose bound covariates repeat: the grouped cell's
 #   count weight kept the cell's softplus scalar; the cell is vector code again.
-# - Binomial-logit rows on a vector parameter: the nonallocating density
-#   applied the vector softplus through Base's broadcast loop over the
-#   parameter's view, which stays scalar and so ran it at twice the cost of
-#   the source's softplus; the loop now reads the view at its own index
-#   (`ReactiveKernels._materialize_direct!`) and is vector code. The gradient
-#   keeps the vector softplus's authored partial.
+# - Binomial-logit rows on a vector parameter: both density programs
+#   reduce signed softplus terms over the parameter view.
 module DensityKernelReductions
 
 using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL
@@ -186,7 +182,7 @@ end
         y .~ BinomialLogit.(trials, effect)
     end
     lchoose(n, k) = loggamma(n + 1.0) - loggamma(k + 1.0) - loggamma(n - k + 1.0)
-    vector = ReactiveKernels._vector_softplus_twin(log1pexp) !== nothing
+    vector = ReactiveKernels._vector_softplus_twin(ReactiveKernels.rk_log1pexp) !== nothing
     # The posterior and its gradient in (center, log variance, effect...).
     function oracle(c, logv, e, trials, y)
         v = exp(logv)
@@ -213,8 +209,7 @@ end
         @test sort(order) == 1:J+2
         ast = D.program(s0.q)
         @test occursin("log1pexp", string(ast))
-        # Only a nonallocating program materializes the broadcast by itself.
-        J > 1 && @test D.vector_softplus(ast) == (vector && nonallocating)
+        J > 1 && @test D.vector_softplus(ast) == vector
         for (c, logv, e) in ((0.3, log(0.5), D.spread(-2.6, -1.9, J)),
                              (-1.0, log(2.0), D.spread(1.5, -0.5, J)))
             u = unconstrain(s0.layout, (; center = c, variance = exp(logv), effect = e))
