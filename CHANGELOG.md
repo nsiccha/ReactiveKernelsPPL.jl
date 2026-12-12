@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.412
+
+Plain JAX export of a matrix draw in a plate now takes both dimensions
+from each member. For example, a 2×2 draw followed by a 1×3 draw uses
+seven coordinates in Julia column-major order.
+
 ## 0.1.411
 
 `jax_source(built, plan; cells)` now accepts matrix locations and log-scales
