@@ -17,10 +17,34 @@ function _cjb_error(expr, data, u; conditioned=())
     end
 end
 
+function _cjb_scalar_refusal(expr, data; conditioned=(), hint="Normal.(…)")
+    plan = lower_rkppl(expr, data; conditioned)
+    err = try
+        bind_data(plan, data)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    err isa ContractValidationError || return
+    message = sprint(showerror, err)
+    @test occursin("argument 1 of `Normal`", message)
+    @test occursin("takes numbers", message)
+    @test occursin("MethodError", message)
+    @test occursin(hint, message)
+end
+
 @testset "cell constructor arguments keep their whole Julia values" begin
     data = (; mm=[[0.1, 0.3], [-0.2]], yy=[[0.4, 0.2], [0.5]], s=0.7)
-    for st in (:(v[i] .~ Normal(mm[i], s)), :(v[i] ~ Normal(mm[i], s)),
-            :(v[i] ~ Normal.(mm[i], s)), :(v[i] ~ Normal(zeros(4), 1)))
+    for rhs in (:(Normal(mm[i], s)), :(Normal(zeros(4), 1)))
+        expr = quote
+            @plate for i in eachindex(mm)
+                v[i] ~ $rhs
+            end
+        end
+        _cjb_scalar_refusal(expr, data)
+    end
+    for st in (:(v[i] .~ Normal(mm[i], s)), :(v[i] ~ Normal.(mm[i], s)))
         expr = quote
             @plate for i in eachindex(mm)
                 $st
@@ -54,8 +78,7 @@ end
         source === :data || pushfirst!(expr.args, setup)
         d = source === :data ? (; y=[0.1,0.4], v=[0.2,0.3]) :
             (; y=[0.1,0.4], m=[0.2,0.3], K=2)
-        u = source === :parameter ? [0.2,0.3] : Float64[]
-        @test occursin("must be numbers", _cjb_error(expr, d, u; conditioned=(:y,)))
+        _cjb_scalar_refusal(expr, d; conditioned=(:y,))
     end
     for mean in (:v2, :(v2[k]))
         expr = quote
@@ -66,7 +89,7 @@ end
         end
         d = (; g=[1,2,1], y=[0.1,0.3,0.5], v2=[0.2,-0.4], s=0.7)
         if mean isa Symbol
-            @test occursin("must be numbers", _cjb_error(expr, d, [0.3,-0.2]; conditioned=(:y,)))
+            _cjb_scalar_refusal(expr, d; conditioned=(:y,))
         else
             value, _, _ = _cjb_density(expr, d, [0.3,-0.2]; conditioned=(:y,))
             expected = sum(logpdf.(Normal.(d.v2,d.s), [0.3,-0.2])) +
@@ -117,7 +140,7 @@ end
             @test occursin("must be numbers", _cjb_error(expr,
                 (; y=d.y,m=[0.2,0.4],s=d.s),Float64[];conditioned=(:y,)))
         else
-            @test occursin("must be numbers", _cjb_error(expr,d,Float64[];conditioned=(:y,)))
+            _cjb_scalar_refusal(expr, d; conditioned=(:y,), hint="Pass the number it holds")
         end
     end
     scan = quote
@@ -374,7 +397,9 @@ end
         d = (; y=[0.2i for i in 1:n], m=[-0.3,0.2,0.8], s=0.6, T=n)
         shared_oracle(v) = logpdf(Normal(),v[1]) +
             sum(logpdf(Normal(m+v[1],d.s),y) for m in d.m, y in d.y)
-        b = _cjb_reverse(shared,d,[0.2],shared_oracle)
+        # As in the forward check, supply one response per shared law (0ydpxx9).
+        repeated = merge(d, (; y=[fill(y, length(d.m)) for y in d.y]))
+        b = _cjb_reverse(shared,repeated,[0.2],shared_oracle)
         push!(structures[:shared],_cjb_structure(b))
         scan_oracle(v) = logpdf(Normal(),v[1]) + logpdf(Normal(v[1],1),v[2]) +
             sum(logpdf.(Normal(0,d.s),v[3:end])) +
