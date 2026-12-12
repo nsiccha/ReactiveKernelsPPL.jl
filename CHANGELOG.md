@@ -16,11 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.412
+## 0.1.414
 
 Plain JAX export of a matrix draw in a plate now takes both dimensions
 from each member. For example, a 2×2 draw followed by a 1×3 draw uses
 seven coordinates in Julia column-major order.
+
+## 0.1.413
+
+Requires ReactiveKernels 0.1.694. Update older pins before resolving.
+JavaScript export again supports prediction queries that check the length of
+the packed input. A short or long vector raises `ContractValidationError`
+in native Julia and a JuliaError of that name in JavaScript.
+
+## 0.1.412
+
+`bind_data` now keeps a derived observation read whole by a caller-owned
+law independent of other responses, just as when supplied directly.
+With a latent plate, a short selection could previously set `n_obs` and
+cause binding to reject a longer response depending on column order.
 
 ## 0.1.411
 
