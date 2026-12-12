@@ -15131,6 +15131,11 @@ _literal_position(i) = i isa Integer || i === :end || i === :begin ||
 function _data_read_in_definition(pname, core)
     read = sprint(Base.show_unquoted, core)
     base = core.args[1]
+    if length(core.args) == 2 && core.args[2] isa AbstractFloat
+        _sfail("predictor $pname reads `$read` with a floating-point index. " *
+            "For a Julia array, use an integer position such as `$base[1]` " *
+            "(decision `0qvzfus`)")
+    end
     slice = any(i -> i === :(:) || Meta.isexpr(i, :call) && i.args[1] === :(:),
         core.args[2:end])
     slice && _sfail("predictor $pname reads `$read`, a slice of data `$base`, " *

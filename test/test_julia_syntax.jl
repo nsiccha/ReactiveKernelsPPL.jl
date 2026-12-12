@@ -351,6 +351,16 @@ end
     end
 end
 
+@testset "a floating-point literal cannot index a Julia Array ($DECISION)" begin
+    @test_throws ArgumentError DATA.v[1.0]
+    for position in (:definition, :array_prior, :observation)
+        bad = rkppl_outcome(:(v[1.0]), position)
+        @test clean_refusal(bad)
+        @test occursin("v[1]", sprint(showerror, bad.error))
+        @test julia_class(:(v[1]), position) === :same
+    end
+end
+
 # ── Item 10: definitions that are not numbers ─────────────────────────
 @testset "a definition that is not a number is refused: $(repr(ex))" for ex in
         (:im, 'c', QuoteNode(:sym), :nothing, :missing, "s")

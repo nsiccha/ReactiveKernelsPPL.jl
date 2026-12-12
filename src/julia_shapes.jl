@@ -192,6 +192,16 @@ function _shape_value(ex, st, line, lookup, mod, names)
     try
         return _eval_value_expr(resolved, lookup, "shape")
     catch e
+        # A floating literal cannot index a Julia Array, regardless of the
+        # data or sampled point. Keep runtime bounds failures and custom
+        # indexing methods out of this diagnostic.
+        if e isa ArgumentError && Meta.isexpr(resolved, :ref, 2) &&
+                resolved.args[1] isa Symbol && resolved.args[2] isa AbstractFloat &&
+                _shape_read(lookup, resolved.args[1]) isa Array
+            throw(_ShapeRefusal("$(_shape_where(st, line)) uses a floating-point " *
+                "array index. Use an integer position such as `$(resolved.args[1])[1]` " *
+                "(decision `0qvzfus`)"))
+        end
         _shape_matrix_argument(e, resolved, lookup, st, line)
         _shape_rejected(e, st, line)
         return _SHAPE_UNKNOWN

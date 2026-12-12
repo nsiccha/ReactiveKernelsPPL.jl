@@ -80,6 +80,8 @@ Refused now, with what to write:
 - `diag(z)` and `tr(z)` with a vector `z` are refused at binding. Use a
   matrix argument. To form a diagonal matrix from `z` use `diagm(z)`,
   and for that matrix's trace use `sum(z)`.
+- A floating-point literal in an array read such as `v[1.0]` is refused
+  before evaluation. Write an integer position such as `v[1]`.
 - **`@. m = ex`** is Julia's in-place `m .= …` into an existing `m`, which a
   model has not made: it is refused, naming `m = @. ex`.
 - **Comprehensions and blocks RKPPL does not compute** are refused at
