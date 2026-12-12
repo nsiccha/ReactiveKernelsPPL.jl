@@ -54,6 +54,12 @@ Refused now, with what to write:
   pass `y = fill(value, length(m))`.
   For one mean per column of a matrix `Y`, use `Y .~ Normal.(c', s)`
   with `length(c) == size(Y, 2)`. Julia applies the adjoint before broadcasting.
+  For a packed `mi_jobs` response, the laws broadcast on the full observation
+  axis before the row indices select the stored outcomes.
+- **Probability vectors.** Binding reports a matrix passed as one vector in
+  `Categorical(P)` or `Multinomial.(N, Ref(P))`. For one probability vector
+  per row, use `eachrow(P)` in a dotted constructor. For a shared vector
+  `p`, use `Categorical(p)` or `Multinomial.(N, Ref(p))`.
 - **Forms Julia rejects, on sampled operands,** are refused at binding with
   the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as
   they were for data operands. They failed at the first evaluation with
