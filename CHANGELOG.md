@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.405
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `prepare_sampler(plan, initial; backend)` builds a first-order sampler
+  target directly from a bound plan, a model binding or a model with no
+  inputs. Pass named parameter values or a packed real vector. The existing
+  `prepare_sampler(built, plan, u; backend)` form still accepts a graph you
+  edited or want to reuse.
+
 ## 0.1.404
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
