@@ -42,8 +42,8 @@ function exercise(lower; head = :basis, submodel = false, input = DATA,
     definition = submodel ? :(mean ~ transformed(x)) :
         Expr(:(=), :mean, Expr(:call, call, argument))
     ast = quote
-        $definition
         intercept ~ Normal(0.0, 1.0)
+        $definition
         y .~ Normal.(intercept .+ mean, 1.0)
     end
     source = deepcopy(ast)
