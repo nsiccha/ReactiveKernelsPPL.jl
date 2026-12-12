@@ -36,7 +36,7 @@ function _ma_surface_case(kind, n)
         loc = q -> [q[Symbol("b.1")]+t*q[Symbol("b.2")] for t in x]
     elseif kind in (:unused, :unused_b)
         ast = kind == :unused ?
-            quote X=hcat(ones(length(x1)),x1); mu=a.+c.*x1; a~Normal(0,1); c~Normal(0,1); y .~Normal.(mu,1) end :
+            quote X=hcat(ones(length(x1)),x1); a~Normal(0,1); c~Normal(0,1); mu=a.+c.*x1; y .~Normal.(mu,1) end :
             quote X=hcat(ones(length(x1)),x1); b[axes(X,2)] .~Normal.(0,1); a~Normal(0,1); c~Normal(0,1); mu=a.+c.*x1; y .~Normal.(mu,1) end
         coords=[:a,:c]
         kind==:unused_b && append!(coords,[Symbol("b.1"),Symbol("b.2")])
@@ -68,8 +68,8 @@ function _ma_surface_case(kind, n)
         loc = q ->[j==1 ? 1.0 : x[i] for i in 1:n,j in 1:2]
     elseif kind in (:plus_scalar, :alias_plus_scalar)
         ast=kind == :plus_scalar ?
-            quote X=hcat(ones(length(x1)),x1); mu=a.+X; a~Normal(0,1); y .~Normal.(mu,1) end :
-            quote X=hcat(ones(length(x1)),x1); w=X; mu=a.+w; a~Normal(0,1); y .~Normal.(mu,1) end
+            quote X=hcat(ones(length(x1)),x1); a~Normal(0,1); mu=a.+X; y .~Normal.(mu,1) end :
+            quote X=hcat(ones(length(x1)),x1); w=X; a~Normal(0,1); mu=a.+w; y .~Normal.(mu,1) end
         coords=[:a]
         loc = q ->[q[:a]+(j==1 ? 1.0 : x[i]) for i in 1:n,j in 1:2]
     elseif kind == :broadcast_b
@@ -93,6 +93,15 @@ function _ma_surface_case(kind, n)
         loc = q ->[q[Symbol("b.1")]+t*q[Symbol("b.2")]+exp(q[:a]*t)*q[Symbol("b.3")] for t in x]
     else
         error("unknown matrix fixture $kind")
+    end
+    # Decision 0ydpxx9. Preserve every term of the numerical oracle by
+    # supplying the repeated observations explicitly, including the second
+    # row when a 1×2 matrix is broadcast against a two-entry vector.
+    if kind == :matrix_product
+        data[:y] = reshape(data[:y], n, 1)
+    elseif kind in (:scalar_s, :scalar_b, :literal_product, :named_literal_product,
+            :raw_location, :alias, :plus_scalar, :alias_plus_scalar, :broadcast_b, :matrix_scale)
+        data[:y] = repeat(data[:y], kind == :broadcast_b && n == 1 ? 2 : 1, 2)
     end
     return (; kind,n,data,ast,coords,loc,scale)
 end
@@ -142,7 +151,14 @@ const _MA_SURFACE_FIXTURES=(
 @testset "ordinary matrix values: independent math and native reverse" begin
     for (kind,n) in _MA_SURFACE_FIXTURES
         @testset "$kind / $n" begin
-            _ma_surface_check(_ma_surface_case(kind,n))
+            case = _ma_surface_case(kind,n)
+            if case.data[:y] isa Matrix
+                # The original vector response cannot expand to a matrix (0ydpxx9).
+                data = merge(case.data, Dict(:y => case.data[:y][1:n, 1]))
+                plan = lower_rkppl(case.ast, Set(keys(data)); conditioned=(:y,))
+                @test_throws "larger than its left side" bind_data(plan, data)
+            end
+            _ma_surface_check(case)
         end
     end
 end
