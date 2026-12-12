@@ -1611,7 +1611,7 @@ function _statement_sequence!(out, stmts)
 end
 
 function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
-        outer::Set{Symbol}, where::String)
+        outer::Set{Symbol}, where::String; cell_index = nothing)
     entries = Tuple{Any,Any,Vector{Symbol},Set{Symbol}}[]
     line = nothing
     for st in _statement_sequence!(Any[], stmts)
@@ -1637,6 +1637,9 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
         for r in sort!(collect(reads))
             r in defined && continue
             haskey(later, r) || continue
+            if cell_index !== nothing && r in _cell_indexed_names(stmts, cell_index, defined)
+                _check_forward_cell_read(st, r, cell_index, _is_cell_scan_block(st))
+            end
             own = r in defs
             at = own ? "its own statement" : _order_where(later[r])
             _definition_order_failure(r, st, line, at, where)
@@ -1644,6 +1647,18 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
         union!(defined, defs)
     end
     return nothing
+end
+
+# Moving x[i] earlier can resolve a forward read of x[i], but a read of
+# x[i - 1] still needs a recurrence. Preserve the plate's specific guidance
+# when the statement order check reaches that error first.
+function _check_forward_cell_read(ex, name, ivar, scanned)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    if Meta.isexpr(ex, :ref, 2) && ex.args[1] === name &&
+            ex.args[2] !== ivar && _expr_has_sym(ex.args[2], ivar)
+        _cell_read_error(ex, ivar, (name,); scanned)
+    end
+    foreach(a -> _check_forward_cell_read(a, name, ivar, scanned), ex.args)
 end
 
 _order_where(l::LineNumberNode) = "line $(l.line)"
@@ -1762,7 +1777,8 @@ function _plate_order_reads!(reads, forx, assigned, defined)
     for a in stmts
         a isa LineNumberNode || union!(inner_defs, _statement_definitions(a, inner_assigned))
     end
-    _definition_order!(stmts, union(defined, vars), inner_assigned, "in a `@plate` cell, ")
+    _definition_order!(stmts, union(defined, vars), inner_assigned, "in a `@plate` cell, ";
+        cell_index = length(vars) == 1 ? only(vars) : nothing)
     for a in stmts
         a isa LineNumberNode && continue
         r = Set{Symbol}()
