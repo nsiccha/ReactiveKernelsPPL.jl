@@ -1836,7 +1836,9 @@ function _scope_bound!(bound::Set{Symbol}, ex)
     h = ex.head
     if h === :->
         _bound_params!(bound, ex.args[1])
-        _scope_bound!(bound, ex.args[2])
+        # A body consisting of a bare name reads it from the surrounding
+        # scope unless it is among the parameters.
+        ex.args[2] isa Expr && _scope_bound!(bound, ex.args[2])
     elseif h === :(=) && length(ex.args) == 2
         _bound_params!(bound, ex.args[1])
     elseif h in (:generator, :comprehension, :let, :for, :block, :filter)
@@ -4171,11 +4173,15 @@ function _julia_surface_target(lhs; in_scan)
         Any[_julia_surface_forms(a; in_scan) for a in lhs.args[2:end]]...)
 end
 
-# A comprehension or generator over one iterator is Julia's `map` of its
-# body; a `let` and an applied anonymous function with a one-expression body
-# are that expression with their names replaced by the values bound to them.
-# Each is rewritten to that form; any other is refused, naming what to write
-# (user decision `0qvzfus`). `nothing` for every other expression.
+# A named call head lets the model's binder and generated kernel both
+# use Julia's own function call. Arguments are evaluated once in caller
+# scope, even when unused. The body then sees all its parameters together
+# (decisions `0qvzfus`, `05g605p`).
+@inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+
+# Outside scans, a one-iterator comprehension or generator uses map.
+# Lower each sequential let binding to a call around the remaining body.
+# Return nothing for other expressions.
 function _julia_scope_form(ex::Expr)
     if ex.head in (:comprehension, :generator)
         gen = ex.head === :comprehension ? only(ex.args) : ex
@@ -4194,10 +4200,10 @@ function _julia_scope_form(ex::Expr)
         if names !== nothing && body !== nothing
             out = body
             for (n, v) in Iterators.reverse(zip(names, values))
-                out = _substitute_name(out, n, v)
-                out === nothing && break
+                out = Expr(:call, GlobalRef(@__MODULE__, :_apply_anonymous),
+                    Expr(:->, n, out), v)
             end
-            out === nothing || return out
+            return out
         end
         _sfail("`$(repr(ex))` is a `let` block, which a model does not compile " *
             "unless its body is one expression over simple names; define its " *
@@ -4208,20 +4214,16 @@ function _julia_scope_form(ex::Expr)
         body = _single_expression(f.args[2])
         args = ex.args[2:end]
         if all(p -> p isa Symbol, params) && length(params) == length(args) &&
-                body !== nothing
-            # Each argument is evaluated once in Julia; a model's values are
-            # pure, so reading it at each use is the same value.
-            out = body
-            for (p, a) in zip(params, args)
-                out = _substitute_name(out, p, a)
-                out === nothing && break
-            end
-            out === nothing || return out
+                body !== nothing && !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), args)
+            allunique(p for p in params if !all(==('_'), String(p))) ||
+                _sfail("Anonymous function `$(repr(f))` repeats an argument name. " *
+                    "Give each argument a distinct name, as in `(x, y) -> x + y`")
+            return Expr(:call, GlobalRef(@__MODULE__, :_apply_anonymous),
+                Expr(:->, f.args[1], body), args...)
         end
-        _sfail("`$(repr(ex))` applies an anonymous function, which a model does " *
-            "not compile unless its body is one expression over its arguments; " *
-            "write the body with the arguments in place, or define the function " *
-            "in the model's module")
+        _sfail("`$(repr(ex))` applies an anonymous function. Use one expression " *
+            "and one simple name per positional argument, as in `(x -> 2x)(t)`, " *
+            "or define the function in the model's module")
     end
     return nothing
 end
@@ -4242,33 +4244,6 @@ function _single_expression(body)
     Meta.isexpr(body, :block) || return body
     items = Any[a for a in body.args if !(a isa LineNumberNode)]
     return length(items) == 1 && !Meta.isexpr(only(items), (:(=), :block)) ? only(items) : nothing
-end
-
-# `ex` with `name` read as `value`, or `nothing` where an inner scope binds
-# `name` again (the rewrite would change what it reads).
-function _substitute_name(ex, name::Symbol, value)
-    ex === name && return value
-    ex isa Expr || return ex
-    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
-    if ex.head in (:->, :let, :comprehension, :generator, :for, :function, :do)
-        bound = Set{Symbol}()
-        _scope_bound!(bound, ex)
-        name in bound && return nothing
-    end
-    if ex.head === :kw && length(ex.args) == 2
-        v = _substitute_name(ex.args[2], name, value)
-        return v === nothing ? nothing : Expr(:kw, ex.args[1], v)
-    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
-        v = _substitute_name(ex.args[1], name, value)
-        return v === nothing ? nothing : Expr(:., v, ex.args[2])
-    end
-    args = Any[]
-    for a in ex.args
-        v = _substitute_name(a, name, value)
-        v === nothing && return nothing
-        push!(args, v)
-    end
-    return Expr(ex.head, args...)
 end
 
 # `Base.Broadcast.__dot__` spells a dotted operator `(+).(a, b)`; the parser

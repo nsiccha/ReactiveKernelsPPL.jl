@@ -10,6 +10,8 @@ module JuliaSyntaxTests
 # (`benchmark/julia_syntax_audit/` at ReactiveKernels `0ac749c89`), and the
 # comparison follows its harness.
 using Test, Distributions, LinearAlgebra, Statistics, ReactiveKernelsPPL
+import DifferentiationInterface as DI
+import Enzyme
 const LogExpFunctions = ReactiveKernelsPPL.LogExpFunctions
 using .LogExpFunctions: logistic
 
@@ -332,6 +334,72 @@ end
         (:(begin t; b end), :array_prior), (:(z' * w), :scalar_prior),
         (:(v' * w), :scalar_prior))
     @test julia_class(ex, position) === :same
+end
+
+@testset "anonymous calls and let preserve caller scope and evaluate once" begin
+    # Decisions 0qvzfus and 05g605p. Observe evaluation only in the Julia
+    # expressions, keeping the model and its generated code pure.
+    for ex in (:(((a,b) -> b-a)(tick(1), tick(2))),
+               :(((a,b) -> a)(tick(1), tick(2))), :((a -> a+a)(tick(1))),
+               :(let a=tick(1), b=tick(a+1); a+b+a end),
+               :(let a=tick(1); let a=tick(a+1); a end end),
+               :(let unused=tick(1); 2 end),
+               :(false ? (x -> x)(tick(1)) : 3))
+        calls = Int[]
+        tick = i -> (push!(calls, i); i)
+        native = julia_value(ex, (; tick))
+        expected = copy(calls)
+        empty!(calls)
+        lowered = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), (; tick))
+        @test native.ok && lowered.ok && native.value == lowered.value
+        @test calls == expected
+    end
+    # A name used only in an argument or a bare lambda body is still a read.
+    for ex in (:(((x,z) -> x)(1, later)), :((x -> later)(1)))
+        @test_throws "reads `later` before" lower_rkppl(quote
+            mu = $ex
+            later ~ Normal(0, 1)
+            y .~ Normal.(mu, 1)
+        end, (:y,); conditioned = (:y,))
+    end
+    for ex in (:(((x, z) -> x)(t, log(-t))), :(let z=log(-t); t end))
+        native = julia_value(ex, (; t=1.0))
+        @test !native.ok && native.value isa DomainError
+        lowered = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), (; t=1.0))
+        @test !lowered.ok && lowered.value isa DomainError
+    end
+end
+
+@testset "anonymous calls in the sampler use Julia's bindings" begin
+    # Decision 05g605p. The second parameter may have the caller's name.
+    y = [1.0, 2.0]
+    for (ex, location) in ((:(((x,t) -> x+t)(t, 2t)), t -> 3t),
+                           (:(((x,z) -> x+z)(t, 2t)), t -> 3t),
+                           (:((x -> let t=2.0; x+t end)(t)), t -> t+2))
+        m = RKPPLModel(quote
+            t ~ Exponential(1)
+            mu = $ex
+            y .~ Normal.(mu, 1)
+        end, @__MODULE__)
+        bound = m() | (; y)
+        built = build_kernel(bound)
+        mu = prepare_query(built, bound, (:mu,))
+        density = prepare_query(built, bound, :sampler)
+        sampler = prepare_sampler(built, bound, [0.0];
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        reference(u) = -exp(u) + u + sum(nl.(y, location(exp(u)), 1))
+        for t in (1.0, 0.5)
+            u = log(t)
+            native = julia_value(ex, (; t))
+            @test native.ok && native.value == location(t)
+            @test Base.invokelatest(mu, [u]) ≈ native.value
+            @test Base.invokelatest(density, [u]) ≈ reference(u)
+            value, grad = sampler_value_and_gradient!(sampler, zeros(1), [u])
+            @test value ≈ reference(u)
+            h = cbrt(eps(Float64))
+            @test only(grad) ≈ (reference(u+h)-reference(u-h))/(2h) rtol=2e-6 atol=2e-7
+        end
+    end
 end
 
 @testset "chained comparisons share operands and keep scalar guards" begin

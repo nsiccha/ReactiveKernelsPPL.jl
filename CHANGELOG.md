@@ -128,8 +128,10 @@ Julia's value now (refused or an internal error before):
   an array prior's argument. In a `@scan`, a generator such as
   `sum(y[k] for k in 1:(t - 1))` retains its range so the scan can verify
   that every read is in the history.
-- a `let` block of one expression, and an anonymous function applied in
-  place, `(x -> 2x)(t)`;
+- a one-expression `let` block and an anonymous function called in place.
+  Arguments are evaluated once in caller scope, including unused arguments.
+  In `((x, t) -> x + t)(t, 2t)` the first argument reads the outer `t`,
+  giving `3t`. A `let` evaluates its bindings in sequence.
 - `B[:]`, every entry in linear order (`vec(B)`); a field of a NamedTuple
   literal, `(; x = a).x`; a block used as a value, `begin a; b end` (its last
   expression), also as an array prior's argument;
