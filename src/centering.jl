@@ -12,6 +12,10 @@ exports a different `adaptive_centering_problem`. Import it with
 
 Select whole real-valued latent parameters by their graph names, for example
 `cells = (z = (location = :z_location, log_scale = :z_log_scale),)`.
+For one array per plate index, select the authored name (for instance
+`var"curves.z"` for a submodel's `z`). A non-scalar endpoint supplies an array
+of the same shape at each index. The map visits indices in plate order, then
+entries in Julia's column-major order within each array.
 
 Each location and log-scale is either a `Real` constant shared by the block
 or a symbol naming a value in the model graph. For example,
@@ -125,11 +129,11 @@ _centering_values(value::Real) = Float64[value]
 # leaves bound, cached arrays read-only during maps and ordinary reverse AD.
 _centering_values(value::Array{Float64}) = vec(value)
 _centering_values(value::AbstractArray{<:Real}) = collect(Float64, vec(value))
-# A recurrence per `@plate` index records one vector per index; its chain reads
-# them concatenated in plate order. The output is sized before it is written:
+# A plate's endpoint arrays and per-index chain vectors are concatenated
+# in plate order. The output is sized before it is written:
 # a comprehension over a nested generator has no length, so it grows by
 # `push!`, and reverse AD then records every reallocation.
-function _centering_values(value::AbstractVector{<:AbstractVector{<:Real}})
+function _centering_values(value::AbstractVector{<:AbstractArray{<:Real}})
     out = Vector{Float64}(undef, sum(length, value; init = 0))
     k = 0
     for entry in value, v in entry
@@ -183,6 +187,20 @@ end
 # log-scale are on that scale, and the transform and its Jacobian follow.
 const _CELL_TRANSFORMS = (:identity, :exp, :interval, :bounded, :floored, :upper)
 
+# A dotted plate array has two graph values. The user names the column of
+# arrays, but the support transform and all its readers use one packed site.
+_cell_parameter_name(layout, site) = haskey(layout.cell_latents, site) ?
+    first(layout.cell_latents[site]) : site
+
+_centering_shape_matches(value, shape, ::Nothing) =
+    value isa AbstractArray{<:Real} && size(value) == shape
+function _centering_shape_matches(value, shape, elements)
+    value isa AbstractVector && size(value) == shape &&
+        all(zip(value, elements)) do (v, dims)
+            (v isa Real || v isa AbstractArray{<:Real}) && size(v) == dims
+        end
+end
+
 function _centering_cells(built, plan::StructuralPlan, cells::NamedTuple;
         u0, on_error)
     r = _centering_records(built, plan, cells; u0, on_error)
@@ -205,7 +223,7 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
     _check_built_program(built, plan)
     layout = built.layout
     exemplar = _query_exemplar(layout, u0)
-    entries = Dict(e.name => e for e in layout.entries)
+    entries = Dict(_cell_parameter_name(layout, e.name) => e for e in layout.entries)
     selected = Symbol[]
     for name in keys(cells)
         haskey(entries, name) || throw(ContractValidationError(
@@ -219,7 +237,7 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
     end
     RK = ReactiveKernels
     graph = built.spec.graph
-    selected_ids = [n => RK.canon_id(graph, built.spec[n].id) for n in selected]
+    selected_ids = [n => RK.canon_id(graph, built.spec[entries[n].name].id) for n in selected]
     # The selected latents each cell's endpoints read, in cell keyword order.
     reads = Dict(n => Symbol[] for n in selected)
     kernel_names = Union{Float64,Symbol}[]
@@ -239,9 +257,11 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
         target = _centering_endpoint(get(cell, :target, 0.0), name, :target)
         source = _centering_endpoint(get(cell, :source, 0.0), name, :source)
         shape, element_shapes = _parameter_shape(layout, entry, entry.size)
-        element_shapes === nothing && prod(shape) == entry.size ||
-            throw(ContractValidationError("[centering] `$name` needs a scalar or " *
-                "rectangular array of coordinates"))
+        count = element_shapes === nothing ? prod(shape) :
+            sum(prod, element_shapes; init = 0)
+        count == entry.size && !haskey(layout.cell_geometries, entry.name) ||
+            throw(ContractValidationError("[centering] `$name` needs one packed " *
+                "coordinate per element with a coordinate-wise transform"))
         families = Int[]
         scalars = Bool[]
         for field in (:location, :log_scale)
@@ -269,9 +289,12 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
                 full = prepare_query(built, plan, (node,); on_error, exemplars = (exemplar,))
                 Base.invokelatest(full, exemplar)
             end
-            (value isa Real || value isa AbstractArray{<:Real} && size(value) == shape) ||
+            if !(value isa Real || _centering_shape_matches(value, shape, element_shapes))
+                expected = element_shapes === nothing ? "shape $shape" :
+                    "per-index shapes $element_shapes"
                 throw(ContractValidationError("[centering] `$node` must be a real " *
-                    "scalar or an array of shape $shape for `$name`; got $(typeof(value))"))
+                    "scalar or an array of $expected for `$name`; got $(typeof(value))"))
+            end
             family = get!(families_by_name, node) do
                 push!(kernel_names, node)
                 length(kernel_names)
