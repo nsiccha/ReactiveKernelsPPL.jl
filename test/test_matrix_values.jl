@@ -627,20 +627,21 @@ end
             @test isequal(case.data, original)
         end
     end
-    # A weight vector whose length differs from the columns fails as Julia's
-    # product does.
+    # Julia rejects the elementwise product before the matrix multiply.
+    # The binding error identifies that product and Julia's exception.
     for kind in (:named, :raw)
         case = _ma_contracted_case(kind, 6, 3)
         data = merge(case.data, Dict{Symbol,Any}(:f => [0.1, 0.2, 0.3, 0.4]))
+        plan = lower_rkppl(case.ast, data; conditioned = (:y,), mod = @__MODULE__)
         err = try
-            plan = lower_rkppl(case.ast, data; conditioned = (:y,), mod = @__MODULE__)
-            bound = bind_data(plan, data)
-            built = build_kernel(bound)
-            _query(built.spec, bound, :posterior, fill(0.2, built.layout.total))
+            bind_data(plan, data)
             nothing
         catch e
             e
         end
-        @test err isa DimensionMismatch
+        @test err isa ContractValidationError
+        msg = sprint(showerror, err)
+        @test occursin("DimensionMismatch", msg)
+        @test occursin(kind === :named ? "w .* z" : "f .* z", msg)
     end
 end

@@ -1773,8 +1773,8 @@ end
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 1)),
         :(mu = a .+ b .* x),
-        :(y .~ Normal.(mu, s)),
-        :(s ~ Exponential(1)))
+        :(s ~ Exponential(1)),
+        :(y .~ Normal.(mu, s)))
     plan = bind_data(lower_rkppl(expr, (:y, :x); conditioned = (:y, :x)), cols)
     built = build_kernel(plan)
     @test coordinate_names(built.layout) == [:w, :a, :b, :s]
@@ -1797,8 +1797,8 @@ end
             :(w ~ Normal(-1.0, 1.0)),
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)),
             :(mu = a .+ b .* x),
-            :(y .~ Normal.(mu, s)),
-            :(s ~ Exponential(1))), (:y, :x); conditioned = (:y, :x)), cols)
+            :(s ~ Exponential(1)),
+            :(y .~ Normal.(mu, s))), (:y, :x); conditioned = (:y, :x)), cols)
     built_i = build_kernel(interim)
     u_i = unconstrain(built_i.layout, (; w = c, a, b, s))
     @test _query(built.spec, plan, :prior, u) ≈

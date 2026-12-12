@@ -743,8 +743,8 @@ end
     accepted(
         :(h[1] ~ Normal(0, 1)),
         :(for t in 2:T
-            h[t] = phi * h[t - 1] + eps
             eps ~ Normal(0, exp(h[t - 1]))
+            h[t] = phi * h[t - 1] + eps
         end))
     # a data column read inside the recurrence
     accepted(
