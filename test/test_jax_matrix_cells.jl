@@ -1,6 +1,6 @@
 module JAXMatrixCellTests
 
-using ReactiveKernels, ReactiveKernelsPPL, Random, Test
+using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Random, Test
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 include("jax_ppl_data.jl")
 
@@ -39,11 +39,17 @@ end
     built = build_kernel(plan)
     u = collect(0.1:0.1:0.7)
     values = [[0.1 0.3; 0.2 0.4], [0.5 0.6 0.7]]
-    @test constrain(built.layout, u).var"curves.z" == values
+    @test constrain(built.layout, u).curves.z == values
     @test coordinate_names(built.layout) == Symbol.(["curves.z.1.1.1", "curves.z.1.2.1",
         "curves.z.1.1.2", "curves.z.1.2.2", "curves.z.2.1.1", "curves.z.2.1.2", "curves.z.2.1.3"])
     score = prepare_query(built, plan, :sampler)
-    @test score(u) ≈ -0.5 * (9 * log(2π) + sum(abs2, u) + sum(abs2, y .- sum.(values)))
+    residual = y .- sum.(values)
+    expected = -0.5 * (9 * log(2π) + sum(abs2, u) + sum(abs2, residual))
+    @test score(u) ≈ expected
+    sampler = prepare_sampler(built, plan, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+    @test value ≈ expected
+    @test gradient ≈ [fill(residual[1], 4); fill(residual[2], 3)] .- u
     src = check_matrix(plan, 7; built, u)
     @test occursin("jax.vmap", src.text)
 
@@ -55,6 +61,14 @@ end
     end
     large = DRAWS(; m = repeat([1, 17], 8), n = repeat([17, 1], 8)) | (; y = zeros(16))
     @test jax_source(build_kernel(large), large).text == src.text
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "draws.py"), src)
+            driver = joinpath(dir, "check.py")
+            cp(joinpath(@__DIR__, "jax_matrix_cells.py"), driver)
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+    end
 end
 
 @rkppl jax_ppl_matrix_basis(n) = begin
