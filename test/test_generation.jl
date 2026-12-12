@@ -78,6 +78,30 @@ end
     end
 end
 
+@testset "a transform follows the definition of its lower bound" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        h = a + 1
+        b ~ DrawFixtures.Shift(h)
+    end
+    plan = bind_data(m())
+    layout = assign_layout(plan)
+    @test [e.name for e in layout.entries] == [:a, :b]
+    emitted = ReactiveKernelsPPL._assigned_name.(kernel_expr(plan, layout).args[2].args)
+    @test findfirst(==(:a), emitted) < findfirst(==(:h), emitted) < findfirst(==(:b), emitted)
+    cache = KernelBuildCache()
+    for built in (build_kernel(plan), build_kernel(plan; cache), build_kernel(plan; cache))
+        value = prepare_query(built, plan, (:b,))
+        density = prepare_query(built, plan, :sampler)
+        for u in ([-0.25, 0.3], [0.7, -1.0])
+            expected = u[1] + 1 + exp(u[2])
+            @test constrain(built.layout, u).b ≈ expected
+            @test Base.invokelatest(value, u) ≈ expected
+            @test Base.invokelatest(density, u) ≈ logpdf(Normal(), u[1]) - exp(u[2]) + u[2]
+        end
+    end
+end
+
 @testset "joint prior uses a single realization of each ancestral site" begin
     # Declare the parent before its dependent site (decision 1c6l3c5).
     m = @rkppl begin
@@ -91,6 +115,10 @@ end
     fixed = (; mu=0.4, k=3, alpha=[1.0,2.0,3.0])
     target(x) = bind_data(m(; fixed..., design=x))
     plan = target([1.,2.])
+    layout = assign_layout(plan)
+    @test [e.name for e in layout.entries[1:2]] == [:a, :b]
+    emitted = ReactiveKernelsPPL._assigned_name.(kernel_expr(plan, layout).args[2].args)
+    @test findfirst(==(:a), emitted) < findfirst(==(:b), emitted)
     q = prepare_prior(plan)
     rng = Xoshiro(29)
     draws = q(rng, 3)
