@@ -582,9 +582,10 @@ const REJECTED = (
         :(z + 1), :(t + z), :(z - a), :(B * w'), :(B + z), :(z + c2),
         :(B * c2), :(tanh(z)), :(vec(t)), :(diff(t)), :(sort(t)), :(reverse(t)),
         :(diag(t)), :(cumsum(B)), :(diff(B)), :(sort(B)), :(B \ c2), :(floor(z)),
-        :(round(B)), :(z ÷ a), :(div(z, w)), :(diag(z)), :(tr(z))],
+        :(round(B)), :(z ÷ a), :(z < b), :(B \ b), :(div(z, w)), :(diag(z)), :(tr(z))],
     :observation => [:(z * w), :(exp(z)), :(z + 1), :(z ^ 2), :(B + z), :(vec(t)),
-        :(B \ c2), :(cumsum(B)), :(inv(B)), :(B / B), :(B \ M), :(t ^ B), :(B ^ -1)],
+        :(B \ c2), :(cumsum(B)), :(inv(B)), :(B / B), :(B \ M), :(t ^ B), :(B ^ -1),
+        :(a \ B)],
     :scalar_prior => [:(z * w), :(exp(z)), :(z + 1), :(sum(z) + w), :(B / B), :(inv(B)),
         :(B' * w), :(z' * B),
         :(t ^ B), :(B \ c2), :(B \ z)],
@@ -666,6 +667,10 @@ end
         quote m ~ Normal(); y .~ Normal.(v' .+ m, s) end,
         quote z[1:4] .~ Normal.(v', 1) end,
         quote m[1:3] .~ Normal.(0, 1); y .~ Normal.(m', s) end,
+        # s is supplied even if only the generated kernel needs it.
+        # Dividing a sampled matrix by a scalar preserves both axes.
+        quote B[1:3, 1:3] .~ Normal.(0, 1); mu = s \ B; y .~ Normal.(mu, 1) end,
+        quote m ~ Normal(); mu = [m s]; y .~ Normal.(mu, 1) end,
     ]
     for ast in wide
         err = try

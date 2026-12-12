@@ -109,6 +109,11 @@ function _ShapeLookup(env, bound)
     calls = Dict{Expr,Symbol}()
     for d in _definitions(bound)
         d.name in data || continue
+        # _scalar_value_definitions routes a supplied input through an
+        # identity call. Even when that call is deferred, _shape_input can
+        # read the original column. An unknown here would hide its value.
+        _is_bound_value_call(d.expr) && d.expr.args[2] === _bound_value_input(d.name) &&
+            continue
         v = _holds_bound_value(bound, bound.columns, d.name) ?
             _bound_value(bound, bound.columns, d.name) : _SHAPE_UNKNOWN
         env[d.name] = _supplied(v) ? v : _SHAPE_UNKNOWN
