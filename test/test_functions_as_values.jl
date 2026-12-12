@@ -945,6 +945,11 @@ end
             similar(w), w)
     end
     @test _FV.CALLS[] == 1                     # never recomputed in-graph
+    # A new binding owns its own data. The shape check must reuse that
+    # binding's result even when the previous binding used the same plan.
+    changed = bind_data(plan, merge(cols, Dict(:X => 2 .* X)))
+    @test _FV.CALLS[] == 2
+    @test changed.columns[:vx] ≈ 4 .* bound.columns[:vx]
     # A caller column under a computed name is refused, not shadowed.
     cols2 = copy(cols)
     cols2[:vx] = [1.0, 2.0]
@@ -980,6 +985,7 @@ end
     for ast in (named, inline)
         _FV.UNWRAPS[] = 0
         plan, bound, built = _fv_build(ast, cols)
+        @test _FV.UNWRAPS[] == 0               # deferred through shape validation
         th = ReactiveKernelsPPL.constrain(built.layout, u)
         r = th.b .* sched.a .+ sched.k
         ll = sum(logpdf(Normal(r[cols[:oi][i]], th.sigma), cols[:y][i])

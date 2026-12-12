@@ -40,9 +40,11 @@ function _check_julia_shapes(bound::StructuralPlan)
     standins === nothing && return nothing
     env = Dict{Symbol,Any}(pairs(standins))
     names = _collect_binders!(union(src.inputs, keys(env)), src.model)
+    staged = _shape_data!(env, bound)
     outer(n::Symbol) = haskey(env, n) ? env[n] : _shape_input(bound, n)
     try
-        Base.invokelatest(_shape_walk!, env, src.model.args, outer, src.mod, names)
+        Base.invokelatest(_shape_walk!, env, src.model.args, outer, src.mod, names;
+            staged)
     catch e
         e isa _ShapeRefusal || rethrow()
         throw(ContractValidationError("[bind] " * e.msg))
@@ -94,22 +96,49 @@ end
 
 _shape_known(v) = v !== _SHAPE_UNKNOWN
 
-function _shape_walk!(env::Dict{Symbol,Any}, stmts, lookup, mod, names, source = stmts)
+# Binding has already evaluated the data definitions it needs. Others
+# belong to preparation, so their values are unknown here. This includes
+# calls split out of an inline argument by _split_data_definitions.
+function _shape_data!(env, bound)
+    data = _module_data_names(bound)
+    calls = Dict{Expr,Symbol}()
+    for d in _definitions(bound)
+        d.name in data || continue
+        v = _holds_bound_value(bound, bound.columns, d.name) ?
+            _bound_value(bound, bound.columns, d.name) : _SHAPE_UNKNOWN
+        env[d.name] = _supplied(v) ? v : _SHAPE_UNKNOWN
+        d.expr isa Expr && (calls[d.expr] = d.name)
+    end
+    return (; data, calls)
+end
+
+# Only substitute eager arguments in the same scope as the staged call.
+# The body of a lambda or a cell may use the same names for other values.
+function _shape_data_reads(ex, calls)
+    ex isa Expr || return ex
+    haskey(calls, ex) && return calls[ex]
+    ex.head in (:call, :ref, :., :kw, :parameters, :tuple, :vect) || return ex
+    return Expr(ex.head, (_shape_data_reads(a, calls) for a in ex.args)...)
+end
+
+function _shape_walk!(env::Dict{Symbol,Any}, stmts, lookup, mod, names, source = stmts;
+        staged = nothing)
     line = nothing
     for (st, authored) in zip(stmts, source)
         st isa LineNumberNode && (line = st; continue)
-        _shape_statement!(env, st, authored, line, lookup, mod, names)
+        _shape_statement!(env, st, authored, line, lookup, mod, names, staged)
     end
     return env
 end
 
-function _shape_statement!(env, st, authored, line, lookup, mod, names)
+function _shape_statement!(env, st, authored, line, lookup, mod, names, staged)
     loop = _plate_loop(st)
     if loop !== nothing
         _shape_plate!(env, loop, line, lookup, mod, names)
     elseif st isa Expr && Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
         name = st.args[1]
-        env[name] = _shape_value(st.args[2], authored, line, lookup, mod, names)
+        staged !== nothing && name in staged.data && return nothing
+        env[name] = _shape_value(st.args[2], authored, line, lookup, mod, names; staged)
     elseif st isa Expr && _is_broadcast_sample(st)
         _shape_broadcast_sample(st, authored, line, lookup, mod, names)
     elseif st isa Expr
@@ -182,11 +211,14 @@ end
 
 # A value as Julia computes it, `_SHAPE_UNKNOWN` where the walk has no value
 # for a name it reads or no evaluation for its form.
-function _shape_value(ex, st, line, lookup, mod, names)
+function _shape_value(ex, st, line, lookup, mod, names; staged = nothing)
     resolved = try
         _resolve_module_calls(ex, mod, names, :shape)
     catch
         return _SHAPE_UNKNOWN
+    end
+    if staged !== nothing && !isempty(staged.calls)
+        resolved = _shape_data_reads(resolved, staged.calls)
     end
     # A lambda parameter in map(x -> x^2, z) is local. Only the free
     # names, here z, need a value in the model environment.
