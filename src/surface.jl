@@ -516,11 +516,14 @@ unchanged.
 Statement splice: `override` is one `~` / `.~` / `name = ...` statement, a
 top-level `@plate` / `@scan` block, or a `quote ... end` block of them. An
 override whose LHS names a base declaration replaces it; a
-statement whose LHS names no base statement appends (completing or extending
-the base), bare or sized alike (`z[1:N] .~ Normal.(0, 1)`). Indexed outputs
+fresh declaration appends unless a base statement or a later edit needs it
+earlier. In that case it goes immediately before its first use. Declare new
+inputs before reading them in the override, as in `z[1:N] .~ Normal.(0, 1)`
+followed by `b = s .* z`. Indexed outputs
 inside `@plate` match their complete declarations too: replacing `c` removes
 its former law while preserving other statements in that plate. A replacement
-plate can define that same output deterministically. `@scan` blocks append.
+plate can define that same output deterministically. A fresh `@scan` follows
+the same placement rule as a fresh declaration.
 A submodel use-site is a statement, so merge rewrites which
 shared block a program calls (`y ~ stream_a(...)` to `y ~ stream_b(...)`)
 without forking the shared def. Multi-part calls fold left, so fix-vs-splice
@@ -547,7 +550,7 @@ A bare name replaces the whole declaration. Scoped names use author paths
 written in the calling program's names: a call's locals as author paths
 (`z.b`), its arguments as the expressions the call passes. A path that names
 no local of its call declares one, and its statement joins that call's body
-where `merge(submodel, …)` appends a fresh name
+where `merge(submodel, …)` inserts a fresh name
 (`z.raw[1:N] .~ Normal.(0, 1)` beside `z.b = s .* z.raw`). A call made in a
 plate cell, `v[i] ~ sm(n[i])`, is named as the cell reads it: its locals as
 `v[i].z`, its arguments as the cell passes them, so
@@ -567,11 +570,15 @@ supply every member. Members cannot be rewritten separately;
 Plate cell locals remain lexical bindings. Duplicate complete declarations
 fail the same single-assignment check as a hand-written model.
 """
-function Base.merge(m::RKPPLModel, override::Expr)
+Base.merge(m::RKPPLModel, override::Expr) = _merge_model(m, override, nothing)
+
+function _merge_model(m::RKPPLModel, override::Expr, scope)
     out = Any[a for a in m.ast.args]
     rewrites = copy(m.rewrites)
     fixed = copy(m.fixed)
-    for raw in _merge_override_stmts(override)
+    edits = _merge_override_stmts(override)
+    added = Expr[]
+    for raw in edits
         if _plate_loop(raw) !== nothing
             if _merge_scoped_plate(raw)
                 push!(rewrites, raw)
@@ -582,10 +589,15 @@ function Base.merge(m::RKPPLModel, override::Expr)
                 end
             else
                 _merge_plate_override!(out, raw, fixed)
+                push!(added, raw)
             end
             continue
         end
-        _is_block_macro(raw) && (push!(out, raw); continue)
+        if _is_block_macro(raw)
+            push!(out, raw)
+            push!(added, raw)
+            continue
+        end
         idx, dups, blocked = _merge_base_index(out)
         st = _merge_unwrap_override(raw)
         (_is_sample(st) || _is_broadcast_sample(st)) && _refuse_vector_target(st)
@@ -596,7 +608,12 @@ function Base.merge(m::RKPPLModel, override::Expr)
                 return _joint_statement_members(_unwrap_trivia(a)) == members
             end
             length(matches) <= 1 || _sfail("merge joint target matches multiple statements")
-            isempty(matches) ? push!(out, raw) : (out[only(matches)] = raw)
+            if isempty(matches)
+                push!(out, raw)
+                push!(added, raw)
+            else
+                out[only(matches)] = raw
+            end
             foreach(n -> delete!(fixed, n), members)
             continue
         end
@@ -622,7 +639,10 @@ function Base.merge(m::RKPPLModel, override::Expr)
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
                 out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
-                remove || push!(out, raw)
+                if !remove
+                    push!(out, raw)
+                    push!(added, raw)
+                end
             elseif remove
                 deleteat!(out, match.position)
             else
@@ -656,12 +676,62 @@ function Base.merge(m::RKPPLModel, override::Expr)
                        "which no statement declares; declare `$nm` with `~` / " *
                        "`.~`, or define it whole (`$nm = …`)")
             push!(out, raw)
+            push!(added, raw)
         end
         delete!(fixed, nm)
     end
+    _place_merge_inputs!(out, added, edits, scope)
     docs = _merge_documentation(m.documentation, last(_documentation_source(override)))
     return RKPPLModel(Expr(:block, out...), m.mod, fixed, rewrites, copy(m.conditioned), docs,
         copy(m.marginalized), copy(m.chains), copy(m.marginal_values))
+end
+
+# Only the splice can introduce an ordering problem here. For example, an
+# edit declaring z and then replacing b with s .* z puts b in its old slot
+# and z at the end. Move just the new declaration. Work backwards so that
+# an input of z can follow it to that slot. Leave the base statements in
+# their original order and never repair a forward read in the edit itself
+# (decision 1c6l3c5).
+function _place_merge_inputs!(out, added, edits, scope)
+    isempty(added) && return out
+    rank = IdDict(st => i for (i, st) in enumerate(edits))
+    for raw in Iterators.reverse(added)
+        pos = findfirst(st -> st === raw, out)
+        pos === nothing && continue # removed or replaced by another edit
+        names = if _plate_loop(raw) !== nothing
+            [_merge_stem(d.lhs) for d in _complete_plate_declarations(Any[raw])]
+        elseif _is_cell_scan_block(raw)
+            _scan_carried_arrays(raw)
+        elseif _is_block_macro(raw)
+            continue
+        else
+            st = _merge_unwrap_override(raw)
+            members = _joint_statement_members(st)
+            members === nothing ? (_merge_stem(_stmt_lhs(st)),) : members
+        end
+        for i in 1:pos-1
+            consumer = out[i]
+            consumer isa Expr || continue
+            # At a use site, v[i].z is the cell's private z. Resolve paths
+            # for the read check only, leaving the actual splice untouched.
+            resolved = scope === nothing ? consumer : _resolve_scope_properties(consumer, scope)
+            reads = _value_reads!(Set{Symbol}(), resolved)
+            any(in(reads), names) || continue
+            if 0 < get(rank, consumer, 0) < rank[raw]
+                # Direct scoped edits run during expansion, after the
+                # caller's order check. Ordinary edits are checked there.
+                if scope !== nothing
+                    name = first(n for n in names if n in reads)
+                    _definition_order_failure(name, consumer, nothing, _order_where(raw), "in a scoped merge, ")
+                end
+                break
+            end
+            deleteat!(out, pos)
+            insert!(out, i, raw)
+            break
+        end
+    end
+    return out
 end
 
 # Indexed plate outputs are whole declarations. Project their loop indices
@@ -1062,7 +1132,7 @@ function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
     for (nm, value) in model.fixed
         occursin('.', String(nm)) && continue
         helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-        push!(model.ast.args, Expr(:(=), nm,
+        pushfirst!(model.ast.args, Expr(:(=), nm,
             Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
     end
     return RKPPLSubmodel(sm.name, copy(sm.argnames),
@@ -9854,10 +9924,10 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
     end
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
         path[1:end-1] === scope.path
-    program = RKPPLModel(Expr(:block, gen...), sm.mod)
-    # A statement that declares a fresh local joins the end of the call's
-    # body, before its return binding, where `merge(submodel, …)` appends it.
-    body_end = length(gen) - returns
+    # Apply the edits together so a replacement can read a new local.
+    # The return binding stays after every statement of the body.
+    program = RKPPLModel(Expr(:block, gen[1:end-returns]...), sm.mod)
+    replacements = Expr[]
     remaining = Tuple{Expr,Module}[]
     for (edit, edit_mod) in ctx.rewrites
         lhs = _merge_edit_lhs(edit)
@@ -9866,7 +9936,6 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
             push!(remaining, (edit, edit_mod))
             continue
         end
-        fresh = false
         replacement = _map_scoped_merge(edit) do st
             lhs = _merge_edit_lhs(st)
             path = _merge_path(lhs)
@@ -9878,7 +9947,6 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
                 "merge scoped target `$(join(path, '.'))` names an argument of " *
                 "submodel `$(sm.name)`: an argument is the call's input, not one " *
                 "of its locals (give the new local another name)")
-            fresh |= new_local
             name = _scope_private_name!(ctx, scope, local_name)
             lhs = _replace_scope_path(lhs, (name,))
             rhs = _is_remove_factor(st) ? nothing : last(st.args)
@@ -9888,15 +9956,10 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
             end
             _replace_statement(st, lhs, rhs)
         end
-        previous_length = length(program.ast.args)
-        program = Base.merge(program, replacement)
-        body_end += length(program.ast.args) - previous_length
-        if fresh || _plate_loop(edit) !== nothing
-            # The merge appended it to its own copy of the statements.
-            stmts = program.ast.args
-            insert!(stmts, body_end, pop!(stmts))
-        end
+        push!(replacements, replacement)
     end
+    isempty(replacements) ||
+        (program = _merge_model(program, Expr(:block, replacements...), ctx))
     ctx.rewrites = remaining
     for key in collect(keys(ctx.fixes))
         path = Tuple(Symbol.(split(String(key), '.')))
@@ -9906,13 +9969,14 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
         program = _merge_fixes(program, NamedTuple{(name,)}((value,)); scoped_keys = false)
         if ctx.bound_values === nothing
             helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-            push!(program.ast.args, Expr(:(=), name,
+            pushfirst!(program.ast.args, Expr(:(=), name,
                 Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
         else
             ctx.bound_values[name] = value
             push!(data, name)
         end
     end
+    returns && push!(program.ast.args, last(gen))
     return program.ast.args
 end
 
@@ -10741,8 +10805,8 @@ end
 # A per-cell call `col[i] ~ sm(…)` applies the scoped `merge` statements that
 # name its locals as the cell reads them (`col[j].z`, any index name), as
 # `_scope_program_edits` applies them to a call at model scope: a statement
-# naming a local replaces its declaration, one naming no local declares it at
-# the end of the cell's body, and a variant's relative edits and those to
+# naming a local replaces its declaration, a new local is placed before
+# its first use, and a variant's relative edits and those to
 # nested calls apply at every cell. `stmts` are the call's cell statements,
 # already written in the calling program's names.
 function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs)
@@ -10783,6 +10847,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     identifiers = Set{Symbol}(values(scope.locals))
     program = RKPPLModel(Expr(:block, (_cell_statement_form(st, ivar, identifiers;
         indexed = false) for st in stmts)...), sm.mod)
+    replacements = Expr[]
     remaining = Tuple{Expr,Module}[]
     for (edit, edit_mod) in ctx.rewrites
         target = _merge_scope_target(_merge_edit_lhs(edit))
@@ -10818,8 +10883,9 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
             end
             _replace_statement(st, lhs, rhs)
         end
-        program = Base.merge(program, replacement)
+        push!(replacements, replacement)
     end
+    program = _merge_model(program, Expr(:block, replacements...), ctx)
     ctx.rewrites = remaining
     return Any[_cell_statement_form(st, ivar, identifiers; indexed = true)
         for st in program.ast.args]

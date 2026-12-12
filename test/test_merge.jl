@@ -104,7 +104,7 @@ end
     @test merge_base.fixed == before_fixed
 end
 
-@testset "merge completion appends fresh LHS" begin
+@testset "merge completion places an input before its first read" begin
     stripped = @rkppl begin
         a ~ Normal(0, 5)
         s ~ merge_latent_normal(1.0)
@@ -120,6 +120,19 @@ end
         y ~ merge_normal_stream(mu, s)
     end
     @test _plans_equal(got, _merge_lower(hand))
+    # Inserting b can require another fresh input in the same edit.
+    chain = Base.merge(stripped, quote
+        scale ~ Exponential(1)
+        b ~ Normal(0, scale)
+    end)
+    @test _plans_equal(_merge_lower(chain), _merge_lower(@rkppl begin
+        a ~ Normal(0, 5)
+        s ~ merge_latent_normal(1.0)
+        scale ~ Exponential(1)
+        b ~ Normal(0, scale)
+        mu = a .+ b .* x
+        y ~ merge_normal_stream(mu, s)
+    end))
 end
 
 # A statement that declares a fresh name appends whatever its shape, exactly as
@@ -149,6 +162,12 @@ end
         y .~ Normal.(mu .+ sum(z), 1)
     end
     @test _plans_equal(_lower_y(used), _lower_y(hand_used))
+    # Decision 1c6l3c5 applies to the author of the edit, too.
+    backward = Base.merge(base, quote
+        y .~ Normal.(mu .+ sum(z), 1)
+        z[1:3] .~ Normal.(0, 1)
+    end)
+    @test_throws "reads `z` before" _lower_y(backward)
     bu, bh = used() | (; y = Y), hand_used() | (; y = Y)
     u = [0.1, -0.2, 0.4, 0.3]
     @test _query(build_kernel(bu).spec, bu, :posterior, u) ==
@@ -158,7 +177,7 @@ end
                  :(eachrow(B[1:2, 1:2]) .~ MvNormal(zeros(2), [1.0 0.0; 0.0 1.0])))
         @test Base.merge(base, decl).ast.args[end] == decl
     end
-    # A top-level `@scan` appends; its carried array is a model value.
+    # The new scan declares a carried array used by the replacement.
     scanned = Base.merge(base, quote
         @scan begin
             h[1] ~ Normal(0, 1)
@@ -213,7 +232,7 @@ end
 # A model text states a law (`c[levels(g)] .~ Normal.(0, sg)`), and an overlay
 # passed to `merge` re-spells it non-centred without editing that text: the
 # overlay's definition of `c` takes the declaration's place and its fresh
-# innovation array appends (decision `1uqqq2o`). The result is the
+# innovation array precedes it (decisions `1uqqq2o` and `1c6l3c5`). The result is the
 # hand-written non-centred model. Its density is the centred model's at the
 # mapped point plus the log-Jacobian of the map, one `log(scale)` per element.
 # `scale` reads that scale off a constrained draw.
@@ -327,7 +346,7 @@ end
 # local of its call declares one there, as a fresh name does at model scope,
 # so one overlay on the calling model re-spells the law (snag
 # `rkppl-scoped-mer-ad54cf14`). The statement joins the call's body where
-# `merge(submodel, …)` appends it, and it is written in the calling program's
+# `merge(submodel, …)` places it, and it is written in the calling program's
 # names: the call's locals as `e.z`, its arguments as the expressions passed.
 # Each law below has a hand-written non-centred twin, whose body holds the
 # statements in the order the overlay leaves them.
@@ -445,7 +464,7 @@ function _merge_scoped_checks(law, overlay, twins, data, observed)
         centred = coordinates(law), lower, coordinates)
 end
 
-@testset "merge appends a fresh local in a call's scope" begin
+@testset "merge places a fresh local in a call's scope" begin
     @testset "an effect per level, declared in a submodel" begin
         model(effects) = RKPPLModel(quote
             a ~ Normal(0, 5)
@@ -465,6 +484,12 @@ end
         # The law samples `e.b`; the overlaid model samples the innovations.
         @test Symbol("e.b.1.1") in got.centred && Symbol("e.z.1.1") ∉ got.centred
         @test Symbol("e.z.1.1") in got.names && Symbol("e.b.1.1") ∉ got.names
+        # Decision 1c6l3c5. A scoped edit must also declare z first.
+        backward = Base.merge(law, quote
+            e.b = e.z .* e.tau[1]
+            e.z[1:length(levels(grp)), 1:1] .~ Normal.(0, 1)
+        end)
+        @test_throws "reads `e.z` before" got.lower(backward)
         # refused: a path's scope must name a call of the model (rkppl-use §12, scoped targets use author paths).
         @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(nosuch.z ~ Normal(0, 1))))
         # refused: an indexed assignment writes an element and never declares a name (merge docstring; single assignment, §9).
@@ -513,10 +538,8 @@ end
 # cell reads the call: its locals as `v[i].z`, its arguments as the cell passes
 # them (`n[i]`). The index name binds the cell index. The overlaid plate
 # equals the plate whose cell calls the hand-written non-centred law, or the
-# variant `merge(law, …)` (snag `rkppl-scoped-mer-92c31bf9`). A cell reads its
-# statements in dependency order, so the hand-written law may declare `z`
-# before or after `b` reads it; the overlay declares it at the end of the
-# call's body (snag `rkppl-indexed-ce-4e92674f`).
+# variant `merge(law, …)` (snag `rkppl-scoped-mer-92c31bf9`). The new local
+# has to precede its reader in all three (decision `1c6l3c5`).
 @rkppl merge_cell_levels(n) = begin
     tau ~ Exponential(1)
     b[1:n] .~ Normal.(0, tau)
@@ -524,13 +547,6 @@ end
 end
 
 @rkppl merge_cell_levels_noncentred(n) = begin
-    tau ~ Exponential(1)
-    z[1:n] .~ Normal.(0, 1)
-    b = z .* tau
-    return sum(b)
-end
-
-@rkppl merge_cell_levels_declared_first(n) = begin
     tau ~ Exponential(1)
     z[1:n] .~ Normal.(0, 1)
     b = z .* tau
@@ -558,8 +574,7 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
     @testset "an effect per level, declared in a per-cell submodel" begin
         model(law) = _merge_cell_model(:($law(n[i])))
         law = model(:merge_cell_levels)
-        twins = model.((:merge_cell_levels_noncentred, :merge_cell_levels_variant,
-            :merge_cell_levels_declared_first))
+        twins = model.((:merge_cell_levels_noncentred, :merge_cell_levels_variant))
         got = _merge_scoped_checks(law, quote
             v[i].z[1:n[i]] .~ Normal.(0, 1)
             v[i].b = v[i].z .* v[i].tau
@@ -605,12 +620,8 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
 end
 
 # A one-column effect matrix per cell, the law BRM states for a collection
-# cell. The overlay declares `v[i].z` after `v[i].b` reads it. A cell that
-# lowered its statements as written read `z` there from its own per-index
-# plate and differed from the law declaring `z` first in the last bit of the
-# native Enzyme gradient (8.9e-16 at the fourth of these points). Read in
-# dependency order, all three are one program with the same gradient, to
-# the bit (snag `rkppl-indexed-ce-4e92674f`).
+# cell. The scoped overlay and reusable variant must match the handwritten
+# law to the last bit of the gradient (snag `rkppl-indexed-ce-4e92674f`).
 @rkppl merge_cell_column(n) = begin
     tau ~ HalfNormal(1)
     b[1:n, 1:1] .~ Normal.(0, tau)
@@ -626,20 +637,32 @@ end
 
 @rkppl merge_cell_column_declared_last(n) = begin
     tau ~ HalfNormal(1)
-    z[1:n, 1:1] .~ Normal.(0, 1)
     b = z .* tau
+    z[1:n, 1:1] .~ Normal.(0, 1)
     return sum(b)
 end
 
-@testset "a cell reads a local declared after its first read in dependency order" begin
+const merge_cell_column_variant = Base.merge(merge_cell_column, quote
+    z[1:n, 1:1] .~ Normal.(0, 1)
+    b = z .* tau
+end)
+
+@testset "a cell declares the innovation before its first read" begin
     data = (; n = [2, 3], y = [0.1, -0.2])
     model(law) = _merge_cell_model(:($law(n[i])))
     law = model(:merge_cell_column)
-    twins = model.((:merge_cell_column_declared_first, :merge_cell_column_declared_last))
+    twins = model.((:merge_cell_column_declared_first, :merge_cell_column_variant))
     got = _merge_scoped_checks(law, quote
         v[i].z[1:n[i], 1:1] .~ Normal.(0, 1)
         v[i].b = v[i].z .* v[i].tau
     end, twins, data, (:y,))
+    # Decision 1c6l3c5. Check both the source body and a reversed cell edit.
+    @test_throws "reads `z` before" got.lower(model(:merge_cell_column_declared_last))
+    backward = Base.merge(law, quote
+        v[i].b = v[i].z .* v[i].tau
+        v[i].z[1:n[i], 1:1] .~ Normal.(0, 1)
+    end)
+    @test_throws "reads `v.z` before" got.lower(backward)
     @test got.names == Symbol.(["v.tau.1", "v.tau.2", "v.z.1.1.1", "v.z.1.2.1",
         "v.z.2.1.1", "v.z.2.2.1", "v.z.2.3.1"])
     samplers = map((got.merged, twins...)) do m
@@ -951,13 +974,15 @@ end
         end
     end
     @test base.ast == before
-    # Statement order does not turn a valid pair into a duplicate.
+    # A factor may be removed before the final model is checked for order.
     reversed = @rkppl begin
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
-        t = sum(x)
         t ~ Normal(0, width)
+        t = sum(x)
     end
+    # Decision 1c6l3c5. The unedited program still has a forward read.
+    @test_throws "reads `t` before" lower_rkppl(reversed, (; n = 3, width = 0.4))
     _merge_factor_compare(Base.merge(reversed, :(@remove_factor t)), removed,
         (; n = 3, width = 0.4); output = :t, oracle = _merge_field_logdensity)
 

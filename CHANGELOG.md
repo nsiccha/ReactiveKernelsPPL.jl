@@ -34,7 +34,9 @@ Refused now, with what to write:
   statement at line 4 reads `mu` before line 5 defines it: in Julia this is
   an `UndefVarError`". This holds in `@plate` cells. Move each definition
   above its first read: `m ~ Normal(0, 1); mu = x .+ m; y .~ Normal.(mu, s)`.
-  A cycle (`a = b; b = a`) is this refusal too.
+  A cycle (`a = b; b = a`) is this refusal too. In a `merge` edit, declare
+  a new input before its use, as in `z ~ Normal(); b = s * z`. The splice
+  puts `z` before the statement that needs it, including in a submodel.
 - **A scan's loop bound is supplied.** `for t in 2:T` with `T` neither data
   nor a definition is refused at lowering, in a `@plate` cell too. It took
   the observed series' length; write `T = length(y)` above the scan, or bind

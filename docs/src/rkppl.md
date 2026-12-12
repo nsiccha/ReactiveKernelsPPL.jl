@@ -40,6 +40,12 @@ reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
 
+In a `merge` edit, declare new inputs before reading them. For example, to
+replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
+The splice inserts `z` before the replacement for `b`. A declaration with no
+earlier use goes at the end of its scope. The same rule applies within
+submodels and plate cells.
+
 See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
 
 ## Editing density factors
