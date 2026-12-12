@@ -689,17 +689,37 @@ end
         built = build_kernel(bound)
         @test prepare_query(built, bound, :likelihood)(fill(m, built.layout.total)) ≈ julia
     end
-    # A row of a data vector beside a matrix response is valid Julia that
-    # RKPPL does not read across the response's columns yet: the refusal
-    # says so and names the spelling that works (0qvzfus).
-    err = try
-        bind_data(lowered(quote m ~ Normal(); Y .~ Normal.(c2' .+ m, s) end), data)
-        nothing
-    catch e
-        e
+end
+
+@testset "an adjoint supplies a row of laws to a matrix response" begin
+    # Decision 0ydpxx9. The singleton row expands across the response.
+    # A square input can hide an incorrect alignment, so vary both axes.
+    for (n, k) in ((0, 2), (1, 2), (2, 2), (3, 2), (7, 4))
+        c = [0.2j - 0.6 for j in 1:k]
+        Y = [sin(0.7i + j) for i in 1:n, j in 1:k]
+        data = (; Y, c, s=0.8)
+        function fit(ast)
+            plan = lower_rkppl(ast, data; conditioned=(:Y,), mod=@__MODULE__)
+            bound = bind_data(plan, data)
+            @test bound.n_obs == n*k
+            return bound, build_kernel(bound)
+        end
+        b, built = fit(quote Y .~ Normal.(c', s) end)
+        q = prepare_query(built, b, :likelihood)
+        @test Base.invokelatest(q, Float64[]) ≈ sum(nl.(Y, c', data.s))
+
+        b, built = fit(quote m ~ Normal(); Y .~ Normal.(c' .+ m, s) end)
+        q = prepare_query(built, b, :sampler)
+        reference(m) = nl(m, 0, 1) + sum(nl.(Y, c' .+ m, data.s))
+        for m in (-0.3, 0.2)
+            @test Base.invokelatest(q, [m]) ≈ reference(m)
+        end
+        if n == k
+            b, built = fit(quote Y .~ Normal.(c .+ c', s) end)
+            q = prepare_query(built, b, :likelihood)
+            @test Base.invokelatest(q, Float64[]) ≈ sum(nl.(Y, c .+ c', data.s))
+        end
     end
-    @test err isa ContractValidationError
-    @test err !== nothing && occursin("repeat(c2', size(Y, 1))", sprint(showerror, err))
 end
 
 # ── Definition before use ─────────────────────────────────────────────

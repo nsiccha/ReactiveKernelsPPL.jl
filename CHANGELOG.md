@@ -50,8 +50,8 @@ Refused now, with what to write:
   shape, even in a model with no sampled parameters. To score the same
   value against each law in `Normal.(m, s)` for a vector `m` and scalar `s`,
   pass `y = fill(value, length(m))`.
-  A row of a data vector beside a matrix response (`c'`) is not read
-  across its columns yet: the refusal names `C = repeat(c', size(Y, 1))`.
+  For one mean per column of a matrix `Y`, use `Y .~ Normal.(c', s)`
+  with `length(c) == size(Y, 2)`. Julia applies the adjoint before broadcasting.
 - **Forms Julia rejects, on sampled operands,** are refused at binding with
   the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as
   they were for data operands. They failed at the first evaluation with
@@ -94,7 +94,7 @@ Refused now, with what to write:
 - **Messages that were not true of Julia now are, and name a spelling:**
   `exp(B)` of a sampled matrix (the matrix function, which RKPPL computes
   for data: `exp.(B)` elementwise, `rk_expm(collect(B))` for the matrix
-  exponential); a row of data beside a matrix response; a range in a law
+  exponential); a range in a law
   argument (`r = 1:3`, then read `r`); a slice of data in a law (bind
   `r = M[1, :]` as data); an entry of data at a bound number in a law
   (`r = v[n]`, then read `r`).

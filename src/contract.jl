@@ -3392,13 +3392,13 @@ function _observation_axes(plan::StructuralPlan)
                         "(one observation axis): " * sprint(showerror, e))
                 end
                 y = r.response
+                hint = plan.columns[c] isa AbstractVector && plan.columns[y] isa AbstractMatrix ?
+                    ". For one value per column of $y, supply a vector of length " *
+                    "`size($y, 2)` and use the row `$c'`" : ""
                 _fail(c, "RKPPL reads data column $c beside response $y " *
                     "one entry per observation, along $y's axes, and $c's shape " *
                     "$(size(plan.columns[c])) does not broadcast with $y's " *
-                    "$(size(plan.columns[y])) (" * sprint(showerror, e) * "). " *
-                    "A value of $c that Julia broadcasts across $y's columns, such " *
-                    "as the row `$c'`, is not read that way yet: define it at $y's " *
-                    "shape first (`C = repeat($c', size($y, 1))`) and read `C`")
+                    "$(size(plan.columns[y])) (" * sprint(showerror, e) * ")" * hint)
             end
         end
         domains[r.label] = domain
@@ -4249,8 +4249,11 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     # do. A derived vector remains a vector when placed in a record.
     head === :tuple &&
         return _collect_opaque_refs!(refs, ex, plan, label, bound)
-    if head === :vect || head === Symbol("'") && length(ex.args) == 1
-        # Postfix `'` is Julia's `adjoint` of its operand's value.
+    # The adjoint consumes the entire operand, even when another occurrence
+    # of the same column is read per observation (`c .+ c'`).
+    head === Symbol("'") && length(ex.args) == 1 &&
+        return _collect_opaque_refs!(refs, ex.args[1], plan, label, bound)
+    if head === :vect
         for a in ex.args
             _collect_assignment_refs!(refs, a, plan, label, bound)
         end
@@ -9554,6 +9557,11 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             for a in ex.args
                 visit(_tuple_field_value(a), true)
             end
+        elseif ex.head === Symbol("'") && length(ex.args) == 1
+            # Julia applies adjoint before broadcasting (decision 0ydpxx9).
+            # In Y .~ Normal.(c', s), c supplies the columns of Y. Its
+            # original axis must not also be aligned with the rows of Y.
+            visit(ex.args[1], true)
         elseif ex.head === :call && length(ex.args) == 3 &&
                 ex.args[1] === :* && _matrix_product_operand(ex.args[2], matrices)
             # As in Julia, `M * v` contracts `v` with the columns of the
