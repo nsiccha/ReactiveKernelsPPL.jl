@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.406
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `authored_values(built, plan; u0, args)` lists queryable model values in
+  authoring order. Each record gives the name accepted by `prepare_query`,
+  the shape for the current binding, and the structural footprint in
+  unconstrained coordinates. The footprint includes both arms of a branch
+  and reads whose derivative is zero at `u0`.
+- The record's `positive` field indicates whether the support or expression
+  proves strict positivity. For example, `exp.(M)` is positive entrywise
+  for a real matrix, while the matrix exponential `exp(M)` can contain
+  negative entries. PreWarmupHMC uses this flag to select centre candidates.
+
 ## 0.1.405
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
