@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.405
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- Binomial-logit likelihoods now sum the same stable logit terms used by
+  pointwise queries. A full count at a large positive logit could erase
+  another row's contribution or make a finite likelihood `NaN`. With
+  literal or bound scalar trials, empty observations now contribute zero.
+  The generated C++ data fields retain their names and order.
+
 ## 0.1.404
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
