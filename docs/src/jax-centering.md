@@ -55,7 +55,7 @@ Suppose `curves[i] ~ basis(k[i])` in a plate, where `basis(n)` samples
 `z[1:n] .~ Normal.(0, 1)` and defines `ls = fill(log(s), n)` from a positive
 scale `s`. Select the entire block by its scoped name.
 
-```julia
+```@example plate_vector_cells
 cells = (var"curves.z" = (location = 0.0, log_scale = Symbol("curves.ls")),)
 ```
 
