@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.413
+
+Requires ReactiveKernels 0.1.694. Update older pins before resolving.
+JavaScript export again supports prediction queries that check the length of
+the packed input. A short or long vector raises `ContractValidationError`
+in native Julia and a JuliaError of that name in JavaScript.
+
 ## 0.1.412
 
 `bind_data` now keeps a derived observation read whole by a caller-owned
