@@ -27,6 +27,10 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
+For a sampler that needs gradients, use `prepare_sampler(built, bound, u; backend)`
+in place of the last two lines. The [sampler example](docs/src/index.md#preparing-a-sampler-target)
+shows the imports and how to get the value and gradient together.
+
 ## Installation
 
 ReactiveKernelsPPL and several of its dependencies are not registered, so it
