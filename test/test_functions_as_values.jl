@@ -240,6 +240,23 @@ end
     end
 end
 
+@testset "data calls in distribution arguments run once per binding" begin
+    data = (; x = [1.0, 2.0, 3.0], y = [0.1, 0.2, 0.3])
+    for ast in (quote b ~ Normal(0, bind_scale(x)); y .~ Normal.(b, 1) end,
+                quote b ~ Normal(0, 1); y .~ Normal.(b, bind_scale(x)) end,
+                quote b ~ Normal(0, 1); y .~ Normal.(bind_scale(x) .+ b, 1) end,
+                quote b ~ Normal(0, 1); a = bind_scale(x); y .~ Normal.(a .+ b, 1) end,
+                quote b ~ Normal(0, 1); y .~ truncated.(Normal.(b, bind_scale(x)), -1, 1) end,
+                quote b[1:3] .~ Normal.(0, bind_scale(x)); y .~ Normal.(b, 1) end)
+        @testset "$ast" begin
+            _FV.UNWRAPS[] = 0
+            plan = lower_rkppl(ast, keys(data); mod = _FV, conditioned = (:y,))
+            bind_data(plan, data)
+            @test _FV.UNWRAPS[] == 1
+        end
+    end
+end
+
 # Cumulative-simplex contrast through ordinary Julia functions: the
 # monotonic-effect mathematics with no built-in construct.
 _fv_cum_model() = quote
