@@ -649,7 +649,8 @@ end
             return nothing
         end
     end)
-    # A variant's function is its own body, with its edits and pins.
+    # A variant's pins are inputs. Like the Julia body, its translation
+    # defines them before any of the remaining statements can read them.
     variants = map((1, 4)) do n
         x, y = [0.2 * i for i in 1:n], [0.1 * i - 0.2 for i in 1:n]
         sigma, k = (; t = 0.8), (; a = -0.3)
@@ -659,8 +660,8 @@ end
     end
     @test check(variants) == clean(quote
         @wren function half_scale(s)
-            t ~ WrenDists.HalfNormal(0.0, s)
             b = 0.25
+            t ~ WrenDists.HalfNormal(0.0, s)
             return t
         end
         @wren function shifted(x, s)
@@ -737,8 +738,8 @@ end
     end
     @test check(case) == clean(quote
         @wren function half_scale(s)
-            t ~ WrenDists.HalfNormal(0.0, 1.0)
             b = 0.25
+            t ~ WrenDists.HalfNormal(0.0, 1.0)
             return t
         end
         @wren function shifted(x, s)
