@@ -217,9 +217,13 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
                                           ndim = value isa AbstractArray ? ndims(value) : 0,
                                           ragged = ReactiveKernels._jax_ragged(typeof(value)))
                          for (name, value) in pairs(data)],)
+    # A sampler looks up the packed range of every CELLS entry by name.
+    # Keep the existing keys for unselected sites and uncharted modules.
+    aliases = Dict(site => name for (site, (name, _)) in built.layout.cell_latents
+                   if cells !== nothing && haskey(cells, name))
     constants = !isempty(sizes) ? data_meta : (
         DIMENSION = built.layout.total,
-        PARAMETERS = [String(entry.name) => (
+        PARAMETERS = [String(get(aliases, entry.name, entry.name)) => (
             start = entry.offset - 1, stop = entry.offset - 1 + entry.size,
             transform = String(entry.transform), dims = Tuple(entry.dims))
             for entry in built.layout.entries],
@@ -319,7 +323,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
                    source_regions = _jax_submodel_regions(built, plan),
                    rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
     end
-    src = _jax_with_layout(src, built.layout)
+    src = _jax_with_layout(src, built.layout, aliases)
     readout === nothing ? src : _jax_with_structure(src, readout.reads)
 end
 
@@ -592,7 +596,7 @@ end
 # `dimension(prepared)` and `parameters(prepared)`: the length of
 # `unconstrained` and each parameter's 0-based `start`/`stop`, transform and
 # dimensions, for the data `prepare_data` returned.
-function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable)
+function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable, aliases)
     # A layout name in a submodel's scope (`_ppl_last_b_g.z`) has another key.
     function read(x)
         x isa Int && return string(x)
@@ -608,7 +612,7 @@ function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable)
     # extent.
     dims(e) = e.axes === nothing ? tuple(string.(e.dims)) :
         tuple(map((x, n) -> x === nothing ? string(n) : read(x), e.axes, e.dims))
-    entries = ["\"" * String(e.name) * "\": {\"start\": " * start(e) * ", \"stop\": " * stop(e) *
+    entries = ["\"" * String(get(aliases, e.name, e.name)) * "\": {\"start\": " * start(e) * ", \"stop\": " * stop(e) *
                ", \"transform\": \"" * String(e.transform) * "\", \"dims\": " * dims(e) * "}"
                for e in layout.entries]
     total = isempty(layout.entries) ? "0" : stop(last(layout.entries))
@@ -1625,6 +1629,36 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     code = "np.concatenate([np.zeros(0, dtype=" * dtype * ")] + [np.ravel(np.asarray(c, dtype=" *
         dtype * ")) for c in " * cells.code * "])"
     ReactiveKernels._jax_bind!(ctx, :entries, ReactiveKernels._PyVal(code, Vector{E}, true))
+end
+
+# A chart endpoint can be computed inside the plate, e.g. fill(log(s), n).
+# Its rows need not come from a ragged input with a known total. The selected
+# latent supplies both the expected lengths and the exact packed size for the
+# gather. Keep the lengths check even when a rebind preserves that total.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_chart_pack_cells), args::Vector{ReactiveKernels._PyVal})
+    RK = ReactiveKernels
+    cells, dims, block = args
+    rank = _jax_cell_dims_rank(ctx, RK._jax_eltype(dims.T), "a charted plate latent")
+    rank == 0 && return cells
+    rank == 1 || RK._jax_error("a chart endpoint for a rank-", rank,
+        " array per index has no JAX translation yet", RK._jax_where(ctx))
+    rows = RK._jax_bind!(ctx, :endpoint, cells)
+    expected = RK._py_atom(dims.code) * "[0]"
+    lengths = RK._jax_row_lengths(rows)
+    width = rows.code * ".shape[1]"
+    actual = isempty(lengths) ? width : lengths
+    total = RK._jax_call(ctx, length, [block]).code
+    matches = RK._PyVal("(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
+        "jnp.all(" * actual * " == " * expected * ") & (jnp.sum(" * expected * ") == " *
+        total * ")", Bool)
+    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    RK._jax_call(ctx, RK._runtime_check, [matches, message])
+    mask = "(jnp.arange(" * width * ")[None, :] < " * expected * "[:, None])"
+    positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
+    E = RK._jax_eltype(RK._jax_eltype(rows.T))
+    RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * rows.code * ")[" *
+        positions * "]", Vector{E}))
 end
 
 # JAX traces one body for every cell. Each matrix has a dynamic row count

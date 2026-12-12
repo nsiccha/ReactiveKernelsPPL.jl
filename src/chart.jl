@@ -32,9 +32,15 @@ _chart_endpoint_name(x::Symbol, role::Symbol) = Symbol(:_ppl_chart_, role, :_, x
 # RK's tuple form of a named tuple.
 _chart_value(chart::NamedTuple, name::Symbol) = getfield(chart, name)
 
-# The value an endpoint family denotes in the fragment: a graph value by name,
-# or a numeric constant as a literal of the program.
-_chart_endpoint_expr(family) = family isa Symbol ? family : Float64(family)
+# A plate endpoint occupies exactly the latent's packed block. Check member
+# shapes before concatenation, including when a module is used with new data.
+function _chart_pack_cells(cells, dims, block)
+    _centering_shape_matches(cells, size(dims), dims) || throw(DimensionMismatch(
+        "chart endpoint shapes differ from the plate latent's"))
+    flat = _centering_values(cells)
+    length(flat) == length(block) || throw(DimensionMismatch("chart block length"))
+    flat
+end
 
 function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
         u0 = nothing, on_error = nothing)
@@ -56,14 +62,14 @@ function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
     # No reader of a charted latent may read its packed coordinates, which
     # are chart coordinates here: affine coefficients and grouped priors
     # read the named model value instead of a coordinate view.
-    def = _with_unviewed_coordinates(names) do
+    def = _with_unviewed_coordinates(map(n -> entries[n].name, names)) do
         _kernel_expr(plan, layout; validated = true)
     end
     def, flats = _chart_model_def(def, r.records, entries)
     chart_type = NamedTuple{names,NTuple{length(names),Float64}}
     model = _register_packed_check!(_eval_kernel_def(def), layout)
     fragment = _eval_kernel_def(_chart_fragment_def(model, entries, r.records,
-        r.kernel_names, chart_type, flats))
+        r.kernel_names, chart_type, flats, layout.cell_latents))
     spec = ReactiveKernels.compose(model, fragment)
     base = _query_have(plan)
     at = findlast(n -> n === :unconstrained || n === :_ppl_discrete, base)
@@ -126,7 +132,7 @@ function _chart_model_def(def::Expr, records, entries)
         end
         flat = Symbol(:_ppl_arrflat_, x)
         qflat = Symbol(:_ppl_chart_qflat_, x)
-        _, value = rename!(x, _chart_q_name(x);
+        _, value = rename!(entries[x].name, _chart_q_name(x);
             rhs = v -> _chart_reads_flat(v, flat) ? _chart_substitute(v, flat => qflat) : v)
         if _chart_reads_flat(value, qflat)
             rename!(flat, qflat)
@@ -291,7 +297,7 @@ end
 # model values, the chart log Jacobian and density, the packed model
 # coordinates and one location and log-scale port per cell. A matrix latent's
 # flat block (`flats`) is `vec` of its model value.
-function _chart_fragment_def(model, entries, records, kernel_names, chart_type, flats)
+function _chart_fragment_def(model, entries, records, kernel_names, chart_type, flats, cell_latents)
     port_type(n) = ReactiveKernels.valtype(model.ports[n])
     # One packed piece of a latent's value: a scalar as it is, an array by
     # `vec` in column-major order.
@@ -306,11 +312,18 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type, 
         q = use(_chart_q_name(x))
         # A transformed latent's fragment value is its packed model value.
         transformed = entries[x].transform !== :identity
-        mx = transformed ? _chart_m_name(x) : x
+        mx = transformed ? _chart_m_name(x) : entries[x].name
         c = Symbol(:_ppl_chart_c_, x)
         push!(stmts, :($c = $(GlobalRef(@__MODULE__, :_chart_value))($(_CHART_PORT), $(QuoteNode(x)))))
-        loc = use(_chart_endpoint_expr(kernel_names[rec.location]))
-        ls = use(_chart_endpoint_expr(kernel_names[rec.log_scale]))
+        function endpoint(family, scalar)
+            node = use(kernel_names[family])
+            site = entries[x].name
+            (scalar || !haskey(cell_latents, site)) && return node
+            dims = use(last(cell_latents[site]))
+            :($(GlobalRef(@__MODULE__, :_chart_pack_cells))($node, $dims, $q))
+        end
+        loc = endpoint(rec.location, rec.scalar_location)
+        ls = endpoint(rec.log_scale, rec.scalar_log_scale)
         t = Float64(rec.target)
         lname, sname = _chart_endpoint_name(x, :location), _chart_endpoint_name(x, :log_scale)
         push!(stmts, :($lname = $loc), :($sname = $ls))
@@ -357,10 +370,10 @@ function _chart_fragment_def(model, entries, records, kernel_names, chart_type, 
         end
         lo, hi = Symbol(:_ppl_chart_lo_, rec.name), Symbol(:_ppl_chart_hi_, rec.name)
         push!(stmts, :($lo = $first_at), :($hi = $last_at))
-        mx = entries[rec.name].transform === :identity ? rec.name : _chart_m_name(rec.name)
+        mx = e.transform === :identity ? e.name : _chart_m_name(rec.name)
         push!(pieces, :(view(unconstrained, ($stop + 1):($lo - 1))), packed(mx, mx))
         push!(back, :(view(unconstrained, ($stop + 1):($lo - 1))),
-            packed(rec.name, Symbol(:_ppl_chart_from_, rec.name)))
+            packed(e.name, Symbol(:_ppl_chart_from_, rec.name)))
         stop = hi
     end
     push!(pieces, :(view(unconstrained, ($stop + 1):length(unconstrained))))

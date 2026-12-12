@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.408
+
+- Select a whole array-valued plate latent by its authored name in
+  `adaptive_centering_problem` and `jax_source(...; cells)`, including a
+  submodel's `var"curves.z"`. A named endpoint can supply one matching array
+  per member. The chart packs their entries in plate order. JAX supports one
+  vector per member, including unequal lengths.
+
 ## 0.1.407
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels

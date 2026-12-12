@@ -49,6 +49,24 @@ The result lists the signatures of the module's functions, without its
 underscore helpers, and its `CELLS` constant. Without `cells`, `jax_source`
 emits the same module as before, byte for byte.
 
+### One vector per plate index
+
+Suppose `curves[i] ~ basis(k[i])` in a plate, where `basis(n)` samples
+`z[1:n] .~ Normal.(0, 1)` and defines `ls = fill(log(s), n)` from a positive
+scale `s`. Select the entire block by its scoped name.
+
+```julia
+cells = (var"curves.z" = (location = 0.0, log_scale = Symbol("curves.ls")),)
+```
+
+For `k = [3, 4]`, the graph value `curves.ls` must hold two vectors of lengths
+three and four. A scalar endpoint also works and is shared by all seven
+coordinates. The charted module uses `"curves.z"` in `CELLS`, `parameters(prepared)`
+and the chart dictionary. It takes a single chart value or a flat vector of
+seven values. Vector endpoints follow the same packed order, with the three
+entries of the first member followed by the four of the second. Empty members
+contribute no entries.
+
 ## The chart
 
 Write `ℓ` and `s` for a cell's location and log-scale at the model point, `t`
