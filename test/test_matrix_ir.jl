@@ -518,8 +518,8 @@ end
             (b -> sum(logpdf.(Gamma(1, 1), b)),
                 :(b[axes(X, 2)] .~ Gamma.(1, 1))))
         plan = lower_rkppl(quote
-                $decl
                 X = hcat(ones(length(x1)), x1)
+                $decl
                 mu = X * b
                 y .~ Normal.(mu, 1.0)
             end, (:y, :x1); conditioned = (:y, :x1))
