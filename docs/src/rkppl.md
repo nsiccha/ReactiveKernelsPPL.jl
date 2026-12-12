@@ -4,7 +4,7 @@ ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the gr
 
 ## Declaration and binding
 
-A model contains sampling statements and deterministic assignments. Bind prior scales and observations as data.
+From 0.2, declare or define each model variable before using it.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -14,6 +14,7 @@ model = @rkppl begin
     b ~ Normal(prior_location, prior_scale)
     sigma ~ Exponential(noise_scale)
     mu = a .+ b .* x
+    # Each entry of y gets one location. All entries share sigma.
     y .~ Normal.(mu, sigma)
 end
 
@@ -26,7 +27,12 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
-Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses and other entry-by-entry `.~` observations admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
+The left side sets the shape of `.~`, even within a plate cell. To repeat
+one observation explicitly, supply `y = fill(value, length(x))`.
+
+Observe with `| (; y)` to retain the density. A model-call keyword pins a
+declared variable, removing its density and declaration. For responses
+supporting `missing`, one program masks absent entries across all patterns.
 
 ```@example ppl
 builds = KernelBuildCache()
