@@ -343,6 +343,16 @@ function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
     lhs, rhs = sample.args[2], sample.args[3]
     target = _shape_value(lhs, st, line, lookup, mod, names)
     _shape_known(target) || return nothing
+    # A packed mi() response stores only the rows selected by Jobs. The
+    # laws broadcast on the full response axis before that selection.
+    # _validate_mi_data checks the stored outcomes against Jobs separately.
+    if lookup isa _ShapeLookup && lhs isa Symbol && target isa AbstractVector
+        for r in lookup.bound.responses
+            r.mi_jobs !== nothing && r.response === lhs || continue
+            target = Base.OneTo(_response_rows(lookup.bound, r))
+            break
+        end
+    end
     arguments = _shape_law_arguments(rhs, st, line, lookup, mod, names)
     arguments === nothing && return nothing
     shape = try
