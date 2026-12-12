@@ -694,6 +694,7 @@ end
 @testset "an adjoint supplies a row of laws to a matrix response" begin
     # Decision 0ydpxx9. The singleton row expands across the response.
     # A square input can hide an incorrect alignment, so vary both axes.
+    bodies = Expr[]
     for (n, k) in ((0, 2), (1, 2), (2, 2), (3, 2), (7, 4))
         c = [0.2j - 0.6 for j in 1:k]
         Y = [sin(0.7i + j) for i in 1:n, j in 1:k]
@@ -714,12 +715,23 @@ end
         for m in (-0.3, 0.2)
             @test Base.invokelatest(q, [m]) ≈ reference(m)
         end
+        if n in (0, 3, 7)
+            push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(b, built.layout))))
+            m = -0.3
+            sampler = prepare_sampler(built, b, [m];
+                backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+            value, grad = sampler_value_and_gradient!(sampler, zeros(1), [m])
+            @test value ≈ reference(m)
+            h = cbrt(eps(Float64))
+            @test only(grad) ≈ (reference(m+h)-reference(m-h))/(2h) rtol=2e-6 atol=2e-7
+        end
         if n == k
             b, built = fit(quote Y .~ Normal.(c .+ c', s) end)
             q = prepare_query(built, b, :likelihood)
             @test Base.invokelatest(q, Float64[]) ≈ sum(nl.(Y, c .+ c', data.s))
         end
     end
+    @test bodies[2] == bodies[3]
 end
 
 # ── Definition before use ─────────────────────────────────────────────
