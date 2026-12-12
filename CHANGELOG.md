@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.412
+
+`bind_data` now keeps a derived observation read whole by a caller-owned
+law independent of other responses, just as when supplied directly.
+With a latent plate, a short selection could previously set `n_obs` and
+cause binding to reject a longer response depending on column order.
+
 ## 0.1.411
 
 `jax_source(built, plan; cells)` now accepts matrix locations and log-scales
