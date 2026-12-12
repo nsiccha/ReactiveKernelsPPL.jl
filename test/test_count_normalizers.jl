@@ -139,15 +139,17 @@ end
             @test _cn_pointwise(f, u) ≈ pointwise(eta)
         end
     end
-    # A response stretching over longer rows keeps the whole-logpdf plate:
-    # its normalizer counts once per stretched row.
+    # Decision 0ydpxx9 applies to weighted laws too. Supply each observed
+    # count explicitly to keep the numerical and derivative comparison.
+    response = :(y .~ weighted.(Binomial.(n, logistic.(eta)), w))
     for y in (2, [2])
-        f = _cn_linear(:(y .~ weighted.(Binomial.(n, logistic.(eta)), w)),
+        @test_throws "larger than its left side" _cn_linear(response,
             (; n = _CN_N .+ 2, w = _CN_W, y))
-        @test !occursin("_ppl_lnorm_", _cn_source(f))
-        _distributional_check(f, u -> sum(_CN_W .* logpdf.(Binomial.(_CN_N .+ 2,
-            logistic.(_cn_eta(u))), 2)) + _cn_normal_prior(u), u)
     end
+    f = _cn_linear(response, (; n = _CN_N .+ 2, w = _CN_W, y = fill(2, length(_CN_N))))
+    @test _cn_folded(f, "_ppl_lnorm_y_resp")
+    _distributional_check(f, u -> sum(_CN_W .* logpdf.(Binomial.(_CN_N .+ 2,
+        logistic.(_cn_eta(u))), 2)) + _cn_normal_prior(u), u)
     # The plate cell reads the logit directly: no probability vector.
     f = _cn_linear(:(y .~ ZeroInflatedBinomial.(n, logistic.(eta), 0.3)),
         (; n = _CN_N, y = _CN_Y))

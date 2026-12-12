@@ -188,7 +188,7 @@ end
     end
 end
 
-@testset "a scalar response broadcasts against a whole shared vector in its cell" begin
+@testset "each cell supplies one response per shared law" begin
     expr = quote
         t ~ Normal(0, 1)
         @plate for i in eachindex(y)
@@ -196,11 +196,19 @@ end
         end
     end
     for n in (0, 2, 5)
-        data = (; y = collect(range(0.1; step=0.2, length=n)), m=[-0.3, 0.8, 1.2], s=0.7)
+        rows = collect(range(0.1; step=0.2, length=n))
+        m = [-0.3, 0.8, 1.2]
+        # Decision 0ydpxx9. A scalar cell cannot be stretched over m.
+        if n > 0
+            scalar = (; y=rows, m, s=0.7)
+            @test_throws "larger than its left side" bind_data(
+                lower_rkppl(expr, scalar; conditioned=(:y,)), scalar)
+        end
+        data = (; y=[fill(y, length(m)) for y in rows], m, s=0.7)
         for t in (-0.2, 0.4)
             value, _, _ = _cjb_density(expr, data, [t]; conditioned=(:y,))
             expected = logpdf(Normal(), t) +
-                sum(logpdf(Normal(m+t, data.s), y) for m in data.m, y in data.y; init=0.0)
+                sum(logpdf(Normal(mu+t, data.s), y) for mu in data.m, y in rows; init=0.0)
             @test value ≈ expected
         end
     end
@@ -210,9 +218,14 @@ end
         end
     end
     for n in (0,2,5)
-        d = (; y=fill(0.2,n), m=[-0.3,0.8,1.2], s=0.7)
+        d = (; y=[fill(0.2,3) for _ in 1:n], m=[-0.3,0.8,1.2], s=0.7)
+        if n > 0
+            scalar = merge(d, (; y=fill(0.2,n)))
+            @test_throws "larger than its left side" bind_data(
+                lower_rkppl(data_only, scalar; conditioned=(:y,)), scalar)
+        end
         value, built, bound = _cjb_density(data_only,d,Float64[]; conditioned=(:y,))
-        @test value ≈ sum(logpdf(Normal(m,d.s),y) for m in d.m,y in d.y; init=0.0)
+        @test value ≈ n * sum(logpdf.(Normal.(d.m,d.s),0.2))
         pw = Base.invokelatest(prepare_query(built,bound,:pointwise),Float64[]).y
         @test bound.n_obs == n
         @test length(pw) == n

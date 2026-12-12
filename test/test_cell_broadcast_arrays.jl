@@ -440,7 +440,7 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
         merge(data, Dict(:x => t)))
 end
 
-@testset "selected scalar cells broadcast over shared vectors" begin
+@testset "selected cells provide one response per shared law" begin
     ast = quote
         a ~ Normal(0, 1)
         @plate for i in lo:hi
@@ -448,16 +448,21 @@ end
         end
     end
     data = (; lo = 1, hi = 1, y = [0.1, 0.2], shared = [-0.3, 0.4, 0.8], s = 0.7)
-    plan = lower_rkppl(ast, data; conditioned = (:y,))
-    first_bound = bind_data(plan, data)
+    # Decision 0ydpxx9 applies to the selected cells individually.
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(ast, data; conditioned = (:y,)), data)
+    repeated(d) = merge(d, (; y = [fill(y, length(d.shared)) for y in d.y]))
+    plan = lower_rkppl(ast, repeated(data); conditioned = (:y,))
+    first_bound = bind_data(plan, repeated(data))
     built = build_kernel(first_bound)
     u = unconstrain(built.layout, (; a = 0.25))
     programs = Expr[]
-    for inputs in (data, merge(data, (; hi = 2)),
+    for raw in (data, merge(data, (; hi = 2)),
             merge(data, (; hi = 0)),
             merge(data, (; shared = Float64[])),
             merge(data, (; shared = collect(range(-0.4, 0.9; length = 7)))),
             merge(data, (; y = [0.1, NaN, Inf, -Inf])))
+        inputs = repeated(raw)
         saved = deepcopy(inputs)
         bound = bind_data(plan, inputs)
         pointwise(v) = [logpdf.(Normal.(only(v) .+ inputs.shared, inputs.s), inputs.y[i])
@@ -479,8 +484,8 @@ end
     end
     @test all(==(first(programs)), programs)
 
-    # The shared trial vector broadcasts independently in each scalar cell.
-    # Flattening first would compare two response values with six trials.
+    # Each selected cell supplies its own vector of counts.
+    # Only the first two cells are selected. The third has invalid counts.
     counts = quote
         p ~ Beta(2, 3)
         @plate for i in lo:hi
@@ -488,6 +493,9 @@ end
         end
     end
     inputs = (; lo = 1, hi = 2, y = [1, 2, 99], trials = [2, 3, 4])
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
+    inputs = merge(inputs, (; y = [fill(y, length(inputs.trials)) for y in inputs.y]))
     bound = bind_data(lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
     built_counts = build_kernel(bound)
     v = unconstrain(built_counts.layout, (; p = 0.4))
@@ -555,11 +563,13 @@ end
         @test all(==(first(programs)), programs)
     end
 
-    # A scalar response broadcasts against an empty fixed location without
-    # evaluating a density. The nonfinite responses are never observed.
+    # An empty set of laws needs an empty target (decision 0ydpxx9).
     empty = (; t = zeros(3), x = [Float64[] for _ in 1:3], y = [NaN, Inf, -Inf])
-    saved_empty = deepcopy(empty)
     ast = program(:(eachindex(t)), :(x[i] .+ 1))
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(ast, keys(empty); conditioned = (:y,)), empty)
+    empty = merge(empty, (; y = [Float64[] for _ in 1:3]))
+    saved_empty = deepcopy(empty)
     bound = bind_data(lower_rkppl(ast, keys(empty); conditioned = (:y,)), empty)
     built = build_kernel(bound)
     sampler = prepare_sampler(built, bound, u;

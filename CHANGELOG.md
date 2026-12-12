@@ -45,9 +45,12 @@ Refused now, with what to write:
   is larger than the left side is refused at binding:
   `z[1:4] .~ Normal.(m', 1)` scored four coordinates under sixteen laws, and
   `y .~ Normal.(v', s)` each of three observations under three laws. Scalars
-  and singleton axes still expand (`Y .~ Normal.(v .+ m, s)` for a matrix
+  and singleton axes on the right still expand (`Y .~ Normal.(v .+ m, s)` for a matrix
   `Y` with one row per entry of `v`). Write the right side at the left side's
-  shape. A row of a data vector beside a matrix response (`c'`) is not read
+  shape, even in a model with no sampled parameters. To score the same
+  value against each law in `Normal.(m, s)` for a vector `m` and scalar `s`,
+  pass `y = fill(value, length(m))`.
+  A row of a data vector beside a matrix response (`c'`) is not read
   across its columns yet: the refusal names `C = repeat(c', size(Y, 1))`.
 - **Forms Julia rejects, on sampled operands,** are refused at binding with
   the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as

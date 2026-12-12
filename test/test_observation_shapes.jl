@@ -44,7 +44,7 @@ end
         (0.5, reshape([0.2, -0.1], 1, 2)),
         (reshape([0.5, -0.3], 2, 1), reshape(collect(0.1:0.1:0.6), 2, 3)),
         (reshape([0.5, -0.3], 1, 2, 1), reshape(collect(0.1:0.1:0.8), 2, 2, 2)),
-        ([0.5, -0.3], [0.2]),
+        ([0.5, -0.3], fill(0.2, 2)),
         (fill(0.5), reshape([0.2, -0.1], 1, 2)),
         ([0.5], Float64[]),
         (ones(1, 1), zeros(0, 2)),
@@ -58,6 +58,8 @@ end
         _os_check(bound, _os_oracle(x, y, _OS_U)...)
         @test (x, y) == before
     end
+    # Decision 0ydpxx9. Only the laws can expand to the observation shape.
+    @test_throws "larger than its left side" (model(; x = [0.5, -0.3]) | (; y = [0.2]))
     # Refused: Julia broadcasting cannot combine non-singleton dimensions
     # of lengths 2 and 3 (language principle P3).
     @test_throws ContractValidationError (model(; x = [0.5, -0.3]) |
@@ -150,10 +152,8 @@ end
         (; y1 = zeros(3), y2 = zeros(2)))
 end
 
-@testset "log-link responses stretch a singleton response" begin
-    # Bernoulli-logit and Poisson-log responses sum one plate over the full
-    # response; a number or one-entry response stretches over the location's
-    # rows, as Julia broadcasting and the Normal response do.
+@testset "log-link responses require one observation per law" begin
+    # Decision 0ydpxx9. Explicit repetition keeps the old numerical oracle.
     x = [-1.2, -0.4, 0.3, 0.9, 1.6]
     u = [0.1, 0.2]
     eta = u[1] .+ u[2] .* x
@@ -177,7 +177,11 @@ end
     )
     for (model, pointwise, score, ys) in families, y in ys
         before = deepcopy((x, y))
-        bound = model(; x) | (; y)
+        if length(y) == 1
+            @test_throws "larger than its left side" (model(; x) | (; y))
+        end
+        response = length(y) == 1 ? fill(only(y), length(x)) : y
+        bound = model(; x) | (; y = response)
         residual = score(y)
         expected = sum(pointwise(y)) + sum(logpdf.(Normal(), u))
         gradient = [sum(residual) - u[1], sum(residual .* x) - u[2]]
@@ -253,16 +257,18 @@ end
         _os_check(bound, _os_design_oracle(x, y, w)...)
         @test bound.columns == original
     end
-    # A scalar product retains the whole matrix result. Its columns really
-    # do broadcast with y, so this domain has twice as many cells.
+    # A scalar product retains the whole matrix result. Decision 0ydpxx9
+    # also covers models with no sampled parameters and empty matrices.
     for n in (0, 1, 6, 18)
         source = quote
             X = hcat(ones(length(x)), x)
             mu = X * 2.0
             y .~ Normal.(mu, 0.7)
         end
-        data = (; x = collect(1.0:n), y = zeros(n))
-        bound = bind_data(lower_rkppl(source, keys(data); conditioned = (:y,)), data)
+        data = (; x = collect(1.0:n), y = zeros(n, 2))
+        plan = lower_rkppl(source, keys(data); conditioned = (:y,))
+        @test_throws "larger than its left side" bind_data(plan, (; x = data.x, y = zeros(n)))
+        bound = bind_data(plan, data)
         @test bound.n_obs == 2n
         built = build_kernel(bound)
         likelihood = prepare_query(built, bound, :likelihood)

@@ -68,6 +68,9 @@ end
 # are reported, so which point it is changes no refusal, only how many
 # statements the walk can evaluate.
 function _shape_point(n::Integer)
+    # A data-only model still needs the broadcast check. Mapping over an
+    # empty range can give Any[], which constrain cannot read.
+    iszero(n) && return Float64[]
     x = 0x243f6a8885a308d3
     return map(1:n) do _
         x += 0x9e3779b97f4a7c15
