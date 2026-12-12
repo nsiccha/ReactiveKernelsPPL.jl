@@ -105,7 +105,10 @@ struct _ShapeLookup
 end
 
 function _ShapeLookup(env, bound)
-    data = _module_data_names(bound)
+    # Binding also materializes observed definitions, including the input
+    # to a caller-owned whole-event law. Reuse this binding's response
+    # instead of calling its producer again during the shape walk.
+    data = union(_module_data_names(bound), _derived_response_names(bound))
     calls = Dict{Expr,Symbol}()
     for d in _definitions(bound)
         d.name in data || continue

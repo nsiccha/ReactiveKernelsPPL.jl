@@ -269,7 +269,7 @@ _drc_at(kern, built, q) = Base.invokelatest(kern, unconstrain(built.layout, q))
     end
     # Evaluated once, at bind; the kernel never calls it again.
     _DRCells.calls[] = 0
-    _, _, kbuilt, kkern = _drc_kernel(quote
+    counted_plan, _, kbuilt, kkern = _drc_kernel(quote
             a ~ Normal(0, 1)
             s ~ Exponential(1)
             y = counted_flatten(raw)
@@ -280,6 +280,9 @@ _drc_at(kern, built, q) = Base.invokelatest(kern, unconstrain(built.layout, q))
         @test _drc_at(kkern, kbuilt, q) ≈ _drc_oracle(q.a, q.s, _DRC_FLAT) rtol = 1e-12
     end
     @test _DRCells.calls[] == 1
+    rebound = bind_data(counted_plan, (; raw = [Float64[], [3.0, -0.2]]))
+    @test rebound.columns[:y] == [3.0, -0.2]
+    @test _DRCells.calls[] == 2
     # Empty cells give zero observations; the priors remain.
     _, ebound, ebuilt, ekern = _drc_kernel(_DRC_CALL,
         (; raw = [Float64[], Float64[]]))
