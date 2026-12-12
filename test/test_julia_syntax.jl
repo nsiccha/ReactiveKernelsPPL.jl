@@ -368,6 +368,26 @@ end
         lowered = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), (; t=1.0))
         @test !lowered.ok && lowered.value isa DomainError
     end
+    # The argument matters only when the call runs (0qvzfus). Use two
+    # values in the same prepared program to distinguish the two cases.
+    for ex in (:(((x,z) -> x)(t, log(t - 1))), :(let z=log(t - 1); t end))
+        for guarded in (false, true)
+            rhs = guarded ? :(t > 1 ? $ex : t) : ex
+            m = RKPPLModel(quote
+                t ~ Exponential(1)
+                mu = $rhs
+                y .~ Normal.(mu, 1)
+            end, @__MODULE__)
+            bound = m() | (; y = [1.0])
+            mu = prepare_query(build_kernel(bound), bound, (:mu,))
+            @test Base.invokelatest(mu, [log(2.0)]) ≈ 2.0
+            if guarded
+                @test Base.invokelatest(mu, [log(0.5)]) ≈ 0.5
+            else
+                @test_throws DomainError Base.invokelatest(mu, [log(0.5)])
+            end
+        end
+    end
 end
 
 @testset "anonymous calls in the sampler use Julia's bindings" begin
