@@ -104,6 +104,8 @@ Changed value:
 
 Julia's value now (refused or an internal error before):
 
+- A sampled vector or matrix can use its own length as a linear position
+  or range endpoint, as in `z[length(z)]` and `phi[2:length(phi)]`.
 - postfix `'` in every position: `v' * w`, `z' * w`, `X' * X`, `v .+ w'`;
 - an inline literal power of integer data, `y .~ Normal.(n ^ -1, s)`, is
   `Base.literal_pow`, `1 / n` (a `DomainError`);

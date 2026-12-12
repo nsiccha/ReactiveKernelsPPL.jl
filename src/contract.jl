@@ -4259,10 +4259,35 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     return _fail(label, "unsupported expression head $head (pure calls only)")
 end
 
+# For a one-based parameter, a single linear index reads length(x) at the
+# same position as end. Validate those bounds alike, including in ranges.
+# Keep the actual length call in the program, and leave other calls (in
+# particular a user-defined length or a nested index) alone.
+function _linear_extent_ref(ex, plan)
+    length(ex.args) == 2 || return ex
+    base, idx = ex.args
+    base isa Symbol && Meta.isexpr(idx, :call) || return ex
+    extent(x) = Meta.isexpr(x, :call, 2) && x.args[2] === base &&
+        (x.args[1] === :length || x.args[1] === GlobalRef(Base, :length))
+    if extent(idx)
+        position = :end
+    elseif 3 <= length(idx.args) <= 4 && (extent(idx.args[2]) || extent(idx.args[end]))
+        position = Expr(:call, idx.args...)
+        extent(position.args[2]) && (position.args[2] = :end)
+        extent(position.args[end]) && (position.args[end] = :end)
+        _is_range_position(position) || return ex
+    else
+        return ex
+    end
+    _is_array_param(plan, base) || base in _vector_value_names(plan) || return ex
+    return Expr(:ref, base, position)
+end
+
 # Indexing a model-level value, or one element of a column, has the same
 # meaning inside a scalar assignment and an array expression. Declared
 # arrays keep their axis validation; other values keep ordinary Julia reads.
 function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
+    ex = _linear_extent_ref(ex, plan)
     # Opaque result shapes cannot bypass the existing data-only index check.
     length(ex.args) == 2 && _check_gather_index(ex, plan, label, false)
     _collect_array_ref!(refs, ex, plan, label, bound;
@@ -4277,7 +4302,7 @@ function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
         _collect_assignment_refs!(refs, obj, plan, label, bound)
     end
     for i in ex.args[2:end]
-        (i === :(:) || _is_endpoint_position(i)) && continue
+        (i === :(:) || _is_endpoint_position(i) || _is_range_position(i)) && continue
         _collect_assignment_refs!(refs, i, plan, label, bound)
     end
     return nothing

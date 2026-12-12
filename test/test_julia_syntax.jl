@@ -295,6 +295,8 @@ end
         (:([x ^ 2 for x in z]), :definition), (:(sum(x ^ 2 for x in z)), :definition),
         (:(let c = 2a; c + 1 end), :definition), (:((x -> 2x)(t)), :definition),
         (:((x -> x ^ 2).(z)), :definition), (:(B[:]), :definition), (:(sum(B[:])), :observation),
+        (:(z[length(z)]), :definition), (:(z[2:length(z)]), :definition),
+        (:(B[2:length(B)]), :definition),
         (:([z w]), :definition), (:(z .* w'), :definition), (:(z / z), :definition),
         (:(exp(M)), :definition), (:(logistic(a)), :array_prior),
         (:(dot(v, w)), :definition), (:(dot(z, w)), :definition),
@@ -328,6 +330,13 @@ end
     for ex in (:(v .< 2 < 1 < v[999]), :(v .< 2 < 1 < log(b) < 1 .< w),
                :(0 < t + 1 < 3), :(v .< t + 1 < 3))
         @test julia_class(ex, :definition) === :same
+    end
+end
+
+@testset "real-valued positions remain invalid beside a length read ($DECISION)" begin
+    for ex in (:(z[t]), :(z[t:length(z)]), :(z[length(z) + t]))
+        @test !julia_value(ex, (; t = 0.5, z = [1., 2., 3.])).ok
+        @test clean_refusal(rkppl_outcome(ex, :definition))
     end
 end
 
