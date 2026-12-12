@@ -125,7 +125,9 @@ Julia's value now (refused or an internal error before):
   value, `(x -> x ^ 2).(z)`, is `broadcast`;
 - comprehensions and generators over one iterator, `[x ^ 2 for x in z]` and
   `sum(x ^ 2 for x in z)` (Julia's `map`), and `map(x -> x ^ 2, v)`, also as
-  an array prior's argument;
+  an array prior's argument. In a `@scan`, a generator such as
+  `sum(y[k] for k in 1:(t - 1))` retains its range so the scan can verify
+  that every read is in the history.
 - a `let` block of one expression, and an anonymous function applied in
   place, `(x -> 2x)(t)`;
 - `B[:]`, every entry in linear order (`vec(B)`); a field of a NamedTuple

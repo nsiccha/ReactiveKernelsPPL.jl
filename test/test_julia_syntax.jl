@@ -238,6 +238,33 @@ end
         conditioned = (:y,), mod = @__MODULE__)
 end
 
+@testset "a scan can prove which entries a generator reads" begin
+    history(range) = quote
+        w ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Normal(0, 1)
+            for t in 2:T
+                y[t] ~ Normal(w * sum(y[k] for k in $range), 1)
+            end
+        end
+    end
+    for y in ([0.2, -0.5], [0.2, -0.5, 0.1, 0.7])
+        data = (; y, T = length(y))
+        model = RKPPLModel(history(:(1:(t - 1))), @__MODULE__)
+        bound = model(; T = data.T) | (; y)
+        likelihood = prepare_query(build_kernel(bound), bound, :likelihood)
+        w = 0.3
+        expected = nl(y[1], 0, 1) +
+            sum(nl(y[t], w * sum(y[1:t-1]), 1) for t in 2:data.T)
+        @test Base.invokelatest(likelihood, [w]) ≈ expected
+        # Neither an unwritten entry nor index zero is in the history.
+        for invalid in (:(1:t), :(0:(t - 1)))
+            @test_throws SurfaceLoweringError lower_rkppl(history(invalid), data;
+                conditioned = (:y,), mod = @__MODULE__)
+        end
+    end
+end
+
 # ── Items 3 to 10: forms Julia accepts get Julia's value ───────────────
 # Each has Julia's value in every position that reads it, or RKPPL's own
 # refusal at lowering or binding; none is DIFFERENT, ACCEPTS or late.

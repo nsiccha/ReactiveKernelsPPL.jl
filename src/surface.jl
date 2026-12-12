@@ -4094,9 +4094,10 @@ end
 # (`Base.Broadcast.__dot__`). Comparison chains share their interior operands
 # and short-circuit scalar runs. Rewrite both before any pass reads the model
 # so later passes see the calls Julia evaluates (user decision `0qvzfus`).
-function _julia_surface_forms(ex, value::Bool = true)
+function _julia_surface_forms(ex; in_scan::Bool = false)
     ex isa Expr || return ex
     _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
+    in_scan = in_scan || _is_cell_scan_block(ex)
     if ex.head === :macrocall && !isempty(ex.args) &&
             _symbol_in(ex.args[1], (Symbol("@__dot__"), Symbol("@.")))
         body = last(ex.args)
@@ -4107,26 +4108,30 @@ function _julia_surface_forms(ex, value::Bool = true)
                 "which writes into an existing `$(body.args[1])`; define it with the " *
                 "macro on the right side, `$(body.args[1]) = @. $(repr(body.args[2]))`")
         end
-        return _julia_surface_forms(_undot_operators(Base.Broadcast.__dot__(body)), value)
+        return _julia_surface_forms(_undot_operators(Base.Broadcast.__dot__(body)); in_scan)
     end
     # The left side of a definition or a sample names what it writes; its
     # index expressions are values.
     if ex.head === :(=) && length(ex.args) == 2
-        return Expr(:(=), _julia_surface_target(ex.args[1]),
-            _julia_surface_forms(_value_block(ex.args[2])))
+        return Expr(:(=), _julia_surface_target(ex.args[1]; in_scan),
+            _julia_surface_forms(_value_block(ex.args[2]); in_scan))
     end
     if ex.head === :call && length(ex.args) == 3 && _symbol_in(ex.args[1], (:~, :.~))
-        return Expr(:call, ex.args[1], _julia_surface_target(ex.args[2]),
-            _julia_surface_forms(ex.args[3]))
+        return Expr(:call, ex.args[1], _julia_surface_target(ex.args[2]; in_scan),
+            _julia_surface_forms(ex.args[3]; in_scan))
     end
-    lifted = _julia_scope_form(ex)
-    lifted === nothing || return _julia_surface_forms(lifted, value)
+    # A scan proves bounds on history reads such as y[k] from the generator's
+    # k in 1:(t - 1). Turning it into map would separate k from its range.
+    if !(in_scan && ex.head in (:generator, :comprehension))
+        lifted = _julia_scope_form(ex)
+        lifted === nothing || return _julia_surface_forms(lifted; in_scan)
+    end
     operands = ex.head === :call ? Any[ex.args[1]; map(_value_block, ex.args[2:end])] :
         _is_dotted_call(ex) ? Any[ex.args[1], Expr(:tuple, map(_value_block, ex.args[2].args)...)] :
         ex.args
-    args = Any[_julia_surface_forms(a, value) for a in operands]
+    args = Any[_julia_surface_forms(a; in_scan) for a in operands]
     ex.head === :comparison && return _comparison_chain(args)
-    if value && ex.head === :ref && length(args) == 2 && args[2] === :(:)
+    if ex.head === :ref && length(args) == 2 && args[2] === :(:)
         # `x[:]` is every entry in linear order: Julia's `vec(x)`.
         return Expr(:call, :vec, args[1])
     end
@@ -4160,10 +4165,10 @@ function _literal_field(nt, f)
     return nothing
 end
 
-function _julia_surface_target(lhs)
+function _julia_surface_target(lhs; in_scan)
     Meta.isexpr(lhs, :ref) || return lhs
-    return Expr(:ref, _julia_surface_target(lhs.args[1]),
-        Any[_julia_surface_forms(a) for a in lhs.args[2:end]]...)
+    return Expr(:ref, _julia_surface_target(lhs.args[1]; in_scan),
+        Any[_julia_surface_forms(a; in_scan) for a in lhs.args[2:end]]...)
 end
 
 # A comprehension or generator over one iterator is Julia's `map` of its
