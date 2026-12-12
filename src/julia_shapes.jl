@@ -379,9 +379,15 @@ _shape_axes_text(ax::Tuple) = isempty(ax) ? "() (a scalar)" :
 function _shape_law_arguments(rhs, st, line, lookup, mod, names)
     _is_dotted_call(rhs) || return Any[]
     out = Any[]
-    for a in rhs.args[2].args
-        if _is_dotted_call(a) && first(a.args) isa Symbol &&
-                _builtin_rhs_head(first(a.args))
+    for (i, a) in enumerate(rhs.args[2].args)
+        # In MixtureModel.(vcat.(C1, C2), Ref(w)), Julia fuses the dotted
+        # calls. The vector constructed by vcat is one cell's components.
+        # Its length is not an observation axis. As in _map_rhs_arguments,
+        # descend into each component, including user-defined laws.
+        components = first(rhs.args) === :MixtureModel && i == 1 &&
+            _is_dotted_call(a) && first(a.args) === :vcat
+        if components || (_is_dotted_call(a) &&
+                (first(rhs.args) === :vcat || _builtin_rhs_head(first(a.args))))
             inner = _shape_law_arguments(a, st, line, lookup, mod, names)
             inner === nothing && return nothing
             append!(out, inner)

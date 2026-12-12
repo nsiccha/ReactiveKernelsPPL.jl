@@ -691,6 +691,34 @@ end
     end
 end
 
+@testset "a mixture takes its observation axes from component arguments" begin
+    ast = quote
+        m ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(m, 1), Normal.(2.0, 1)), Ref([0.3, 0.7]))
+    end
+    m = -0.5
+    for n in (1, 4)
+        y = [0.2i - 0.7 for i in 1:n]
+        data = (; y)
+        plan = lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__)
+        bound = bind_data(plan, data)
+        q = prepare_query(build_kernel(bound), bound, :likelihood)
+        law = MixtureModel([Normal(m, 1), Normal(2.0, 1)], [0.3, 0.7])
+        @test Base.invokelatest(q, [m]) ≈ sum(logpdf.(Ref(law), y))
+    end
+
+    # Refused under 0ydpxx9. The first component supplies a distinct mean
+    # per observation, so its three rows cannot fit a one-entry target.
+    wide = quote
+        m ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(x .+ m, 1), Normal.(2.0, 1)), Ref([0.3, 0.7]))
+    end
+    data = (; y = [0.2], x = [0.1, 0.4, 0.6])
+    @test_throws DimensionMismatch similar(data.y) .= data.x .+ m
+    plan = lower_rkppl(wide, data; conditioned = (:y,), mod = @__MODULE__)
+    @test_throws "larger than its left side" bind_data(plan, data)
+end
+
 @testset "an adjoint supplies a row of laws to a matrix response" begin
     # Decision 0ydpxx9. The singleton row expands across the response.
     # A square input can hide an incorrect alignment, so vary both axes.
