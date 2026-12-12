@@ -687,7 +687,16 @@ end
 @inline _sampler_direct(::SamplerQuery) = _caller_world() == Base.get_world_counter()
 
 """
+    prepare_sampler(plan, initial; backend, kwargs...) -> SamplerQuery
     prepare_sampler(built, plan, u0::AbstractVector{<:Real}; backend, on_error = nothing, retain = (), warm = false, native_forward_batch = false, nonallocating = :auto) -> SamplerQuery
+
+For one target, pass a bound plan, a model binding or a model with no inputs.
+For example, `prepare_sampler(plan, (; a = 0.0, s = 1.0); backend)` builds the
+graph and packs the named parameter values with [`unconstrain`](@ref). A real
+vector is already in packed coordinates. Both forms take the same sampler
+options, including `discrete` for integer state. The point is for preparation.
+To reuse a build or edit the graph, pass the result of [`build_kernel`](@ref)
+as the first argument and supply a packed vector.
 
 Prepare a reusable [`SamplerQuery`](@ref): the `:sampler`-cut value kernel
 plus a `prepare_ad` gradient with `active = :unconstrained`. `u0` is a
