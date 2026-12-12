@@ -465,8 +465,8 @@ function _expand_cell_slice_latents(st, taken, data::Set{Symbol})
         # latent: the cell's footprint is this index's block.
         push!(cells, Expr(:(=), block,
             Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))))
-        push!(cells, Expr(:(=), decl.cell,
-            Expr(:call, ref(:_ppl_cell_latent_block), block, :($dims[$pos]))))
+        value = _cell_latent_block_expr!(prelude, fresh, prefix, block, dims, pos, decl.axes)
+        push!(cells, Expr(:(=), decl.cell, value))
         push!(cells, Expr(:(=), Expr(:ref, Symbol(prior, :_cells), ivar), density))
         push!(priors, prior)
         push!(post, :($prior = sum($(Symbol(prior, :_cells)))))
@@ -868,14 +868,28 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
         block = fresh(Symbol(prefix, :_block))
         push!(cells, Expr(:(=), block,
             Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))))
-        push!(cells, Expr(:(=), cell, Expr(:call,
-            GlobalRef(@__MODULE__, :_ppl_cell_latent_block), block, :($dims[$pos]))))
+        value = _cell_latent_block_expr!(prelude, fresh, prefix, block, dims, pos, declared_axes)
+        push!(cells, Expr(:(=), cell, value))
         _push_cell_local!(cx, pos, position)
         cx.arrays[name] = (dims, pos)
         sites[site] = (name, dims)
     end
     return prelude, Expr(st.head, st.args[1:2]...,
         Expr(:for, loop.args[1], Expr(:block, cells...))), sites
+end
+
+# Backends that pad matrix rows need the shared storage shape as well as
+# this cell's dimensions. With no declared axes, binding determines rank.
+function _cell_latent_block_expr!(prelude, fresh, prefix, block, dims, pos, declared_axes)
+    value = Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_block), block, :($dims[$pos]))
+    isempty(declared_axes) || length(declared_axes) == 2 || return value
+    for axis in 1:2
+        capacity = fresh(Symbol(prefix, :_capacity, axis))
+        push!(prelude, Expr(:(=), capacity,
+            Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_capacity), dims, axis)))
+        push!(value.args, capacity)
+    end
+    return value
 end
 
 # A cell reading its array latent's block, or constraining its joint latent's
@@ -1293,10 +1307,15 @@ end
 ReactiveKernels._checked_alias_validator(::typeof(_ppl_cell_joint_checked)) =
     _ppl_cell_joint_check_rows
 
+_ppl_cell_latent_capacity(dims, axis) = 0
+_ppl_cell_latent_capacity(dims::AbstractVector{NTuple{2,Int}}, axis) =
+    maximum(d -> d[axis], dims; init=0)
+
 # A dotted cell latent's value at an index, from the view of its packed block
 # (`_ppl_cell_blocks`): a number, the vector itself, or an array of its
-# dimensions. The packed values are read in place. Only the view reaches the
-# packed array, so a footprint reads this index's block, never another's.
+# dimensions. Native views need no padding. Only the view reaches the packed
+# array, so a footprint reads this index's block, never another's.
+_ppl_cell_latent_block(block, dims, height, width) = _ppl_cell_latent_block(block, dims)
 _ppl_cell_latent_block(block, ::Tuple{}) = block[1]
 _ppl_cell_latent_block(block, ::Tuple{Int}) = block
 _ppl_cell_latent_block(block, dims::Tuple) = reshape(block, dims)

@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.407
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `jax_source` now supports a matrix of scalar draws per `@plate` index,
+  including `z[1:n, 1:2] .~ Normal.(0, 1)` in a repeated submodel. Row
+  counts may vary by index. The matrices of one latent must share a column
+  count, which `prepare_data` checks. Packed coordinates retain Julia's
+  column-major order.
+
 ## 0.1.406
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
