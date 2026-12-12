@@ -305,6 +305,32 @@ end
     @test julia_class(ex, position) === :same
 end
 
+@testset "chained comparisons share operands and keep scalar guards" begin
+    # 0qvzfus. Count calls on the expression before and after the surface
+    # rewrite. The counter is only an observer of Julia's evaluation rules.
+    for ex in (:(0 < counted(a) < 2), :(v .< counted(a) < 2),
+               :(0 < counted(a) .< v), :(v .< counted(a) .< w))
+        calls = Ref(0)
+        counted = x -> begin
+            calls[] += 1
+            x
+        end
+        env = (; DATA..., counted)
+        native = julia_value(ex, env)
+        @test native.ok && calls[] == 1
+        calls[] = 0
+        normalized = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), env)
+        @test normalized.ok && calls[] == 1
+        @test same(normalized.value, native.value)
+    end
+    # A dotted link combines whole scalar runs. Julia never reads v[999]
+    # or computes log(b) in these false runs, even with dots on both sides.
+    for ex in (:(v .< 2 < 1 < v[999]), :(v .< 2 < 1 < log(b) < 1 .< w),
+               :(0 < t + 1 < 3), :(v .< t + 1 < 3))
+        @test julia_class(ex, :definition) === :same
+    end
+end
+
 @testset "one entry of data in a response's named definition" begin
     for read in (:(M[2, 3]), :(M[end, end]), :(M[end - 1, 1]), :(v[n]), :(v[n - 1]))
         ast = Expr(:block, SAMPLED.t, :(loc = $read), :(y .~ Normal.(loc, s)))

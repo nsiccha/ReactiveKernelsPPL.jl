@@ -4075,10 +4075,9 @@ end
 
 # ── Julia's own spellings of broadcasts and comparison chains ─────────
 # `@. ex` is Julia's syntactic rewrite of `ex` into dotted calls
-# (`Base.Broadcast.__dot__`); a chain `a < b < c` is `(a < b) && (b < c)`, and
-# `(a .< b) .& (b .< c)` when any of its comparisons is dotted. Both are
-# rewritten here, before any pass reads the model, so every later pass sees
-# the calls Julia evaluates (user decision `0qvzfus`).
+# (`Base.Broadcast.__dot__`). Comparison chains share their interior operands
+# and short-circuit scalar runs. Rewrite both before any pass reads the model
+# so later passes see the calls Julia evaluates (user decision `0qvzfus`).
 function _julia_surface_forms(ex, value::Bool = true)
     ex isa Expr || return ex
     _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return ex
@@ -4275,17 +4274,33 @@ function _value_block(ex)
     return _value_block(last(items))
 end
 
+# `v .< a < b < c` means `(v .< a) .& ((a < b) && (b < c))`.
+# In particular, the dotted link does not make the read of c eager.
 function _comparison_chain(args)
-    pairs = Any[]
-    dotted = false
-    for k in 2:2:length(args)-1
-        op = args[k]
-        dotted |= op isa Symbol && _undotted_operator(op) !== nothing
-        push!(pairs, Expr(:call, op, args[k-1], args[k+1]))
+    ops = args[2:2:end]
+    dotted = [op isa Symbol && _undotted_operator(op) !== nothing for op in ops]
+    values = args[1:2:end]
+    # Bind a computed middle operand once, where Julia first needs it. A
+    # dotted neighbour needs it even if a scalar comparison short-circuits.
+    refs = copy(values)
+    for i in 2:length(values)-1
+        values[i] isa Expr && (refs[i] = ReactiveKernels._kernel_gensym(:_rkppl_compared))
     end
-    # A dotted chain is `(a .< b) .& (b .< c)`, the broadcast of `&`.
-    dotted && return foldl((a, b) -> Expr(:., :&, Expr(:tuple, a, b)), pairs)
-    return foldr((a, b) -> Expr(:&&, a, b), pairs)
+    bind(i, body) = refs[i] === values[i] ? body :
+        Expr(:call, GlobalRef(Base, :|>), values[i], Expr(:->, refs[i], body))
+    groups = Any[]
+    for i in reverse(eachindex(ops))
+        pair = Expr(:call, ops[i], refs[i], refs[i+1])
+        if !dotted[i] && i < length(ops) && !dotted[i+1]
+            pair = bind(i+1, Expr(:&&, pair, pop!(groups)))
+        end
+        push!(groups, pair)
+    end
+    out = foldl((a, b) -> Expr(:., :&, Expr(:tuple, a, b)), Iterators.reverse(groups))
+    for i in length(values)-1:-1:2
+        (dotted[i-1] || dotted[i]) && (out = bind(i, out))
+    end
+    return out
 end
 
 function _module_own_heads(ex, mod::Module)

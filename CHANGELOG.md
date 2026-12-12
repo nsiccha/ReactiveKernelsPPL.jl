@@ -107,8 +107,10 @@ Julia's value now (refused or an internal error before):
 - postfix `'` in every position: `v' * w`, `z' * w`, `X' * X`, `v .+ w'`;
 - an inline literal power of integer data, `y .~ Normal.(n ^ -1, s)`, is
   `Base.literal_pow`, `1 / n` (a `DomainError`);
-- chained comparisons `a < b < 2` and `z .< 2 .< w`, `@. v + w * 2`,
-  `ifelse.(z .> 1, 1.0, 0.0)` of a sampled `z`;
+- chained comparisons `a < b < 2` and `z .< 2 .< w` evaluate each middle
+  operand once when needed. In `v .< a < b < c`, Julia skips `c` if
+  `a < b` is false.
+- `@. v + w * 2` and `ifelse.(z .> 1, 1.0, 0.0)` of a sampled `z`.
 - matrix functions of a square data matrix (`exp(M)`, `sqrt(M)`, `M ^ 2`);
   of a vector they are refused, naming `exp.(v)`, as Julia has no method;
 - dotted operators outside the elementwise vocabulary, as Julia's broadcast
