@@ -101,10 +101,17 @@ end
     # refused: a dotted `Categorical` constructs one law per simplex entry, as
     # in Julia, and a lone probability below one is no distribution (0.1.291).
     # The shared law is `Categorical(s)`.
-    elementwise = bind_data(lower_rkppl(quote
+    dotted = lower_rkppl(quote
         s ~ Dirichlet([1.0, 2.0, 3.0])
         y .~ Categorical.(s)
-    end, cats; conditioned = cats), cats)
+    end, (:y,); conditioned = (:y,))
+    # The three laws cannot broadcast to four outcomes (0ydpxx9).
+    err = try bind_data(dotted, cats); nothing catch e; e end
+    @test err isa ContractValidationError
+    message = sprint(showerror, err)
+    @test occursin("(3,)", message) && occursin("(4,)", message)
+    # Match the lengths to isolate the original probability-domain check.
+    elementwise = bind_data(dotted, Dict(:y => cats[:y][1:3]))
     elementwise_built = build_kernel(elementwise)
     @test_throws DomainError Base.invokelatest(
         prepare_query(elementwise_built, elementwise, :likelihood),

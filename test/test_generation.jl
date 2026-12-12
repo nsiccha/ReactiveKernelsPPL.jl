@@ -79,10 +79,10 @@ end
 end
 
 @testset "joint prior uses a single realization of each ancestral site" begin
-    # The dependent site is deliberately declared first.
+    # Declare the parent before its dependent site (decision 1c6l3c5).
     m = @rkppl begin
-        b ~ DrawFixtures.Shift(a)
         a ~ Normal(mu, 1)
+        b ~ DrawFixtures.Shift(a)
         v[1:k] .~ Normal.(b, 0.5)
         s ~ Dirichlet(alpha)
         L ~ LKJCholesky(3, 1.5)
