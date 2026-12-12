@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.414
+
+ReactiveKernelsPPL now supports ReactiveKernels 0.2 as well as 0.1.694
+and later 0.1 releases.
+
+- Generated kernels use `@recipe name = …` when they define a supplied
+  argument or give a name a second producer. Examples include a bound
+  scalar `T` and the checked values of an observed `@scan` array.
+  The same declarations appear in `kernel_expr`, fresh builds and
+  cached builds.
+- A generated plate follows the definitions of values its cells capture.
+  For example, a scan whose initial distribution uses `h = mu + T` emits
+  `h` before the plate that scores the first observation.
+- Generated kernels reconstruct a scan trajectory before computing a
+  quantity such as `sqrt.(h)` from it, including inline scale arguments.
+- Generated parameter transforms follow the definitions of their bounds,
+  including intermediate values such as `h = a + 1`. Packed coordinates
+  keep their original positions.
+
 ## 0.1.413
 
 Requires ReactiveKernels 0.1.694. Update older pins before resolving.
