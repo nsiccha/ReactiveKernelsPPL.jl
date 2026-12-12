@@ -38,6 +38,31 @@ end
         (; y=[0.1], x=[0.2], lo=1, hi=2))
 end
 
+@testset "a derived observation under a caller-owned law has its own rows" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(outcome)
+            z[i] ~ Normal(a, 1)
+        end
+        selected = raw[rows]
+        selected .~ LogDensity.(normal, a, 1)
+        outcome .~ Normal.(z, 1)
+    end
+    plan = lower_rkppl(ast, (:raw, :rows, :outcome); mod=@__MODULE__,
+        conditioned=(:selected, :outcome))
+    raw = [0.2, 0.6, -0.5]
+    outcome = collect(0.1:0.1:0.8)
+    for rows in ([3], [3, 1], Int[])
+        bound = bind_data(plan, (; raw, rows, outcome))
+        @test bound.n_obs == length(outcome)
+        built = build_kernel(bound)
+        u = unconstrain(built.layout, (; a=0.1, z=zeros(length(outcome))))
+        terms = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+        @test terms.selected ≈ logpdf.(Normal(0.1, 1), raw[rows])
+        @test terms.outcome ≈ logpdf.(Normal(0, 1), outcome)
+    end
+end
+
 @testset "an observation count from a destructured size stays data" begin
     ast = quote
         N, D = size(X)
