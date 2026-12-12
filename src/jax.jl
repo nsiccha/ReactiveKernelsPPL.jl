@@ -6,7 +6,7 @@
 
 """
     jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
-               cells = nothing, structure = false) -> JAXSource
+               cells = nothing, structure = false, runtime_checks = :raise) -> JAXSource
 
 A Python module for the `build_kernel` output `built`, evaluating the program
 with `jax.numpy` over the sampler boundary: the packed unconstrained
@@ -95,12 +95,22 @@ Nested parameters use nested dictionaries. Integer arrays retain their
 declared shape; these values occupy no continuous coordinates. Differentiate
 with respect to `u`, keeping the integer state fixed.
 
-Where a numerical method cannot evaluate the model (a
-`ReactiveKernels.NumericalFailure` natively, such as an ODE solve that fails
-or exceeds its step budget), the density functions answer `-inf`, as the
-native sampler targets answer `-Inf`, also from a plate cell, a scan step or a
-branch, under `jax.jit`, `jax.grad` and `jax.vmap`; their gradient there is
-unspecified. `constrain` raises there. Any other runtime check still raises.
+By default (`runtime_checks = :raise`), ordinary runtime checks raise.
+Use `runtime_checks = :nan` to handle them on the device in `log_density`,
+`log_prior`, `log_likelihood` and `log_jacobian`. The first failure in a
+call determines its result. An ordinary check gives NaN in this mode.
+A numerical failure first (such as an ODE solve exceeding its step
+budget) gives `-inf` in either mode, as the native sampler returns `-Inf`.
+A failed plate cell or scan step affects only its own chain under
+`jax.vmap`. Gradients at failures are unspecified. `prepare_data` and
+`constrain` still raise.
+
+With `:nan`, pass the uncompiled function to
+`model.explain(model.log_density, u, **prepared)` to raise the first error
+at that point or return `None` on success. Device checks require the JAX
+fork with `checkify.Error.has_error` and the differentiation fixes described
+in `ReactiveKernels.jax_source`. Independent callbacks, including Equinox
+checks in Diffrax, are unaffected.
 
 Module constants describe the inputs: `DIMENSION` (the length of
 `unconstrained`), `PARAMETERS` (each parameter's 0-based `start`/`stop` in
@@ -131,13 +141,14 @@ translates it needs no `Base.invokelatest`.
 """
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
                            float_type = Float64, plate_layout = nothing, cells = nothing,
-                           structure::Bool = false) =
+                           structure::Bool = false, runtime_checks = :raise) =
     # In the latest world, as `ReactiveKernels.jax_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
-            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure)
+            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure,
+                           runtime_checks)
         end
     end
 # A binding is the plan `bind_data` lowers it to (`_bound_plan`), here and for
@@ -145,7 +156,7 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
-                        cells = nothing, structure::Bool = false)
+                        cells = nothing, structure::Bool = false, runtime_checks = :raise)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[jax] jax_source requires a bound plan (bind_data first)"))
@@ -319,7 +330,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         jax_source(spec; have, functions, types, constants, module_docstring = module_doc, data,
                    definitions, definitions_module = PPLGeneratedModels,
                    keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
-                   function_docs, float_type, plate_layout,
+                   function_docs, float_type, plate_layout, runtime_checks,
                    source_regions = _jax_submodel_regions(built, plan),
                    rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
     end

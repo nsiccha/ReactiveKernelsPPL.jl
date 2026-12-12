@@ -49,6 +49,10 @@ end
         @test got.grad ≈ g rtol = 1e-4
         @test rk_jax_evaluate(src, :log_density, (bad, args...); prepare = :arguments).value == -Inf
         @test rk_jax_evaluate(src, :log_likelihood, (bad, args...); prepare = :arguments).value == -Inf
+        # A failed numerical solve still rejects with -Inf in the mode
+        # that maps ordinary check failures to NaN.
+        device = jax_source(built, plan; runtime_checks = :nan)
+        @test rk_jax_evaluate(device, :log_density, (bad, args...); prepare = :arguments).value == -Inf
         # The prior and the constrained values do not solve the ODE.
         prior = prepare_query(built, plan, :prior)
         @test rk_jax_evaluate(src, :log_prior, (bad, args...); prepare = :arguments).value ≈
