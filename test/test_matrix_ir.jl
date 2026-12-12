@@ -279,7 +279,8 @@ end
         y .~ Normal.(mu, 1.0)
     end, (:y, :x1); conditioned = (:y, :x1))
     @test isempty(plan.population_priors)
-    # Undotted negation folds the sign (affine unary-minus precedent).
+    # Undotted negation applies to the whole product. Check the likelihood
+    # independently of whether the predictor carries a sign or reads mu.
     plan = lower_rkppl(quote
         X = hcat(ones(length(x1)), x1)
         b[axes(X, 2)] .~ Normal.(1.0, 2.0)
@@ -288,7 +289,14 @@ end
     end, (:y, :x1); conditioned = (:y, :x1))
     @test isempty(plan.population_priors)
     @test only(plan.array_parameters).args == (arg1 = 1.0, arg2 = 2.0)
-    @test only(only(plan.predictors).terms).options.sign == -1
+    x = [0.6, 0.2, -0.5]
+    y = [0.3, 1.3, -1.2]
+    bound = bind_data(plan, Dict(:x1 => x, :y => y))
+    built = build_kernel(bound)
+    for u in ([0.7, -0.2], [-0.2, 0.7])
+        expected = -(hcat(ones(length(x)), x) * u)
+        @test _query(built.spec, bound, :likelihood, u) ≈ sum(logpdf.(Normal.(expected, 1), y))
+    end
     plan = lower_rkppl(quote
         X = hcat(ones(length(x1)), x1)
         b1[axes(X, 2)] .~ Normal.(0, 1)
@@ -451,13 +459,29 @@ end
                 @test_throws MethodError Normal(ones(2,2), 1.0)
                 @test_throws MethodError Normal(0.0, ones(2,2))
             else
-                @test err isa ContractValidationError &&
-                    occursin("simplex response", sprint(showerror, err))
+                # The general constructor path accepts data or computed
+                # probabilities. Binding sees that X is a whole matrix.
+                @test err === nothing
+                plan = lower_rkppl(ast, data; conditioned = data)
+                cols = Dict{Symbol,Any}(:x1 => [0.1, 0.2])
                 if occursin("multinomial", msg)
-                    @test_throws MethodError Multinomial(10, ones(2,2))
+                    cols[:c1] = [3, 5]
+                    cols[:c2] = [7, 5]
+                    @test_throws MethodError Multinomial.(10, Ref(hcat(ones(2), cols[:x1])))
                 else
-                    @test_throws MethodError Categorical(ones(2,2))
+                    cols[:y] = [1, 2]
+                    @test_throws MethodError Categorical(hcat(ones(2), cols[:x1]))
                 end
+                refusal = try
+                    bind_data(plan, cols)
+                catch e
+                    e
+                end
+                @test refusal isa ContractValidationError
+                message = sprint(showerror, refusal)
+                @test occursin("MethodError", message)
+                @test occursin("eachrow(P)", message)
+                @test occursin("0qvzfus", message)
             end
         end
     end

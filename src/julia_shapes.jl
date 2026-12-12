@@ -170,6 +170,28 @@ end
 const _SHAPE_SCALAR_LAWS = setdiff(union(_SCALAR_PRIOR_HEADS,
     Set{Symbol}(_SCALAR_RESPONSE_HEADS), Set{Symbol}(_FUSED_RESPONSE_HEADS)), (:Categorical,))
 
+# A single probability vector is one constructor argument. A whole matrix
+# has no such Julia method. In a dotted call only a shared matrix (Ref)
+# reaches the constructor intact. eachrow(P) instead supplies vectors.
+_shape_probability_law(f, n) =
+    (f === :Categorical && n == 1) || (f === :Multinomial && n == 2)
+
+function _shape_matrix_probabilities(f, st, line)
+    throw(_ShapeRefusal("$(_shape_where(st, line)) passes a matrix as the " *
+        "probabilities of `$f`. Julia has no such method (`MethodError`). " *
+        "Pass a probability vector, or use `eachrow(P)` in a dotted constructor " *
+        "for one vector per row (decision `0qvzfus`)"))
+end
+
+function _shape_shared_probabilities(law, st, line, lookup, mod, names)
+    Meta.isexpr(law, :call) && !isempty(law.args) || return
+    f = first(law.args)
+    _shape_probability_law(f, length(law.args) - 1) || return
+    p = _shape_value(last(law.args), st, line, lookup, mod, names)
+    p isa AbstractMatrix && _shape_matrix_probabilities(f, st, line)
+    return nothing
+end
+
 # A `~` with one law constructs it from its arguments, as Julia does: each is
 # evaluated, and a scalar family's argument is a number. A wrapper
 # (`truncated(Normal(m, s), lo, hi)`) constructs the law it wraps.
@@ -181,6 +203,8 @@ function _shape_one_law(law, st, line, lookup, mod, names)
         isempty(args) || _shape_one_law(first(args), st, line, lookup, mod, names)
         return nothing
     end
+    _shape_probability_law(f, length(args)) &&
+        return _shape_shared_probabilities(law, st, line, lookup, mod, names)
     f in _SHAPE_SCALAR_LAWS || return nothing
     for (position, a) in enumerate(args)
         v = _shape_value(a, st, line, lookup, mod, names)
@@ -392,7 +416,11 @@ _shape_axes_text(ax::Tuple) = isempty(ax) ? "() (a scalar)" :
 # written without a dot is one law for every entry. `nothing` when any
 # argument has no value here.
 function _shape_law_arguments(rhs, st, line, lookup, mod, names)
-    _is_dotted_call(rhs) || return Any[]
+    if !_is_dotted_call(rhs)
+        law = _is_ref_call(rhs) ? rhs.args[2] : rhs
+        _shape_shared_probabilities(law, st, line, lookup, mod, names)
+        return Any[]
+    end
     out = Any[]
     for (i, a) in enumerate(rhs.args[2].args)
         # In MixtureModel.(vcat.(C1, C2), Ref(w)), Julia fuses the dotted
@@ -411,6 +439,11 @@ function _shape_law_arguments(rhs, st, line, lookup, mod, names)
             _shape_known(v) || return nothing
             push!(out, v)
         end
+    end
+    f = first(rhs.args)
+    if _shape_probability_law(f, length(out)) && last(out) isa Base.RefValue{<:AbstractMatrix}
+        # A broadcast over zero trials constructs no laws.
+        any(isempty, _shape_combined(out)) || _shape_matrix_probabilities(f, st, line)
     end
     return out
 end
