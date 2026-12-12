@@ -132,10 +132,11 @@ end
 # reads that latent.
 @testset "a per-observation latent transform keeps its LatentTerm" begin
     latent_location(defs...) = Expr(:block,
-        :(sigma ~ Exponential(1)), defs...,
+        :(sigma ~ Exponential(1)),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
             Expr(:for, :(i = eachindex(x_obs)),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        defs...,
         :(y .~ Normal.(w, sigma)), :(x_obs .~ Normal.(x_true, 0.5)))
     for (defs, column) in (((:(a ~ Normal(0, 1)), :(w = a .+ x_true)), :w),
             ((:(w = x_true),), :x_true),

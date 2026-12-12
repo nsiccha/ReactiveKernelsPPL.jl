@@ -13,7 +13,7 @@ function _cap_range_fixture(kind, n)
         :x => kind === :axis1_matrix_inactive ? hcat(x, fill(-1.0, n)) : x)
     # Selection is independent of missingness: unselected entries remain
     # present, and changing them must not change the authored density.
-    observed = kind in (:top_singleton, :singleton, :inactive, :singleton_latent) ?
+    observed = kind in (:top_singleton, :top_wide, :singleton, :inactive, :singleton_latent) ?
         (1:min(n, 1)) : literal ? rows : (1:n)
     selected = falses(size(data[:y]))
     selected[observed] .= true
@@ -32,12 +32,13 @@ function _cap_range_fixture(kind, n)
         push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
             Expr(:for, Expr(:(=), :i, Expr(:call, :(:), first(rows), last(rows))),
                 Expr(:block, :(mu = a + b * x[i]), Expr(:call, :~, lhs, :(Normal(mu, 0.7)))))))
-    elseif kind in (:cross_index, :cross_axis, :colon, :top_singleton)
+    elseif kind in (:cross_index, :cross_axis, :colon, :top_singleton, :top_wide)
         push!(ast.args, :(mu = a .+ b .* x))
         lhs = kind === :cross_index ? :(y[eachindex(x)]) :
             kind === :cross_axis ? :(y[axes(x, 1)]) :
             kind === :colon ? :(y[:]) : :(y[axes(y, 2)])
-        push!(ast.args, Expr(:call, :.~, lhs, :(Normal.(mu, 0.7))))
+        location = kind === :top_singleton ? :(mu[axes(y, 2)]) : :mu
+        push!(ast.args, Expr(:call, :.~, lhs, :(Normal.($location, 0.7))))
     else
         iterator = kind === :cross_cell ? :(eachindex(x)) :
             kind in (:free_matrix, :longer_inactive) ? :(eachindex(y)) :
@@ -72,8 +73,10 @@ function _cap_range_fixture(kind, n)
             return [logpdf(Normal(p.a + p.b * (kind === :inactive ? sqrt(x[i]) : x[i]), 0.7), y[i])
                 for i in axes(y, 2)]
         end
-        observed = kind === :top_singleton ? y[axes(y, 2)] : y
-        return logpdf.(Normal.(p.a .+ p.b .* x, 0.7), observed)
+        if kind === :top_singleton
+            return [logpdf(Normal(p.a + p.b*x[i], 0.7), y[i]) for i in axes(y, 2)]
+        end
+        return logpdf.(Normal.(p.a .+ p.b .* x, 0.7), y)
     end
     function oracle(v)
         p = constrain(built.layout, v)
@@ -91,6 +94,9 @@ function _cap_range_fd(f, u)
 end
 
 @testset "response ranges preserve Julia indexing and selected cells" begin
+    # Decision 0ydpxx9. axes(y, 2) selects one entry of a vector. It
+    # cannot take four laws unless the observation is explicitly repeated.
+    @test_throws "larger than its left side" _cap_range_fixture(:top_wide, 4)
     for kind in (:cross_index, :cross_axis, :colon, :top_singleton,
             :cross_cell, :free_matrix, :longer_inactive, :singleton, :inactive,
             :matrix, :singleton_latent, :axis1_matrix_inactive, :literal_tail,

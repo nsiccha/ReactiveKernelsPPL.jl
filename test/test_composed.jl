@@ -307,8 +307,8 @@ end
     # derived column — test_fallback.jl).
     twice = lower_rkppl(quote
         a ~ Normal(0, 1)
-        th = a .+ b .* xs
         b ~ Normal(0, 1)
+        th = a .+ b .* xs
         eta = b .* th
         y .~ Bernoulli.(logistic.(eta))
     end, (:y, :xs); conditioned = (:y, :xs))

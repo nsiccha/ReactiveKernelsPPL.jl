@@ -143,8 +143,8 @@ end
         R2 ~ Beta(1, 1)
         phi ~ Dirichlet([1.0, 1.0])
         a ~ Normal(0, 1)
-        mu = a .+ c[g]
         c[1:length(levels(g))] .~ Normal.(0, sqrt.(phi .* R2 ./ (1 / 3)))
+        mu = a .+ c[g]
         y .~ Normal.(mu, 1)
     end
     _admission_check(ast, data, q -> begin
