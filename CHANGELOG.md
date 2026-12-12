@@ -30,6 +30,9 @@ Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
 - A generated plate now follows the definitions of values its cell captures.
   For example, an observed `@scan` whose first distribution uses `h = mu + T`
   emits `h` before the plate that scores the first observation.
+- Generated parameter transforms follow the definitions of their bounds,
+  including intermediate values such as `h = a + 1`. Packed coordinates
+  keep their original positions.
 - The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
   release that accepts `@recipe` without options. The source pin is
   `ff3dda017`.

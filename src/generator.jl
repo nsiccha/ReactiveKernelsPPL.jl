@@ -677,6 +677,9 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     _has_integer_parameters(plan) && insert!(args, 2, :(_ppl_discrete::NamedTuple))
     append!(stmts, _named_value_statements(plan,
         Expr[args..., transforms..., coefs..., conditioned..., values...]))
+    if any(_dynamic_bounds, layout.entries)
+        stmts = _order_transform_inputs(stmts, length(transforms), args)
+    end
     append!(stmts, likelihoods)
     append!(stmts, priors)
     append!(stmts, _log_jacobian_statements(plan, layout; density_sites))
@@ -684,6 +687,39 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     push!(stmts, :(return posterior))
     sig = Expr(:call, name, args...)
     return Expr(:(=), sig, Expr(:block, stmts...))
+end
+
+# Coordinates follow packing order, but a transform can read another
+# constrained parameter or an ordinary definition such as h = a + 1.
+# Emit just those prerequisites ahead of their consumer. Follow the actual
+# generated reads, including temporaries, and leave the other statements in
+# place. A supplied value is already available without its alternate recipe.
+function _order_transform_inputs(stmts, ntransforms, args)
+    producer = Dict{Symbol,Int}()
+    for (i, st) in enumerate(stmts), name in _assigned_names(st)
+        get!(producer, name, i)
+    end
+    for arg in args, name in _bound_target_names(arg)
+        delete!(producer, name)
+    end
+    seen = falses(length(stmts))
+    ordered = Expr[]
+    function emit(i)
+        seen[i] && return
+        seen[i] = true
+        st = stmts[i]
+        if Meta.isexpr(st, :(=), 2)
+            reads = _statement_value_reads!(Set{Symbol}(), st.args[2])
+            # Use statement order to break ties, independent of set iteration.
+            deps = sort!(Int[producer[n] for n in reads if haskey(producer, n)])
+            foreach(emit, deps)
+        end
+        push!(ordered, st)
+        return
+    end
+    foreach(emit, 1:ntransforms)
+    append!(ordered, stmts[.!seen])
+    return ordered
 end
 
 # An authored alias the lowering absorbed into the value it names keeps its
@@ -1690,9 +1726,9 @@ function _selected_elementwise_plate(ex, plan)
         Expr(:->, Expr(:tuple, lanes...), Expr(:block, stmts...)))
 end
 
-# Scalar + derived assignments in topo order (params already constrained
-# above, so every scalar name resolves; derived columns resolve as locals
-# for the recipes below). Unannotated: Int temporaries (e.g. `length`)
+# Scalar + derived assignments in topo order. A transform that reads one
+# of these definitions follows it in the assembled kernel.
+# Unannotated: Int temporaries (e.g. `length`)
 # must not meet a Float64 assertion.
 function _assignment_statements(plan::StructuralPlan;
         layout::LayoutTable,
