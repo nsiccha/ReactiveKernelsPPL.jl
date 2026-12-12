@@ -695,6 +695,7 @@ end
 function _place_merge_inputs!(out, added, edits, scope)
     isempty(added) && return out
     rank = IdDict(st => i for (i, st) in enumerate(edits))
+    slot = collect(eachindex(out))
     for raw in Iterators.reverse(added)
         pos = findfirst(st -> st === raw, out)
         pos === nothing && continue # removed or replaced by another edit
@@ -709,7 +710,8 @@ function _place_merge_inputs!(out, added, edits, scope)
             members = _joint_statement_members(st)
             members === nothing ? (_merge_stem(_stmt_lhs(st)),) : members
         end
-        for i in 1:pos-1
+        for i in eachindex(out)
+            i == pos && continue
             consumer = out[i]
             consumer isa Expr || continue
             # At a use site, v[i].z is the cell's private z. Resolve paths
@@ -718,19 +720,22 @@ function _place_merge_inputs!(out, added, edits, scope)
             reads = _value_reads!(Set{Symbol}(), resolved)
             any(in(reads), names) || continue
             if 0 < get(rank, consumer, 0) < rank[raw]
-                # Direct scoped edits run during expansion, after the
-                # caller's order check. Ordinary edits are checked there.
+                # Direct scoped edits run after the caller's order check.
+                # Leave ordinary forward reads for the lowering diagnostic.
                 if scope !== nothing
                     name = first(n for n in names if n in reads)
                     _definition_order_failure(name, consumer, nothing, _order_where(raw), "in a scoped merge, ")
                 end
+                slot[pos] = pos
                 break
             end
-            deleteat!(out, pos)
-            insert!(out, i, raw)
-            break
+            slot[pos] = min(slot[pos], slot[i])
         end
     end
+    # Insert siblings at the same slot in their original order. Inserting
+    # them one by one in reverse would swap their sampler coordinates.
+    any(i -> slot[i] != i, eachindex(out)) || return out
+    permute!(out, sortperm(eachindex(out); by = i -> (slot[i], slot[i] == i)))
     return out
 end
 

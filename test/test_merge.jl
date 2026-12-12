@@ -168,6 +168,17 @@ end
         z[1:3] .~ Normal.(0, 1)
     end)
     @test_throws "reads `z` before" _lower_y(backward)
+    siblings = Base.merge(base, quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 2)
+        y .~ Normal.(mu + b + a, 1)
+    end)
+    @test _plans_equal(_lower_y(siblings), _lower_y(@rkppl begin
+        mu ~ Normal(0, 1)
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 2)
+        y .~ Normal.(mu + b + a, 1)
+    end))
     bu, bh = used() | (; y = Y), hand_used() | (; y = Y)
     u = [0.1, -0.2, 0.4, 0.3]
     @test _query(build_kernel(bu).spec, bu, :posterior, u) ==
