@@ -3521,15 +3521,9 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
     elseif r.family === VonMisesFam
         return _vonmises_plate_stmts(r, plan, node, pw)
     elseif r.family in (BinomialLogitFam, BinomialProbitFam, BinomialCloglogFam)
-        # Base GLM case: fused whole-vector reduction with the data-only
-        # binomial coefficient a named recipe that preparation folds.
-        r.evidence.kind === :none && r.weights === nothing &&
-            r.range === nothing && r.mi_jobs === nothing && r.link === LogitLink &&
-            !haskey(plan.columns, _observed_mask_name(r.response)) &&
-            !_is_bare_param_location(r, plan) &&
-            !_cell_broadcast_response(plan, r) &&
-            _wholevec_location(r, plan) && _wholevec_trials(r, plan) &&
-            return _binomial_wholevec_stmts(r, plan, node)
+        # Sum the law's signed logit kernels as for Bernoulli. Subtracting
+        # two vector totals can lose another row or overflow both totals
+        # even when every log density is finite.
         return _binomial_plate_stmts(r, plan, node, pw)
     elseif r.family === BinomialProbFam
         return _binomial_prob_plate_stmts(r, plan, node, pw)
@@ -3967,37 +3961,6 @@ function _latent_rows(plan::StructuralPlan, name::Symbol)
     end
     i = findfirst(p -> p.name === name, plan.plate_parameters)
     return i === nothing ? nothing : _plate_rows(plan, plan.plate_parameters[i])
-end
-
-# The fused whole-vector Binomial likelihood (`dot(y, η)`) needs one
-# location entry per response entry. A latent vector keeps its own length and
-# broadcasts as a Julia array does (one entry stretches over every row), and so
-# does a response: a number or one-entry `y` stretches over a longer location.
-# The plate path evaluates that, so fusion requires equal lengths.
-function _wholevec_location(r::LikelihoodSpec, plan::StructuralPlan)
-    _is_latent_location(r, plan) || !_broadcast_affine(plan, _predictor(plan, r.predictor)) ||
-        return false
-    return _wholevec_rows(r, plan)
-end
-
-# The location has one row per response entry. A predictor that broadcasts a
-# scalar intercept over a vector summand still has those rows; whether that
-# predictor is read whole is the caller's choice.
-function _wholevec_rows(r::LikelihoodSpec, plan::StructuralPlan)
-    y = get(plan.columns, r.response, nothing)
-    rows = y isa AbstractVector ? length(y) : nothing
-    _is_latent_location(r, plan) && return _latent_rows(plan, r.predictor) == rows
-    pred = _predictor(plan, r.predictor)
-    # A predictor that reads or feeds several row counts (singleton operands
-    # broadcast over responses of different lengths) has no single row
-    # count, so it is not read whole.
-    length(_value_row_counts(plan, pred.name)) > 1 && return false
-    _predictor_rows(plan, pred.name) == rows || return false
-    return all(pred.terms) do t
-        t.kind === LatentTerm || return true
-        n = _latent_rows(plan, only(t.columns))
-        return n === nothing || n == rows
-    end
 end
 
 # A bare sampled-parameter location (constrained-scale, no link inversion):
@@ -4527,15 +4490,35 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
-# The data-only normalizer sums of likelihood `label`: the plate split's
-# (`_additive_plate_stmts!`, a count law or one whose
-# `observation_logdensity_split` holds) and the fused Binomial form's
-# (`_binomial_wholevec_stmts`). Preparation folds each to one constant, and the
-# C++ entries take it as an input their data entry computes
-# (`_entry_normalizers`).
+# C++ entries take the folded normalizers as named inputs in sorted order
+# (`_entry_normalizers`). Preserve the published binomial-coefficient field
+# for exactly the inputs that previously used a whole-vector reduction.
 _normalizer_name(label) = Symbol(:_ppl_lnorm_, label)
 _lchoose_name(label) = Symbol(:_ppl_lchoose_, label)
 _normalizer_names(label) = (_normalizer_name(label), _lchoose_name(label))
+
+# Called only for split likelihoods. A scalar trial count or one per row,
+# with a matching vector of logits, used the lchoose field. A singleton
+# column stretched over more rows kept the ordinary lnorm field.
+function _uses_lchoose(r::LikelihoodSpec, plan::StructuralPlan)
+    r.family === BinomialLogitFam && r.link === LogitLink && r.weights === nothing &&
+        !_is_bare_param_location(r, plan) || return false
+    y = plan.columns[r.response]
+    y isa AbstractVector || return false
+    rows = length(y)
+    trials = r.trials isa Int ? r.trials : get(plan.columns, r.trials, nothing)
+    (trials isa Integer || trials isa AbstractVector && length(trials) == rows) || return false
+    _is_latent_location(r, plan) && return _latent_rows(plan, r.predictor) == rows
+    pred = _predictor(plan, r.predictor)
+    _broadcast_affine(plan, pred) && return false
+    length(_value_row_counts(plan, pred.name)) > 1 && return false
+    _predictor_rows(plan, pred.name) == rows || return false
+    return all(pred.terms) do t
+        t.kind === LatentTerm || return true
+        n = _latent_rows(plan, only(t.columns))
+        return n === nothing || n == rows
+    end
+end
 
 # A likelihood whose distribution object splits `logpdf` into the
 # parameter-dependent `logkernel` and the data-only `lognormalizer`.
@@ -4577,7 +4560,8 @@ function _additive_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
     # Each sum is its own statement: a plate whose only consumer is `sum`
     # reduces in place, and the data-only normalizer sum folds by itself.
     pwk, kern = Symbol(:_ppl_pwk_, r.label), Symbol(:_ppl_kernel_, r.label)
-    pwn, norm = Symbol(:_ppl_pwn_, r.label), _normalizer_name(r.label)
+    pwn = Symbol(:_ppl_pwn_, r.label)
+    norm = _uses_lchoose(r, plan) ? _lchoose_name(r.label) : _normalizer_name(r.label)
     return Expr[stmts[1],
         :($pwk = $(_plate_closure(inputs, kernel isa Expr ? Expr[kernel] : kernel))),
         :($kern::Float64 = sum($pwk)),
@@ -4779,8 +4763,7 @@ end
 # Bernoulli Bool normalization (snag `bernoulli-int-la-78487520`): a
 # non-Bool validated 0/1 response column reads through a NAMED
 # `_ppl_yb_<label>` recipe instead of an in-cell `yv != 0` comparison.
-# The recipe is data-only so `bound=` folds it exactly once (the
-# `_ppl_yf_` precedent — zero per-eval alloc, verified); the plate then
+# The recipe is data-only so `bound=` folds it exactly once. The plate then
 # reads Bool lanes and the endpoint's lazy branch never sees a computed
 # comparison, which misdifferentiates under native Enzyme in some plate
 # shapes (observed: -10.10 vs true -4.97, NaN on perturbation; the same
@@ -4836,61 +4819,6 @@ function _bernoulli_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::S
         cell = _weighted_cell(wv, cell)
     end
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
-end
-
-# A response converted to Float64, named so binding folds it.
-_yfloat_name(label::Symbol) = Symbol(:_ppl_yf_, label)
-
-# Fused whole-vector Binomial-logit likelihood (base case). For counts the
-# contract keeps within `0..n`, `Σ binomial(; n = nᵢ, logit = ηᵢ).logpdf(yᵢ)`
-# is `Σ yᵢ·ηᵢ − Σ nᵢ·log1pexp(ηᵢ) + C`, with `C = Σ log C(nᵢ, yᵢ)` a NAMED
-# data-only recipe over the bound response and trials (`_ppl_lchoose_<label>`):
-# `bound=` folds it to a constant, so no `loggamma` runs per evaluation, and
-# a binding with other counts computes its own. Trials are a number (a
-# literal or bound data), which scales one `sum(log1pexp, η)`, or a column
-# with one entry per response entry (`_wholevec_trials`). Gradient stays
-# ordinary AD.
-function _binomial_wholevec_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol)
-    y = r.response
-    lp = _location_node(r, plan)
-    yf = _yfloat_name(r.label)
-    nf = Symbol(:_ppl_nf_, r.label)
-    cterm = _lchoose_name(r.label)
-    scalar = r.trials isa Int || get(plan.columns, r.trials, nothing) isa Number
-    trials = r.trials isa Int ? Float64(r.trials) :
-        scalar ? :(Float64($(r.trials))) : :(Float64.($(r.trials)))
-    tail = scalar ?
-        :($nf * sum(log1pexp, $lp)) : :(dot($nf, log1pexp.($lp)))
-    # The two producers share their data-only binomial coefficient. A grouped
-    # sum competes with the direct formula only when binding weighted its cells.
-    pw = _pw_name(r.label)
-    pwk = Symbol(:_ppl_pwk_, r.label)
-    plate = _binomial_plate_stmts(r, plan, node, pw)
-    point = findfirst(st -> _assigned_name(st) === pw, plate)
-    rows = findfirst(st -> _assigned_name(st) === pwk, plate)
-    yi = _is_bool_column(plan.columns[y]) ? Symbol(:_ppl_yi_, r.label) : y
-    out = Expr[plate[1:point]...,
-        :($yf = Float64.($yi)),
-        :($nf = $trials),
-        :($cterm::Float64 = sum(loggamma.($nf .+ 1.0) .- loggamma.($yf .+ 1.0) .-
-            loggamma.($nf .- $yf .+ 1.0))),
-        :($node::Float64 = dot($yf, $lp) - $tail + $cterm),
-    ]
-    if rows !== nothing
-        push!(out, plate[rows], :($node::Float64 = $(GlobalRef(ReactiveKernels, :_grouped_sum))($pwk, $cterm)))
-    end
-    return out
-end
-
-# Trials the fused Binomial form reads: a number (a literal or bound data),
-# or a column with one entry per response entry. A one-entry column
-# stretching over the rows keeps the plate path, which broadcasts it.
-function _wholevec_trials(r::LikelihoodSpec, plan::StructuralPlan)
-    r.trials isa Int && return true
-    t = get(plan.columns, r.trials, nothing)
-    y = get(plan.columns, r.response, nothing)
-    y isa AbstractVector || return false
-    return t isa Integer || t isa AbstractVector && length(t) == length(y)
 end
 
 function _poisson_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)

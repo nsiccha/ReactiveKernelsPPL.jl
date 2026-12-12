@@ -1,7 +1,6 @@
 # A count likelihood evaluates its data-only normalizer once, at preparation.
-# The Binomial-logit GLM base case is one whole-vector reduction whose log
-# binomial coefficients are a named data-only recipe. The Binomial,
-# zero-inflated Binomial and Poisson observation plates, the Poisson-log
+# The Binomial, zero-inflated Binomial and Poisson observation plates,
+# the Binomial-logit GLM base case and the Poisson-log
 # regression without weights or evidence included, sum a `logkernel`
 # plate and a `lognormalizer` plate over the bound response and trials; the
 # normalizer sum folds to one constant and the pointwise plate keeps the
@@ -56,7 +55,8 @@ end
         f = _cn_linear(:(y .~ Binomial.($trials, logistic.(eta))),
             merge(data, (; y = counts)))
         source = _cn_source(f)
-        @test occursin("dot(", source)
+        @test occursin(".logkernel(", source)
+        @test occursin(".lognormalizer(", source)
         @test occursin("_ppl_lchoose_y_resp", source)
         code = _cn_prepared(f)
         @test !occursin("loggamma", code)
@@ -66,8 +66,7 @@ end
         _distributional_check(f, oracle, u)
         @test _cn_pointwise(f, u) ≈ logpdf.(Binomial.(n, logistic.(_cn_eta(u))), counts)
     end
-    # One trial count stretching over the rows keeps the plate path, whose
-    # normalizer still folds.
+    # A singleton trials column keeps its own normalizer field name.
     f = _cn_linear(:(y .~ Binomial.(n, logistic.(eta))), (; n = [5], y = y5))
     @test !occursin("dot(", _cn_source(f))
     @test _cn_folded(f, "_ppl_lnorm_y_resp")
