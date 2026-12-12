@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.411
+
+`jax_source(built, plan; cells)` now accepts matrix locations and log-scales
+for plate latents with a shared column count. Rows can vary by member.
+The chart packs each matrix in Julia column-major order and checks each
+endpoint's shape when the module runs with new data.
+
 ## 0.1.410
 
 `jax_source(built, plan; runtime_checks = :nan)` lets a sampler handle a
