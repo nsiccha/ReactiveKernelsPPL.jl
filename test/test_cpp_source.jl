@@ -465,7 +465,7 @@ end
 # `-loggamma(y + 1)`, to one constant, so the entries take the sum as an input
 # after what binding computes, and the data entry computes it once per data
 # set. A Poisson, a weighted negative binomial, a Binomial plate over a sampled
-# probability, and the fused Binomial-logit form (`_ppl_lchoose_`).
+# probability, and the Binomial-logit GLM (`_ppl_lchoose_`).
 const CPP_COUNTS = @rkppl begin
     a ~ Normal(0, 1)
     b ~ Normal(0, 1)

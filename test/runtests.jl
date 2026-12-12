@@ -83,6 +83,7 @@ const _PPL_TEST_FILES = (
     "test_distributional_broadcasts.jl",
     "test_query.jl",
     "test_alternative_producers.jl",
+    "test_authored_values.jl",
     "test_density_factors.jl",
     "test_cell_submodel_factors.jl",
     "test_density_factor_binding.jl",

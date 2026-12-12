@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.405
+## 0.1.407
 
 Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
 0.1.27.
@@ -36,6 +36,32 @@ Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
 - The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
   release that accepts `@recipe` without options. The source pin is
   `ff3dda017`.
+
+## 0.1.406
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `authored_values(built, plan; u0, args)` lists queryable model values in
+  authoring order. Each record gives the name accepted by `prepare_query`,
+  the shape for the current binding, and the structural footprint in
+  unconstrained coordinates. The footprint includes both arms of a branch
+  and reads whose derivative is zero at `u0`.
+- The record's `positive` field indicates whether the support or expression
+  proves strict positivity. For example, `exp.(M)` is positive entrywise
+  for a real matrix, while the matrix exponential `exp(M)` can contain
+  negative entries. PreWarmupHMC uses this flag to select centre candidates.
+
+## 0.1.405
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- Binomial-logit likelihoods now sum the same stable logit terms used by
+  pointwise queries. A full count at a large positive logit could erase
+  another row's contribution or make a finite likelihood `NaN`. With
+  literal or bound scalar trials, empty observations now contribute zero.
+  The generated C++ data fields retain their names and order.
 
 ## 0.1.404
 

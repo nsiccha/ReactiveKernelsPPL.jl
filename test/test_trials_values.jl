@@ -91,12 +91,11 @@ _tv_zib_oracle(n) = u -> sum(_tv_zib_cell.(_TV_Y, n, logistic.(_tv_eta(u)),
             @test _tv_pointwise(number, u).y ≈ _tv_pointwise(column, u).y rtol = 1e-13
         end
     end
-    # The fused Binomial-logit form reads a number like a literal: one
-    # `sum(log1pexp, eta)` and a folded binomial-coefficient constant.
+    # A bound number uses the same kernel and folded coefficient as a literal.
     number = _tv_model(_TV_BINOMIAL, (; x = _TV_X, y = _TV_Y, n = 5))
     source = string(kernel_expr(number.plan, number.built.layout))
     @test occursin("_ppl_lchoose_y_resp", source)
-    @test occursin("sum(log1pexp", source)
+    @test occursin(".logkernel(", source)
     @test !occursin("loggamma",
         sprint(print, Base.remove_linenums!(deepcopy(code_expr(number.kernel)))))
     # A Beta-sampled probability (the probability-space Binomial plate).
@@ -106,6 +105,53 @@ _tv_zib_oracle(n) = u -> sum(_tv_zib_cell.(_TV_Y, n, logistic.(_tv_eta(u)),
     end, (; y = _TV_Y, n = 5))
     _tv_check(f, u -> sum(logpdf.(Binomial(5, logistic(u[1])), _TV_Y)) +
         _tv_beta22(u[1]), [0.2])
+end
+
+@testset "Binomial-logit likelihood retains finite rows and tails on rebinding" begin
+    data_trials = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        y .~ Binomial.(n, logistic.(a .+ b .* x))
+    end
+    literal = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        y .~ Binomial.(8, logistic.(a .+ b .* x))
+    end
+    # At (a, b) = (0, 1), the logits are x. The derivative of a full
+    # count at 40 is still representable even though logistic(40) rounds to 1.
+    u = [0.0, 1.0]
+    half = -8log(2.0)
+    tail = -8log1p(exp(-40.0))
+    dtail = 8 / (1 + exp(40.0))
+    for (name, model, inputs) in (
+            ("column", data_trials, x -> (; x, n = fill(8, length(x)))),
+            ("scalar", data_trials, x -> (; x, n = 8)),
+            ("literal", literal, x -> (; x)))
+        @testset "$name" begin
+            initial = model(; inputs([0.0, 1.0])...) | (; y = [2, 3])
+            built = build_kernel(initial)
+            for (x, y, rows, grad) in (
+                    ([1e16, 0.0], [8, 0], [0.0, half], [-4.0, 0.0]),
+                    ([0.0, 1e16], [0, 8], [half, 0.0], [-4.0, 0.0]),
+                    ([1e308, 0.0], [8, 0], [0.0, half], [-4.0, 0.0]),
+                    ([40.0], [8], [tail], [dtail, 40dtail]),
+                    ([-40.0], [0], [tail], [-dtail, 40dtail]),
+                    ([5e307], [7], [-5e307], [-1.0, -5e307]),
+                    (Float64[], Int[], Float64[], zeros(2)),
+                    ([0.0], [1], [log(8.0) + half], [-3.0, 0.0]))
+                plan = bind_data(initial, (; inputs(x)..., y))
+                kernel = prepare_query(built, plan, :likelihood)
+                pointwise = _tv_pointwise((; built, plan), u).y
+                @test pointwise ≈ rows rtol = 2e-12
+                @test _tv_value((; kernel), u) ≈ sum(pointwise) rtol = 2e-12
+                value, gradient = _tv_gradient((; kernel), u)
+                @test value ≈ sum(rows) rtol = 2e-12
+                @test gradient[1] ≈ grad[1] rtol = 2e-12
+                @test gradient[2] ≈ grad[2] rtol = 2e-12
+            end
+        end
+    end
 end
 
 @testset "the reported capture-recapture model takes a number of occasions" begin
