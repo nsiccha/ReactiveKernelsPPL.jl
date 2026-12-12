@@ -4917,15 +4917,16 @@ end
 @testset "surface dirichlet failures" begin
     # Malformed constructors fail at lowering. Named concentrations are
     # inputs whose values are required when binding.
-    for rhs in (:(Dirichlet()), :(Dirichlet([1.0, 2.0], 1.0)),
-            :(Dirichlet(0, 1.0)), :(Dirichlet([1.0, s])))
-        # refused: malformed Dirichlet (no args)
-        error_type = rhs == :(Dirichlet([1.0, s])) ?
-            ContractValidationError : SurfaceLoweringError
-        @test_throws error_type lower_rkppl(
+    for rhs in (:(Dirichlet()), :(Dirichlet([1.0, 2.0], 1.0)), :(Dirichlet(0, 1.0)))
+        # refused: malformed Dirichlet
+        @test_throws SurfaceLoweringError lower_rkppl(
             Expr(:block, Expr(:call, :~, :s, rhs),
                 :(y .~ Categorical(s))), (:y,); conditioned = (:y,))
     end
+    # Decision 1c6l3c5. The concentration cannot read its own declaration.
+    @test_throws "reads `s` before its own statement defines it" lower_rkppl(
+        Expr(:block, :(s ~ Dirichlet([1.0, s])), :(y .~ Categorical(s))),
+        (:y,); conditioned = (:y,))
     concentration_input = lower_rkppl(quote
         s ~ Dirichlet(alpha)
         y .~ Categorical(s)
