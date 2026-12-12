@@ -16,6 +16,11 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.412
+
+`authored_values(built, source)` now accepts a binding or a model that
+needs no further inputs. It returns the same records as the bound plan.
+
 ## 0.1.411
 
 `jax_source(built, plan; cells)` now accepts matrix locations and log-scales

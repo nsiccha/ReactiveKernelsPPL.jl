@@ -466,7 +466,7 @@ end
 # missing here.
 for prepare in (:prepare_query, :prepare_sampler, :prepare_cell_query,
                 :prepare_cell_sampler, :prepare_compact_cell_sampler, :prepare_cell_factors, :prepare_predictive,
-                :predictive_targets, :density_factors, :prepare_discrete_latents,
+                :predictive_targets, :density_factors, :authored_values, :prepare_discrete_latents,
                 :prepare_marginalized_latents, :prepare_partition, :prepare_partition_sampler,
                 :prepare_slices, :prepare_gibbs, :prepare_coordinate_conditional,
                 :prepare_smc, :prepare_smc_window, :adaptive_centering_problem, :prepare_filter)
