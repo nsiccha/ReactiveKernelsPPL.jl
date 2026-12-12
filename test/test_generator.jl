@@ -1681,9 +1681,9 @@ end
                     :(theta[i] ~ Normal(mu, tau)),
                     :(y[i] ~ Normal.(theta[i], se[i]))))))
     plan0 = lower_rkppl(expr, (:y, :se); conditioned = (:y, :se))
-    # The per-obs scale rides the response as a data-column name, not a scalar.
-    @test plan0.responses[1].scale == :se
     plan = bind_data(plan0, Dict{Symbol,AbstractVector}(:y => y, :se => se))
+    # The scale column must follow se[i] in the authored plate order.
+    @test plan.columns[only(plan.responses).scale] == se
     built = build_kernel(plan)
     # layout: mu (identity), tau (exp), theta (n identity cells).
     @test built.layout.total == 2 + n

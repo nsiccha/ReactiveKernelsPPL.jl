@@ -190,13 +190,17 @@ end
     theta = only(p for p in vcat(indexed.plate_parameters, indexed.array_parameters)
         if p.name === :theta)
     @test theta.family === :uniform
-    # Each bound is the column selected at the authored loop cells (`4333b93b`).
+    # Each bound reads its own column in the loop over y. Check both the
+    # centre and width of each selected interval with distinct endpoints.
     selections = Dict(d.name => d.expr for d in indexed.derived)
-    bounds = [selections[a] for a in values(theta.args)]
-    @test all(b -> Meta.isexpr(b, :ref, 2), bounds)
-    @test [b.args[1] for b in bounds] == [:lo, :hi]
-    @test allequal(b.args[2] for b in bounds)
-    @test haskey(selections, first(bounds).args[2])
+    @test ReactiveKernelsPPL._definition_reads(selections[theta.args.arg1]) == Set((:y, :lo))
+    @test ReactiveKernelsPPL._definition_reads(selections[theta.args.arg2]) == Set((:y, :hi))
+    lo, hi = [-1.0, 1.0, -4.0], [2.0, 6.0, 0.0]
+    bound = bind_data(indexed, Dict(:y => [1.0, 3.0, -2.0], :lo => lo, :hi => hi))
+    layout = assign_layout(bound)
+    @test collect(constrain(layout, zeros(layout.total)).theta) ≈ (lo .+ hi) ./ 2
+    @test collect(constrain(layout, fill(log(3.0), layout.total)).theta) ≈
+        lo .+ 0.75 .* (hi .- lo)
     @test theta.support_override === nothing
 end
 
@@ -662,8 +666,11 @@ _pv_m8_q() = (c = [0.3, -0.4, 0.1], b = 0.75, mu_alpha = 0.5,
         @test any(a -> a.name === :c_location, computed.assignments)
         flipped = lower_rkppl(mk(:(Normal.(mu_alpha, sigma_alpha)),
             :(-c[g])), (:y, :x, :g); conditioned = (:y, :x, :g))
-        row = _pv_prior(flipped, :mu, :g)
-        @test row.location === :mu_alpha
+        # Negation applies to the gathered values. The prior belongs to c
+        # even when the predictor represents -c[g] as a composed expression.
+        coeff = only(p for p in flipped.array_parameters if p.name === :c)
+        @test coeff.family === :normal
+        @test coeff.args == (arg1 = :mu_alpha, arg2 = :sigma_alpha)
         @test isempty(filter(a -> a.name === :_rkppl_neg_mu_alpha, flipped.assignments))
         assigned = lower_rkppl(mk(:(Normal.(mu_alpha, sc))), (:y, :x, :g); conditioned = (:y, :x, :g))
         row = _pv_prior(assigned, :mu, :g)
