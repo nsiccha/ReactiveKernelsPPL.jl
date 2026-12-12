@@ -76,9 +76,8 @@ _plans_equal(a::StructuralPlan, b::StructuralPlan) =
 
 # Where a program is refused and with what message: `(:lower | :bind |
 # :evaluate, message)`, or `nothing` when its first density evaluation runs.
-# Names-only lowering does not know data shapes, so a computed constructor
-# argument is checked where the graph computes it and a direct data input
-# at `bind_data` (CHANGELOG 0.1.291).
+# Names-only lowering does not know data shapes. Binding can check direct
+# data and expressions with known operand shapes (decision `0qvzfus`).
 function _surface_refusal(program, names, data; conditioned = names, u = nothing)
     plan = try
         lower_rkppl(program, names; conditioned)
@@ -1910,8 +1909,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, s), 0, 10)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, s), 0, 10)
     end, (:y, :x); conditioned = (:y, :x))
     want = _unexp(
         LikelihoodSpec[LikelihoodSpec(GaussianFam, IdentityLink, :y, :mu, :s,
@@ -1931,8 +1930,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ censored.(Normal.(mu, s), lo, hi)
         s ~ Exponential(1)
+        y .~ censored.(Normal.(mu, s), lo, hi)
     end, (:y, :x, :lo, :hi); conditioned = (:y, :x, :lo, :hi))
     @test got.responses[1].evidence ==
         ResponseEvidence(:censored, :lo, :hi)
@@ -1941,8 +1940,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ interval_censored.(Normal.(mu, s), hi)
         s ~ Exponential(1)
+        y .~ interval_censored.(Normal.(mu, s), hi)
     end, (:y, :x, :hi); conditioned = (:y, :x, :hi))
     @test got.responses[1].evidence ==
         ResponseEvidence(:interval_censored, nothing, :hi)
@@ -2077,9 +2076,9 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
+        s ~ Exponential(1)
         y1 .~ Normal.(mu, s)
         y2 .~ Normal.(mu, s)
-        s ~ Exponential(1)
     end, (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     @test length(got.predictors) == 1
     @test got.responses[1].predictor === :mu
@@ -2149,16 +2148,16 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, s), -Inf, 4)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, s), -Inf, 4)
     end, (:y, :x); conditioned = (:y, :x))
     @test got.responses[1].evidence == ResponseEvidence(:truncated, nothing, 4)
     got = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, s), 0, Inf)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, s), 0, Inf)
     end, (:y, :x); conditioned = (:y, :x))
     @test got.responses[1].evidence ==
         ResponseEvidence(:truncated, 0, nothing)
@@ -2170,8 +2169,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ censored.(Normal.(mu, s), -999, 4)
         s ~ Exponential(1)
+        y .~ censored.(Normal.(mu, s), -999, 4)
     end, -Inf)
     got = lower_rkppl(ast, (:y, :x); conditioned = (:y, :x))
     @test got.responses[1].evidence == ResponseEvidence(:censored, nothing, 4)
@@ -2179,8 +2178,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ censored.(Normal.(mu, s), 0, -999)
         s ~ Exponential(1)
+        y .~ censored.(Normal.(mu, s), 0, -999)
     end, Inf)
     got = lower_rkppl(ast, (:y, :x); conditioned = (:y, :x))
     @test got.responses[1].evidence ==
@@ -2189,14 +2188,14 @@ end
     # refused: crossed infinite truncation bounds (Inf, 4): degenerate
     @test_throws SurfaceLoweringError lower_rkppl(quote
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, s), Inf, 4)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, s), Inf, 4)
     end, (:y, :x); conditioned = (:y, :x))
     # refused: crossed truncation bounds (0, -Inf): degenerate
     @test_throws SurfaceLoweringError lower_rkppl(quote
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, s), 0, -Inf)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, s), 0, -Inf)
     end, (:y, :x); conditioned = (:y, :x))
     # One-sided surface evidence binds, builds, and values end to end.
     m = @rkppl begin
@@ -2254,7 +2253,7 @@ end
     @test only(full.levelmaps).subset === Colon()
     @test only(full.array_parameters).name === :c
     # A scalar declaration preserves its authored scalar[vector] read and
-    # Base's runtime error. It never silently creates a factor coefficient.
+    # reports Julia's indexing error at binding (decision `0qvzfus`).
     scalar_program = quote
         c ~ Normal(0, 2)
         mu = c[g]
@@ -2265,11 +2264,7 @@ end
     @test isempty(scalar.array_parameters) && isempty(scalar.levelmaps)
     scalar_refusal = _surface_refusal(scalar_program, (:y, :g),
         Dict(:y=>[0.1, 0.2], :g=>[1, 2]))
-    @test scalar_refusal !== nothing
-    # Base's MethodError at evaluation is the documented meaning (as for
-    # `a .+ c[g]`), but binding refuses first with "row-varying column g
-    # outside a reduction": root todo `13gti8x`, parked.
-    @test_broken _refused(scalar_refusal, :evaluate, "MethodError")
+    @test _refused(scalar_refusal, :bind, "mu = c[g]", "getindex", "MethodError")
     # Dotted constructor syntax does not turn a coefficient into an implicit
     # vector parameter: `Normal.(0, 2)` over numbers is one distribution, so
     # `c ~ Normal.(0, 2)` declares the same scalar as `c ~ Normal(0, 2)`
@@ -2280,8 +2275,8 @@ end
     dotted = lower_rkppl(dotted_program, (:y, :g); conditioned = (:y, :g))
     @test [p.name for p in dotted.parameters] == [:c]
     @test isempty(dotted.array_parameters) && isempty(dotted.levelmaps)
-    @test _surface_refusal(dotted_program, (:y, :g),
-        Dict(:y=>[0.1, 0.2], :g=>[1, 2])) == scalar_refusal
+    @test _refused(_surface_refusal(dotted_program, (:y, :g),
+        Dict(:y=>[0.1, 0.2], :g=>[1, 2])), :bind, "mu = c[g]", "getindex", "MethodError")
     # A missing declaration still fails at lowering.
     # refused: undeclared c gathered by a factor (P6, 05oe96l)
     @test_throws SurfaceLoweringError lower_rkppl(Expr(:block,
@@ -2348,15 +2343,15 @@ end
     # Numeric and gradient acceptance is in test_values_compose.jl.
     @test (lower_rkppl(Expr(:block,
         Expr(:call, :.~, :(a[levels(g)]), :(Normal.(0, 1))),
-        :(mu = a .+ c[g]),
         Expr(:call, :.~, :(c[levels(g)]), :(Normal.(0, 2))),
+        :(mu = a .+ c[g]),
         :(y .~ Normal.(mu, 1.5))), (:y, :g); conditioned = (:y, :g)); true)
     # A levels declaration no predictor consumes is a declared array
     # parameter (test_array_values.jl), not a refused coefficient prior.
     zplan = lower_rkppl(Expr(:block,
         Expr(:call, :.~, :(z[levels(g)]), :(Normal.(0, 1))),
-        :(mu = c[g]),
         Expr(:call, :.~, :(c[levels(g)]), :(Normal.(0, 2))),
+        :(mu = c[g]),
         :(y .~ Normal.(mu, 1.5))), (:y, :g); conditioned = (:y, :g))
     @test Set(p.name for p in zplan.array_parameters) == Set((:z, :c))
     # A bound levels-subset is plain metadata: it reuses the inline grammar
@@ -2959,8 +2954,8 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
-        y .~ truncated.(Normal.(mu, 1.0), s, 10)
         s ~ Exponential(1)
+        y .~ truncated.(Normal.(mu, 1.0), s, 10)
     end, Dn; conditioned = Dn); true)
     # refused: interval_censored over a non-distribution (malformed)
     @test_throws SurfaceLoweringError lower_rkppl(quote
@@ -2979,17 +2974,22 @@ end
     # refused: scalar ~ over vector data (P3)
     @test _refused(_surface_refusal(quote
         a ~ Normal(0, 1)
+        y ~ Normal.(a, 1.0)
+    end, Dn, first(_gen_columns())), :bind, "y is scalar", "`.~`")
+    # A dotted constructor that produces multiple laws also needs `.~`.
+    @test _refused(_surface_refusal(quote
+        a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
         y ~ Normal.(mu, 1.0)
-    end, Dn, first(_gen_columns())), :bind, "y is scalar; broadcast an observation vector with `.~`")
+    end, Dn, first(_gen_columns())), :bind, "argument 1", "`.~`", "Normal.(…)")
     # refused: Normal(vector, scalar) is a Julia MethodError (P3)
     @test _refused(_surface_refusal(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
         y ~ Normal(mu, 1.0)
-    end, Dn, first(_gen_columns())), :bind, "y is scalar; broadcast an observation vector with `.~`")
+    end, Dn, first(_gen_columns())), :bind, "MethodError", "`.~`", "Normal.(…)")
     # A bare `.~` over a non-data name whose constructor is one scalar
     # distribution declares a scalar (CHANGELOG 0.1.291).
     # admitted: theta .~ Normal.(0, 1) declares scalar theta
@@ -3903,8 +3903,8 @@ end
             Expr(:for, Expr(:(=), :i, :(eachindex(y))),
                 Expr(:block, :(theta ~ Normal(0, 1)),
                     :(y[i] ~ Normal.(theta, 1)))))), Dn; conditioned = Dn)
-    # A whole-vector per-cell prior arg must be indexed (`x[i]`, not bare
-    # `x`), checked where the graph computes it (CHANGELOG 0.1.291).
+    # Binding checks the per-cell prior argument (decision `0qvzfus`).
+    # A scalar law here needs `x[i]` in place of the whole vector `x`.
     # refused: Normal(vector, scalar) is a Julia MethodError (P3)
     @test _refused(_surface_refusal(Expr(:block,
         :(tau ~ Exponential(1)), :(sigma ~ Exponential(1)),
@@ -3913,7 +3913,7 @@ end
                 Expr(:block, :(theta[i] ~ Normal(x, tau)),
                     :(y[i] ~ Normal.(theta[i], sigma)))))), Dn,
         Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1], :x => [0.3, 0.5, 0.8])),
-        :evaluate, "`x` is not one", "(`x[i]`)")
+        :bind, "theta[i] ~ Normal(x, tau)", "argument 1", "MethodError")
     # A mixed latent/data expression runs in the retained cell graph.
     mixed = lower_rkppl(Expr(:block,
         :(sigma ~ Exponential(1)), :(b ~ Normal(0, 1)),
@@ -4365,7 +4365,7 @@ end
         mu = a .+ b .* x
         y ~ Normal(mu, 1.0)
     end, (:y, :x), first(_gen_columns())), :bind,
-        "y is scalar; broadcast an observation vector with `.~`")
+        "MethodError", "`.~`", "Normal.(…)")
 
     # A latent submodel on a data LHS is incompatible (scalar-shaped value).
     # refused: a data LHS observes a stream; a latent submodel value is conditioned through `|` / `condition` (P9, 18h1h54; 10gzbm9)
