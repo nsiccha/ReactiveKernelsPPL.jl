@@ -29,14 +29,17 @@ const JS_QUERY_CASES = [([log(0.25)],), ([0.0],), ([log(4.0)],), ([-800.0],), ([
                         (Float64[],), ([0.0, 1.0],)]
 
 function js_query_check(native, source, entry)
-    for (c, r) in zip(JS_QUERY_CASES, ReactiveKernels.js_run(source, entry, JS_QUERY_CASES))
+    results = ReactiveKernels.js_run(source, entry, JS_QUERY_CASES)
+    @test length(results) == length(JS_QUERY_CASES)
+    for (c, r) in zip(JS_QUERY_CASES, results)
         expected = try
             native(c...)
         catch e
             e
         end
-        if expected isa Exception
-            @test r.julia_error && r.error == string(nameof(typeof(expected)))
+        if length(only(c)) != 1
+            @test expected isa ContractValidationError
+            @test r.julia_error && r.error == "ContractValidationError"
         else
             @test r.error === nothing
             r.error === nothing || continue

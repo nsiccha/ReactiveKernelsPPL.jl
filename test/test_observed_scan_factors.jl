@@ -222,6 +222,62 @@ end
     @test bytes[1] == bytes[2]
 end
 
+# Specialize on the callee and the argument count. Allocate the destination
+# and prepare the operator outside the measurement.
+function warm_bytes(f::F, args::Vararg{Any,N}) where {F,N}
+    f(args...)
+    f(args...)
+    @allocated f(args...)
+end
+
+# The first step of week two reads phi, sigma and two adjacent weekly states.
+# Adding other series grows the packed point without changing that term.
+function term_case(series)
+    pos = [(g - 1) * W + k for g in 1:series for k in WEEK]
+    rows = [collect(((g - 1) * N + 1):(g * N)) for g in 1:series]
+    y = [[0.4sin(0.9t + g) + 0.1t for t in 1:N] for g in 1:series]
+    bound = LOCAL(; nw = series * W, pos, rows) | (; y)
+    built = build_kernel(bound)
+    factors = prepare_cell_factors(built, bound, :y; locality = :error)
+    term = prepare_cell_factor_query(factors, 1)
+    u = [0.1 + 0.003i for i in 1:built.layout.total]
+    g, t = 1, H + 1
+    reads = footprint(partition_footprint_kernel(term.kernel), u, g, t)
+    (; factors, term, u, reads, g, t)
+end
+
+function derivative_bytes(c)
+    (; factors, u, reads, g, t) = c
+    reverse = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    second = DI.SecondOrder(reverse, DI.AutoEnzyme(; mode = Enzyme.Forward))
+    active = u[reads]
+    directions = (ones(length(reads)),)
+    gradient = prepare_cell_factor_ad(prepare_ad, factors, 1, u, reads, reverse)
+    hvp = prepare_cell_factor_ad(prepare_ad_hvp, factors, 1, u, reads, second, directions)
+    (; gradient = warm_bytes(ad_value_and_gradient!, gradient, zero(active), u, active, reads, g, t),
+       hvp = warm_bytes(ad_hvp, hvp, directions, u, active, reads, g, t))
+end
+
+@testset "a term's allocations do not grow with the packed point" begin
+    small, large = map(term_case, (2, 8))
+    @test (length(small.u), length(large.u)) == (8, 26)
+    @test length(small.reads) == length(large.reads) == 4
+    value_bytes(c) = warm_bytes(c.term, c.u, c.g, c.t)
+    @test value_bytes(small) == value_bytes(large)
+
+    # Before this Enzyme repair, Reverse copied the entire constant packed
+    # point once per gradient and twice per Hessian-vector product.
+    if isdefined(Enzyme, :has_dogfood_repair) &&
+       Enzyme.has_dogfood_repair(:inactive_call_constant_fields)
+        a, b = map(derivative_bytes, (small, large))
+        @test a.gradient == b.gradient
+        @test a.hvp == b.hvp
+    else
+        @test_skip a.gradient == b.gradient
+        @test_skip a.hvp == b.hvp
+    end
+end
+
 @testset "a top-level observed series' entries read their own steps" begin
     y = Y[1]
     bound = TOP(; nw = W, pos = WEEK, T = length(y)) | (; y)

@@ -51,8 +51,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # numerical repairs used by this package.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "ff3dda017d0f0520f695c1a304147dd96c34db3c"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "ff3dda017d0f0520f695c1a304147dd96c34db3c", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e7ec06eb2c8cadd608e1517c73e71a4c42a940d9"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e7ec06eb2c8cadd608e1517c73e71a4c42a940d9", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 
 [compat]
@@ -99,9 +99,10 @@ PrecompileTools = "1.2"
 # A nested plate cell holding a number beside an array copies with concrete
 # types, and JAX lets a callee translate its anonymous function (0.1.593).
 # A law constructed with values is a value a function takes (0.1.610).
-# A generated statement that defines a supplied name is written `@recipe`
-# (0.1.674); ReactiveKernels 0.2 refuses it plain.
-ReactiveKernels = "0.1.674, 0.2"
+# Generated kernels declare alternative producers with @recipe for RK 0.2.
+# JAX density functions accept the runtime_checks keyword (0.1.679).
+# JavaScript export preserves package-defined errors in input checks (0.1.694).
+ReactiveKernels = "0.1.694, 0.2"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 julia = "1.10"

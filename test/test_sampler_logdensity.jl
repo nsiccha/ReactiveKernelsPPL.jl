@@ -58,6 +58,42 @@ const Y = [0.3, 0.1, 0.5, -0.2, 0.0, -0.4, 1.1, 0.9, 1.3, 0.2, 0.4, 0.1]
     end
 end
 
+@testset "prepare a target from the bound model and a point" begin
+    plan = MODEL(; g = G) | (; y = Y)
+    built = build_kernel(plan)
+    u = [0.1 * sin(k) for k in 1:built.layout.total]
+    initial = constrain(built.layout, u)
+    reference = prepare_sampler(built, plan, u; backend = BACKEND)
+    for point in (initial, view(u, :))
+        target = prepare_sampler(plan, point; backend = BACKEND)
+        @test target isa SamplerQuery
+        @test LogDensityProblems.dimension(target) == length(u)
+        for x in (u, u .+ 0.1)
+            value, gradient = LogDensityProblems.logdensity_and_gradient(target, x)
+            expected, g = LogDensityProblems.logdensity_and_gradient(reference, x)
+            @test value ≈ expected
+            @test gradient ≈ g
+        end
+    end
+    @test_throws UndefKeywordError prepare_sampler(plan, u)
+    @test_throws ContractValidationError prepare_sampler(plan, u[2:end]; backend = BACKEND)
+    @test_throws ContractValidationError prepare_sampler(plan, (; mu = 0.0); backend = BACKEND)
+    @test_throws ArgumentError prepare_sampler(plan, initial; backend = BACKEND,
+                                              nonallocating = :invalid)
+end
+
+@testset "prepare a prior target without an observation" begin
+    prior = @rkppl begin
+        s ~ Exponential(1.0)
+    end
+    for source in (prior, prior())
+        target = prepare_sampler(source, (; s = 2.0); backend = BACKEND)
+        value, gradient = LogDensityProblems.logdensity_and_gradient(target, [log(2.0)])
+        @test value ≈ -2 + log(2.0)
+        @test gradient ≈ [-1.0]
+    end
+end
+
 @testset "a deep copy of the sampler query is an independent target" begin
     # `cooperative_warmup_mcmc` and `completion_warmup_mcmc` deep-copy one
     # shared target per chain.

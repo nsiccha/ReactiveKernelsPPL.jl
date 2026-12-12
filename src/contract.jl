@@ -8586,9 +8586,12 @@ const _ROLE_RANK = Dict{Symbol,Int}(
 _upgrade_role!(roles, col, role) =
     _ROLE_RANK[roles[col]] < _ROLE_RANK[role] && (roles[col] = role)
 
-function _bind_nrows(columns::AbstractDict{Symbol}, managed::Tuple)
-    for (k, v) in columns
-        any(s -> k in s, managed) && continue
+function _bind_nrows(plan::StructuralPlan, computed, frozen_inputs)
+    # Use the same columns as validation. A caller-owned law can read a
+    # derived observation whole, just as it can read a supplied one.
+    modelvals, managed = _axis_exempt_columns(plan)
+    for (k, v) in plan.columns
+        (k in modelvals || k in managed || k in computed || k in frozen_inputs) && continue
         # A number or a higher-dimensional array has no observation axis.
         (v isa Number || ndims(v) > 2) && continue
         return _column_nrows(v)
@@ -10495,13 +10498,8 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # Value matrices bind next, as data: every later step reads them
     # exactly like a caller-supplied matrix.
     _materialize_value_matrices!(plan, columns)
-    raw = Set{Symbol}(keys(columns))
     computed = _materialize_module_data!(plan, columns; frozen = frozen.values)
     _size_absent_responses!(plan, columns)
-    # Raw inputs read only as whole values (module-call arguments,
-    # gathered values): no n_obs anchor.
-    inputs, _ = _model_level_inputs(plan, raw)
-    union!(inputs, (_conditioned_input(n) for n in _conditioned_inputs(plan)))
     _materialize_derived_responses!(plan, columns)
     _check_response_cell_ranks(ranks, columns)
     # A derived response that evaluates to a number is one observation,
@@ -10549,8 +10547,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
         1
     else
         axes = _observation_axes(axis_plan)
-        axes === nothing ? _bind_nrows(columns,
-            (_mi_managed_columns(plan), computed, inputs, frozen_inputs)) : axes.total
+        axes === nothing ? _bind_nrows(axis_plan, computed, frozen_inputs) : axes.total
     end
     # Latent plates over values now know their cell counts; the data-only
     # indices selecting their prior inputs evaluate like any other.

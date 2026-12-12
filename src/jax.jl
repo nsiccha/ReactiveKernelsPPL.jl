@@ -6,7 +6,7 @@
 
 """
     jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
-               cells = nothing, structure = false) -> JAXSource
+               cells = nothing, structure = false, runtime_checks = :raise) -> JAXSource
 
 A Python module for the `build_kernel` output `built`, evaluating the program
 with `jax.numpy` over the sampler boundary: the packed unconstrained
@@ -95,12 +95,22 @@ Nested parameters use nested dictionaries. Integer arrays retain their
 declared shape; these values occupy no continuous coordinates. Differentiate
 with respect to `u`, keeping the integer state fixed.
 
-Where a numerical method cannot evaluate the model (a
-`ReactiveKernels.NumericalFailure` natively, such as an ODE solve that fails
-or exceeds its step budget), the density functions answer `-inf`, as the
-native sampler targets answer `-Inf`, also from a plate cell, a scan step or a
-branch, under `jax.jit`, `jax.grad` and `jax.vmap`; their gradient there is
-unspecified. `constrain` raises there. Any other runtime check still raises.
+By default (`runtime_checks = :raise`), ordinary runtime checks raise.
+Use `runtime_checks = :nan` to handle them on the device in `log_density`,
+`log_prior`, `log_likelihood` and `log_jacobian`. The first failure in a
+call determines its result. An ordinary check gives NaN in this mode.
+A numerical failure first (such as an ODE solve exceeding its step
+budget) gives `-inf` in either mode, as the native sampler returns `-Inf`.
+A failed plate cell or scan step affects only its own chain under
+`jax.vmap`. Gradients at failures are unspecified. `prepare_data` and
+`constrain` still raise.
+
+With `:nan`, pass the uncompiled function to
+`model.explain(model.log_density, u, **prepared)` to raise the first error
+at that point or return `None` on success. Device checks require the JAX
+fork with `checkify.Error.has_error` and the differentiation fixes described
+in `ReactiveKernels.jax_source`. Independent callbacks, including Equinox
+checks in Diffrax, are unaffected.
 
 Module constants describe the inputs: `DIMENSION` (the length of
 `unconstrained`), `PARAMETERS` (each parameter's 0-based `start`/`stop` in
@@ -131,13 +141,14 @@ translates it needs no `Base.invokelatest`.
 """
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
                            float_type = Float64, plate_layout = nothing, cells = nothing,
-                           structure::Bool = false) =
+                           structure::Bool = false, runtime_checks = :raise) =
     # In the latest world, as `ReactiveKernels.jax_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
-            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure)
+            _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure,
+                           runtime_checks)
         end
     end
 # A binding is the plan `bind_data` lowers it to (`_bound_plan`), here and for
@@ -145,7 +156,7 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
-                        cells = nothing, structure::Bool = false)
+                        cells = nothing, structure::Bool = false, runtime_checks = :raise)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[jax] jax_source requires a bound plan (bind_data first)"))
@@ -217,9 +228,13 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
                                           ndim = value isa AbstractArray ? ndims(value) : 0,
                                           ragged = ReactiveKernels._jax_ragged(typeof(value)))
                          for (name, value) in pairs(data)],)
+    # A sampler looks up the packed range of every CELLS entry by name.
+    # Keep the existing keys for unselected sites and uncharted modules.
+    aliases = Dict(site => name for (site, (name, _)) in built.layout.cell_latents
+                   if cells !== nothing && haskey(cells, name))
     constants = !isempty(sizes) ? data_meta : (
         DIMENSION = built.layout.total,
-        PARAMETERS = [String(entry.name) => (
+        PARAMETERS = [String(get(aliases, entry.name, entry.name)) => (
             start = entry.offset - 1, stop = entry.offset - 1 + entry.size,
             transform = String(entry.transform), dims = Tuple(entry.dims))
             for entry in built.layout.entries],
@@ -315,11 +330,11 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         jax_source(spec; have, functions, types, constants, module_docstring = module_doc, data,
                    definitions, definitions_module = PPLGeneratedModels,
                    keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
-                   function_docs, float_type, plate_layout,
+                   function_docs, float_type, plate_layout, runtime_checks,
                    source_regions = _jax_submodel_regions(built, plan),
                    rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
     end
-    src = _jax_with_layout(src, built.layout)
+    src = _jax_with_layout(src, built.layout, aliases)
     readout === nothing ? src : _jax_with_structure(src, readout.reads)
 end
 
@@ -592,7 +607,7 @@ end
 # `dimension(prepared)` and `parameters(prepared)`: the length of
 # `unconstrained` and each parameter's 0-based `start`/`stop`, transform and
 # dimensions, for the data `prepare_data` returned.
-function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable)
+function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable, aliases)
     # A layout name in a submodel's scope (`_ppl_last_b_g.z`) has another key.
     function read(x)
         x isa Int && return string(x)
@@ -608,7 +623,7 @@ function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable)
     # extent.
     dims(e) = e.axes === nothing ? tuple(string.(e.dims)) :
         tuple(map((x, n) -> x === nothing ? string(n) : read(x), e.axes, e.dims))
-    entries = ["\"" * String(e.name) * "\": {\"start\": " * start(e) * ", \"stop\": " * stop(e) *
+    entries = ["\"" * String(get(aliases, e.name, e.name)) * "\": {\"start\": " * start(e) * ", \"stop\": " * stop(e) *
                ", \"transform\": \"" * String(e.transform) * "\", \"dims\": " * dims(e) * "}"
                for e in layout.entries]
     total = isempty(layout.entries) ? "0" : stop(last(layout.entries))
@@ -1626,17 +1641,89 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._jax_bind!(ctx, :entries, ReactiveKernels._PyVal(code, Vector{E}, true))
 end
 
-# A cell's value of its latent from its block. A padded block (the table's
-# row) is a vector or a number at each index; an array of higher rank per
-# index has no JAX translation yet.
+# A chart endpoint can be computed inside the plate, e.g. fill(log(s), n).
+# Its rows need not come from a ragged input with a known total. The selected
+# latent supplies both the expected lengths and the exact packed size for the
+# gather. Keep the lengths check even when a rebind preserves that total.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_chart_pack_cells), args::Vector{ReactiveKernels._PyVal})
+    RK = ReactiveKernels
+    cells, dims, block = args
+    rank = _jax_cell_dims_rank(ctx, RK._jax_eltype(dims.T), "a charted plate latent")
+    rank == 0 && return cells
+    rank in (1, 2) || RK._jax_error("a chart endpoint for a rank-", rank,
+        " array per index has no JAX translation yet", RK._jax_where(ctx))
+    rows = RK._jax_bind!(ctx, :endpoint, cells)
+    expected = RK._py_atom(dims.code) * "[0]"
+    lengths = RK._jax_row_lengths(rows)
+    height = rows.code * ".shape[1]"
+    actual = isempty(lengths) ? height : lengths
+    total = RK._jax_call(ctx, length, [block]).code
+    matches = "(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
+        "jnp.all(" * actual * " == " * expected * ")"
+    count = "jnp.sum(" * expected * ")"
+    values = rows.code
+    mask = "(jnp.arange(" * height * ")[None, :] < " * expected * "[:, None])"
+    if rank == 2
+        # Visit (member, column, row), repeating the valid-row mask for each
+        # column. The padded height is never a stride in the packed block.
+        width = rows.code * ".shape[2]"
+        matches *= " & jnp.all(" * RK._py_atom(dims.code) * "[1] == " * width * ")"
+        count *= " * " * width
+        values = "jnp.swapaxes(" * rows.code * ", 1, 2)"
+        mask = "jnp.broadcast_to(" * mask * "[:, None, :], " * values * ".shape)"
+    end
+    valid = RK._PyVal(matches * " & (" * count * " == " * total * ")", Bool)
+    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    RK._jax_call(ctx, RK._runtime_check, [valid, message])
+    positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
+    E = RK._jax_eltype(RK._jax_eltype(rows.T))
+    RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * values * ")[" *
+        positions * "]", Vector{E}))
+end
+
+# JAX traces one body for every cell. Each matrix has a dynamic row count
+# and a shared column count. Only the storage shape is static at trace time.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_cell_latent_capacity), args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing &&
+        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_capacity, args)
+    dims, axis = args
+    N = _jax_cell_dims_rank(ctx, ReactiveKernels._jax_eltype(dims.T), "a cell latent")
+    N == 2 || return ReactiveKernels._jax_literal(0)
+    helper = ReactiveKernels._jax_helper!(ctx, "_ppl_cell_matrix_capacity", """
+def _ppl_cell_matrix_capacity(dims, axis):
+    if axis == 1:
+        return max((d[0] for d in dims), default=0)
+    width = dims[0][1] if dims else 0
+    if any(d[1] != width for d in dims):
+        raise ValueError("matrix cell latents need a common column count in JAX")
+    return width
+""")
+    ReactiveKernels._PyVal(helper * "(" * dims.code * ", " * axis.code * ")", Int, true)
+end
+
+# The packed vector has padding at the end of the entire block. Index
+# columns at the true row stride, repeating the last row as in _rk_pad_rows.
+# Reductions mask those extra rows with the same logical extent.
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ppl_cell_latent_block), args::Vector{ReactiveKernels._PyVal})
     block, dims = args
     D = dims.T
-    ctx.host === nothing && !isempty(block.extent) && D isa Type && D <: Tuple &&
-        fieldcount(D) >= 2 && ReactiveKernels._jax_error("a dotted cell latent holding a ",
-            "rank-", fieldcount(D), " array at each index (`M[i] .~ Normal.(A[i], 1)` with ",
-            "matrices) has no JAX translation yet; a vector or a number per index translates",
+    if ctx.host === nothing && !isempty(block.extent) && D isa Type && D <: Tuple &&
+            fieldcount(D) >= 2
+        fieldcount(D) == 2 || ReactiveKernels._jax_error("a dotted cell latent holding a ",
+            "rank-", fieldcount(D), " array at each index has no JAX translation yet",
             ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_block, args)
+        shape = map(a -> ReactiveKernels._jax_static_scalar!(ctx, a).code, args[3:4])
+        rows = ReactiveKernels._jax_record_field(dims, 1).code
+        helper = ReactiveKernels._jax_helper!(ctx, "_ppl_cell_matrix", """
+def _ppl_cell_matrix(block, rows, height, width):
+    i = jnp.minimum(jnp.arange(height), jnp.maximum(rows - 1, 0))
+    return block[i[:, None] + rows * jnp.arange(width)[None, :]]
+""")
+        code = helper * "(" * join((block.code, rows, shape...), ", ") * ")"
+        return ReactiveKernels._PyVal(code, Matrix{eltype(block.T)}, false, rows, "", 1)
+    end
+    ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_block, [block, dims])
 end

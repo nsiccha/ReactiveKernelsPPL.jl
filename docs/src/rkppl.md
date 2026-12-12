@@ -30,9 +30,26 @@ density(u)
 The left side sets the shape of `.~`, even within a plate cell. To repeat
 one observation explicitly, supply `y = fill(value, length(x))`.
 
-Observe with `| (; y)` to retain the density. A model-call keyword pins a
-declared variable, removing its density and declaration. For responses
-supporting `missing`, one program masks absent entries across all patterns.
+Pass named values or a packed vector. To reuse or edit the graph, call
+`prepare_sampler(built, bound, u; backend)`.
+
+```@example ppl
+using DifferentiationInterface: AutoEnzyme
+import Enzyme, LogDensityProblems
+
+backend = AutoEnzyme(; mode = Enzyme.Reverse)
+initial = (; a = 1.0, b = 2.0, sigma = 0.3)
+target = prepare_sampler(bound, initial; backend)
+value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
+@assert value ≈ density(u) # hide
+@assert length(gradient) == length(u) && all(isfinite, gradient) # hide
+(; value, gradient)
+```
+
+Bind inputs with `model(; inputs...)`. Observe with `| (; y)` to retain the
+density. A model-call keyword pins a declared variable, removing its
+declaration and density. For responses supporting `missing`, one program
+masks absent entries across all patterns.
 
 ```@example ppl
 builds = KernelBuildCache()
@@ -157,7 +174,8 @@ using Main.Tutorials
 Tutorials.html(model_view(built; bound))
 ```
 
-`prepare_query` returns a raw prepared callable. Calls made from an already compiled Julia function may require a world-age barrier; `prepare_sampler` supplies the managed sampler boundary. See the [PPL reference](ppl-api.md) for derivative, predictive and conditional-latent queries.
+Compiled callers may need `Base.invokelatest` for `prepare_query` results.
+`prepare_sampler` handles world age. See the [PPL reference](ppl-api.md).
 
 `ReactiveKernels.prepare(built.spec; have, want)` accepts public per-cell columns
 such as `Symbol("cells.idx")` and `Symbol("cells.z")` in `have`, cutting their

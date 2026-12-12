@@ -451,6 +451,15 @@ build_kernel(m::_PlanSource; kwargs...) = build_kernel(_bound_plan(m); kwargs...
 kernel_expr(m::_PlanSource, layout::LayoutTable; kwargs...) =
     kernel_expr(_bound_plan(m), layout; kwargs...)
 assign_layout(m::_PlanSource) = assign_layout(_bound_plan(m))
+
+function prepare_sampler(source::Union{StructuralPlan,_PlanSource},
+        initial::Union{NamedTuple,AbstractVector{<:Real}}; backend, kwargs...)
+    plan = _bound_plan(source)
+    built = build_kernel(plan)
+    u0 = initial isa NamedTuple ? unconstrain(built.layout, initial) : initial
+    return prepare_sampler(built, plan, u0; backend, kwargs...)
+end
+
 # Every function whose second argument is the bound plan, including those an
 # extension implements (`prepare_smc`, `adaptive_centering_problem`,
 # `prepare_filter`). `test_bound_model_entry_points.jl` fails on a new one

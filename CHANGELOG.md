@@ -24,8 +24,8 @@ with decisions `1c6l3c5`, "Require definition before use", and `0ydpxx9`,
 "Refuse it", on `.~` shapes). A model that relied on one of the readings
 below no longer lowers or binds, and the refusal says what to write instead;
 the forms under "Julia's value" change from a refusal or an internal error to
-Julia's value. Requires ReactiveKernels 0.1.674 or 0.2 and
-ReactiveKernelsDistributionKernels 0.1.27, as in 0.1.407.
+Julia's value. Requires ReactiveKernels 0.1.694 or 0.2 and
+ReactiveKernelsDistributionKernels 0.1.27.
 
 Refused now, with what to write:
 
@@ -148,10 +148,7 @@ Julia's value now (refused or an internal error before):
 - one entry of data at fixed positions in a definition a response reads:
   `loc = M[2, 3]`, `M[end, end]`, `v[n - 1]` for a bound number `n`.
 
-## 0.1.407
-
-Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
-0.1.27.
+Generated kernels on ReactiveKernels 0.2
 
 - Generated kernels declare a second producer with `@recipe name = …`.
   This includes the bound value of a supplied scalar such as `T` and the
@@ -165,9 +162,66 @@ Requires ReactiveKernels 0.1.674 or 0.2 and ReactiveKernelsDistributionKernels
 - Generated parameter transforms follow the definitions of their bounds,
   including intermediate values such as `h = a + 1`. Packed coordinates
   keep their original positions.
-- The ReactiveKernels compat floor rises from 0.1.610 to 0.1.674, the first
-  release that accepts `@recipe` without options. The source pin is
-  `ff3dda017`.
+- A scan step can use a scale defined above the scan, and a later
+  definition can read the resulting trajectory.
+
+## 0.1.413
+
+Requires ReactiveKernels 0.1.694. Update older pins before resolving.
+JavaScript export again supports prediction queries that check the length of
+the packed input. A short or long vector raises `ContractValidationError`
+in native Julia and a JuliaError of that name in JavaScript.
+
+## 0.1.412
+
+`bind_data` now keeps a derived observation read whole by a caller-owned
+law independent of other responses, just as when supplied directly.
+With a latent plate, a short selection could previously set `n_obs` and
+cause binding to reject a longer response depending on column order.
+
+## 0.1.411
+
+`jax_source(built, plan; cells)` now accepts matrix locations and log-scales
+for plate latents with a shared column count. Rows can vary by member.
+The chart packs each matrix in Julia column-major order and checks each
+endpoint's shape when the module runs with new data.
+
+## 0.1.410
+
+`jax_source(built, plan; runtime_checks = :nan)` lets a sampler handle a
+failed runtime check on the device. Only the affected chain returns NaN.
+A numerical failure first still gives `-inf`. The default `:raise` keeps
+ordinary checks raising. This keyword requires ReactiveKernels 0.1.679.
+
+## 0.1.409
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `prepare_sampler(plan, initial; backend)` builds a first-order sampler
+  target directly from a bound plan, a model binding or a model with no
+  inputs. Pass named parameter values or a packed real vector. The existing
+  `prepare_sampler(built, plan, u; backend)` form still accepts a graph you
+  edited or want to reuse.
+
+## 0.1.408
+
+- Select a whole array-valued plate latent by its authored name in
+  `adaptive_centering_problem` and `jax_source(...; cells)`, including a
+  submodel's `var"curves.z"`. A named endpoint can supply one matching array
+  per member. The chart packs their entries in plate order. JAX supports one
+  vector per member, including unequal lengths.
+
+## 0.1.407
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- `jax_source` now supports a matrix of scalar draws per `@plate` index,
+  including `z[1:n, 1:2] .~ Normal.(0, 1)` in a repeated submodel. Row
+  counts may vary by index. The matrices of one latent must share a column
+  count, which `prepare_data` checks. Packed coordinates retain Julia's
+  column-major order.
 
 ## 0.1.406
 
