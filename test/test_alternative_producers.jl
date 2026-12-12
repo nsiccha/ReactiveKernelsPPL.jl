@@ -83,4 +83,42 @@ end
     end
 end
 
+@testset "a scan follows its seed inputs and precedes its named and inline consumers" begin
+    for inline in (false, true), n in (1, 4)
+        scale = inline ? :(sqrt.(h)) : :sigma
+        ast = quote
+            a ~ Normal(0, 1)
+            initial = exp(a)
+            @scan begin
+                h[1] = initial
+                for t in 2:T
+                    h[t] = initial + 0.5 * h[t - 1]
+                end
+            end
+            y .~ Normal.(0, $scale)
+        end
+        inline || insert!(ast.args, length(ast.args), :(sigma = sqrt.(h)))
+        data = (; T = n, y = [0.2 * i - 0.3 for i in 1:n])
+        plan = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        body = statements(kernel_expr(plan, assign_layout(plan)))
+        names = R._assigned_name.(body)
+        h = findfirst(==(:h), names)
+        @test findfirst(==(:initial), names) < h
+        if !inline
+            @test h < findfirst(==(:sigma), names)
+        end
+        built = build_kernel(plan)
+        q = prepare_query(built, plan, :likelihood)
+        for a in (-0.4, 0.7)
+            variance = exp(a)
+            expected = 0.0
+            for y in data.y
+                expected += logpdf(Normal(0, sqrt(variance)), y)
+                variance = exp(a) + 0.5 * variance
+            end
+            @test Base.invokelatest(q, [a]) ≈ expected
+        end
+    end
+end
+
 end # module

@@ -677,8 +677,8 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     _has_integer_parameters(plan) && insert!(args, 2, :(_ppl_discrete::NamedTuple))
     append!(stmts, _named_value_statements(plan,
         Expr[args..., transforms..., coefs..., conditioned..., values...]))
-    if any(_dynamic_bounds, layout.entries)
-        stmts = _order_transform_inputs(stmts, length(transforms), args)
+    if !isempty(plan.scans) || any(_dynamic_bounds, layout.entries)
+        stmts = _order_generated_inputs(stmts, args)
     end
     append!(stmts, likelihoods)
     append!(stmts, priors)
@@ -689,12 +689,12 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     return Expr(:(=), sig, Expr(:block, stmts...))
 end
 
-# Coordinates follow packing order, but a transform can read another
-# constrained parameter or an ordinary definition such as h = a + 1.
-# Emit just those prerequisites ahead of their consumer. Follow the actual
-# generated reads, including temporaries, and leave the other statements in
-# place. A supplied value is already available without its alternate recipe.
-function _order_transform_inputs(stmts, ntransforms, args)
+# A transform may need a later packed parameter. A scan can read ordinary
+# definitions in its seeds or steps and provide its trajectory to other
+# definitions, including temporaries for inline distribution arguments.
+# Move only the prerequisites before each consumer. A supplied value is
+# already available without its alternate recipe.
+function _order_generated_inputs(stmts, args)
     producer = Dict{Symbol,Int}()
     for (i, st) in enumerate(stmts), name in _assigned_names(st)
         get!(producer, name, i)
@@ -717,8 +717,7 @@ function _order_transform_inputs(stmts, ntransforms, args)
         push!(ordered, st)
         return
     end
-    foreach(emit, 1:ntransforms)
-    append!(ordered, stmts[.!seen])
+    foreach(emit, eachindex(stmts))
     return ordered
 end
 
