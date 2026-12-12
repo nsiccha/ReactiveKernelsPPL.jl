@@ -21,6 +21,43 @@ const LS = Symbol("curves.ls")
 cells(ls = LS) = (var"curves.z" = (location = 0.0, log_scale = ls, coupled = true),)
 binding(k) = MODEL(; k) | (; y = 0.1 .* collect(eachindex(k)))
 
+@rkppl matrix_basis(n) = begin
+    s ~ Exponential(1.0)
+    z[1:n, 1:2] .~ Normal.(0, 1)
+    ls = fill(log(s), n, 2)
+    return sum(z) * s
+end
+const MATRIX_MODEL = @rkppl begin
+    @plate for i in eachindex(k)
+        curves[i] ~ matrix_basis(k[i])
+        y[i] ~ Normal(curves[i], 1)
+    end
+end
+matrix_binding(k) = MATRIX_MODEL(; k) | (; y = 0.1 .* collect(eachindex(k)))
+
+function check_export(built, plan, bind, width, prog, q, chart)
+    src = jax_source(built, plan; cells = cells())
+    # One program for equal lengths, an empty member and a larger plate.
+    for k in ([3, 3], [0, 2, 1], collect(1:12))
+        p = bind(k)
+        @test jax_source(build_kernel(p), p; cells = cells()).text == src.text
+    end
+    if rk_jax_available()
+        density = PPL._chart_query(prog, plan, prog.wants.log_density)
+        reference(x) = Base.invokelatest(density, x, chart)
+        expected = reference(q)
+        gradient = rk_fd_gradient(reference, q)
+        mktempdir() do dir
+            write(joinpath(dir, "charted.py"), src)
+            write(joinpath(dir, "plain.py"), jax_source(built, plan))
+            cp(joinpath(@__DIR__, "jax_plate_chart.py"), joinpath(dir, "check.py"))
+            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $width $expected $gradient`)
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
 @testset "A scoped cell acts on its entire plate block" begin
     plan = binding([3, 4])
     built = build_kernel(plan)
@@ -48,22 +85,16 @@ binding(k) = MODEL(; k) | (; y = 0.1 .* collect(eachindex(k)))
     @test_throws r"shape" PPL._chart_program(built, plan, cells(Symbol("curves.s")))
 
     @test occursin("def to_model", jax_source(built, plan; cells = cells(0.0)).text)
-    src = jax_source(built, plan; cells = cells())
-    # Same program at equal lengths, an empty member and a larger plate.
-    for k in ([3, 3], [0, 2, 1], collect(1:12))
-        p = binding(k)
-        @test jax_source(build_kernel(p), p; cells = cells()).text == src.text
-    end
-    if rk_jax_available()
-        mktempdir() do dir
-            write(joinpath(dir, "charted.py"), src)
-            write(joinpath(dir, "plain.py"), jax_source(built, plan))
-            cp(joinpath(@__DIR__, "jax_plate_chart.py"), joinpath(dir, "check.py"))
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $expected`)
-        end
-    else
-        @test_skip "RK_JAX_PYTHON not set"
-    end
+    check_export(built, plan, binding, 1, prog, q, chart)
+end
+
+@testset "A scoped matrix cell packs its computed log-scale" begin
+    plan = matrix_binding([3, 4])
+    built = build_kernel(plan)
+    prog = PPL._chart_program(built, plan, cells())
+    q = 0.1 .* collect(1:16)
+    chart = (var"curves.z" = 0.35,)
+    check_export(built, plan, matrix_binding, 2, prog, q, chart)
 end
 
 @testset "Matrix endpoints follow plate order, then column order" begin
@@ -87,6 +118,22 @@ end
     @test Base.invokelatest(native.kernel, q)[only(native.records).location] == loc
     # Same total length, wrong partition into members.
     @test_throws r"shape" PPL._chart_program(built, plan, (M = (location = :B, log_scale = 0.0),))
+
+    # JAX shares a column count. Use a separate input for the endpoint so a
+    # rebind can change its shape independently of the latent's.
+    matrices = [A[1], A[2], [5.0 6.0]]
+    shared = (; A = matrices, B = matrices, data.y)
+    p = bind_data(lower_rkppl(ast, shared; conditioned = (:y,)), shared)
+    src = jax_source(build_kernel(p), p; cells = (M = (location = :B, log_scale = 0.0),))
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "charted.py"), src)
+            cp(joinpath(@__DIR__, "jax_plate_location.py"), joinpath(dir, "check.py"))
+            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
 end
 
 end

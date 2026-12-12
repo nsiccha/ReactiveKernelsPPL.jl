@@ -1652,23 +1652,34 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     cells, dims, block = args
     rank = _jax_cell_dims_rank(ctx, RK._jax_eltype(dims.T), "a charted plate latent")
     rank == 0 && return cells
-    rank == 1 || RK._jax_error("a chart endpoint for a rank-", rank,
+    rank in (1, 2) || RK._jax_error("a chart endpoint for a rank-", rank,
         " array per index has no JAX translation yet", RK._jax_where(ctx))
     rows = RK._jax_bind!(ctx, :endpoint, cells)
     expected = RK._py_atom(dims.code) * "[0]"
     lengths = RK._jax_row_lengths(rows)
-    width = rows.code * ".shape[1]"
-    actual = isempty(lengths) ? width : lengths
+    height = rows.code * ".shape[1]"
+    actual = isempty(lengths) ? height : lengths
     total = RK._jax_call(ctx, length, [block]).code
-    matches = RK._PyVal("(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
-        "jnp.all(" * actual * " == " * expected * ") & (jnp.sum(" * expected * ") == " *
-        total * ")", Bool)
+    matches = "(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
+        "jnp.all(" * actual * " == " * expected * ")"
+    count = "jnp.sum(" * expected * ")"
+    values = rows.code
+    mask = "(jnp.arange(" * height * ")[None, :] < " * expected * "[:, None])"
+    if rank == 2
+        # Visit (member, column, row), repeating the valid-row mask for each
+        # column. The padded height is never a stride in the packed block.
+        width = rows.code * ".shape[2]"
+        matches *= " & jnp.all(" * RK._py_atom(dims.code) * "[1] == " * width * ")"
+        count *= " * " * width
+        values = "jnp.swapaxes(" * rows.code * ", 1, 2)"
+        mask = "jnp.broadcast_to(" * mask * "[:, None, :], " * values * ".shape)"
+    end
+    valid = RK._PyVal(matches * " & (" * count * " == " * total * ")", Bool)
     message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
-    RK._jax_call(ctx, RK._runtime_check, [matches, message])
-    mask = "(jnp.arange(" * width * ")[None, :] < " * expected * "[:, None])"
+    RK._jax_call(ctx, RK._runtime_check, [valid, message])
     positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
     E = RK._jax_eltype(RK._jax_eltype(rows.T))
-    RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * rows.code * ")[" *
+    RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * values * ")[" *
         positions * "]", Vector{E}))
 end
 

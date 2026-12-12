@@ -23,15 +23,16 @@ def trace_size(x):
 
 def check(k):
     n = len(k)
+    sizes = np.asarray(k) * int(sys.argv[1])
     data = dict(k=np.asarray(k, dtype=np.int64), y=0.1 * np.arange(1, n + 1))
     p = charted.prepare_data(**data)
     base = plain.prepare_data(**data)
     key = "curves.z"
     assert [cell["name"] for cell in charted.CELLS] == [key]
     block = charted.parameters(p)[key]
-    assert (block["start"], block["stop"]) == (n, n + sum(k))
+    assert (block["start"], block["stop"]) == (n, n + sum(sizes))
     q = jnp.sin(jnp.arange(charted.dimension(p)) + 0.1)
-    group = np.repeat(np.arange(n), k)
+    group = np.repeat(np.arange(n), sizes)
 
     def reference(point, c):
         ls = point[group]
@@ -41,12 +42,14 @@ def check(k):
     def density(point, c):
         return charted.log_density(point, {key: c}, **p)
 
-    if k == [3, 4]:
-        np.testing.assert_allclose(density(0.1 * jnp.arange(1, 10), 0.35),
-                                   float(sys.argv[1]), atol=1e-12, rtol=1e-12)
     vg = jax.value_and_grad(density)
     evaluate = jax.jit(vg)
-    for c in (0.0, 0.35, 1.0, jnp.linspace(0.1, 0.9, sum(k))):
+    if k == [3, 4]:
+        value, gradient = evaluate(0.1 * jnp.arange(1, len(q) + 1), 0.35)
+        np.testing.assert_allclose(value, float(sys.argv[2]), atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(gradient, np.asarray(sys.argv[3:], dtype=float),
+                                   atol=1e-7, rtol=1e-6)
+    for c in (0.0, 0.35, 1.0, jnp.linspace(0.1, 0.9, sum(sizes))):
         chart = {key: c}
         ls = q[group]
         ends = charted.endpoints(q, chart, **p)[key]
