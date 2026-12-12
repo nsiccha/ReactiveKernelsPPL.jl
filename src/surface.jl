@@ -14599,11 +14599,12 @@ _reads_module_value(ex, ctx) = _contains_module_call(ex) ||
         _def_reads_module(s, ctx),
         _value_symbols(ex)) ||
     _indexes_module_value(ex, ctx)
-# A tuple literal, named or not, is one Julia value of no proven shape, as a
-# vector literal (`Base.vect`, a module call) is: `sum((a, b))` reads it whole
-# (`_extract_summand`). A dotted call's argument list is no tuple value.
-_reads_tuple_literal(ex) = ex isa Expr && (ex.head === :tuple ||
-    any(_reads_tuple_literal, _is_dotted_call(ex) ? ex.args[2].args : ex.args))
+# Both a tuple literal and a postfix adjoint produce a whole Julia value.
+# Keep that value in the composition, just as for vect or adjoint calls.
+# In particular a row c' has its own axes and need not be a data column.
+# A dotted call's argument list is no tuple value.
+_reads_tuple_or_adjoint(ex) = ex isa Expr && (ex.head in (:tuple, Symbol("'")) ||
+    any(_reads_tuple_or_adjoint, _is_dotted_call(ex) ? ex.args[2].args : ex.args))
 # `bt = f(x, a); bt[1]` indexes the call's result exactly as the inline
 # `f(x, a)[1]` does. The element has the function's own shape (a tuple
 # element may be a vector), so it is never a proven scalar offset.
@@ -14980,7 +14981,7 @@ function _extract_summand(pname, core, sign::Int, ctx)
         e = sign < 0 ? Expr(:call, :-, core) : core
         nm = _composed_scalar_leaf!(pname, e, ctx, Symbol[])
         if shape === :array || _reads_retained_cells(core, ctx) ||
-                ((_reads_module_value(core, ctx) || _reads_tuple_literal(core)) &&
+                ((_reads_module_value(core, ctx) || _reads_tuple_or_adjoint(core)) &&
                     !_is_bound_value_call(core))
             return TermSpec(ComposedTerm, ColumnRef[],
                 (tree = nm, subs = Symbol[], scalars = [nm]), nm, nm), nothing
