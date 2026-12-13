@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.421
+
+When a deterministic `@plate` calls a helper such as `pick(i, n, z)`, the
+helper now receives the loop index and the whole vector `z` on each
+iteration. The vector can have a different length from the response,
+just as when the helper's comprehension is written directly in the loop.
+
 ## 0.1.420
 
 A free name in a nested submodel now resolves in the call that makes it,
