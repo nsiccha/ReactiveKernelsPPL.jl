@@ -677,9 +677,7 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     _has_integer_parameters(plan) && insert!(args, 2, :(_ppl_discrete::NamedTuple))
     append!(stmts, _named_value_statements(plan,
         Expr[args..., transforms..., coefs..., conditioned..., values...]))
-    if !isempty(plan.scans) || any(_dynamic_bounds, layout.entries)
-        stmts = _order_generated_inputs(stmts, args)
-    end
+    stmts = _order_generated_inputs(stmts, args)
     append!(stmts, likelihoods)
     append!(stmts, priors)
     append!(stmts, _log_jacobian_statements(plan, layout; density_sites))
@@ -689,11 +687,15 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     return Expr(:(=), sig, Expr(:block, stmts...))
 end
 
-# A transform may need a later packed parameter. A scan can read ordinary
-# definitions in its seeds or steps and provide its trajectory to other
-# definitions, including temporaries for inline distribution arguments.
-# Move only the prerequisites before each consumer. A supplied value is
-# already available without its alternate recipe.
+# A generated kernel is read in order, as a Julia function body is. A
+# transform may need a later packed parameter, or the column of bounds a plate
+# computes from data (binding folds their numbers into the layout, while the
+# program reads the column). A scan can read ordinary definitions in its seeds
+# or steps and provide its trajectory to other definitions, including
+# temporaries for inline distribution arguments.
+# Move only the prerequisites before each consumer: statements already in
+# order keep their places. A supplied value is already available without its
+# alternate recipe.
 function _order_generated_inputs(stmts, args)
     producer = Dict{Symbol,Int}()
     for (i, st) in enumerate(stmts), name in _assigned_names(st)
