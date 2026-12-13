@@ -55,6 +55,7 @@ function _csi_index_model(centered)
         [:(eps ~ Normal(0.1t, 1)), :(h[t] = phi * h[t-1] + t * eps + 0.1t)]
     return quote
         phi ~ Normal(0, 1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T

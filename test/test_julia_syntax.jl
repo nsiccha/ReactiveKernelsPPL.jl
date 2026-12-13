@@ -1,0 +1,880 @@
+module JuliaSyntaxTests
+# Julia syntax in a model means what it means in Julia, and nothing else
+# (user decision `BayesianRegressionModels:snag.rkbrmi-data-matr-1e10eb6b/
+# decisions/2026-12-11T14-15-43-216-0qvzfus`, "Do it now", with "And for RK as
+# well"; RKPPL todo `0hjhtt8`). Each form below is compared with plain Julia on
+# the same values: a definition's value, or the log density of a law that
+# reads it. A form Julia accepts has Julia's value; one Julia rejects is
+# refused at lowering or binding, never at evaluation, with a message that
+# names what to write. The forms are those of the ReactiveKernels audit
+# (`benchmark/julia_syntax_audit/` at ReactiveKernels `0ac749c89`), and the
+# comparison follows its harness.
+using Test, Distributions, LinearAlgebra, Statistics, ReactiveKernelsPPL
+import DifferentiationInterface as DI
+import Enzyme
+const LogExpFunctions = ReactiveKernelsPPL.LogExpFunctions
+using .LogExpFunctions: logistic
+
+const DECISION = "0qvzfus"
+
+const DATA = (;
+    a = 1.5, b = -0.7, n = 3, k = 2,
+    v = [0.5, 1.5, 2.5], w = [1.0, -2.0, 0.25],
+    M = [2.0 0.5 0.0; 0.5 3.0 1.0; 0.0 1.0 4.0],
+    X = [1.0 2.0; 3.0 4.0; 5.0 6.0], c2 = [0.3, -0.4],
+    iv = [1, 2, 3], bv = [true, false, true],
+    y = [0.1, 0.4, -0.3], s = 0.8,
+)
+
+const SAMPLED = (
+    t = :(t ~ Normal(0, 1)),
+    z = :(z[1:3] .~ Normal.(0, 1)),
+    B = :(B[1:3, 1:3] .~ Normal.(0, 1)),
+)
+
+mentions(ex, name::Symbol) = ex === name ||
+    (ex isa Expr && any(a -> mentions(a, name), ex.args))
+
+# A position places the form where a model reads it.
+function model(ex, position::Symbol)
+    statements = Any[SAMPLED.t]
+    mentions(ex, :z) && push!(statements, SAMPLED.z)
+    mentions(ex, :B) && push!(statements, SAMPLED.B)
+    position === :definition && push!(statements, :(out = $ex))
+    position === :observation && push!(statements, :(y .~ Normal.($ex, s)))
+    position === :scalar_prior && push!(statements, :(q ~ Normal($ex, 1)))
+    position === :array_prior && push!(statements, :(q[1:3] .~ Normal.($ex, 1)))
+    return Expr(:block, statements...)
+end
+
+coordinates(n) = [0.4 + 0.3 * i + 0.05 * i^2 for i in 1:n]
+nl(x, m, s) = -0.5 * log(2π) - log(s) - 0.5 * ((x - m) / s)^2
+
+# RKPPL's outcome: `(; ok, value, env, stage, error)`.
+function rkppl_outcome(ex, position::Symbol; mod = @__MODULE__)
+    stage = :lower
+    names = Symbol[:t]
+    mentions(ex, :z) && push!(names, :z)
+    mentions(ex, :B) && push!(names, :B)
+    position in (:scalar_prior, :array_prior) && push!(names, :q)
+    try
+        plan = lower_rkppl(model(ex, position), DATA;
+            conditioned = position === :observation ? (:y,) : (), mod)
+        stage = :bind
+        bound = bind_data(plan, DATA)
+        stage = :build
+        built = build_kernel(bound)
+        u = coordinates(built.layout.total)
+        stage = :query
+        env = NamedTuple{Tuple(names)}(Tuple(
+            deepcopy(prepare_query(built, bound, (name,))(u)) for name in names))
+        stage = :eval
+        value = position === :definition ? deepcopy(prepare_query(built, bound, (:out,))(u)) :
+            prepare_query(built, bound, position === :observation ? :likelihood : :prior)(u)
+        return (; ok = true, value, env, stage, error = nothing)
+    catch e
+        return (; ok = false, value = nothing, env = nothing, stage, error = e)
+    end
+end
+
+function julia_value(ex, env::NamedTuple)
+    m = Module()
+    Core.eval(m, :(using LinearAlgebra, Statistics))
+    Core.eval(m, :(const logistic = $logistic))
+    for (name, value) in pairs(env)
+        Core.eval(m, :(const $name = $(QuoteNode(value))))
+    end
+    try
+        return (; ok = true, value = Core.eval(m, ex))
+    catch e
+        return (; ok = false, value = e isa LoadError ? e.error : e)
+    end
+end
+
+# Julia's meaning of the form in its position, on RKPPL's sampled values:
+# `(:value, x)` or `(:refuse, why)`.
+function julia_meaning(ex, position::Symbol, env)
+    jl = julia_value(ex, merge(DATA, env))
+    jl.ok || return (:refuse, jl.value)
+    e = jl.value
+    position === :definition && return (:value, e)
+    standard = sum(name -> sum(x -> nl(x, 0, 1), env[name]), filter(!=(:q), keys(env)); init = 0.0)
+    if position === :observation
+        e isa Real || e isa AbstractVector{<:Real} && length(e) == 3 ||
+            return (:refuse, "Normal.($(summary(e)), s) does not broadcast to y")
+        return (:value, sum(nl.(DATA.y, e, DATA.s)))
+    elseif position === :scalar_prior
+        e isa Real || return (:refuse, "Normal($(summary(e)), 1) has no method")
+        return (:value, standard + nl(env.q, e, 1))
+    else
+        e isa Real || e isa AbstractVector{<:Real} && length(e) == 3 ||
+            return (:refuse, "Normal.($(summary(e)), 1) does not broadcast to q")
+        return (:value, standard + sum(nl.(env.q, e, 1)))
+    end
+end
+
+same(x::Number, y::Number) = isequal(x, y) || isapprox(x, y; rtol = 1e-10, atol = 1e-12)
+same(x::AbstractArray, y::AbstractArray) = size(x) == size(y) &&
+    isapprox(collect(x), collect(y); rtol = 1e-10, atol = 1e-12, nans = true)
+same(x, y) = isequal(x, y)
+
+# A refusal is RKPPL's own, at lowering or binding.
+clean_refusal(rk) = !rk.ok && rk.stage in (:lower, :bind) &&
+    rk.error isa Union{SurfaceLoweringError, ContractValidationError}
+
+"""
+    julia_class(ex, position)
+
+`:same` (Julia's value), `:refused` (Julia rejects the form and RKPPL refuses it
+cleanly), `:unsupported` (Julia has a value, RKPPL refuses it cleanly), or the
+departure the decision forbids: `:DIFFERENT`, `:ACCEPTS`, or `:late` (a
+refusal that is not RKPPL's own, or comes after binding).
+"""
+function julia_class(ex, position::Symbol)
+    rk = rkppl_outcome(ex, position)
+    env = rk.ok ? rk.env : (; t = 0.75, z = [1.2, 1.75, 2.4],
+        B = [0.75 2.4 4.95; 1.2 3.15 6.0; 1.75 4.0 7.15],
+        q = position === :array_prior ? [0.3, -0.2, 0.9] : 0.3)
+    kind, want = julia_meaning(ex, position, env)
+    if rk.ok
+        kind === :refuse && return :ACCEPTS
+        return same(rk.value, want) ? :same : :DIFFERENT
+    end
+    clean_refusal(rk) || return :late
+    return kind === :refuse ? :refused : :unsupported
+end
+
+function refusal_message(ex, position::Symbol; mod = @__MODULE__)
+    rk = rkppl_outcome(ex, position; mod)
+    rk.ok && return nothing
+    return sprint(showerror, rk.error)
+end
+
+# ── Item 1: the model module's own function under a standard name ─────
+module OwnExp
+exp(x::Real) = 7.0 + x
+end
+
+@testset "a module's own function under a standard name is that function" begin
+    data = (; a = 0.3, y = [0.1, 0.4], mu = 0.2)
+    for (ex, julia) in (
+            (:(exp(a)), x -> 7.0 + 0.3),
+            (:(exp(x)), x -> 7.0 + x),
+            (:(sum(exp.(x .+ mu))), x -> 7.0 + x + 0.2))
+        ast = quote
+            x ~ Normal(0, 1)
+            out = $ex
+            y .~ Normal.(x, 1)
+        end
+        for plan in (lower_rkppl(ast, data; conditioned = (:y,), mod = OwnExp),
+                lower_rkppl(RKPPLModel(ast, OwnExp), data; conditioned = (:y,)))
+            bound = bind_data(plan, data)
+            built = build_kernel(bound)
+            u = [0.25]
+            x = prepare_query(built, bound, (:x,))(u)
+            # Julia's `exp` in `OwnExp` is `OwnExp.exp` (0qvzfus).
+            @test prepare_query(built, bound, (:out,))(u) ≈ julia(x)
+        end
+    end
+end
+
+# ── Item 2: a scan's loop bound is a name the program supplies ────────
+const SCAN = quote
+    phi_raw ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    phi = tanh(phi_raw)
+    @scan begin
+        u[1] ~ Normal(0, 1)
+        for t in 2:T
+            eps ~ Normal(0, 1)
+            u[t] = phi * u[t - 1] + eps
+        end
+    end
+    y .~ Normal.(u, sigma)
+end
+
+@testset "a scan's unsupplied loop bound is refused" begin
+    data = (; y = [0.3, -0.1, 0.5, 0.2])
+    # refused: nothing supplies `T`, which Julia reads as `UndefVarError`;
+    # it is not the observed series' length (0qvzfus, todo 0hjhtt8 item 2).
+    err = try
+        lower_rkppl(SCAN, data; conditioned = (:y,), mod = @__MODULE__)
+        nothing
+    catch e
+        e
+    end
+    @test err isa SurfaceLoweringError
+    @test occursin("nothing supplies `T`", err.message)
+    @test occursin("T = length(y)", err.message)
+    # The model and its marginalized form have the same authored bound
+    # (0qvzfus). Integrating out u cannot supply a missing name.
+    m = RKPPLModel(SCAN, @__MODULE__)
+    @test_throws SurfaceLoweringError (m() | data)
+    @test_throws SurfaceLoweringError (marginalize(m(), :u) | data)
+
+    # Supplied as data, or defined from the series: the same density.
+    defined = Expr(:block, :(T = length(y)), SCAN.args...)
+    values = map(((defined, data), (SCAN, merge(data, (; T = 4))))) do (ast, d)
+        bound = bind_data(lower_rkppl(ast, d; conditioned = (:y,), mod = @__MODULE__), d)
+        built = build_kernel(bound)
+        prepare_query(built, bound, :likelihood)(coordinates(built.layout.total))
+    end
+    @test values[1] ≈ values[2]
+
+    # In a `@plate` cell too.
+    cell = quote
+        phi ~ Normal(0, 0.7)
+        @plate for g in eachindex(y)
+            @scan begin
+                h[1] ~ Normal(phi, 1)
+                for t in 2:T
+                    h[t] ~ Normal(phi * h[t - 1], 1)
+                end
+            end
+            y[g] .~ Normal.(h, 1)
+        end
+    end
+    groups = (; y = [[0.1, 0.2, 0.3], [0.4, 0.5]])
+    # refused: as at model level (0qvzfus).
+    @test_throws SurfaceLoweringError lower_rkppl(cell, groups;
+        conditioned = (:y,), mod = @__MODULE__)
+end
+
+@testset "a scan can prove which entries a generator reads" begin
+    history(range) = quote
+        w ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Normal(0, 1)
+            for t in 2:T
+                y[t] ~ Normal(w * sum(y[k] for k in $range), 1)
+            end
+        end
+    end
+    for y in ([0.2, -0.5], [0.2, -0.5, 0.1, 0.7])
+        data = (; y, T = length(y))
+        model = RKPPLModel(history(:(1:(t - 1))), @__MODULE__)
+        bound = model(; T = data.T) | (; y)
+        likelihood = prepare_query(build_kernel(bound), bound, :likelihood)
+        w = 0.3
+        expected = nl(y[1], 0, 1) +
+            sum(nl(y[t], w * sum(y[1:t-1]), 1) for t in 2:data.T)
+        @test Base.invokelatest(likelihood, [w]) ≈ expected
+        # Neither an unwritten entry nor index zero is in the history.
+        for invalid in (:(1:t), :(0:(t - 1)))
+            @test_throws SurfaceLoweringError lower_rkppl(history(invalid), data;
+                conditioned = (:y,), mod = @__MODULE__)
+        end
+    end
+end
+
+# ── Items 3 to 10: forms Julia accepts get Julia's value ───────────────
+# Each has Julia's value in every position that reads it, or RKPPL's own
+# refusal at lowering or binding; none is DIFFERENT, ACCEPTS or late.
+const ACCEPTED = Dict(
+    # 3: postfix `'`
+    :adjoint => (:definition => [:(v' * w), :(z' * w), :(X' * X), :(v .+ w'), :(v'),
+                     :(z' * z), :(w' * M * v), :(M'), :(B' * z)],
+                 :observation => [:(v' * w .+ z), :(X' * X * c2 .+ 0.0)]),
+    # 4: matrix functions of a square matrix
+    :matrix_functions => (:definition => [:(exp(M)), :(log(M)), :(sqrt(M)), :(M ^ 2),
+                              :(exp(B)), :(tanh(B)), :(B ^ 2)],
+                          :observation => [:(exp(M) * v), :(sqrt(M) * v)]),
+    # 5: Julia's literal integer power
+    :literal_power => (:definition => [:(n ^ -1), :(n ^ -2), :(2 ^ -1), :(iv .^ -1)],
+                       :observation => [:(n ^ -1), :(k ^ -1 .+ v)],
+                       :scalar_prior => [:(n ^ -1)]),
+    # 6: an array prior's argument reads what a definition reads
+    :array_prior => (:array_prior => [:(norm(v)), :(det(B)), :(cross(v, w)), :(median(z)),
+                         :π, :ℯ, :(sum(abs, M)), :(floor(Int, a)), :(broadcast(exp, v)),
+                         :(logistic(a)), :(logistic.(z)), :(v .+ a), :(z .* w),
+                         :(map(x -> x ^ 2, v)), :([x ^ 2 for x in v]), :(sum(x ^ 2 for x in v)),
+                         :(dot(v, w)), :(dot(z, w)), :(begin a; b end), :(begin t; b end)],),
+    # 7: linear indexing and Bool masks of a declared array
+    :indexing => (:definition => [:(B[:]), :(z[bv]), :(sum(B[:])), :(z[iv]), :(z[findall(bv)])],
+                  :observation => [:(z[bv][1] .+ v)]),
+    # 8: a data vector reads by its shape, not by its length
+    :data_vectors => (:definition => [:([z w]), :(z .* w'), :(sum(z .* w'))],),
+    # 9: chained comparisons, dotted forms, comprehensions, blocks, `@.`
+    :spellings => (:definition => [:(a < b < 2), :(b < a < 2), :(t < a < 2),
+                       :(z .< 2 .< w), :(iv .÷ 2), :(.!bv), :(ifelse.(z .> 1, 1.0, 0.0)),
+                       :([x ^ 2 for x in z]), :(sum(x ^ 2 for x in z)),
+                       :(let c = 2a; c + 1 end), :((x -> 2x)(t)), :(@. v + w * 2),
+                       :(@. z * w + 1), :([M v]), :([a b]), :((x -> x ^ 2).(z)),
+                       :(z / z), :(v / w)],
+                   :observation => [:(@. z * w + 1), :(ifelse.(z .> 1, 1.0, 0.0))]),
+)
+
+@testset "forms Julia accepts: $item" for (item, positions) in ACCEPTED
+    for (position, forms) in positions, ex in forms
+        class = julia_class(ex, position)
+        # A departure from Julia's meaning (0qvzfus).
+        @test class in (:same, :refused, :unsupported)
+        class in (:same, :refused, :unsupported) ||
+            @info "Julia-syntax departure" item position ex class
+    end
+end
+
+# These had an internal error or a wrong refusal and now have Julia's value.
+@testset "Julia's value: $ex" for (ex, position) in (
+        (:(v' * w), :definition), (:(z' * w), :definition), (:(X' * X), :definition),
+        (:(v .+ w'), :definition), (:(n ^ -1), :observation), (:(n ^ -1), :scalar_prior),
+        (:(ifelse.(z .> 1, 1.0, 0.0)), :definition), (:(a < b < 2), :definition),
+        (:(@. v + w * 2), :definition), (:(z .< 2 .< w), :definition),
+        (:(z .< 2 .< w), :observation), (:(iv .÷ 2), :definition), (:(.!bv), :definition),
+        (:([x ^ 2 for x in z]), :definition), (:(sum(x ^ 2 for x in z)), :definition),
+        (:(let c = 2a; c + 1 end), :definition), (:((x -> 2x)(t)), :definition),
+        (:((x -> x ^ 2).(z)), :definition), (:(B[:]), :definition), (:(sum(B[:])), :observation),
+        (:(z[length(z)]), :definition), (:(z[2:length(z)]), :definition),
+        (:(B[2:length(B)]), :definition),
+        (:([z w]), :definition), (:(z .* w'), :definition), (:(z / z), :definition),
+        (:(exp(M)), :definition), (:(logistic(a)), :array_prior),
+        (:(dot(v, w)), :definition), (:(dot(z, w)), :definition),
+        (:(map(x -> x ^ 2, v)), :array_prior), (:([x ^ 2 for x in v]), :array_prior),
+        (:(sum(x ^ 2 for x in v)), :array_prior), (:(begin a; b end), :array_prior),
+        (:(begin t; b end), :array_prior), (:(z' * w), :scalar_prior),
+        (:(v' * w), :scalar_prior))
+    @test julia_class(ex, position) === :same
+end
+
+@testset "anonymous calls and let preserve caller scope and evaluate once" begin
+    # Decisions 0qvzfus and 05g605p. Observe evaluation only in the Julia
+    # expressions, keeping the model and its generated code pure.
+    for ex in (:(((a,b) -> b-a)(tick(1), tick(2))),
+               :(((a,b) -> a)(tick(1), tick(2))), :((a -> a+a)(tick(1))),
+               :(let a=tick(1), b=tick(a+1); a+b+a end),
+               :(let a=tick(1); let a=tick(a+1); a end end),
+               :(let unused=tick(1); 2 end),
+               :(false ? (x -> x)(tick(1)) : 3))
+        calls = Int[]
+        tick = i -> (push!(calls, i); i)
+        native = julia_value(ex, (; tick))
+        expected = copy(calls)
+        empty!(calls)
+        lowered = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), (; tick))
+        @test native.ok && lowered.ok && native.value == lowered.value
+        @test calls == expected
+    end
+    # A name used only in an argument or a bare lambda body is still a read.
+    for ex in (:(((x,z) -> x)(1, later)), :((x -> later)(1)))
+        @test_throws "reads `later` before" lower_rkppl(quote
+            mu = $ex
+            later ~ Normal(0, 1)
+            y .~ Normal.(mu, 1)
+        end, (:y,); conditioned = (:y,))
+    end
+    for ex in (:(((x, z) -> x)(t, log(-t))), :(let z=log(-t); t end))
+        native = julia_value(ex, (; t=1.0))
+        @test !native.ok && native.value isa DomainError
+        lowered = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), (; t=1.0))
+        @test !lowered.ok && lowered.value isa DomainError
+    end
+    # The argument matters only when the call runs (0qvzfus). Use two
+    # values in the same prepared program to distinguish the two cases.
+    for ex in (:(((x,z) -> x)(t, log(t - 1))), :(let z=log(t - 1); t end))
+        for guarded in (false, true)
+            rhs = guarded ? :(t > 1 ? $ex : t) : ex
+            m = RKPPLModel(quote
+                t ~ Exponential(1)
+                mu = $rhs
+                y .~ Normal.(mu, 1)
+            end, @__MODULE__)
+            bound = m() | (; y = [1.0])
+            mu = prepare_query(build_kernel(bound), bound, (:mu,))
+            @test Base.invokelatest(mu, [log(2.0)]) ≈ 2.0
+            if guarded
+                @test Base.invokelatest(mu, [log(0.5)]) ≈ 0.5
+            else
+                @test_throws DomainError Base.invokelatest(mu, [log(0.5)])
+            end
+        end
+    end
+end
+
+@testset "anonymous calls in the sampler use Julia's bindings" begin
+    # Decision 05g605p. The second parameter may have the caller's name.
+    y = [1.0, 2.0]
+    for (ex, location) in ((:(((x,t) -> x+t)(t, 2t)), t -> 3t),
+                           (:(((x,z) -> x+z)(t, 2t)), t -> 3t),
+                           (:((x -> let t=2.0; x+t end)(t)), t -> t+2))
+        m = RKPPLModel(quote
+            t ~ Exponential(1)
+            mu = $ex
+            y .~ Normal.(mu, 1)
+        end, @__MODULE__)
+        bound = m() | (; y)
+        built = build_kernel(bound)
+        mu = prepare_query(built, bound, (:mu,))
+        density = prepare_query(built, bound, :sampler)
+        sampler = prepare_sampler(built, bound, [0.0];
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        reference(u) = -exp(u) + u + sum(nl.(y, location(exp(u)), 1))
+        for t in (1.0, 0.5)
+            u = log(t)
+            native = julia_value(ex, (; t))
+            @test native.ok && native.value == location(t)
+            @test Base.invokelatest(mu, [u]) ≈ native.value
+            @test Base.invokelatest(density, [u]) ≈ reference(u)
+            value, grad = sampler_value_and_gradient!(sampler, zeros(1), [u])
+            @test value ≈ reference(u)
+            h = cbrt(eps(Float64))
+            @test only(grad) ≈ (reference(u+h)-reference(u-h))/(2h) rtol=2e-6 atol=2e-7
+        end
+    end
+end
+
+@testset "chained comparisons share operands and keep scalar guards" begin
+    # 0qvzfus. Count calls on the expression before and after the surface
+    # rewrite. The counter is only an observer of Julia's evaluation rules.
+    for ex in (:(0 < counted(a) < 2), :(v .< counted(a) < 2),
+               :(0 < counted(a) .< v), :(v .< counted(a) .< w))
+        calls = Ref(0)
+        counted = x -> begin
+            calls[] += 1
+            x
+        end
+        env = (; DATA..., counted)
+        native = julia_value(ex, env)
+        @test native.ok && calls[] == 1
+        calls[] = 0
+        normalized = julia_value(ReactiveKernelsPPL._julia_surface_forms(ex), env)
+        @test normalized.ok && calls[] == 1
+        @test same(normalized.value, native.value)
+    end
+    # A dotted link combines whole scalar runs. Julia never reads v[999]
+    # or computes log(b) in these false runs, even with dots on both sides.
+    for ex in (:(v .< 2 < 1 < v[999]), :(v .< 2 < 1 < log(b) < 1 .< w),
+               :(0 < t + 1 < 3), :(v .< t + 1 < 3))
+        @test julia_class(ex, :definition) === :same
+    end
+end
+
+@testset "real-valued positions remain invalid beside a length read ($DECISION)" begin
+    for ex in (:(z[t]), :(z[t:length(z)]), :(z[length(z) + t]))
+        @test !julia_value(ex, (; t = 0.5, z = [1., 2., 3.])).ok
+        @test clean_refusal(rkppl_outcome(ex, :definition))
+    end
+end
+
+@testset "one entry of data in a response's named definition" begin
+    for read in (:(M[2, 3]), :(M[end, end]), :(M[end - 1, 1]), :(v[n]), :(v[n - 1]))
+        ast = Expr(:block, SAMPLED.t, :(loc = $read), :(y .~ Normal.(loc, s)))
+        bound = bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+        built = build_kernel(bound)
+        u = coordinates(built.layout.total)
+        julia = sum(nl.(DATA.y, julia_value(read, DATA).value, DATA.s))
+        @test prepare_query(built, bound, :likelihood)(u) ≈ julia
+    end
+end
+
+@testset "a floating-point literal cannot index a Julia Array ($DECISION)" begin
+    @test_throws ArgumentError DATA.v[1.0]
+    for position in (:definition, :array_prior, :observation)
+        bad = rkppl_outcome(:(v[1.0]), position)
+        @test clean_refusal(bad)
+        @test occursin("v[1]", sprint(showerror, bad.error))
+        @test julia_class(:(v[1]), position) === :same
+    end
+end
+
+# ── Item 10: definitions that are not numbers ─────────────────────────
+@testset "a definition that is not a number is refused: $(repr(ex))" for ex in
+        (:im, 'c', QuoteNode(:sym), :nothing, :missing, "s")
+    rk = rkppl_outcome(ex, :definition)
+    # refused: valid Julia, but no model statement reads it as a number (0qvzfus).
+    @test clean_refusal(rk)
+    @test rk.stage === :lower
+    @test occursin("not a number", sprint(showerror, rk.error))
+end
+
+@testset "law arguments reject non-real literals and vector-valued maps early" begin
+    # Decision 0qvzfus. A Normal location must be real. A scalar Normal
+    # requires one location even when a map's body returns a scalar.
+    for ex in (:im, 'c', "s", QuoteNode(:sym))
+        @test julia_class(ex, :observation) === :refused
+    end
+    for ex in (:(map(x -> x^2, z)), :([x^2 for x in z]))
+        @test julia_class(ex, :scalar_prior) === :refused
+    end
+end
+
+@testset "a NamedTuple in a law argument" begin
+    # refused: Julia's broadcast refuses a NamedTuple, and `Normal` takes
+    # numbers (0qvzfus).
+    @test julia_class(:((; x = a)), :observation) === :refused
+    @test julia_class(:((; x = a)), :scalar_prior) === :refused
+    @test julia_class(:((; x = a).x), :observation) === :same
+end
+
+@testset "comma-separated generator ranges read the outer scope" begin
+    # BRM supplies the comprehension as an explicit Base.collect call.
+    # In both spellings the second range reads the input i (0qvzfus).
+    for expr in (:([i + j + a for i in 1:2, j in 1:i]),
+                 Expr(:call, GlobalRef(Base, :collect), :((i + j + a for i in 1:2, j in 1:i))),
+                 Expr(:call, GlobalRef(Base, :collect), :((k + j + a for k in 1:2, j in 1:i))))
+        ast = quote
+            a ~ Normal(0, 1)
+            M = $expr
+            y .~ Normal.(vec(M), 1)
+        end
+        plan = lower_rkppl(ast, Set([:i, :y]); conditioned = (:y,), mod = @__MODULE__)
+        for i in (3, 1)
+            y = collect(1:(2i)) ./ 3
+            bound = bind_data(plan, (; i, y))
+            built = build_kernel(bound)
+            matrix = prepare_query(built, bound, (:M,))
+            likelihood = prepare_query(built, bound, :likelihood)
+            for a in (-0.4, 0.7)
+                expected = [k + j + a for k in 1:2, j in 1:i]
+                @test matrix([a]) == expected
+                @test likelihood([a]) ≈ sum(nl.(y, vec(expected), 1))
+            end
+        end
+    end
+    @test julia_class(:([x * y for x in z, y in w]), :definition) === :same
+    # The range cannot use a later definition of i (1c6l3c5).
+    forward = quote
+        a ~ Normal(0, 1)
+        M = [i + j + a for i in 1:2, j in 1:i]
+        i = n + 1
+    end
+    @test_throws "reads `i` before line" lower_rkppl(forward, (; n = 2); mod = @__MODULE__)
+end
+
+# Valid Julia that RKPPL does not compute: a refusal that is true of Julia
+# and names what to write (0qvzfus).
+@testset "a refusal names Julia's spelling: $ex" for (ex, needles) in (
+        (:(z[bv]), ["mask", "z[findall(bv)]"]),
+        (:(exp(B)), ["matrix function", "exp.(B)", "rk_expm(collect(B))"]),
+        (:(tanh(B)), ["matrix function", "tanh.(B)"]),
+        (:([x for x in z if x > 1]), ["filter"]),
+        (:(let c = 2a; d = c; c + d end), ["define its names as definitions"]),
+        (:((x -> begin y = 2x; y + 1 end)(t)), ["anonymous function"]),
+        (:(big(1)), ["arbitrary-precision", "Float64(1)"]),
+        (:(v[bv]), ["mask", "v[findall(bv)]"]))
+    message = refusal_message(ex, :definition)
+    @test message !== nothing
+    for needle in needles
+        @test message !== nothing && occursin(needle, message)
+    end
+end
+
+@testset "a refusal names Julia's spelling in a law" begin
+    refusal(ast) = try
+        bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    # refused: valid Julia that RKPPL does not lower in this place; the
+    # message names the spelling that does (0qvzfus).
+    message = refusal(quote y .~ Normal.(1:3, s) end)
+    @test message !== nothing && occursin("r = 1:3", message)
+    # An entry at a bound number, read in the law: the message names the
+    # definition, which reads it as a value (see above).
+    for read in (:(v[n]), :(v[n - 1]))
+        message = refusal(Expr(:block, :(y .~ Normal.($read, s))))
+        @test message !== nothing &&
+            occursin("r = $(sprint(Base.show_unquoted, read))", message)
+    end
+    # A slice of data, in a definition or in the law: the message names
+    # binding it as data, which has Julia's value.
+    for ast in (quote loc = M[1, :]; y .~ Normal.(loc, s) end, quote y .~ Normal.(M[1, :], s) end)
+        message = refusal(ast)
+        @test message !== nothing && occursin("r = M[1, :]` in the data", message)
+    end
+    data = merge(DATA, (; r = DATA.M[1, :]))
+    bound = bind_data(lower_rkppl(quote y .~ Normal.(r, s) end, data;
+        conditioned = (:y,), mod = @__MODULE__), data)
+    built = build_kernel(bound)
+    @test prepare_query(built, bound, :likelihood)(Float64[]) ≈
+        sum(nl.(DATA.y, DATA.M[1, :], DATA.s))
+    message = refusal(quote
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:length(y)
+                h[t] ~ Normal(h[t - 1], 1)
+            end
+        end
+        y .~ Normal.(h, s)
+    end)
+    @test message !== nothing && occursin("T = length(y)", message) &&
+        occursin("for t in 2:T", message)
+end
+
+@testset "rk_expm(collect(B)) is Julia's exp(B)" begin
+    rk = rkppl_outcome(:(rk_expm(collect(B))), :definition)
+    @test rk.ok
+    @test rk.ok && rk.value ≈ exp(rk.env.B)
+end
+
+# ── Item 11: forms Julia rejects, on sampled operands ─────────────────
+# Each is refused when the model is bound, naming the explicit spelling,
+# rather than at its first evaluation as a `MethodError` or
+# `DimensionMismatch` on internal array types.
+const REJECTED = (
+    :definition => [:(z * w), :(z * z), :(z ^ 2), :(exp(z)), :(log(z)), :(sqrt(z)),
+        :(z + 1), :(t + z), :(z - a), :(B * w'), :(B + z), :(z + c2),
+        :(B * c2), :(tanh(z)), :(vec(t)), :(diff(t)), :(sort(t)), :(reverse(t)),
+        :(diag(t)), :(cumsum(B)), :(diff(B)), :(sort(B)), :(B \ c2), :(floor(z)),
+        :(round(B)), :(z ÷ a), :(z < b), :(B \ b), :(div(z, w)), :(diag(z)), :(tr(z))],
+    :observation => [:(z * w), :(exp(z)), :(z + 1), :(z ^ 2), :(B + z), :(vec(t)),
+        :(B \ c2), :(cumsum(B)), :(inv(B)), :(B / B), :(B \ M), :(t ^ B), :(B ^ -1),
+        :(a \ B)],
+    :scalar_prior => [:(z * w), :(exp(z)), :(z + 1), :(sum(z) + w), :(B / B), :(inv(B)),
+        :(B' * w), :(z' * B),
+        :(t ^ B), :(B \ c2), :(B \ z)],
+    :array_prior => [:(z * w), :(exp(z)), :(z + 1), :(B * w'), :(cumsum(B)), :(vec(t)),
+        :(B \ c2)],
+)
+
+@testset "forms Julia rejects, $position" for (position, forms) in REJECTED
+    for ex in forms
+        rk = rkppl_outcome(ex, position)
+        # refused at lowering or binding, not at evaluation (0qvzfus, item 11).
+        @test clean_refusal(rk)
+        clean_refusal(rk) || @info "late refusal" position ex rk.stage rk.error
+    end
+end
+
+@testset "a binding refusal names the dotted spelling" begin
+    message = refusal_message(:(exp(z)), :definition)
+    @test occursin("exp.(", message)
+    # As authored: Julia reaches `floor(z)` as `round(z, RoundDown)`.
+    message = refusal_message(:(floor(z)), :definition)
+    @test occursin("floor(::Vector{Float64})", message) && occursin("floor.(", message)
+    message = refusal_message(:(z ÷ a), :definition)
+    @test occursin("div(::Vector{Float64}, ::Float64)", message) && occursin("div.(", message)
+    message = refusal_message(:(z * w), :definition)
+    @test occursin(".*", message)
+end
+
+@testset "indexed definitions in ragged cells use Julia's operators" begin
+    data = (; N = 3, s = 0.8, mm = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]],
+        yy = [[0.1, 0.2], [0.3], [0.4, 0.5, 0.6]])
+    model(rhs) = quote
+        x ~ Normal(0, 1)
+        @plate for i in 1:N
+            r[i] = $rhs
+            yy[i] .~ Normal.(r[i], s)
+        end
+    end
+    bind_cell(rhs, d) = bind_data(lower_rkppl(model(rhs), d;
+        conditioned = (:yy,), mod = @__MODULE__), d)
+    x = 0.25
+    for (rhs, native, hint) in (
+            (:(exp(mm[i]) .* x), v -> exp(v) .* x, "exp.("),
+            (:(mm[i] + x), v -> v + x, ".+"),
+            (:(mm[i] * mm[i] .+ x), v -> v * v .+ x, ".*"))
+        @test_throws MethodError native(first(data.mm))
+        # Decision 0qvzfus applies to an indexed definition just as to a
+        # bare name. No kernel has to be built or called to get the error.
+        err = try
+            bind_cell(rhs, data)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ContractValidationError
+        message = sprint(showerror, err)
+        @test occursin("r[i]", message) && occursin(hint, message)
+    end
+    rhs = :(mm[i] .* mm[i] .+ x)
+    bound = bind_cell(rhs, data)
+    q = prepare_query(build_kernel(bound), bound, :likelihood)
+    expected = sum(sum(nl.(y, m .* m .+ x, data.s)) for (y, m) in zip(data.yy, data.mm))
+    @test Base.invokelatest(q, [x]) ≈ expected
+    # Only the middle cell is wider than its destination (0ydpxx9).
+    wider = merge(data, (; mm = [data.mm[1], [3.0, 3.5], data.mm[3]]))
+    @test_throws DimensionMismatch similar(data.yy[2]) .= wider.mm[2] .* wider.mm[2] .+ x
+    @test_throws ContractValidationError bind_cell(rhs, wider)
+end
+
+# ── `.~` broadcasts to its left side's shape ──────────────────────────
+# User decision `ReactiveKernels:julia-syntax/decisions/
+# 2026-12-11T16-24-31-780-0ydpxx9`, "Refuse it": a right side whose broadcast
+# is larger than the left side is refused; scalars and singleton axes expand.
+@testset "`.~` right side wider than its left side" begin
+    data = (; y = [0.1, 0.4, -0.3], Y = [0.1 0.2; 0.3 0.4; 0.5 0.6], c2 = [0.3, -0.4],
+        s = 0.8, v = [0.5, 1.5, 2.5])
+    lowered(ast) = lower_rkppl(ast, data; conditioned = (:y, :Y), mod = @__MODULE__)
+    wide = [
+        quote m ~ Normal(); y .~ Normal.(v' .+ m, s) end,
+        quote z[1:4] .~ Normal.(v', 1) end,
+        quote m[1:3] .~ Normal.(0, 1); y .~ Normal.(m', s) end,
+        # s is supplied even if only the generated kernel needs it.
+        # Dividing a sampled matrix by a scalar preserves both axes.
+        quote B[1:3, 1:3] .~ Normal.(0, 1); mu = s \ B; y .~ Normal.(mu, 1) end,
+        quote m ~ Normal(); mu = [m s]; y .~ Normal.(mu, 1) end,
+    ]
+    for ast in wide
+        err = try
+            bind_data(lowered(ast), data)
+            nothing
+        catch e
+            e
+        end
+        # refused: four coordinates would carry sixteen terms (0ydpxx9).
+        @test err isa ContractValidationError
+        @test err !== nothing && occursin("larger than its left side", sprint(showerror, err))
+    end
+    # Scalars and singleton axes expand to the left side, as in Julia.
+    m = 0.2
+    for (ast, julia) in (
+            (quote m ~ Normal(); C = repeat(c2', size(Y, 1)); Y .~ Normal.(C .+ m, s) end,
+                sum(nl.(data.Y, data.c2' .+ m, data.s))),
+            (quote m ~ Normal(); y .~ Normal.(m, s) end, sum(nl.(data.y, m, data.s))),
+            (quote m ~ Normal(); Y .~ Normal.(v .+ m, s) end, sum(nl.(data.Y, data.v .+ m, data.s))))
+        bound = bind_data(lowered(ast), data)
+        built = build_kernel(bound)
+        @test prepare_query(built, bound, :likelihood)(fill(m, built.layout.total)) ≈ julia
+    end
+end
+
+@testset "a mixture takes its observation axes from component arguments" begin
+    ast = quote
+        m ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(m, 1), Normal.(2.0, 1)), Ref([0.3, 0.7]))
+    end
+    m = -0.5
+    for n in (1, 4)
+        y = [0.2i - 0.7 for i in 1:n]
+        data = (; y)
+        plan = lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__)
+        bound = bind_data(plan, data)
+        q = prepare_query(build_kernel(bound), bound, :likelihood)
+        law = MixtureModel([Normal(m, 1), Normal(2.0, 1)], [0.3, 0.7])
+        @test Base.invokelatest(q, [m]) ≈ sum(logpdf.(Ref(law), y))
+    end
+
+    # Refused under 0ydpxx9. The first component supplies a distinct mean
+    # per observation, so its three rows cannot fit a one-entry target.
+    wide = quote
+        m ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(x .+ m, 1), Normal.(2.0, 1)), Ref([0.3, 0.7]))
+    end
+    data = (; y = [0.2], x = [0.1, 0.4, 0.6])
+    @test_throws DimensionMismatch similar(data.y) .= data.x .+ m
+    plan = lower_rkppl(wide, data; conditioned = (:y,), mod = @__MODULE__)
+    @test_throws "larger than its left side" bind_data(plan, data)
+end
+
+@testset "an adjoint supplies a row of laws to a matrix response" begin
+    # Decision 0ydpxx9. The singleton row expands across the response.
+    # A square input can hide an incorrect alignment, so vary both axes.
+    bodies = Expr[]
+    for (n, k) in ((0, 2), (1, 2), (2, 2), (3, 2), (7, 4))
+        c = [0.2j - 0.6 for j in 1:k]
+        Y = [sin(0.7i + j) for i in 1:n, j in 1:k]
+        data = (; Y, c, s=0.8)
+        function fit(ast)
+            plan = lower_rkppl(ast, data; conditioned=(:Y,), mod=@__MODULE__)
+            bound = bind_data(plan, data)
+            @test bound.n_obs == n*k
+            return bound, build_kernel(bound)
+        end
+        b, built = fit(quote Y .~ Normal.(c', s) end)
+        q = prepare_query(built, b, :likelihood)
+        @test Base.invokelatest(q, Float64[]) ≈ sum(nl.(Y, c', data.s))
+
+        b, built = fit(quote m ~ Normal(); Y .~ Normal.(c' .+ m, s) end)
+        q = prepare_query(built, b, :sampler)
+        reference(m) = nl(m, 0, 1) + sum(nl.(Y, c' .+ m, data.s))
+        for m in (-0.3, 0.2)
+            @test Base.invokelatest(q, [m]) ≈ reference(m)
+        end
+        if n in (0, 3, 7)
+            push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(b, built.layout))))
+            m = -0.3
+            sampler = prepare_sampler(built, b, [m];
+                backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+            value, grad = sampler_value_and_gradient!(sampler, zeros(1), [m])
+            @test value ≈ reference(m)
+            h = cbrt(eps(Float64))
+            @test only(grad) ≈ (reference(m+h)-reference(m-h))/(2h) rtol=2e-6 atol=2e-7
+        end
+        if n == k
+            b, built = fit(quote Y .~ Normal.(c .+ c', s) end)
+            q = prepare_query(built, b, :likelihood)
+            @test Base.invokelatest(q, Float64[]) ≈ sum(nl.(Y, c .+ c', data.s))
+        end
+    end
+    @test bodies[2] == bodies[3]
+end
+
+# ── Definition before use ─────────────────────────────────────────────
+# User decision `ReactiveKernels:julia-syntax/decisions/
+# 2026-12-11T16-24-21-679-1c6l3c5`, "Require definition before use".
+@rkppl forward_call(x) = begin
+    mu = x .+ shift
+    shift ~ Normal(0, 1)
+    return mu
+end
+
+@testset "a statement reads only names defined above it" begin
+    data = (; x = [0.1, 0.2, 0.3], y = [0.0, 0.5, 1.0])
+    forward = quote
+        y .~ Normal.(mu, s)
+        mu = x .+ m
+        m ~ Normal(0, 1)
+        s ~ Exponential(1)
+    end
+    err = try
+        lower_rkppl(forward, data; conditioned = (:y,), mod = @__MODULE__)
+        nothing
+    catch e
+        e
+    end
+    # refused: Julia's `UndefVarError` (1c6l3c5).
+    @test err isa SurfaceLoweringError
+    @test occursin("reads `mu` before line", err.message)
+    @test occursin("UndefVarError", err.message)
+    # The public model call checks the same statement order (1c6l3c5).
+    m = RKPPLModel(forward, @__MODULE__)
+    @test_throws SurfaceLoweringError (m(; x = data.x) | (; y = data.y))
+    # refused: neither a submodel call nor a `begin` defines a later
+    # binding at the point where Julia reads it (1c6l3c5).
+    called = quote
+        mu ~ forward_call(x)
+        y .~ Normal.(mu, 1)
+    end
+    @test_throws "reads `shift` before line" lower_rkppl(called, data;
+        conditioned = (:y,), mod = @__MODULE__)
+    nested = quote
+        y .~ Normal.(mu, 1)
+        begin
+            mu = x .+ 1
+        end
+    end
+    @test_throws "reads `mu` before line" lower_rkppl(nested, data;
+        conditioned = (:y,), mod = @__MODULE__)
+    # Its own statement.
+    own = quote
+        s ~ Exponential(1)
+        mu = mu + 1
+        y .~ Normal.(mu, s)
+    end
+    # refused: `mu = mu + 1` reads `mu` before it exists (1c6l3c5).
+    @test_throws SurfaceLoweringError lower_rkppl(own, data; conditioned = (:y,),
+        mod = @__MODULE__)
+    # In a `@plate` cell.
+    cell = quote
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(r, s)
+            r = x[i] * 2
+        end
+    end
+    # refused: as at model level (1c6l3c5).
+    @test_throws SurfaceLoweringError lower_rkppl(cell, data; conditioned = (:y,),
+        mod = @__MODULE__)
+    # In order, the same program lowers.
+    ordered = quote
+        m ~ Normal(0, 1)
+        s ~ Exponential(1)
+        mu = x .+ m
+        y .~ Normal.(mu, s)
+    end
+    @test lower_rkppl(ordered, data; conditioned = (:y,), mod = @__MODULE__) isa Any
+end
+
+end

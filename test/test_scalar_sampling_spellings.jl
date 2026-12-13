@@ -185,18 +185,23 @@ end
     end
 end
 
-@testset "a scalar observation broadcasts over an array of laws" begin
-    # The scalar target does not make Normal.(mvec, s) one distribution.
-    # Julia broadcasts that observation against each constructed law.
+@testset "three laws need three observed entries" begin
+    # Decision 0ydpxx9. A scalar observation cannot supply three entries.
     inputs, observations = (; mvec = [-0.7, 0.1, 0.8], s = 1.3), (; y = -0.4)
     ast = :(begin
         t ~ Normal(0, 1)
         y .~ Normal.(mvec .+ t, s)
     end)
+    err = _ssp_error(() -> _ssp_bound(ast, inputs, observations))
+    @test err isa ContractValidationError
+    @test occursin("larger than its left side", _ssp_error_message(err))
+    @test occursin("(3,)", _ssp_error_message(err))
+    # Repeating the observation explicitly preserves the intended score.
+    repeated = (; y = fill(observations.y, length(inputs.mvec)))
     prior(th) = logpdf(Normal(), th.t)
     likelihood(th) = sum(logpdf.(Normal.(inputs.mvec .+ th.t, inputs.s),
         observations.y))
-    fx = _ssp_check(ast, inputs, observations, (; t = 0.2), prior, likelihood)
+    fx = _ssp_check(ast, inputs, repeated, (; t = 0.2), prior, likelihood)
     @test fx.built.layout.total == 1
 end
 
@@ -330,8 +335,8 @@ end
     end
 end
 
-@testset "a dotted definition factor keeps scalar and array argument bindings" begin
-    # Census D04 retains Julia broadcasting when a names-only plan is rebound.
+@testset "a scalar definition keeps its shape when rebound" begin
+    # Census D04. Decision 0ydpxx9 also covers a conditioned definition.
     # Conditioning the definition exposes its pointwise density as well as
     # checking its value and ordinary reverse derivative. The preceding D04
     # case checks its unconditioned prior role.
@@ -345,6 +350,11 @@ end
     for m in (0.7, [-0.7, 0.1, 0.8], -0.2)
         data = (; m, s = 1.3)
         saved = deepcopy(data)
+        if m isa AbstractVector
+            @test_throws "larger than its left side" bind_data(plan, data)
+            @test data == saved
+            continue
+        end
         bound = bind_data(plan, data)
         built = build_kernel(bound)
         @test built.layout.total == 2
@@ -355,11 +365,10 @@ end
         likelihood = prepare_query(built, bound, :likelihood)
         pointwise = prepare_query(built, bound, :pointwise)
         points(th) = logpdf.(Normal.(data.m, data.s), th.a + th.b)
-        factor(th) = m isa Number ? points(th) : sum(points(th))
         parameter_prior(th) = logpdf(Normal(), th.a) + logpdf(Normal(), th.b)
         density(v) = begin
             th = constrain(built.layout, v)
-            parameter_prior(th) + factor(th) + logjac(built.layout, v)
+            parameter_prior(th) + points(th) + logjac(built.layout, v)
         end
         for shift in (0.0, 0.09)
             v = u .+ shift
@@ -370,10 +379,10 @@ end
             @test value ≈ density(v) rtol = 1e-11 atol = 1e-11
             @test gradient ≈ _ssp_difference(density, v) rtol = 2e-5 atol = 2e-7
             @test Base.invokelatest(prior, v) ≈ parameter_prior(th)
-            @test Base.invokelatest(likelihood, v) ≈ factor(th)
+            @test Base.invokelatest(likelihood, v) ≈ points(th)
             got, expected = Base.invokelatest(pointwise, v).total, points(th)
             @test got ≈ expected
-            @test m isa Number ? got isa Number : size(got) == size(m)
+            @test got isa Number
             @test v == original
         end
         @test data == saved

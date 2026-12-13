@@ -7,14 +7,169 @@ Every landing that adds or changes public API (an export, a macro, a keyword,
 a method, or documented behaviour a dependant can rely on) bumps the patch
 digit in `Project.toml` and adds its entry under a new heading at the top of
 this file. An entry that breaks something a dependant relies on says
-**Breaking:** and what to change. The minor digit, the breaking one in
-[semantic versioning](https://semver.org/) before 1.0, has not moved yet.
+**Breaking:** and what to change. The minor digit is the breaking one in
+[semantic versioning](https://semver.org/) before 1.0: 0.2.0 moved it.
 A package or app that calls that API states the version as its floor, for
 example `[compat] ReactiveKernelsPPL = "0.1.1"`. An environment that pins an
 older ReactiveKernelsPPL commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package ReactiveKernelsPPL`, instead
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
+
+## 0.2.0
+
+**Breaking.** Julia syntax in a model means what it means in Julia, and
+nothing else (user decision `0qvzfus`, "Do it now", for RKPPL as well as BRM;
+with decisions `1c6l3c5`, "Require definition before use", and `0ydpxx9`,
+"Refuse it", on `.~` shapes). A model that relied on one of the readings
+below no longer lowers or binds, and the refusal says what to write instead;
+the forms under "Julia's value" change from a refusal or an internal error to
+Julia's value. Requires ReactiveKernels 0.1.694 or 0.2 and
+ReactiveKernelsDistributionKernels 0.1.27.
+
+Refused now, with what to write:
+
+- **Statements run in order.** A statement that reads a name a later
+  statement defines or declares, or its own, is refused at lowering: "the
+  statement at line 4 reads `mu` before line 5 defines it: in Julia this is
+  an `UndefVarError`". This holds in `@plate` cells. Move each definition
+  above its first read: `m ~ Normal(0, 1); mu = x .+ m; y .~ Normal.(mu, s)`.
+  A cycle (`a = b; b = a`) is this refusal too. In a `merge` edit, declare
+  a new input before its use, as in `z ~ Normal(); b = s * z`. The splice
+  puts `z` before the statement that needs it, including in a submodel.
+- **A scan's loop bound is supplied.** `for t in 2:T` with `T` neither data
+  nor a definition is refused at lowering, in a `@plate` cell too. It took
+  the observed series' length; write `T = length(y)` above the scan, or bind
+  `T` as data. A bound written as an expression (`for t in 2:length(y)`)
+  stays refused, and the refusal now names `T = length(y)` and
+  `for t in 2:T`.
+- **`.~` broadcasts to its left side's shape.** A right side whose broadcast
+  is larger than the left side is refused at binding:
+  `z[1:4] .~ Normal.(m', 1)` scored four coordinates under sixteen laws, and
+  `y .~ Normal.(v', s)` each of three observations under three laws. Scalars
+  and singleton axes on the right still expand (`Y .~ Normal.(v .+ m, s)` for a matrix
+  `Y` with one row per entry of `v`). Write the right side at the left side's
+  shape, even in a model with no sampled parameters. To score the same
+  value against each law in `Normal.(m, s)` for a vector `m` and scalar `s`,
+  pass `y = fill(value, length(m))`.
+  For one mean per column of a matrix `Y`, use `Y .~ Normal.(c', s)`
+  with `length(c) == size(Y, 2)`. Julia applies the adjoint before broadcasting.
+  For a packed `mi_jobs` response, the laws broadcast on the full observation
+  axis before the row indices select the stored outcomes.
+- **Probability vectors.** Binding reports a matrix passed as one vector in
+  `Categorical(P)` or `Multinomial.(N, Ref(P))`. For one probability vector
+  per row, use `eachrow(P)` in a dotted constructor. For a shared vector
+  `p`, use `Categorical(p)` or `Multinomial.(N, Ref(p))`.
+- **Forms Julia rejects, on sampled operands,** are refused at binding with
+  the dotted spelling named (`exp.(z)`, `z .* w`, `z .+ 1`, `z .^ 2`), as
+  they were for data operands. They failed at the first evaluation with
+  Julia's `MethodError`, `DimensionMismatch` or `UndefKeywordError` on
+  internal array types. This includes indexed definitions in a `@plate`
+  cell. For vector entries of `mm` and scalar `x`, write
+  `r[i] = exp.(mm[i]) .* x` or `r[i] = mm[i] .+ x`. The shape check covers
+  interior cells of a ragged plate too. Other refusals include passing a
+  number where an array is required (`vec(t)`, `diff(t)`, `sort(t)`), a call that needs `dims`
+  (`cumsum(B)`, `diff(B)`), a solve of mismatched sizes (`B \ c`), and a law
+  built from a matrix (`q ~ Normal(inv(B), 1)`, `y .~ Normal.(B / B, s)`):
+  binding now evaluates the program on a generic point instead of the
+  origin, where every sampled matrix was singular.
+- **A Bool mask index** (`v[bv]`, `z[bv]`) is refused at binding: in Julia
+  it selects the entries where `bv` is `true`, which RKPPL does not compute;
+  the refusal names `v[findall(bv)]`, which gathers those positions.
+- **`big(x)`** is refused at lowering, naming `Float64(x)`: a model computes
+  with `Float64` values, not `BigInt` or `BigFloat`. In a law argument it
+  failed at evaluation.
+- **A scalar law built from an array** (`q ~ Normal(z, 1)`, a NamedTuple
+  `(; x = a)` in a law) is refused at binding: Julia's `Normal` takes numbers
+  (`MethodError`) and its broadcast refuses a NamedTuple (`ArgumentError`).
+  The refusal names `Normal.(…)` with `.~`.
+- **A definition that is not a number:** `x = im`, `'c'`, `"s"`, `:sym`,
+  `nothing` or `missing` is refused at lowering, naming what to write
+  instead. A non-real literal in a Normal location also gets a diagnostic.
+  For a scalar Normal, reduce a vector-valued map to a number or use
+  `.~ Normal.(...)` for a vector of draws.
+- `diag(z)` and `tr(z)` with a vector `z` are refused at binding. Use a
+  matrix argument. To form a diagonal matrix from `z` use `diagm(z)`,
+  and for that matrix's trace use `sum(z)`.
+- A floating-point literal in an array read such as `v[1.0]` is refused
+  before evaluation. Write an integer position such as `v[1]`.
+- **`@. m = ex`** is Julia's in-place `m .= …` into an existing `m`, which a
+  model has not made: it is refused, naming `m = @. ex`.
+- Lowering explains how to replace a comprehension with a filter, nested
+  iteration or destructuring, a `let` block of several statements or an
+  anonymous function of several statements.
+- **Messages that were not true of Julia now are, and name a spelling:**
+  `exp(B)` of a sampled matrix (the matrix function, which RKPPL computes
+  for data: `exp.(B)` elementwise, `rk_expm(collect(B))` for the matrix
+  exponential); a range in a law
+  argument (`r = 1:3`, then read `r`); a slice of data in a law (bind
+  `r = M[1, :]` as data); an entry of data at a bound number in a law
+  (`r = v[n]`, then read `r`).
+
+Changed value:
+
+- **A function the model's module defines under a standard name is that
+  function.** With `exp(x::Real) = 7.0 + x` in the module passed as `mod`,
+  `exp(a)`, `exp(x)` of a sampled `x` and `exp.(x .+ mu)` call it, as in
+  Julia; they called Base's `exp`. A module that binds the standard
+  function, or nothing, under the name keeps the built-in meaning.
+
+Julia's value now (refused or an internal error before):
+
+- A sampled vector or matrix can use its own length as a linear position
+  or range endpoint, as in `z[length(z)]` and `phi[2:length(phi)]`.
+- postfix `'` in every position: `v' * w`, `z' * w`, `X' * X`, `v .+ w'`;
+- an inline literal power of integer data, `y .~ Normal.(n ^ -1, s)`, is
+  `Base.literal_pow`, `1 / n` (a `DomainError`);
+- chained comparisons `a < b < 2` and `z .< 2 .< w` evaluate each middle
+  operand once when needed. In `v .< a < b < c`, Julia skips `c` if
+  `a < b` is false.
+- `@. v + w * 2` and `ifelse.(z .> 1, 1.0, 0.0)` of a sampled `z`.
+- matrix functions of a square data matrix (`exp(M)`, `sqrt(M)`, `M ^ 2`);
+  of a vector they are refused, naming `exp.(v)`, as Julia has no method;
+- dotted operators outside the elementwise vocabulary, as Julia's broadcast
+  of the operator: `iv .÷ 2`, `.!bv`, `a .& b`; a dotted call of a function
+  value, `(x -> x ^ 2).(z)`, is `broadcast`;
+- comprehensions and generators over one iterator, `[x ^ 2 for x in z]` and
+  `sum(x ^ 2 for x in z)` (Julia's `map`), and `map(x -> x ^ 2, v)`, also as
+  an array prior's argument. In a `@scan`, a generator such as
+  `sum(y[k] for k in 1:(t - 1))` retains its range so the scan can verify
+  that every read is in the history.
+- Rectangular comprehensions and generator arguments preserve Julia's
+  iterator scope. With input `i = 3`, both `[i + j for i in 1:2, j in 1:i]`
+  and `collect(i + j for i in 1:2, j in 1:i)` produce a 2 by 3 matrix.
+- a one-expression `let` block and an anonymous function called in place.
+  Arguments are evaluated once in caller scope, including unused arguments.
+  In `((x, t) -> x + t)(t, 2t)` the first argument reads the outer `t`,
+  giving `3t`. A `let` evaluates its bindings in sequence.
+- `B[:]`, every entry in linear order (`vec(B)`); a field of a NamedTuple
+  literal, `(; x = a).x`; a block used as a value, `begin a; b end` (its last
+  expression), also as an array prior's argument;
+- one entry of data at fixed positions in a definition a response reads:
+  `loc = M[2, 3]`, `M[end, end]`, `v[n - 1]` for a bound number `n`.
+
+Generated kernels on ReactiveKernels 0.2
+
+- Generated kernels declare a second producer with `@recipe name = …`.
+  This includes the bound value of a supplied scalar such as `T` and the
+  checked values of an observed `@scan` array. The same declaration appears
+  in `kernel_expr` and in fresh and cached builds. ReactiveKernels 0.2
+  requires this spelling for an assignment to an argument or to a name
+  assigned earlier in the kernel.
+- A generated plate now follows the definitions of values its cell captures.
+  For example, an observed `@scan` whose first distribution uses `h = mu + T`
+  emits `h` before the plate that scores the first observation.
+- Generated parameter transforms follow the definitions of their bounds,
+  including intermediate values such as `h = a + 1`. Packed coordinates
+  keep their original positions.
+- A scan step can use a scale defined above the scan, and a later
+  definition can read the resulting trajectory.
+- A plate cell that reads a value it holds takes that value as an
+  argument of the same name, as a Julia closure argument shadows the name
+  it captures. It no longer assigns the captured name, which
+  ReactiveKernels 0.2 refuses in a plate cell. For example, each group's
+  density column of an observed `@scan` per group, read by the cell that
+  sums it.
 
 ## 0.1.422
 

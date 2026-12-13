@@ -1681,9 +1681,9 @@ end
                     :(theta[i] ~ Normal(mu, tau)),
                     :(y[i] ~ Normal.(theta[i], se[i]))))))
     plan0 = lower_rkppl(expr, (:y, :se); conditioned = (:y, :se))
-    # The per-obs scale rides the response as a data-column name, not a scalar.
-    @test plan0.responses[1].scale == :se
     plan = bind_data(plan0, Dict{Symbol,AbstractVector}(:y => y, :se => se))
+    # The scale column must follow se[i] in the authored plate order.
+    @test plan.columns[only(plan.responses).scale] == se
     built = build_kernel(plan)
     # layout: mu (identity), tau (exp), theta (n identity cells).
     @test built.layout.total == 2 + n
@@ -1773,8 +1773,8 @@ end
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 1)),
         :(mu = a .+ b .* x),
-        :(y .~ Normal.(mu, s)),
-        :(s ~ Exponential(1)))
+        :(s ~ Exponential(1)),
+        :(y .~ Normal.(mu, s)))
     plan = bind_data(lower_rkppl(expr, (:y, :x); conditioned = (:y, :x)), cols)
     built = build_kernel(plan)
     @test coordinate_names(built.layout) == [:w, :a, :b, :s]
@@ -1797,8 +1797,8 @@ end
             :(w ~ Normal(-1.0, 1.0)),
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)),
             :(mu = a .+ b .* x),
-            :(y .~ Normal.(mu, s)),
-            :(s ~ Exponential(1))), (:y, :x); conditioned = (:y, :x)), cols)
+            :(s ~ Exponential(1)),
+            :(y .~ Normal.(mu, s))), (:y, :x); conditioned = (:y, :x)), cols)
     built_i = build_kernel(interim)
     u_i = unconstrain(built_i.layout, (; w = c, a, b, s))
     @test _query(built.spec, plan, :prior, u) ≈
@@ -1842,6 +1842,7 @@ end
         phi ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1880,6 +1881,7 @@ end
         b ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             h[2] ~ Normal(0, 1)
@@ -1917,6 +1919,7 @@ end
         phi ~ Normal(0, 1)
         s ~ Exponential(1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1959,6 +1962,8 @@ end
         beta_ar ~ Normal(0, 2)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
+        phi = tanh(phi_raw)
+        T = length(y)
         @scan begin
             u[1] ~ Normal(0, 1)
             for t in 2:T
@@ -1966,7 +1971,6 @@ end
                 u[t] = phi * u[t - 1] + eps
             end
         end
-        phi = tanh(phi_raw)
         mu = a .+ beta_ar .* u
         y .~ Normal.(mu, sigma)
     end

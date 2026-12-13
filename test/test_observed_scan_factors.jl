@@ -280,7 +280,7 @@ end
 
 @testset "a top-level observed series' entries read their own steps" begin
     y = Y[1]
-    bound = TOP(; nw = W, pos = WEEK) | (; y)
+    bound = TOP(; nw = W, pos = WEEK, T = length(y)) | (; y)
     built = build_kernel(bound)
     names = string.(coordinate_names(built.layout))
     cell = prepare_cell_query(built, bound, :y; locality = :error)

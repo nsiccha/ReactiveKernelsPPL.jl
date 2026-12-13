@@ -405,7 +405,11 @@ end
         a = a_h
         y .~ Normal.(a, sigma)
     end
-    @test _smf_outcome(subs, (:y,)) == _smf_outcome(twins, (:y,))
+    for ast in (subs, twins)
+        @test_throws "nothing supplies `T`" lower_rkppl(ast, (:y,); mod = _SMF, conditioned = (:y,))
+    end
+    @test _smf_canon(lower_rkppl(subs, (:y, :T); mod = _SMF, conditioned = (:y,))) ==
+        _smf_canon(lower_rkppl(twins, (:y, :T); mod = _SMF, conditioned = (:y,)))
 
     # Caller-defined functions and explicit priors inside bodies expand to
     # their hand-inlined twins with the same lowering outcome.

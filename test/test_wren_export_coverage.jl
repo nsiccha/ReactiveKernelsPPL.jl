@@ -649,7 +649,8 @@ end
             return nothing
         end
     end)
-    # A variant's function is its own body, with its edits and pins.
+    # A variant's pins are inputs. Like the Julia body, its translation
+    # defines them before any of the remaining statements can read them.
     variants = map((1, 4)) do n
         x, y = [0.2 * i for i in 1:n], [0.1 * i - 0.2 for i in 1:n]
         sigma, k = (; t = 0.8), (; a = -0.3)
@@ -659,8 +660,8 @@ end
     end
     @test check(variants) == clean(quote
         @wren function half_scale(s)
-            t ~ WrenDists.HalfNormal(0.0, s)
             b = 0.25
+            t ~ WrenDists.HalfNormal(0.0, s)
             return t
         end
         @wren function shifted(x, s)
@@ -737,8 +738,8 @@ end
     end
     @test check(case) == clean(quote
         @wren function half_scale(s)
-            t ~ WrenDists.HalfNormal(0.0, 1.0)
             b = 0.25
+            t ~ WrenDists.HalfNormal(0.0, 1.0)
             return t
         end
         @wren function shifted(x, s)
@@ -878,8 +879,8 @@ end
     end
 end
 
-# A submodel defined in another module, which binds `widen` to a function of
-# its own. `@rkppl` resolves a submodel's free names in its caller.
+# Both modules define their own function under the Base name `widen`.
+# The second submodel instead reads an unbound name from the caller.
 module OtherWiden
 using ReactiveKernelsPPL
 widen(s) = 2.0 * s
@@ -887,34 +888,56 @@ widen(s) = 2.0 * s
     t ~ Normal(0, widen(s))
     return t
 end
+@rkppl free_width(s) = begin
+    t ~ Normal(0, scale_from_caller(s))
+    return t
 end
-using .OtherWiden: wide
+end
+using .OtherWiden: wide, free_width
 widen(s) = 0.5 * s
+scale_from_caller(s) = 0.5 * s
 
 const OWN_NAMES = @rkppl begin
     z ~ wide(1.5)
     y .~ Normal.(z, widen(1.0))
 end
 
-@testset "a submodel's free names resolve in its caller" begin
-    # Both bodies call this module's `widen`, as the program does, not the
-    # submodel's module's: the translation's density is the program's.
+@testset "each module keeps its own binding of a standard name" begin
+    # Decision 0qvzfus. The prior uses OtherWiden.widen and the likelihood
+    # uses this module's widen. Check the density and the translated calls.
+    @test OtherWiden.widen(1.5) == 3.0
+    @test widen(1.0) == 0.5
     case = map((0, 2, 5)) do n
         y, t = [0.3 - 0.2 * i for i in 1:n], 0.4
-        reference = normal(t, 0, 0.5 * 1.5) + sum(normal.(y, t, 0.5); init = 0.0)
+        reference = normal(t, 0, 3.0) + sum(normal.(y, t, 0.5); init = 0.0)
         (OWN_NAMES() | (; y), (; z = (; t)), (; z = (; t)), reference)
     end
+    inner = GlobalRef(OtherWiden, :widen)
+    outer = GlobalRef(@__MODULE__, :widen)
     @test check(case) == clean(quote
         @wren function wide(s)
-            t ~ WrenDists.Normal(0, widen(s))
+            t ~ WrenDists.Normal(0, $inner(s))
             return t
         end
         @wren function model(y)
             z_value = (z ~ wide(1.5))
-            @observe @iid y ~ WrenDists.Normal(z_value, widen(1.0))
+            @observe @iid y ~ WrenDists.Normal(z_value, $outer(1.0))
             return nothing
         end
     end)
+end
+
+@testset "a submodel's free names resolve in its caller" begin
+    m = @rkppl begin
+        z ~ free_width(1.5)
+        y .~ Normal.(z, scale_from_caller(1.0))
+    end
+    case = map((0, 2, 5)) do n
+        y, t = [0.3 - 0.2 * i for i in 1:n], 0.4
+        reference = normal(t, 0, 0.75) + sum(normal.(y, t, 0.5); init = 0.0)
+        (m() | (; y), (; z = (; t)), (; z = (; t)), reference)
+    end
+    check(case)
 end
 
 # ── Integer and missing values in these constructs ─────────────────────────

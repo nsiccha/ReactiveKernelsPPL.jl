@@ -58,14 +58,14 @@ using Test
         # bym2_offset_only: ICAR pairwise-difference prior needs
         # sampled-vector gathers plus a custom edge reduction.
         # refused: indexes scalar-declared `phi` with data index vectors (P3); declared-array gathers are admitted.
-        # The read lowers as ordinary Julia and fails as Julia does when it runs:
-        # no `getindex(::Float64, ::Vector{Int})` method.
+        # Binding knows both operand types, so it can report Julia's
+        # missing getindex method before preparing the likelihood.
         ("bym2_offset_only", "sampled-vector gather",
             :(begin
                 phi ~ Normal(0, 1)
                 mu = phi[node1] .- phi[node2]
                 y .~ Normal.(mu, 1.0)
-            end), (:y, :node1, :node2), MethodError),
+            end), (:y, :node1, :node2), ContractValidationError),
         # losscurve_sislob: the ordinary Weibull shape parameter and literal
         # scale are admitted by constructor-value lowering (`1qlbn5b`).
         ("losscurve_sislob", "Weibull response",
@@ -118,6 +118,7 @@ using Test
                 phi ~ Normal(0.0, 1.0)
                 the ~ Normal(0.0, 1.0)
                 sigma ~ Exponential(1.0)
+                T = length(y)
                 @scan begin
                     e[1] = y[1] - mu
                     for t in 2:T
@@ -137,6 +138,7 @@ using Test
                 a1 ~ Beta(1.0, 1.0)
                 b1 ~ Beta(1.0, 1.0)
                 sigma ~ Exponential(1.0)
+                T = length(y)
                 @scan begin
                     s2[1] = a0 + a1 * (y[1] - m)^2 + b1
                     for t in 2:T
@@ -147,7 +149,7 @@ using Test
             end), (:y,), SurfaceLoweringError),
     ]
     capabilities = Set(["literal prob rejected"])
-    # Programs refused when they are evaluated, with the data they bind.
+    # Programs whose refusal depends on supplied data.
     evaluated = Dict(
         "response-position branch" => Dict{Symbol,Any}(:s => [0.5, -0.2, 1.1]),
         "sampled-vector gather" => Dict{Symbol,Any}(:y => [0.1, 0.2],
@@ -162,6 +164,18 @@ using Test
                 @test build_kernel(plan).spec isa KernelSpec
             elseif label in ("scalar-data likelihood", "literal prob rejected", "data-column mixture weights", "Weibull response")
                 @test lower_rkppl(prog, datanames; conditioned=datanames) isa StructuralPlan
+            elseif label == "sampled-vector gather"
+                plan = lower_rkppl(prog, datanames; conditioned = datanames)
+                data = evaluated[label]
+                @test_throws MethodError getindex(0.5, data[:node1])
+                err = try
+                    bind_data(plan, data)
+                catch e
+                    e
+                end
+                @test err isa E
+                @test occursin("getindex(::Float64, ::Vector", sprint(showerror, err))
+                @test occursin("MethodError", sprint(showerror, err))
             elseif haskey(evaluated, label)
                 bound = bind_data(lower_rkppl(prog, datanames; conditioned = datanames),
                     evaluated[label])

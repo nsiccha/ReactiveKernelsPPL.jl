@@ -70,12 +70,12 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
             mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             t ~ StudentT(3, 1, 2)
             l ~ Laplace(0, 1.5)
             g ~ Logistic(2, 0.5)
             u ~ Uniform(-1, 2)
             s ~ Exponential(1)
+            y .~ Normal.(mu, s)
         end, (:y, :x); conditioned = (:y, :x))
     t = _pv_param(plan, :t)
     @test t.family === :student_t
@@ -95,10 +95,10 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 nu ~ Exponential(1)
                 t ~ StudentT(nu, 0, 1)
                 s ~ Exponential(1)
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x))
         t = _pv_param(plan, :t)
         @test t.family === :student_t
@@ -113,9 +113,9 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                         a ~ Normal(0, 1)
                         b ~ Normal(0, 1)
                         mu = a .+ b .* x
-                        y .~ Normal.(mu, s)
                         t ~ $rhs
                         s ~ Exponential(1)
+                        y .~ Normal.(mu, s)
                     end, (:y, :x); conditioned = (:y, :x), mod = _PV_UNBOUND)
                 nothing
             catch e
@@ -138,10 +138,10 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 lo ~ Normal(0, 1)
                 u ~ Uniform(lo, 2)
                 s ~ Exponential(1)
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x))
         uniform = _pv_param(sampled, :u)
         @test uniform.family === :uniform
@@ -154,9 +154,9 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                     a ~ Normal(0, 1)
                     b ~ Normal(0, 1)
                     mu = a .+ b .* x
-                    y .~ Normal.(mu, s)
                     u ~ $rhs
                     s ~ Exponential(1)
+                    y .~ Normal.(mu, s)
                 end, (:y, :x); conditioned = (:y, :x))
         end
     end
@@ -190,13 +190,17 @@ end
     theta = only(p for p in vcat(indexed.plate_parameters, indexed.array_parameters)
         if p.name === :theta)
     @test theta.family === :uniform
-    # Each bound is the column selected at the authored loop cells (`4333b93b`).
+    # Each bound reads its own column in the loop over y. Check both the
+    # centre and width of each selected interval with distinct endpoints.
     selections = Dict(d.name => d.expr for d in indexed.derived)
-    bounds = [selections[a] for a in values(theta.args)]
-    @test all(b -> Meta.isexpr(b, :ref, 2), bounds)
-    @test [b.args[1] for b in bounds] == [:lo, :hi]
-    @test allequal(b.args[2] for b in bounds)
-    @test haskey(selections, first(bounds).args[2])
+    @test ReactiveKernelsPPL._definition_reads(selections[theta.args.arg1]) == Set((:y, :lo))
+    @test ReactiveKernelsPPL._definition_reads(selections[theta.args.arg2]) == Set((:y, :hi))
+    lo, hi = [-1.0, 1.0, -4.0], [2.0, 6.0, 0.0]
+    bound = bind_data(indexed, Dict(:y => [1.0, 3.0, -2.0], :lo => lo, :hi => hi))
+    layout = assign_layout(bound)
+    @test collect(constrain(layout, zeros(layout.total)).theta) ≈ (lo .+ hi) ./ 2
+    @test collect(constrain(layout, fill(log(3.0), layout.total)).theta) ≈
+        lo .+ 0.75 .* (hi .- lo)
     @test theta.support_override === nothing
 end
 
@@ -205,12 +209,12 @@ end
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
             mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             h ~ truncated(StudentT(3, 0, 2), 0, Inf)
             l ~ truncated(Laplace(0, 1), 0, Inf)
             g ~ truncated(Logistic(0, 1), 0, Inf)
             n ~ truncated(Normal(0, 2), 0, Inf)
             s ~ Exponential(1)
+            y .~ Normal.(mu, s)
         end, (:y, :x); conditioned = (:y, :x))
     h = _pv_param(plan, :h)
     @test h.family === :student_t
@@ -224,9 +228,9 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 h ~ truncated(StudentT(3, 1, 2), 0, Inf)
                 s ~ Exponential(1)
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x)); true)
     end
     @testset "upper-only and finite intervals across families" begin
@@ -234,17 +238,17 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 h ~ truncated(StudentT(3, 0, 2), -Inf, 1)
                 s ~ Exponential(1)
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x)); true)
         @test (lower_rkppl(quote
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 h ~ truncated(Laplace(0, 1), -1, 1)
                 s ~ Exponential(1)
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x)); true)
     end
 end
@@ -268,11 +272,11 @@ end
 
 @testset "prior vocab coefficient admission" begin
     plan = lower_rkppl(quote
-            mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             a ~ StudentT(4, 0, 2)
             b ~ Laplace(0, 1)
             s ~ Exponential(1)
+            mu = a .+ b .* x
+            y .~ Normal.(mu, s)
         end, (:y, :x); conditioned = (:y, :x))
     pa = _pv_prior(plan, :mu, :Intercept)
     @test pa.family === :student_t
@@ -282,20 +286,20 @@ end
     @test (pb.location, pb.scale) == (0.0, 1.0)
     @testset "cauchy, logistic, and flat coefficients" begin
         plan = lower_rkppl(quote
-                mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 a ~ Cauchy(0, 1)
                 b ~ Flat()
                 s ~ Exponential(1)
+                mu = a .+ b .* x
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x))
         @test _pv_prior(plan, :mu, :Intercept).family === :cauchy
         @test _pv_prior(plan, :mu, :x).family === :flat
         plan = lower_rkppl(quote
                 a ~ Normal(0, 1)
-                mu = a .+ b .* x
-                y .~ Normal.(mu, s)
                 b ~ Logistic(1, 2)
                 s ~ Exponential(1)
+                mu = a .+ b .* x
+                y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x))
         @test _pv_prior(plan, :mu, :x).family === :logistic
         @test _pv_prior(plan, :mu, :x).location == 1.0
@@ -307,8 +311,8 @@ end
     @testset "factor broadcast families" begin
         plan = lower_rkppl(quote
                 c[levels(g)] .~ StudentT.(3, 0, 2)
-                mu = c[g] .+ b .* x
                 b ~ Normal(0, 1)
+                mu = c[g] .+ b .* x
                 y .~ Normal.(mu, 1.5)
             end, (:y, :g, :x); conditioned = (:y, :g, :x))
         pc = _pv_prior(plan, :mu, :g)
@@ -323,8 +327,8 @@ end
     end
     @testset "matrix broadcast families" begin
         plan = lower_rkppl(quote
-                b[axes(X, 2)] .~ Laplace.(0, 1)
                 X = hcat(ones(length(x1)), x1, x2)
+                b[axes(X, 2)] .~ Laplace.(0, 1)
                 mu = X * b
                 y .~ Normal.(mu, 1.0)
             end, (:y, :x1, :x2); conditioned = (:y, :x1, :x2))
@@ -336,10 +340,10 @@ end
         err = try
             lower_rkppl(quote
                     a ~ Normal(0, 1)
-                    mu = a .+ b .* x
-                    y .~ Normal.(mu, s)
                     b ~ student_t(3, 0, 1)
                     s ~ Exponential(1)
+                    mu = a .+ b .* x
+                    y .~ Normal.(mu, s)
                 end, (:y, :x); conditioned = (:y, :x), mod = _PV_UNBOUND)
             nothing
         catch e
@@ -375,11 +379,11 @@ end
 
 # M1: mixed population priors (StudentT intercept, Laplace slope).
 const _PV_M1 = quote
-    mu = a .+ b .* x
-    y .~ Normal.(mu, s)
     a ~ StudentT(4, 0, 2)
     b ~ Laplace(0, 1)
     s ~ Exponential(1)
+    mu = a .+ b .* x
+    y .~ Normal.(mu, s)
 end
 _pv_m1_oracle(a::Real, b::Real, s::Real) =
     _pv_student(4, 0, 2, a) + logpdf(Laplace(0, 1), b) +
@@ -391,11 +395,11 @@ const _PV_M2 = quote
     a ~ Normal(0, 1)
     b ~ Normal(0, 1)
     mu = a .+ b .* x
-    y .~ Normal.(mu, s)
     t ~ StudentT(3, 1, 2)
     l ~ Laplace(0, 1.5)
     g ~ Logistic(2, 0.5)
     s ~ Exponential(1)
+    y .~ Normal.(mu, s)
 end
 _pv_m2_oracle(a::Real, b::Real, t::Real, l::Real, g::Real, s::Real) =
     logpdf(Normal(0, 1), a) + logpdf(Normal(0, 1), b) +
@@ -408,10 +412,10 @@ const _PV_M3 = quote
     a ~ Normal(0, 1)
     b ~ Normal(0, 1)
     mu = a .+ b .* x
-    y .~ Normal.(mu, s)
     u ~ Uniform(-1, 2)
     h ~ truncated(StudentT(3, 0, 2), 0, Inf)
     s ~ Exponential(1)
+    y .~ Normal.(mu, s)
 end
 _pv_m3_oracle(a::Real, b::Real, u::Real, h::Real, s::Real) =
     logpdf(Normal(0, 1), a) + logpdf(Normal(0, 1), b) +
@@ -423,8 +427,8 @@ _pv_m3_oracle(a::Real, b::Real, u::Real, h::Real, s::Real) =
 # levels) plus a Cauchy width-1 block.
 const _PV_M4 = quote
     c[levels(g)] .~ StudentT.(3, 0, 2)
-    mu = c[g] .+ b .* x
     b ~ Cauchy(0, 1)
+    mu = c[g] .+ b .* x
     y .~ Normal.(mu, 1.5)
 end
 function _pv_m4_oracle(c::AbstractVector, b::Real)
@@ -509,11 +513,11 @@ end
         [5.393491124260353, 1.998520710059171, 3.491050295857985])
     # P2: Cauchy intercept + Flat slope (Flat is exactly 0.0 both sides).
     _pv_sb_check(quote
-            mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             a ~ Cauchy(0, 1)
             b ~ Flat()
             s ~ Exponential(1)
+            mu = a .+ b .* x
+            y .~ Normal.(mu, s)
         end, _pv_cols(), (a = 0.5, b = -0.25, s = 1.3),
         -14.388851106658095,
         [4.7473372781065075, 0.9985207100591711, 3.491050295857985])
@@ -530,8 +534,8 @@ end
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
             mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             s ~ Uniform(0.5, 1.5)
+            y .~ Normal.(mu, s)
         end, _pv_cols(), (a = 0.5, b = -0.25, s = 1.3),
         -15.810050464119632,
         [5.047337278106507, 1.248520710059171, -0.1334091943559405])
@@ -542,8 +546,8 @@ end
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
             mu = a .+ b .* x
-            y .~ Normal.(mu, s)
             s ~ truncated(StudentT(4, 0, 1), 0, Inf)
+            y .~ Normal.(mu, s)
         end, _pv_cols(), (a = 0.5, b = -0.25, s = 1.3),
         -14.883826525901483,
         [5.047337278106507, 1.248520710059171, 3.305988784434435])
@@ -651,9 +655,9 @@ _pv_m8_q() = (c = [0.3, -0.4, 0.1], b = 0.75, mu_alpha = 0.5,
             sigma_alpha ~ Exponential(1)
             s ~ Exponential(1)
             sc = 1.0
+            b ~ Normal(0, 10)
             c[levels(g)] .~ $rhs
             mu = $use .+ b .* x
-            b ~ Normal(0, 10)
             y .~ Normal.(mu, s)
         end
         computed = lower_rkppl(mk(:(Normal.(mu_alpha + 0, 2))), (:y, :x, :g); conditioned = (:y, :x, :g))
@@ -662,8 +666,11 @@ _pv_m8_q() = (c = [0.3, -0.4, 0.1], b = 0.75, mu_alpha = 0.5,
         @test any(a -> a.name === :c_location, computed.assignments)
         flipped = lower_rkppl(mk(:(Normal.(mu_alpha, sigma_alpha)),
             :(-c[g])), (:y, :x, :g); conditioned = (:y, :x, :g))
-        row = _pv_prior(flipped, :mu, :g)
-        @test row.location === :mu_alpha
+        # Negation applies to the gathered values. The prior belongs to c
+        # even when the predictor represents -c[g] as a composed expression.
+        coeff = only(p for p in flipped.array_parameters if p.name === :c)
+        @test coeff.family === :normal
+        @test coeff.args == (arg1 = :mu_alpha, arg2 = :sigma_alpha)
         @test isempty(filter(a -> a.name === :_rkppl_neg_mu_alpha, flipped.assignments))
         assigned = lower_rkppl(mk(:(Normal.(mu_alpha, sc))), (:y, :x, :g); conditioned = (:y, :x, :g))
         row = _pv_prior(assigned, :mu, :g)
@@ -674,8 +681,8 @@ _pv_m8_q() = (c = [0.3, -0.4, 0.1], b = 0.75, mu_alpha = 0.5,
                 mu_alpha ~ Normal(0, 10)
                 s ~ Exponential(1)
                 a ~ Normal(0, 1)
-                mu = a .+ b .* x
                 b ~ Normal(mu_alpha, 2)
+                mu = a .+ b .* x
                 y .~ Normal.(mu, s)
             end, (:y, :x); conditioned = (:y, :x))
         row = _pv_prior(scalar, :mu, :x)
@@ -704,8 +711,8 @@ end
                 sigma_alpha ~ $hyper
                 s ~ Exponential(1)
                 c[levels(g)] .~ Normal.(mu_alpha, sigma_alpha)
-                mu = c[g] .+ b .* x
                 b ~ Normal(0, 10)
+                mu = c[g] .+ b .* x
                 y .~ Normal.(mu, s)
             end, (:y, :x, :g); conditioned = (:y, :x, :g))
         row = _pv_prior(plan, :mu, :g)

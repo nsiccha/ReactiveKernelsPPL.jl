@@ -91,7 +91,7 @@ function _scan_cap_support(n, seed_family, innovation_family)
         end
         y .~ Normal.(h, 1.0)
     end
-    data = Dict{Symbol,Any}(:y => [0.3sin(t) for t in 1:n])
+    data = Dict{Symbol,Any}(:y => [0.3sin(t) for t in 1:n], :T => n)
     f = _scan_cap_sampler(program, data)
     pe = only(e for e in f.built.layout.entries if e.name === :phi)
     ze = only(e for e in f.built.layout.entries if e.kind === :scan)
@@ -359,7 +359,7 @@ function _scan_cap_data_model(n, kind)
         end
     end
     y = [0.3sin(t) for t in 1:n]
-    data = Dict{Symbol,Any}(:y => y)
+    data = Dict{Symbol,Any}(:y => y, :T => n)
     kind === :arma && (data[:z] = zeros(n))
     observed = kind === :arma ? (:z,) : (:y,)
     plan = bind_data(lower_rkppl(program, Tuple(keys(data)); conditioned = observed), data)
@@ -422,7 +422,7 @@ end
 # there, it lowers as its named alias (`sigma = sqrt.(h)` above) does.
 function _scan_cap_argument_model(n, kind)
     y = kind === :zi ? [iseven(t) ? 0 : t for t in 1:n] : [0.3sin(t) for t in 1:n]
-    data = Dict{Symbol,Any}(:y => y)
+    data = Dict{Symbol,Any}(:y => y, :T => n)
     program = if kind === :garch
         data[:s1] = 0.5
         quote
@@ -517,7 +517,7 @@ function _scan_cap_defaults(n)
         end
         y .~ Binomial.(2, logistic.(h))
     end
-    data = Dict{Symbol,Any}(:y => [iseven(t) for t in 1:n])
+    data = Dict{Symbol,Any}(:y => [iseven(t) for t in 1:n], :T => n)
     snapshot = deepcopy(data)
     f = _scan_cap_sampler(program, data)
     pe = only(e for e in f.built.layout.entries if e.name === :phi)

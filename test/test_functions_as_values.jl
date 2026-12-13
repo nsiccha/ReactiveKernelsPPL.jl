@@ -240,6 +240,23 @@ end
     end
 end
 
+@testset "data calls in distribution arguments run once per binding" begin
+    data = (; x = [1.0, 2.0, 3.0], y = [0.1, 0.2, 0.3])
+    for ast in (quote b ~ Normal(0, bind_scale(x)); y .~ Normal.(b, 1) end,
+                quote b ~ Normal(0, 1); y .~ Normal.(b, bind_scale(x)) end,
+                quote b ~ Normal(0, 1); y .~ Normal.(bind_scale(x) .+ b, 1) end,
+                quote b ~ Normal(0, 1); a = bind_scale(x); y .~ Normal.(a .+ b, 1) end,
+                quote b ~ Normal(0, 1); y .~ truncated.(Normal.(b, bind_scale(x)), -1, 1) end,
+                quote b[1:3] .~ Normal.(0, bind_scale(x)); y .~ Normal.(b, 1) end)
+        @testset "$ast" begin
+            _FV.UNWRAPS[] = 0
+            plan = lower_rkppl(ast, keys(data); mod = _FV, conditioned = (:y,))
+            bind_data(plan, data)
+            @test _FV.UNWRAPS[] == 1
+        end
+    end
+end
+
 # Cumulative-simplex contrast through ordinary Julia functions: the
 # monotonic-effect mathematics with no built-in construct.
 _fv_cum_model() = quote
@@ -513,10 +530,11 @@ end
     catch e
         e
     end
-    # refused: the first case calls an undeclared function; the later case has a cyclic graph (P6/P3, 05oe96l).
+    # refused: a cycle reads a name before its definition, which Julia
+    # rejects (ReactiveKernels decision `1c6l3c5`, "Require definition before
+    # use"; formerly the acyclic-graph rule, P3).
     @test err isa SurfaceLoweringError
-    # refused: a static value graph must be acyclic (single assignment, P3).
-    @test occursin("cyclic definition", err.message)
+    @test occursin("reads `r2` before line", err.message)
     # Data-only definitions reached twice stay data-only, so a module call
     # over their observation-aligned result binds once instead of being
     # refused as parameter-dependent.
@@ -944,6 +962,11 @@ end
             similar(w), w)
     end
     @test _FV.CALLS[] == 1                     # never recomputed in-graph
+    # A new binding owns its own data. The shape check must reuse that
+    # binding's result even when the previous binding used the same plan.
+    changed = bind_data(plan, merge(cols, Dict(:X => 2 .* X)))
+    @test _FV.CALLS[] == 2
+    @test changed.columns[:vx] ≈ 4 .* bound.columns[:vx]
     # A caller column under a computed name is refused, not shadowed.
     cols2 = copy(cols)
     cols2[:vx] = [1.0, 2.0]
@@ -979,6 +1002,7 @@ end
     for ast in (named, inline)
         _FV.UNWRAPS[] = 0
         plan, bound, built = _fv_build(ast, cols)
+        @test _FV.UNWRAPS[] == 0               # deferred through shape validation
         th = ReactiveKernelsPPL.constrain(built.layout, u)
         r = th.b .* sched.a .+ sched.k
         ll = sum(logpdf(Normal(r[cols[:oi][i]], th.sigma), cols[:y][i])

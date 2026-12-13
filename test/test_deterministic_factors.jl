@@ -66,7 +66,13 @@ end
         last = -a
         y .~ Normal.(a, 1)
     end
-    @test only((forward_factor() | (; y=[0.2])).factors).name === :last
+    # refused: a factor reads its value, so the value is defined first, as
+    # Julia requires (ReactiveKernels decision `1c6l3c5`, "Require definition
+    # before use").
+    err = try forward_factor() | (; y=[0.2]); nothing catch e; e end
+    @test err isa SurfaceLoweringError &&
+        occursin("reads `last` before line", err.message) &&
+        occursin("UndefVarError", err.message)
 
     vector_factor = @rkppl begin
         a ~ Normal(0, 1)
@@ -197,10 +203,10 @@ end
         @test data == saved
     end
 
-    # Names-only, values, captured model and a forward definition select the
-    # same role. No second input is needed for the value computed in-graph.
+    # Names-only, values and a captured model select the same role. No second
+    # input is needed for the value computed in-graph.
     raw = [0.8, 1.3, 2.1]
-    ast = :(begin z ~ Normal(mu, 3); mu ~ Normal(0, 1); z = sum(log.(raw)) end)
+    ast = :(begin mu ~ Normal(0, 1); z = sum(log.(raw)); z ~ Normal(mu, 3) end)
     model = ReactiveKernelsPPL.RKPPLModel(ast, @__MODULE__)
     for source in (ast, model)
         inputs = source === ast ? ((:raw,), (; raw)) : ((; raw),)

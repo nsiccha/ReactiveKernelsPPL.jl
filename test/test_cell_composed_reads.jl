@@ -276,6 +276,17 @@ end
     @test all(m -> occursin(m, msg), recurrence("x[c - 1]"))
     @test occursin(in_scan, msg)
     @test !occursin("cross-index reads need", msg)
+    # A forward read at the same index is an order error (1c6l3c5).
+    msg = refusal(quote
+        b ~ Normal(0, 1)
+        @plate for c in eachindex(adm)
+            loc[c] = x[c]
+            x[c] = b * adm[c]
+        end
+        y .~ Normal.(loc, 1)
+    end, d)
+    @test occursin("reads `x` before", msg)
+    @test !occursin("recurrence", msg)
     # A per-cell latent read at the previous index from the cell's `@scan`.
     msg = refusal(quote
         @plate for c in eachindex(adm)

@@ -107,6 +107,7 @@ end
     end, cols, (p, l, nt, u) -> nt.theta; slots = (:plate_parameters, :derived))
     _ma_check(quote
         phi ~ Normal(0, 0.5)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -117,6 +118,7 @@ end
     end, cols, (p, l, nt, u) -> nt.h; slots = (:scans,))
     _ma_check(quote
         phi ~ Normal(0, 0.5)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -166,18 +168,28 @@ end
 
 @testset "multiple observation axes: packed missing observations" begin
     cols = (; y = [0.1, -0.3], Jobs_y = [1, 4], x = [-1.0, 0.5, 2.0, 1.0])
-    fx = _ma_check(quote
+    ast = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
         y .~ Normal.(mu, 1.0)
-    end, cols, (p, l, nt, u) -> nt.a .+ nt.b .* cols.x[cols.Jobs_y];
-        transform = p -> ReactiveKernelsPPL._with(p; responses =
-            [ReactiveKernelsPPL._with(r; mi_jobs = r.response === :y ? :Jobs_y : nothing)
-                for r in p.responses]))
+    end
+    packed(p) = ReactiveKernelsPPL._with(p; responses =
+        [ReactiveKernelsPPL._with(r; mi_jobs = r.response === :y ? :Jobs_y : nothing)
+            for r in p.responses])
+    fx = _ma_check(ast, cols, (p, l, nt, u) -> nt.a .+ nt.b .* cols.x[cols.Jobs_y];
+        transform = packed)
     bad = ReactiveKernelsPPL._with(fx.bound;
         columns = merge(fx.bound.columns, Dict(:Jobs_y => [1, 5])))
     @test_throws "1:n_obs (4)" validate_data(bad)
+
+    # Only a response with an explicit row selection scores a subset.
+    # A bad selection must still report the Jobs error at binding.
+    data = Dict{Symbol,Any}(pairs(cols))
+    plain = lower_rkppl(ast, data; conditioned = keys(data))
+    @test_throws "DimensionMismatch" bind_data(plain, data)
+    @test_throws "1:n_obs (4)" bind_data(packed(plain), merge(data, Dict(:Jobs_y => [1, 5])))
+    @test_throws "Jobs selects 2" bind_data(packed(plain), merge(data, Dict(:y => [0.1])))
 end
 
 @testset "multiple observation axes: independent indexed observations" begin
@@ -255,6 +267,11 @@ end
         y .~ Normal.(h, 1)
         other .~ Normal.(h, 1)
     end
-    @test_throws "reads or feeds different row counts" bind_data(
-        lower_rkppl(ambiguous, cols; conditioned=keys(cols)), cols)
+    # refused: neither response supplies the missing T (0qvzfus).
+    @test_throws "nothing supplies `T`" lower_rkppl(ambiguous, cols; conditioned=keys(cols))
+    # refused: the explicit four-step trajectory cannot broadcast to the
+    # three entries in other (0ydpxx9).
+    sized = Expr(:block, :(T = length(y)), ambiguous.args...)
+    @test_throws ContractValidationError bind_data(
+        lower_rkppl(sized, cols; conditioned=keys(cols)), cols)
 end

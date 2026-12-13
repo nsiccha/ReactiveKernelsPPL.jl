@@ -72,6 +72,7 @@ end
     _svc_check(quote
         phi ~ Normal(0, 1)
         sigma ~ Exponential(1.0)
+        T = length(y)
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
@@ -82,6 +83,7 @@ end
     end, Dict{Symbol,Any}(:y => y), (:y,))
     _svc_check(quote
         phi ~ Normal(0, 1)
+        T = length(y)
         @scan begin
             h[1] = phi
             for t in 2:T

@@ -333,6 +333,24 @@ end
     @test lik ≈ sum(sum(p; init = 0.0) for p in other.pointwise(other.u)) rtol = 1e-10
 end
 
+function _cba_check_mismatch(f, x, y)
+    @test_throws DimensionMismatch Base.Broadcast.combine_axes(x, y)
+    err = try
+        f()
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    err isa ContractValidationError || return
+    msg = sprint(showerror, err)
+    @test occursin("[bind]", msg)
+    @test occursin("x[i]", msg) && occursin("y[i]", msg)
+    @test occursin(string(size(x)), msg)
+    @test occursin(string(size(y)), msg)
+    @test occursin("DimensionMismatch", msg)
+end
+
 # The loop may iterate another array's indices (`eachindex(t)`, `axes(t, 1)`).
 # That array supplies indices, not values: its arrays need not broadcast with
 # the response's, here `t[i]` is longer than `y[i]` and a cell local selects
@@ -433,14 +451,14 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
     @test all(changed_pointwise .≈ pointwise)
     @test isequal(changed_tail, changed_saved)
     @test isequal(selected, saved)
-    # refused: data read per index must broadcast with each index's response
-    # array, as Julia requires (DimensionMismatch)
-    @test_throws "`x` does not broadcast" bindwith(
-        program(:(eachindex(t)), :(y[i] .~ Normal.(x[i], sigma))),
-        merge(data, Dict(:x => t)))
+    # Using t to supply indices works above. Using its values as x does not.
+    _cba_check_mismatch(t[1], d.y[1]) do
+        bindwith(program(:(eachindex(t)), :(y[i] .~ Normal.(x[i], sigma))),
+            merge(data, Dict(:x => t)))
+    end
 end
 
-@testset "selected scalar cells broadcast over shared vectors" begin
+@testset "selected cells provide one response per shared law" begin
     ast = quote
         a ~ Normal(0, 1)
         @plate for i in lo:hi
@@ -448,16 +466,21 @@ end
         end
     end
     data = (; lo = 1, hi = 1, y = [0.1, 0.2], shared = [-0.3, 0.4, 0.8], s = 0.7)
-    plan = lower_rkppl(ast, data; conditioned = (:y,))
-    first_bound = bind_data(plan, data)
+    # Decision 0ydpxx9 applies to the selected cells individually.
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(ast, data; conditioned = (:y,)), data)
+    repeated(d) = merge(d, (; y = [fill(y, length(d.shared)) for y in d.y]))
+    plan = lower_rkppl(ast, repeated(data); conditioned = (:y,))
+    first_bound = bind_data(plan, repeated(data))
     built = build_kernel(first_bound)
     u = unconstrain(built.layout, (; a = 0.25))
     programs = Expr[]
-    for inputs in (data, merge(data, (; hi = 2)),
+    for raw in (data, merge(data, (; hi = 2)),
             merge(data, (; hi = 0)),
             merge(data, (; shared = Float64[])),
             merge(data, (; shared = collect(range(-0.4, 0.9; length = 7)))),
             merge(data, (; y = [0.1, NaN, Inf, -Inf])))
+        inputs = repeated(raw)
         saved = deepcopy(inputs)
         bound = bind_data(plan, inputs)
         pointwise(v) = [logpdf.(Normal.(only(v) .+ inputs.shared, inputs.s), inputs.y[i])
@@ -479,8 +502,8 @@ end
     end
     @test all(==(first(programs)), programs)
 
-    # The shared trial vector broadcasts independently in each scalar cell.
-    # Flattening first would compare two response values with six trials.
+    # Each selected cell supplies its own vector of counts.
+    # Only the first two cells are selected. The third has invalid counts.
     counts = quote
         p ~ Beta(2, 3)
         @plate for i in lo:hi
@@ -488,6 +511,9 @@ end
         end
     end
     inputs = (; lo = 1, hi = 2, y = [1, 2, 99], trials = [2, 3, 4])
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
+    inputs = merge(inputs, (; y = [fill(y, length(inputs.trials)) for y in inputs.y]))
     bound = bind_data(lower_rkppl(counts, inputs; conditioned = (:y,)), inputs)
     built_counts = build_kernel(bound)
     v = unconstrain(built_counts.layout, (; p = 0.4))
@@ -555,11 +581,13 @@ end
         @test all(==(first(programs)), programs)
     end
 
-    # A scalar response broadcasts against an empty fixed location without
-    # evaluating a density. The nonfinite responses are never observed.
+    # An empty set of laws needs an empty target (decision 0ydpxx9).
     empty = (; t = zeros(3), x = [Float64[] for _ in 1:3], y = [NaN, Inf, -Inf])
-    saved_empty = deepcopy(empty)
     ast = program(:(eachindex(t)), :(x[i] .+ 1))
+    @test_throws "larger than its left side" bind_data(
+        lower_rkppl(ast, keys(empty); conditioned = (:y,)), empty)
+    empty = merge(empty, (; y = [Float64[] for _ in 1:3]))
+    saved_empty = deepcopy(empty)
     bound = bind_data(lower_rkppl(ast, keys(empty); conditioned = (:y,)), empty)
     built = build_kernel(bound)
     sampler = prepare_sampler(built, bound, u;
@@ -659,9 +687,10 @@ end
             y[i] .~ Normal.(x[i], sigma)
         end
     end
-    # refused: `x[i]` and `y[i]` must broadcast together, as Julia requires
-    # (DimensionMismatch)
-    @test_throws "does not broadcast" mismatched(; x = [[0.1, 0.2], [0.3, 0.4], Float64[]]) | (; y)
+    short = [[0.1, 0.2], [0.3, 0.4], Float64[]]
+    _cba_check_mismatch(short[1], y[1]) do
+        mismatched(; x = short) | (; y)
+    end
 end
 
 # A model value a cell reads at its index, here a `@scan` trajectory, is

@@ -147,6 +147,7 @@ const CASES = [
     (label = "alias of a scan state", data = (;), obs = (; y = Y),
         model = @rkppl(begin
             s ~ Exponential(1)
+            T = length(y)
             @scan begin
                 u[1] ~ Normal(0, 1)
                 for t in 2:T

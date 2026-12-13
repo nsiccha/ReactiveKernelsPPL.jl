@@ -74,9 +74,9 @@ function _kinv_plans(K::Int)
         "dependent_factor_priors" => bind_data(lower_rkppl(quote
                 R2 ~ Beta(1.0, 1.0)
                 phi ~ Dirichlet($phia)
-                mu = b1 .* x1 .+ c[g]
                 b1 ~ Normal(0, sqrt(R2 * phi[1]))
                 c[1:length(levels(g))] .~ Normal.(0, sqrt.(R2 .* phi[2:length(phi)]))
+                mu = b1 .* x1 .+ c[g]
                 sigma ~ Exponential(1.0)
                 yc .~ Normal.(mu, sigma)
             end, Set([:x1, :g, :yc]); conditioned = Set([:x1, :g, :yc])), data(:x1 => x, :g => y, :yc => yc)),

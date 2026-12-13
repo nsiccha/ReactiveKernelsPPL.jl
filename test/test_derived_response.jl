@@ -44,9 +44,9 @@ end
             b1 ~ Flat()
             b2 ~ Flat()
             s ~ Exponential(1)
-            ly .~ Normal.(mu, s)
             mu = b1 .+ b2 .* x
             ly = log.(earn)
+            ly .~ Normal.(mu, s)
         end, (:earn, :x); conditioned = (:earn, :x))
     @test [rr.response for rr in fwd.responses] == [:ly]
     @test [d.name for d in fwd.derived] == [:ly]
@@ -269,7 +269,7 @@ _drc_at(kern, built, q) = Base.invokelatest(kern, unconstrain(built.layout, q))
     end
     # Evaluated once, at bind; the kernel never calls it again.
     _DRCells.calls[] = 0
-    _, _, kbuilt, kkern = _drc_kernel(quote
+    counted_plan, _, kbuilt, kkern = _drc_kernel(quote
             a ~ Normal(0, 1)
             s ~ Exponential(1)
             y = counted_flatten(raw)
@@ -280,6 +280,9 @@ _drc_at(kern, built, q) = Base.invokelatest(kern, unconstrain(built.layout, q))
         @test _drc_at(kkern, kbuilt, q) ≈ _drc_oracle(q.a, q.s, _DRC_FLAT) rtol = 1e-12
     end
     @test _DRCells.calls[] == 1
+    rebound = bind_data(counted_plan, (; raw = [Float64[], [3.0, -0.2]]))
+    @test rebound.columns[:y] == [3.0, -0.2]
+    @test _DRCells.calls[] == 2
     # Empty cells give zero observations; the priors remain.
     _, ebound, ebuilt, ekern = _drc_kernel(_DRC_CALL,
         (; raw = [Float64[], Float64[]]))
@@ -611,11 +614,17 @@ _drw_model(def, law) = Expr(:block, :(m ~ Normal(0, 5)), def, :(ys ~ $law))
             end
         end
     end
-    # Either statement order lowers identically.
-    fwd = _drw_queries(:(begin m ~ Normal(0, 5); ys ~ LogDensity(whole, m); ys = log.(raw) end),
-        (; raw = copy(_DRW_RAW)))
-    u = unconstrain(fwd.built.layout, (; m = 0.7))
-    @test fwd.likelihood(u) ≈ _drw_whole(log.(_DRW_RAW), 0.7) rtol = 1e-12
+    # refused: the observation reads `ys` before its definition, which Julia
+    # rejects (ReactiveKernels decision `1c6l3c5`, "Require definition before
+    # use"); the definition goes first.
+    fwd = try
+        _drw_queries(:(begin m ~ Normal(0, 5); ys ~ LogDensity(whole, m); ys = log.(raw) end),
+            (; raw = copy(_DRW_RAW)))
+        nothing
+    catch e
+        e
+    end
+    @test fwd isa SurfaceLoweringError && occursin("reads `ys` before", fwd.message)
     # Evaluated once, at bind; preparation and evaluation never call it.
     _DRWhole.calls[] = 0
     once = _drw_queries(_drw_model(:(ys = counted_log(raw)), :(LogDensity(whole, m))),
@@ -718,16 +727,16 @@ end
     designs = (
         # The design matrix is also the observed response.
         (quote
-            b[axes(X, 2)] .~ Normal.(0, 1)
             X = hcat(ones(length(x)), x)
+            b[axes(X, 2)] .~ Normal.(0, 1)
             mu = X * b
             X .~ Normal.(mu, 1)
         end, (; x), (b, m) -> sum(normal_lpdf.(X, X * b))),
         # A whole-event observation of a matrix a response's product reads.
         (quote
             m ~ Normal(0, 5)
-            b[axes(ys, 2)] .~ Normal.(0, 1)
             ys = hcat(v, w)
+            b[axes(ys, 2)] .~ Normal.(0, 1)
             y .~ Normal.(ys * b, 1)
             ys ~ LogDensity(whole, m)
         end, (; data..., y), (b, m) -> sum(normal_lpdf.(y, value * b)) + _drw_whole(value, m)),

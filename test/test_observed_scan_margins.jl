@@ -434,7 +434,7 @@ end
         end
     end
     err = try
-        build(top, (; y = margin_series(3, 2, 1))); nothing
+        build(top, (; y = margin_series(3, 2, 1), T = 3)); nothing
     catch e
         e
     end

@@ -4,7 +4,7 @@ ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the gr
 
 ## Declaration and binding
 
-A model contains sampling statements and deterministic assignments. Bind prior scales and observations as data.
+From 0.2, declare or define each model variable before using it.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -14,6 +14,7 @@ model = @rkppl begin
     b ~ Normal(prior_location, prior_scale)
     sigma ~ Exponential(noise_scale)
     mu = a .+ b .* x
+    # Each entry of y gets one location. All entries share sigma.
     y .~ Normal.(mu, sigma)
 end
 
@@ -25,6 +26,9 @@ u = unconstrain(built.layout, (; a=1.0, b=2.0, sigma=0.3))
 density = prepare_query(built, bound, :sampler)
 density(u)
 ```
+
+The left side sets the shape of `.~`, even within a plate cell. To repeat
+one observation explicitly, supply `y = fill(value, length(x))`.
 
 Pass named values or a packed vector. To reuse or edit the graph, call
 `prepare_sampler(built, bound, u; backend)`.
@@ -42,13 +46,22 @@ value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
 (; value, gradient)
 ```
 
-Bind inputs with `model(; inputs...)` and observe variables with `| (; observations...)`, retaining their densities. Responses and other entry-by-entry `.~` observations admitting `missing` use a presence mask: one program handles every absence pattern and skips absent likelihood entries. A model-call keyword naming a declared variable instead pins it, removing its declaration and density.
+Bind inputs with `model(; inputs...)`. Observe with `| (; y)` to retain the
+density. A model-call keyword pins a declared variable, removing its
+declaration and density. For responses supporting `missing`, one program
+masks absent entries across all patterns.
 
 ```@example ppl
 builds = KernelBuildCache()
 reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
+
+In a `merge` edit, declare new inputs before reading them. For example, to
+replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
+The splice inserts `z` before the replacement for `b`. A declaration with no
+earlier use goes at the end of its scope. The same rule applies within
+submodels and plate cells.
 
 See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
 

@@ -40,8 +40,8 @@ end
 center(x) = 2x
 positions(xs) = eachindex(xs)
 @rkppl readings(mu, xs) = begin
-    delta ~ Shift(offset)
     offset ~ Normal(center(mu), 1)
+    delta ~ Shift(offset)
     @plate for j in positions(xs)
         reading[j] = xs[j] * delta + offset
     end
@@ -103,10 +103,10 @@ end
 end
 
 @testset "joint prior uses a single realization of each ancestral site" begin
-    # The dependent site is deliberately declared first.
+    # Declare the parent before its dependent site (decision 1c6l3c5).
     m = @rkppl begin
-        b ~ DrawFixtures.Shift(a)
         a ~ Normal(mu, 1)
+        b ~ DrawFixtures.Shift(a)
         v[1:k] .~ Normal.(b, 0.5)
         s ~ Dirichlet(alpha)
         L ~ LKJCholesky(3, 1.5)
@@ -116,7 +116,7 @@ end
     target(x) = bind_data(m(; fixed..., design=x))
     plan = target([1.,2.])
     layout = assign_layout(plan)
-    @test [e.name for e in layout.entries[1:2]] == [:b, :a]
+    @test [e.name for e in layout.entries[1:2]] == [:a, :b]
     emitted = ReactiveKernelsPPL._assigned_name.(kernel_expr(plan, layout).args[2].args)
     @test findfirst(==(:a), emitted) < findfirst(==(:b), emitted)
     q = prepare_prior(plan)

@@ -47,7 +47,8 @@ function _marginalized_workload()
         end
         y .~ Normal.(x, 1)
     end
-    plan = marginalize(model(), :x) | (; y = [0.2, -0.1, 0.4])
+    y = [0.2, -0.1, 0.4]
+    plan = marginalize(model(; T = length(y)), :x) | (; y)
     prepare_query(build_kernel(plan), plan, :likelihood)
     return nothing
 end

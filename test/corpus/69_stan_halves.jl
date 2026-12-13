@@ -1,9 +1,9 @@
 # data: y x
 begin
     a ~ Normal(0, 1)
-    mu = a .+ b .* x
-    y .~ Normal.(mu, s)
     b ~ Normal(0, 1)
+    mu = a .+ b .* x
     s ~ HalfNormal(2)
+    y .~ Normal.(mu, s)
     t ~ HalfCauchy(5)
 end

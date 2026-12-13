@@ -83,10 +83,10 @@ end
     # factor stated before its definition, a computed per-entry scale.
     plan = model(quote
         phi[1:6] ~ ICAR(node1, node2)
-        phi_sums .~ Normal.(0, scales ./ comp_size .* 3)
         comp_end = comp_start .+ comp_size
         cs = cumsum(vcat(0.0, phi))
         phi_sums = cs[comp_end] .- cs[comp_start]
+        phi_sums .~ Normal.(0, scales ./ comp_size .* 3)
         y .~ Normal.(phi, 1)
     end)
     check_field_model(plan)

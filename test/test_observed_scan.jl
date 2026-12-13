@@ -97,7 +97,7 @@ end
 @testset "an observed carried array observes each entry" begin
     for n in (2, 7, 40)
         y, x = series(n), [0.3cos(t) for t in 1:n]
-        f = build(ar_errors, (; y, x))
+        f = build(Expr(:block, :(T = length(y)), ar_errors.args...), (; y, x))
         # Only the declared parameters: the observed trajectory has no coordinates.
         @test coordinate_names(f.built.layout) == [:phi, :sigma, :a, :b]
         check(f, ar_oracle(f, y, x))
@@ -113,6 +113,7 @@ end
     m = @rkppl begin
         phi ~ Uniform(-1, 1)
         sigma ~ Exponential(1)
+        T = length(y)
         @scan begin
             y[1] ~ Normal(0, sigma / sqrt(1 - phi^2))
             for t in 2:T
@@ -255,7 +256,7 @@ gap_times(n, g) = cumsum([1.0 + mod(t + g, 3) for t in 1:n])
 end
 
 # The same rule at top level: a single observed series.
-@rkppl ar_steps(mu, sigma, phi) = begin
+@rkppl ar_steps(mu, sigma, phi, T) = begin
     @scan begin
         y[1] ~ Normal(mu[1], sigma / sqrt(1 - phi^2))
         for t in 2:T
@@ -272,11 +273,11 @@ end
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         m = a .+ b .* x
-        y ~ ar_steps(m, sigma, phi)
+        y ~ ar_steps(m, sigma, phi, T)
     end
     for n in (2, 9)
         y, x = series(n), [0.3cos(t) for t in 1:n]
-        f = build(called, (; y, x); mod = @__MODULE__)
+        f = build(called, (; y, x, T = n); mod = @__MODULE__)
         @test coordinate_names(f.built.layout) == [:phi, :sigma, :a, :b]
         check(f, ar_oracle(f, y, x))
         @test !any(e -> e[1] === :scan, structure(f.built.spec))
@@ -416,7 +417,7 @@ end
     end
     for n in (3, 12)
         y = series(n)
-        f = build(sv, (; y))
+        f = build(sv, (; y, T = n))
         # One coordinate per latent state, none for the observed array.
         @test f.built.layout.total == 3 + n
         hentry = only(e for e in f.built.layout.entries if e.kind === :scan)
@@ -493,7 +494,7 @@ end
         end
     end
     y = series(10)
-    f = build(arma, (; y))
+    f = build(arma, (; y, T = length(y)))
     @test coordinate_names(f.built.layout) == [:mu, :phi, :theta, :sigma]
     check(f, u -> begin
         mu, phi, theta, ls = u
@@ -526,7 +527,7 @@ end
         end
     end
     y = series(8)
-    f = build(ar2, (; y))
+    f = build(ar2, (; y, T = length(y)))
     check(f, u -> begin
         p1, p2, w, ls = u
         s = exp(ls)
@@ -551,7 +552,7 @@ end
         end
     end
     y = abs.(series(6)) .+ 0.1
-    f = build(positive, (; y))
+    f = build(positive, (; y, T = length(y)))
     check(f, u -> begin
         phi, ls = u
         s = exp(ls)
@@ -564,7 +565,7 @@ end
     for bad in (1, 4)
         z = copy(y)
         z[bad] = -0.2
-        g = build(positive, (; y = z))
+        g = build(positive, (; y = z, T = length(z)))
         pw = Base.invokelatest(prepare_query(g.built, g.bound, :pointwise), [0.1, 0.2]).y
         @test pw[bad] == -Inf
         @test all(isfinite, pw[setdiff(1:6, bad)])
@@ -911,7 +912,7 @@ using .ObservedScanTypeStability.TypeStabilityAudit: findings, ad_call_findings
     # RK principle review `…/2026-10-12T20-09-11-062-114x8kz` (type-stability).
     lengths = [4, 1, 3]
     for (program, data) in (
-            (ar_errors, (; y = series(7), x = collect(0.1:0.1:0.7))),
+            (ar_errors, (; y = series(7), x = collect(0.1:0.1:0.7), T = 7)),
             (cell_ar_errors, (; y = [series(n, g) for (g, n) in enumerate(lengths)],
                 mu = [zeros(n) for n in lengths])))
         f = build(program, data)
@@ -936,7 +937,7 @@ end
             end
         end
     end
-    @test_throws SurfaceLoweringError lower_rkppl(assigned, (; y = series(4)); conditioned = (:y,))
+    @test_throws SurfaceLoweringError lower_rkppl(assigned, (; y = series(4), T = 4); conditioned = (:y,))
     # refused: the recurrence writes T entries; observed data of another
     # length is not that recurrence (rkppl-use §5)
     @test_throws ContractValidationError build(ar_errors, (; y = series(5), x = zeros(5), T = 4))
@@ -956,7 +957,7 @@ end
             end
         end
     end
-    @test_throws SurfaceLoweringError build_kernel(m(; y = series(4)))
+    @test_throws SurfaceLoweringError build_kernel(m(; y = series(4), T = 4))
     mismatched = quote
         phi ~ Uniform(-1, 1)
         sigma ~ Exponential(1)
@@ -981,7 +982,7 @@ end
     y = Union{Missing,Float64}[series(5)...]
     y[3] = missing
     @test_broken try
-        build(ar_errors, (; y, x = zeros(5)))
+        build(ar_errors, (; y, x = zeros(5), T = length(y)))
         true
     catch e
         e isa ContractValidationError && occursin("missing entries", sprint(showerror, e)) || rethrow()

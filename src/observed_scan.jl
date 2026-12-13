@@ -51,10 +51,7 @@ const _OBSERVED_SCAN_LAW = GlobalRef(@__MODULE__, :_observed_scan_logdensity)
 const _OBSERVED_SCAN_CHECKED_LAW = GlobalRef(@__MODULE__, :_observed_scan_checked_logdensity)
 
 # Bind-time check of a top-level observed carried array: a vector of real
-# numbers with one entry per scan index (no `len` when the scan's length is
-# the array's own).
-_observed_scan_values(name::Symbol, value) =
-    (_check_observed_scan_entries(name, value); value)
+# numbers with one entry per scan index.
 function _observed_scan_values(name::Symbol, value, len)
     _check_observed_scan_entries(name, value)
     # More entries would broadcast against fewer densities. The scan reads
@@ -483,7 +480,7 @@ end
 # A top-level `@scan` whose carried arrays include observed data: the checked
 # observed values, the scan stating their densities, and one observation per
 # observed array. `nothing` when no carried array is data.
-function _observed_scan_statements(arg::Expr, data, defined, taken)
+function _observed_scan_statements(arg::Expr, data, taken)
     block = arg.args[end]
     spec = parse_scan_block(block)
     observed = [a for a in spec.states if a in data]
@@ -493,20 +490,10 @@ function _observed_scan_statements(arg::Expr, data, defined, taken)
     values = Dict(a => fresh(Symbol(:_rkppl_scan_observed_, a)) for a in observed)
     lps = Dict(a => fresh(Symbol(:_rkppl_scan_logdensity_, a)) for a in observed)
     out = Any[]
-    # The historical unsupplied length name (`for t in 2:T`) takes the
-    # consuming response's rows: here, the observed array's own length.
-    hi, len = spec.hi, spec.hi
-    if hi isa Symbol && !(hi in data) && !(hi in defined)
-        hi = fresh(Symbol(:_rkppl_scan_length_, first(observed)))
-        len = nothing
-    end
+    hi = spec.hi
     check = GlobalRef(@__MODULE__, :_observed_scan_values)
-    for (k, a) in enumerate(observed)
-        bound = k == 1 ? len : hi
-        push!(out, Expr(:(=), values[a], Expr(:call, check, QuoteNode(a), a,
-            (bound === nothing ? () : (bound,))...)))
-        k == 1 && len === nothing &&
-            push!(out, Expr(:(=), hi, Expr(:call, GlobalRef(Base, :length), values[a])))
+    for a in observed
+        push!(out, Expr(:(=), values[a], Expr(:call, check, QuoteNode(a), a, hi)))
     end
     hoisted = Dict{Any,Symbol}()
     hoist(ex) = get!(hoisted, ex) do
@@ -521,7 +508,7 @@ function _observed_scan_statements(arg::Expr, data, defined, taken)
     if plates === nothing
         translate(ex) = _observed_scan_reads(ex, values)
         rewritten = _observed_scan_rewrite(block, Set(observed), lps,
-            (a, idx) -> Expr(:ref, values[a::Symbol], idx), translate, hi === spec.hi ? nothing : hi)
+            (a, idx) -> Expr(:ref, values[a::Symbol], idx), translate, nothing)
         push!(out, Expr(:macrocall, arg.args[1:end-1]..., rewritten))
         append!(out, (_observed_scan_statement(a, lps[a]) for a in observed))
     else
@@ -645,13 +632,11 @@ end
 # top-level blocks and blocks in `@plate` cells.
 function _expand_observed_scans(args, data::Set{Symbol}; nested::Set{Symbol} = Set{Symbol}())
     taken = union(data, _expr_names(Expr(:block, args...)))
-    defined = Set{Symbol}(a.args[1] for a in args
-        if Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol)
     out = Any[]
     for arg in args
         if Meta.isexpr(arg, :macrocall) && arg.args[1] === Symbol("@scan") &&
                 length(arg.args) >= 3 && arg.args[end] isa Expr
-            rewritten = _observed_scan_statements(arg, data, defined, taken)
+            rewritten = _observed_scan_statements(arg, data, taken)
             rewritten === nothing || (append!(out, rewritten); continue)
         elseif Meta.isexpr(arg, :macrocall) && arg.args[1] === Symbol("@plate") &&
                 length(arg.args) == 3 && Meta.isexpr(arg.args[3], :for) &&

@@ -18,7 +18,7 @@ end
     return child
 end
 
-@rkppl documented_scan() = begin
+@rkppl documented_scan(T) = begin
     @scan begin
         "Initial scoped state."
         h[1] ~ Normal(0, 1)
@@ -260,7 +260,7 @@ end
     @test textat(plan, (:h,)) == ["Initial state.", "State transition."]
     @test length(plan.scans) == 1
     nested = lower_rkppl(quote
-        trajectory ~ documented_scan()
+        trajectory ~ documented_scan(T)
     end, (:T,); mod=@__MODULE__)
     @test textat(nested, (:trajectory, :h)) ==
         ["Initial scoped state.", "Scoped state transition."]
