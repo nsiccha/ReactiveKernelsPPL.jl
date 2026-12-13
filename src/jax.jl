@@ -1200,21 +1200,43 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._PyVal("jnp.sum(" * terms * ")", Float64)
 end
 
-const _JAX_SIMPLEX = """
-def _rk_simplex_constrain_logjac(u, lo, hi):
-    # Stan's simplex of u[lo:hi] and its log-Jacobian, as RKPPL's
+const _JAX_SIMPLEX_LOG = """
+def _rk_simplex_log(v, length=None):
+    # Stan's log simplex of a packed block, as RKPPL's
     # simplex_constrain: the softmax of the isometric sum-to-zero map,
     # taken relative to its first entry. The normalizer is RK's
     # _rk_logsumexp, of plain primitives: JAX's own is a custom_jvp, which
     # the partitioned (indexed) evaluation has no row rule for.
-    v = u[lo - 1:hi]
-    K = hi - lo + 2
+    K = v.shape[0] + 1
     j = jnp.arange(1, K).astype(v.dtype)
     w = v / jnp.sqrt(j * (j + 1))
     z = jnp.concatenate([jnp.zeros(1, dtype=v.dtype), -(jnp.cumsum(w) + j * w)])
-    lp = z - _rk_logsumexp(z)
+    if length is None:
+        return z - _rk_logsumexp(z)
+    # A ragged plate pads coordinates on the right. The first log weight
+    # is always present, including when the block has no free coordinates.
+    valid = jnp.arange(K) < length
+    return jnp.where(valid, z - _rk_logsumexp(jnp.where(valid, z, -jnp.inf)), 0)
+"""
+const _JAX_SIMPLEX_PAIR = """
+def _rk_simplex_constrain_logjac(u, lo, hi):
+    v = u[lo - 1:hi]
+    K = hi - lo + 2
+    lp = _rk_simplex_log(v)
     return (jnp.exp(lp), jnp.sum(lp) + 0.5 * jnp.log(jnp.asarray(K, dtype=v.dtype)))
 """
+function _jax_simplex_log!(ctx)
+    ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp", ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+    return ReactiveKernels._jax_helper!(ctx, "_rk_simplex_log", _JAX_SIMPLEX_LOG)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_simplex_log), args::Vector{ReactiveKernels._PyVal})
+    block = only(args)
+    name = _jax_simplex_log!(ctx)
+    extent = isempty(block.extent) ? "" : "(" * block.extent * " + 1)"
+    code = name * "(" * block.code * (isempty(extent) ? "" : ", " * extent) * ")"
+    return ReactiveKernels._PyVal(code, Vector{Float64}, false, extent)
+end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ordered_constrain_kernel), args::Vector{ReactiveKernels._PyVal})
     name = ReactiveKernels._jax_helper!(ctx, "_rk_ordered_constrain", _JAX_ORDERED)
@@ -1222,8 +1244,8 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
 end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_simplex_constrain_logjac_kernel), args::Vector{ReactiveKernels._PyVal})
-    ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp", ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
-    name = ReactiveKernels._jax_helper!(ctx, "_rk_simplex_constrain_logjac", _JAX_SIMPLEX)
+    _jax_simplex_log!(ctx)
+    name = ReactiveKernels._jax_helper!(ctx, "_rk_simplex_constrain_logjac", _JAX_SIMPLEX_PAIR)
     ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
                            Tuple{Vector{Float64},Float64})
 end
