@@ -686,9 +686,15 @@ end
 # world survives a later definition or a package-image restore.
 @inline _sampler_direct(::SamplerQuery) = _caller_world() == Base.get_world_counter()
 
+# A preparation passes `progress` on only when it records: with `nothing` it
+# calls the operator exactly as without the keyword, so an operator that takes
+# no `progress` keyword is still called.
+_progress_keyword(::Nothing) = (;)
+_progress_keyword(node) = (; progress = node)
+
 """
     prepare_sampler(plan, initial; backend, kwargs...) -> SamplerQuery
-    prepare_sampler(built, plan, u0::AbstractVector{<:Real}; backend, on_error = nothing, retain = (), warm = false, native_forward_batch = false, nonallocating = :auto) -> SamplerQuery
+    prepare_sampler(built, plan, u0::AbstractVector{<:Real}; backend, on_error = nothing, retain = (), warm = false, native_forward_batch = false, nonallocating = :auto, progress = nothing) -> SamplerQuery
 
 For one target, pass a bound plan, a model binding or a model with no inputs.
 For example, `prepare_sampler(plan, (; a = 0.0, s = 1.0); backend)` builds the
@@ -714,6 +720,12 @@ must be loaded in the calling session (`using Enzyme` for `AutoEnzyme`);
 the backend value alone does not load
 DifferentiationInterface's backend extension, and preparation without it
 fails loudly naming the missing `using`.
+
+`progress` takes a Treebars node, on which the preparation shows two phases,
+"prepare the density program" and "prepare its gradient"; ReactiveKernels'
+`prepare_ad` shows its own phases (building, type-checking, then preparing and
+compiling the derivative) under the second. The default `nothing` records
+nothing and prepares the same sampler.
 
 The sampler passes its converted `Vector{Float64}` exemplar to native
 preparation by default. Its public calls convert other real vectors to that
@@ -783,7 +795,7 @@ the gradient took 1.4 to 3 times the ordinary one.
 function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real};
         backend, on_error = nothing, retain::Tuple = (), warm::Bool = false,
         native_forward_batch::Bool = false, nonallocating::Union{Bool,Symbol} = :auto,
-        discrete = nothing)
+        discrete = nothing, progress = nothing)
     choice = nonallocating
     nonallocating = _sampler_nonallocating(choice, backend, retain,
                                            native_forward_batch)
@@ -799,14 +811,31 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
     # more of the ordinary program than that decision needs: nothing runs it.
     selection = choice === :auto && nonallocating ?
         ReactiveKernels._NonallocatingSelection(_sampler_selects_nonallocating) : nothing
+    # `progress` (a Treebars node, or `nothing` to record nothing) shows the
+    # two phases below; ReactiveKernels' `prepare_ad` shows its own phases,
+    # the native compile among them, under the second.
+    Treebars.@progress_scope progress begin
+        Treebars.@progress "prepare the density program"
+        kern, gradient_kernel, may_fail, keywords = _sampler_programs(built, plan,
+            exemplar, discrete, selection, choice, nonallocating, retain,
+            native_forward_batch, backend, on_error)
+        Treebars.@progress "prepare its gradient"
+        prep = Base.invokelatest(prepare_ad, gradient_kernel, backend, exemplar...;
+            active = :unconstrained, warm, keywords..., _progress_keyword(__progress__)...)
+        _sampler_query(kern, prep, layout, discrete, may_fail)
+    end
+end
+
+# The sampler's density program, the program its gradient differentiates,
+# whether either may fail numerically, and the keywords `prepare_ad` takes for
+# that gradient.
+function _sampler_programs(built, plan, exemplar, discrete, selection, choice,
+        nonallocating, retain, native_forward_batch, backend, on_error)
     kern = _prepare_wants(built, plan, workflow_wants(:sampler); on_error,
         exemplars = exemplar, nonallocating = selection)
-    if kern isa ReactiveKernels.NonAllocatingKernel
-        prep = Base.invokelatest(prepare_ad, kern, backend, exemplar...;
-            active = :unconstrained, retain = (), warm)
-        # Read from the program as prepared, which the gradient also runs.
-        return _sampler_query(kern, prep, layout, discrete, _numerical_failure_possible(kern))
-    end
+    # Read from the program as prepared, which the gradient also runs.
+    kern isa ReactiveKernels.NonAllocatingKernel &&
+        return kern, kern, _numerical_failure_possible(kern), (; retain = ())
     kern = ReactiveKernels._kernel_latest_prepared(kern)
     gradient_kernel, wants = if isempty(retain)
         kern, ()
@@ -834,13 +863,12 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
         kern = density_kernel
     end
     # The non-allocating `prepare_ad` method takes no forward-batching keyword.
+    u = first(exemplar)
     forward = nonallocating && !ordinary_gradient ? (;) :
         (; native_forward_batch = native_forward_batch && discrete === nothing &&
         isempty(wants) && ReactiveKernels._native_forward_batch_eligible(
             backend, gradient_kernel, u))
-    prep = Base.invokelatest(prepare_ad, gradient_kernel, backend,
-        exemplar...; active = :unconstrained, retain = wants, warm, forward...)
-    return _sampler_query(kern, prep, layout, discrete, may_fail)
+    return kern, gradient_kernel, may_fail, (; retain = wants, forward...)
 end
 
 # The residual plans whose sampler `:auto` prepares non-allocating, given that
@@ -1114,19 +1142,24 @@ backend. Call `ad_pullback(pb, seed, x, row)` with a seed shaped like the
 current row. The result has one entry per selected coordinate, in order.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
-        target::_IndexedValue, backend, exemplars...; kwargs...)
+        target::_IndexedValue, backend, exemplars...; progress = nothing, kwargs...)
     length(exemplars) >= 2 || throw(ArgumentError(
         "indexed_value derivative preparation requires an active vector and row index"))
-    q = prepare_query(built, plan, target; kwargs...)
-    x = _indexed_active(exemplars[end-1], q.ncoordinates)
-    prepared = Base.invokelatest(prepare_operator, q.kernel, backend,
-        Base.front(Base.front(exemplars))..., x, last(exemplars); active=:_ppl_cell_active)
-    return _IndexedValueAD(prepared, q.ncoordinates)
+    Treebars.@progress_scope progress begin
+        Treebars.@progress "prepare the query program"
+        q = prepare_query(built, plan, target; kwargs...)
+        x = _indexed_active(exemplars[end-1], q.ncoordinates)
+        Treebars.@progress "prepare its derivative"
+        prepared = Base.invokelatest(prepare_operator, q.kernel, backend,
+            Base.front(Base.front(exemplars))..., x, last(exemplars);
+            active = :_ppl_cell_active, _progress_keyword(__progress__)...)
+        _IndexedValueAD(prepared, q.ncoordinates)
+    end
 end
 
 """
     prepare_query_ad(prepare_operator, built, plan, preset, backend, exemplars...;
-                     on_error = nothing) -> QueryAD
+                     on_error = nothing, progress = nothing) -> QueryAD
 
 Prepare a ReactiveKernels derivative operator over the query
 [`prepare_query`](@ref)`(built, plan, preset)`, differentiating with respect
@@ -1153,10 +1186,17 @@ disjoint supports over `coordinate_names(built.layout)` compress
 block-structured Jacobians, Hessians and third-order contractions (see
 `ReactiveKernels.prepare_ad_hvp` and `ReactiveKernels.prepare_ad_third`). The
 backend's packages must be loaded in the calling session.
+
+`progress` takes a Treebars node, on which the preparation shows two phases,
+"prepare the query program" and "prepare its derivative", with the
+ReactiveKernels operator's own phases under the second; the default `nothing`
+records nothing. Every `prepare_query_ad` method takes it, the factor
+selections' (`density_factors`) and an indexed value's included; a vector of
+factor selections shows one child per selection under a counter.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         preset::Union{Symbol,Tuple{Vararg{Symbol}}}, backend, exemplars...;
-        on_error = nothing, discrete = nothing)
+        on_error = nothing, discrete = nothing, progress = nothing)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     isempty(exemplars) && throw(ContractValidationError(
@@ -1167,11 +1207,15 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
             "[query] the last exemplar must be an unconstrained vector of length " *
             "$(layout.total); got $(summary(u0))"))
     discrete = _query_integer_state(plan, layout, discrete)
-    kernel = prepare_query(built, plan, preset; on_error)
-    prepared = Base.invokelatest(prepare_operator, kernel, backend,
-        Base.front(exemplars)..., Vector{Float64}(u0), _discrete_args(discrete)...;
-        active = :unconstrained)
-    return QueryAD(prepared, layout, discrete)
+    Treebars.@progress_scope progress begin
+        Treebars.@progress "prepare the query program"
+        kernel = prepare_query(built, plan, preset; on_error)
+        Treebars.@progress "prepare its derivative"
+        prepared = Base.invokelatest(prepare_operator, kernel, backend,
+            Base.front(exemplars)..., Vector{Float64}(u0), _discrete_args(discrete)...;
+            active = :unconstrained, _progress_keyword(__progress__)...)
+        QueryAD(prepared, layout, discrete)
+    end
 end
 
 for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,

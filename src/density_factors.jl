@@ -795,14 +795,14 @@ end
 
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selection::FactorSelection, backend, exemplars...; on_error = nothing,
-        locality = :error, coordinates = nothing)
+        locality = :error, coordinates = nothing, progress = nothing)
     built = _binding_build(built, plan)
     plan = _factor_integer_plan(built, plan, selection.catalogue)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
     _check_factor_selection(built, plan, selection)
     u0 = _query_exemplar(built.layout, last(exemplars))
     _prepare_factor_query_ad(prepare_operator, built, plan, selection, backend, exemplars,
-        u0; on_error, locality, coordinates)
+        u0; on_error, locality, coordinates, progress)
 end
 
 """
@@ -825,7 +825,7 @@ Single-selection calls retain their bound-program validation.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selections::AbstractVector{<:FactorSelection}, backend, exemplars...;
-        on_error = nothing, locality = :error, coordinates = nothing)
+        on_error = nothing, locality = :error, coordinates = nothing, progress = nothing)
     built = _binding_build(built, plan)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
     u0 = _query_exemplar(built.layout, last(exemplars))
@@ -841,12 +841,33 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
             "prepare_query_ad selections must come from one density catalogue"))
         select_factors(c, selection.factors)
     end
-    [_prepare_factor_query_ad(prepare_operator, built, plan, selection, backend, exemplars,
-        u0; on_error, locality, coordinates) for selection in selections]
+    # One child per selection, under a bar that counts them, shows that
+    # selection's two phases.
+    Treebars.progress_map(progress, selections;
+            description = "prepare the selections' derivatives") do child, selection
+        _prepare_factor_query_ad(prepare_operator, built, plan, selection, backend,
+            exemplars, u0; on_error, locality, coordinates, progress = child)
+    end
 end
 
 function _prepare_factor_query_ad(prepare_operator, built, plan, selection, backend,
-        exemplars, u0; on_error, locality, coordinates)
+        exemplars, u0; on_error, locality, coordinates, progress = nothing)
+    Treebars.@progress_scope progress begin
+        Treebars.@progress "prepare the query program"
+        program = _factor_query_program(built, plan, selection, backend, u0;
+            on_error, locality, coordinates)
+        Treebars.@progress "prepare its derivative"
+        prepared = Base.invokelatest(prepare_operator, program.kernel, backend,
+            Base.front(exemplars)..., program.args...; active = program.active,
+            _progress_keyword(__progress__)...)
+        _factor_query_ad(prepared, built.layout, program)
+    end
+end
+
+# The program a factor derivative differentiates, the arguments after its
+# operator's own and its active argument, with what a compact query keeps.
+function _factor_query_program(built, plan, selection, backend, u0;
+        on_error, locality, coordinates)
     compact = coordinates !== nothing
     covered = false
     if compact
@@ -879,25 +900,29 @@ function _prepare_factor_query_ad(prepare_operator, built, plan, selection, back
             ReactiveKernels._require_enzyme_repairs(backend, (:const_slot_reloads,),
                 "a compact factor query that reads a parameter block at a partition's rows",
                 "dogfood 0147c6f")
-        prepared = Base.invokelatest(prepare_operator, shared.kernel, backend,
-            Base.front(exemplars)..., Base.front(point)..., context...;
-            active = :_ppl_cell_active)
-        # The selection keeps its plan behind one reference, which an operator
-        # that boxes its plan takes unchanged (`ReactiveKernels._ad_plan_argument`,
-        # as `_LabelPlans` does): boxing it on every call allocated the reference
-        # each time, 64 B for one plate and 368 B for three. Its position is one
-        # past the selection's own, after the slot map `context` starts with.
-        q.plan_index === nothing || (context = Base.setindex(context,
-            ReactiveKernels._ad_plan_argument(prepared,
-                ReactiveKernels._PartitionPlanRef(context[q.plan_index + 1])),
-            q.plan_index + 1))
-        return FactorQueryAD(prepared, built.layout, selected, context)
+        return (; kernel = shared.kernel, args = (Base.front(point)..., context...),
+            active = :_ppl_cell_active, selected, context, plan_index = q.plan_index)
     end
     kernel = Base.invokelatest(_prepare_cached, plan, q.spec; have = q.have, want = q.want,
         bound = q.bound, on_error)
-    prepared = Base.invokelatest(prepare_operator, kernel, backend,
-        Base.front(exemplars)..., u0; active = :unconstrained)
-    QueryAD(prepared, built.layout)
+    return (; kernel, args = (u0,), active = :unconstrained, selected = nothing)
+end
+
+_factor_query_ad(prepared, layout, program) = program.selected === nothing ?
+    QueryAD(prepared, layout) : _compact_factor_query_ad(prepared, layout, program)
+
+function _compact_factor_query_ad(prepared, layout, program)
+    context = program.context
+    # The selection keeps its plan behind one reference, which an operator
+    # that boxes its plan takes unchanged (`ReactiveKernels._ad_plan_argument`,
+    # as `_LabelPlans` does): boxing it on every call allocated the reference
+    # each time, 64 B for one plate and 368 B for three. Its position is one
+    # past the selection's own, after the slot map `context` starts with.
+    program.plan_index === nothing || (context = Base.setindex(context,
+        ReactiveKernels._ad_plan_argument(prepared,
+            ReactiveKernels._PartitionPlanRef(context[program.plan_index + 1])),
+        program.plan_index + 1))
+    return FactorQueryAD(prepared, layout, program.selected, context)
 end
 
 # Mutable, as the other query types are (`SamplerQuery`): `Base.invokelatest`
