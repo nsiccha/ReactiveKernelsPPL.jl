@@ -86,6 +86,41 @@ function check(fx; query=false)
     @test data == saved
 end
 
+shifted(i, n, z) = [z[j] + 0.1i for j in 1:n]
+
+@testset "a call on the plate index reads shared vectors whole" begin
+    # Only the index varies across calls. The result has one entry per latent.
+    model = @rkppl begin
+        @plate for k in eachindex(g)
+            z[k] ~ Normal(0, 1)
+        end
+        @plate for i in eachindex(y)
+            s = shifted(i, n, z)
+            loc[i] = sum(w .* s)
+            scale[i] = 1
+        end
+        y .~ Normal.(loc, scale)
+    end
+    structures = map(((2, 3), (4, 7))) do (n, rows)
+        w = [0.2j for j in 1:n]
+        y = [sin(i) for i in 1:rows]
+        bound = model(; g=zeros(n), n, w) | (; y)
+        @test bound.n_obs == rows
+        built = build_kernel(bound)
+        z = [cos(j) for j in 1:n]
+        loc = [sum(w[j] * (z[j] + 0.1i) for j in 1:n) for i in eachindex(y)]
+        expected = D.logpdf.(D.Normal.(loc, 1), y)
+        @test Base.invokelatest(prepare_query(built, bound, :pointwise), z).y ≈ expected
+        sampler = prepare_sampler(built, bound, z; backend=BACKEND)
+        value, grad = sampler_value_and_gradient!(sampler, similar(z), z)
+        @test value ≈ sum(D.logpdf.(D.Normal(), z)) + sum(expected)
+        @test grad ≈ w .* sum(y .- loc) .- z
+        [(r.kind, r.depth) for r in recipe_inventory(sampler.kernel) if r.kind !== :ordinary]
+    end
+    @test structures[1] == structures[2]
+    @test any(r -> first(r) === :plate, structures[1])
+end
+
 @testset "literal indexing of whole call results in plate cells" begin
     exprs = (:(column_sums(W)[2]), :(sum(W; dims=1)[2]),
         :(Base.sum(W; dims=1)[2]), :(sum(W; dims=1)[1, 2]))
