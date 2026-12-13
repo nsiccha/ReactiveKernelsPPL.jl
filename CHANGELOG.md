@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.413
+
+AST rewriting passes in surface lowering now track child object identity (`===`)
+instead of comparing argument arrays or subexpressions with `==`, and
+`_resolve_module_calls` resolves interpolated `nothing`/`missing` values under
+keyword calls identically to their spelled names. Previously,
+`_module_observation_laws` (and sibling AST passes) threw
+`TypeError: non-boolean (Missing) used in boolean context` when lowering
+expressions carrying an interpolated `$missing` argument.
+
 ## 0.1.412
 
 `bind_data` now keeps a derived observation read whole by a caller-owned

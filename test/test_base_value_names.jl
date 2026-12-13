@@ -88,14 +88,149 @@ const CALLS_BY_NAME = (
     end
 end
 
+struct _NoValueEquality end
+Base.:(==)(::_NoValueEquality, ::_NoValueEquality) =
+    error("AST reuse checks must not call == on interpolated user values")
+
 @testset "interpolated nothing and missing values read the same" begin
     # An AST emitter may interpolate the values themselves.
     data = (; x, y)
-    for ast in (
-            quote b ~ Normal(0, 1); w = shifted(b .* x; by = $nothing); y .~ Normal.(w, 1) end,
-            quote b ~ Normal(0, 1); w = filled_at(b .* x, $missing); y .~ Normal.(w, 1) end)
-        check(lowered(ast, data), data, dependent_oracle)
+    for (interpolated, spelled) in (
+            (quote b ~ Normal(0, 1); w = shifted(b .* x; by = $nothing); y .~ Normal.(w, 1) end,
+             quote b ~ Normal(0, 1); w = shifted(b .* x; by = nothing); y .~ Normal.(w, 1) end),
+            (quote b ~ Normal(0, 1); w = filled_at(b .* x, $missing); y .~ Normal.(w, 1) end,
+             quote b ~ Normal(0, 1); w = filled_at(b .* x, missing); y .~ Normal.(w, 1) end),
+            (quote b ~ Normal(0, 1); w = filled(b .* x; by = $missing); y .~ Normal.(w, 1) end,
+             quote b ~ Normal(0, 1); w = filled(b .* x; by = missing); y .~ Normal.(w, 1) end),
+            (quote b ~ Normal(0, 1); w = shifted_at(b .* x, $nothing); y .~ Normal.(w, 1) end,
+             quote b ~ Normal(0, 1); w = shifted_at(b .* x, nothing); y .~ Normal.(w, 1) end))
+        p_interp = lowered(interpolated, data)
+        p_spelled = lowered(spelled, data)
+        @test [(a.name, a.expr, a.label) for a in p_interp.assignments] ==
+            [(a.name, a.expr, a.label) for a in p_spelled.assignments]
+        @test [(a.name, a.expr, a.label) for a in p_interp.derived] ==
+            [(a.name, a.expr, a.label) for a in p_spelled.derived]
+        check(p_interp, data, dependent_oracle)
     end
+    # Untouched expressions keep object identity without calling `==` on children.
+    for val in (missing, nothing, NaN, _NoValueEquality())
+        ex = Expr(:call, :filled_at, :v, val)
+        @test ReactiveKernelsPPL._module_observation_laws(ex, Set([:y]), @__MODULE__) === ex
+    end
+    # Keyworded `_resolve_module_calls` resolves interpolated values to Base refs
+    # identically to their spelled names.
+    @test ReactiveKernelsPPL._resolve_module_calls(
+        Expr(:call, :filled_at, :v, missing), @__MODULE__, Set([:v]), "test") ==
+        ReactiveKernelsPPL._resolve_module_calls(
+        Expr(:call, :filled_at, :v, :missing), @__MODULE__, Set([:v]), "test")
+    @test ReactiveKernelsPPL._resolve_module_calls(
+        Expr(:call, :shifted, Expr(:parameters, Expr(:kw, :by, nothing)), :v),
+        @__MODULE__, Set([:v]), "test") ==
+        ReactiveKernelsPPL._resolve_module_calls(
+        Expr(:call, :shifted, Expr(:parameters, Expr(:kw, :by, :nothing)), :v),
+        @__MODULE__, Set([:v]), "test")
+    # Prior arguments and plate cells with interpolated `missing`, including a
+    # cell local bound directly to `$missing`.
+    prior_ast = quote
+        s ~ Exponential(coalesce($missing, 2.0))
+        b ~ Normal(0, s)
+        y .~ Normal.(b .* x, 1)
+    end
+    check(lowered(prior_ast, data), data, (p, d) ->
+        logpdf(Exponential(2.0), p.s) + logpdf(Normal(0, p.s), p.b) +
+        sum(logpdf.(Normal.(p.b .* d.x, 1), d.y)))
+    for plate_ast in (
+            quote
+                b ~ Normal(0, 1)
+                @plate for i in eachindex(y)
+                    y[i] ~ Normal(filled_at(b * x[i], $missing), 1)
+                end
+            end,
+            quote
+                b ~ Normal(0, 1)
+                @plate for i in eachindex(y)
+                    m = $missing
+                    y[i] ~ Normal(filled_at(b * x[i], m), 1)
+                end
+            end)
+        check(lowered(plate_ast, data), data, dependent_oracle)
+    end
+    # refused: a bare `missing` in a numeric prior argument/bound or as a
+    # response RHS is rejected by contract/lowering validation, not `TypeError`.
+    for bad_prior in (
+            quote b ~ Normal($missing, 1.0); y .~ Normal.(b .* x, 1) end,
+            quote b ~ truncated(Normal(0, 1), $missing, 1.0); y .~ Normal.(b .* x, 1) end)
+        @test_throws ReactiveKernelsPPL.ContractValidationError bind_data(
+            lowered(bad_prior, data), data)
+    end
+    @test_throws ReactiveKernelsPPL.SurfaceLoweringError lowered(
+        quote b ~ Normal(0, 1); y .~ $missing end, data)
+end
+
+module _PriorOnlyObservedWithMissing
+using Distributions: Chi, Chisq, InverseGamma
+using ReactiveKernelsPPL
+filled_at(v, by) = by === missing ? v : v .+ by
+@rkppl chi_stream(nu) = begin
+    w = filled_at(nu, $missing)
+    slot .~ Chi.(w)
+    return slot
+end
+end
+
+@testset "observed prior-only laws with interpolated and spelled missing" begin
+    df = [3.0, 2.0, 1.0]
+    y_pos = [0.5, 1.0, 2.0]
+    data = (; df, y = y_pos)
+    prior(p) = logpdf(Exponential(1), p.nu)
+    for (ast, oracle) in (
+            (quote
+                nu ~ Exponential(1)
+                w = filled_at(nu .+ df, $missing)
+                y .~ Chi.(w)
+            end, (p, d) -> prior(p) + sum(logpdf.(Chi.(p.nu .+ d.df), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                w = filled_at(nu .+ df, missing)
+                y .~ Chi.(w)
+            end, (p, d) -> prior(p) + sum(logpdf.(Chi.(p.nu .+ d.df), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                y .~ Chi.(filled_at(nu .+ df, $missing))
+            end, (p, d) -> prior(p) + sum(logpdf.(Chi.(p.nu .+ d.df), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                y .~ Chisq.(filled_at(nu .+ df, $missing))
+            end, (p, d) -> prior(p) + sum(logpdf.(Chisq.(p.nu .+ d.df), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                y .~ InverseGamma.(filled_at(nu .+ df, $missing), 2.0)
+            end, (p, d) -> prior(p) + sum(logpdf.(InverseGamma.(p.nu .+ d.df, 2.0), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                @plate for i in eachindex(y)
+                    y[i] ~ Chi(filled_at(nu + df[i], $missing))
+                end
+            end, (p, d) -> prior(p) + sum(logpdf.(Chi.(p.nu .+ d.df), d.y))),
+            (quote
+                nu ~ Exponential(1)
+                y ~ chi_stream(nu)
+            end, (p, d) -> prior(p) + sum(logpdf.(Chi(p.nu), d.y))))
+        plan = lower_rkppl(ast, Tuple(keys(data)); mod = _PriorOnlyObservedWithMissing,
+            conditioned = (:y,))
+        check(plan, data, oracle)
+    end
+    # All-missing observed data under an observed prior-only law with
+    # interpolated `missing` exercises `_valueless_external_eltype` / `_mentions`.
+    p_all_missing = lower_rkppl(
+        quote nu ~ Exponential(1); y .~ Chi.(filled_at(nu .+ df, $missing)) end,
+        (:df, :y); mod = _PriorOnlyObservedWithMissing, conditioned = (:y,))
+    bound_all_missing = bind_data(p_all_missing,
+        (; df, y = Union{Float64,Missing}[missing, missing, missing]))
+    @test bound_all_missing isa ReactiveKernelsPPL.StructuralPlan
+    @test ReactiveKernelsPPL._mentions(
+        Expr(:call, :filled_at, :v, missing),
+        GlobalRef(ReactiveKernelsPPL, :_ppl_categorical_logdensity)) === false
 end
 
 @testset "a data-only call with nothing still runs once, at binding" begin
