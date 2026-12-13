@@ -11,6 +11,7 @@ const _PPL_TEST_FILES = (
     "test_centering_metadata.jl",
     "test_plate_chart.jl",
     "test_covariance_cholesky.jl",
+    "test_cell_dirichlet.jl",
     "test_cell_lkj.jl",
     "test_jax_cell_lkj.jl",
     "test_cell_lkj_slices.jl",

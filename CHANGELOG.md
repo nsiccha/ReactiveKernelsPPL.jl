@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.419
+
+Each call to a plate submodel can now draw its own simplex with
+`w ~ Dirichlet(fill(a, n))`. The width may vary by record. Julia and JAX
+use `n - 1` coordinates per draw, so a width of one gives `[1.0]` without
+any free coordinates.
+
 ## 0.1.418
 
 Plain JAX export of a matrix draw in a plate now takes both dimensions
