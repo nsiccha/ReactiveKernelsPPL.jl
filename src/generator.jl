@@ -3718,7 +3718,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     if f === BinomialLogitFam
         inputs[1] = _count_yplate!(pre, plan, y, r.label)
         if r.trials !== nothing
-            nref = _thread_ref!(inputs, r.trials, true)
+            nref = _thread_ref!(inputs, _count_trials!(pre, plan, r.trials, r.label), true)
         end
     end
     # Weights: literals fold at codegen; a simplex parameter binds one
@@ -3770,7 +3770,8 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         lpdf = if isempty(r.mixture_components)
             locref, is_lp = _mixture_loc_ref(r, plan, k)
             nk = isempty(r.mixture_trials) ? nref :
-                _thread_ref!(inputs, r.mixture_trials[k], true)
+                _thread_ref!(inputs,
+                    _count_trials!(pre, plan, r.mixture_trials[k], r.label), true)
             _mixture_component_lpdf(f, r, plan, pre, inputs, k, klab,
                 locref, is_lp, yv, yref, nk)
         else
@@ -4341,13 +4342,16 @@ function _with_converted_arm(cell, law, bindings, converted)
     return :($usable ? $arm : $cell)
 end
 
+# The laws `_law_plate_stmts` emits whose observation port is `observed::Int`.
+_int_count_law(law::Symbol) = law === :beta_binomial || law === :negative_binomial
+
 # Emit the primary parameter in its available coordinate. Bounds belong around
 # the evidence as well as the density: an invalid parameter rejects the row
 # even if censoring would otherwise select a constant endpoint.
 function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
         domain=:positive, auxiliary_domain=:positive)
     pre = Expr[]
-    y = r.trials === nothing ? r.response : _count_yplate!(pre, plan, r.response, r.label)
+    y = _int_count_law(law) ? _count_yplate!(pre, plan, r.response, r.label) : r.response
     inputs = Any[y]
     port, input = _response_coordinate!(pre, r, plan, law, parameter)
     value = _thread_ref!(inputs, input)
@@ -4391,7 +4395,8 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
         end
     end
     if r.trials !== nothing
-        push!(bindings, :n => _thread_ref!(inputs, r.trials, true))
+        push!(bindings, :n => _thread_ref!(inputs,
+            _count_trials!(pre, plan, r.trials, r.label), true))
     end
     dist = _law_object(law, bindings...)
     cell = :($dist.logpdf($(_dovar(1))))
@@ -4870,16 +4875,39 @@ _ybool_name(label::Symbol) = Symbol(:_ppl_yb_, label)
 # `eltype` call keep this check concretely inferred.
 _is_bool_column(col) = col isa Bool || col isa AbstractArray{Bool}
 
-# Count endpoints take integer values. Keep the caller's Bool column available
-# to every other reader and form a separate zero/one integer value for the
-# density. This data-only recipe is shared by native and compiled execution.
-function _count_yplate!(pre::Vector{Expr}, plan::StructuralPlan,
-        y::Symbol, label::Symbol)
-    _is_bool_column(plan.columns[y]) || return y
-    yi = Symbol(:_ppl_yi_, label)
-    push!(pre, :($yi = Int.($y)))
-    return yi
+# A bound integer value whose type is not `Int`: a number or an array of them
+# (`Bool`, `Int32`, `UInt8`, `UInt64`, ...). Type tests rather than an
+# `eltype` call keep this check concretely inferred.
+_is_other_integer_value(x) = (x isa Integer && !(x isa Int)) ||
+    (x isa AbstractArray{<:Integer} && !(x isa AbstractArray{Int}))
+
+# The count ports of owned laws (`observed::Int`, `n::Int`) take `Int` values,
+# as a Distributions law converts its integer arguments. A bound integer value
+# of another type keeps that type for every other reader; the law reads a
+# separate `Int` copy (a Bool column reads as zeros and ones). Binding has
+# checked that every value fits in an `Int` (`_check_int_counts`), so the
+# conversion is exact. This data-only recipe is shared by native and compiled
+# execution. A literal, an integer parameter's value (`TrialsValue`) and an
+# `Int` value are read as they are. Several components of one mixture may read
+# the same trials, and then share one copy.
+function _int_count_ref!(pre::Vector{Expr}, plan::StructuralPlan, ref,
+        name::Symbol)
+    ref isa Symbol && _is_other_integer_value(get(plan.columns, ref, nothing)) ||
+        return ref
+    any(e -> e.head === :(=) && e.args[1] === name, pre) ||
+        push!(pre, :($name = Int.($ref)))
+    return name
 end
+
+# The observed counts of the likelihood `label`.
+_count_yplate!(pre::Vector{Expr}, plan::StructuralPlan, y::Symbol,
+        label::Symbol) = _int_count_ref!(pre, plan, y, Symbol(:_ppl_yi_, label))
+
+# The trials of the likelihood `label` (`n` in `Binomial.(n, p)`).
+_count_trials!(pre::Vector{Expr}, plan::StructuralPlan, trials,
+        label::Symbol) = trials isa Symbol ?
+    _int_count_ref!(pre, plan, trials, Symbol(:_ppl_ni_, label, :_, trials)) :
+    trials
 
 function _bernoulli_yplate!(pre::Vector{Expr}, plan::StructuralPlan,
         y::Symbol, label::Symbol, yv::Symbol)
@@ -4941,7 +4969,7 @@ function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     pre = Expr[]
     ziarg = _scale_use_plate_arg(r, plan, pre, r.zi, r.label)
     port, input = _response_coordinate!(pre, r, plan, :zero_inflated_poisson, :rate)
-    inputs = Any[y, input]
+    inputs = Any[_count_yplate!(pre, plan, y, r.label), input]
     yv, value = _dovar(1), _dovar(2)
     ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     dist = _law_object(:zero_inflated_poisson, port => value, :zi => ziref)
@@ -5063,21 +5091,22 @@ function _binomial_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sy
     yv = _dovar(1)
     port, input = _response_coordinate!(pre, r, plan, :binomial, :p)
     pv = _thread_ref!(inputs, input)
-    nv = _thread_ref!(inputs, r.trials, true)
+    trials = _count_trials!(pre, plan, r.trials, r.label)
+    nv = _thread_ref!(inputs, trials, true)
     dist = _law_object(:binomial, :n => nv, port => pv)
     law = m -> port === :p ? :((($pv >= 0) & ($pv <= 1)) ? $dist.$m($yv) : -Inf) :
         :($dist.$m($yv))
-    ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
+    ninputs, normalizer = _binomial_normalizer(yin, trials, :binomial)
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
 
 # The `lognormalizer` cell of a Binomial-coefficient family (`binomial`,
 # `zero_inflated_binomial`, or its logit-zi companion): it reads the response
-# and the trials only.
-function _binomial_normalizer(yin, r::LikelihoodSpec, family::Symbol)
+# and the trials only, both as the density reads them (`_count_trials!`).
+function _binomial_normalizer(yin, trials, family::Symbol)
     ninputs = Any[yin]
-    nn = _thread_ref!(ninputs, r.trials, true)
+    nn = _thread_ref!(ninputs, trials, true)
     return ninputs, :($family(; n = $nn).lognormalizer($(_dovar(1))))
 end
 
@@ -5091,10 +5120,11 @@ function _binomial_prob_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, nod
     yin = _count_yplate!(pre, plan, y, r.label)
     inputs = Any[yin]
     yv = _dovar(1)
-    nref = _thread_ref!(inputs, r.trials, true)
+    trials = _count_trials!(pre, plan, r.trials, r.label)
+    nref = _thread_ref!(inputs, trials, true)
     pref = _thread_ref!(inputs, r.predictor)
     law = m -> :(binomial($nref, $pref).$m($yv))
-    ninputs, normalizer = _binomial_normalizer(yin, r, :binomial)
+    ninputs, normalizer = _binomial_normalizer(yin, trials, :binomial)
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end
@@ -5118,7 +5148,8 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     yin = _count_yplate!(pre, plan, y, r.label)
     inputs = Any[yin]
     yv = _dovar(1)
-    nref = _thread_ref!(inputs, r.trials, true)
+    trials = _count_trials!(pre, plan, r.trials, r.label)
+    nref = _thread_ref!(inputs, trials, true)
     pref = _thread_ref!(inputs, p)
     ziref = _float64_slot_port(plan, ziarg, _thread_ref!(inputs, ziarg))
     zi_port = zi_logit === nothing ? :zi : :zi_logit
@@ -5130,7 +5161,7 @@ function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
         end
         return port === :p ? :((($pref >= 0) & ($pref <= 1)) ? $cell : -Inf) : cell
     end
-    ninputs, normalizer = _binomial_normalizer(yin, r, family)
+    ninputs, normalizer = _binomial_normalizer(yin, trials, family)
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
     return Expr[pre..., stmts...]
 end

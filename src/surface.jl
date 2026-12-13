@@ -466,7 +466,7 @@ end
 # missing here.
 for prepare in (:prepare_query, :prepare_sampler, :prepare_cell_query,
                 :prepare_cell_sampler, :prepare_compact_cell_sampler, :prepare_cell_factors, :prepare_predictive,
-                :predictive_targets, :density_factors, :prepare_discrete_latents,
+                :predictive_targets, :density_factors, :authored_values, :prepare_discrete_latents,
                 :prepare_marginalized_latents, :prepare_partition, :prepare_partition_sampler,
                 :prepare_slices, :prepare_gibbs, :prepare_coordinate_conditional,
                 :prepare_smc, :prepare_smc_window, :adaptive_centering_problem, :prepare_filter)
@@ -4737,12 +4737,31 @@ _is_dotted_call(ex) =
     ex isa Expr && ex.head === :. && length(ex.args) == 2 &&
     ex.args[2] isa Expr && ex.args[2].head === :tuple
 
+# Apply `f` to each child of `ex`, returning `ex` itself when every child is
+# unchanged by object identity (`===`). Never calls value equality (`==`) on
+# expression children, which fails on interpolated `missing` or user objects.
+function _map_expr_args(f, ex::Expr)
+    args = nothing
+    for (k, a) in enumerate(ex.args)
+        b = f(a)
+        if b !== a
+            args === nothing && (args = copy(ex.args))
+            args[k] = b
+        end
+    end
+    return args === nothing ? ex : Expr(ex.head, args...)
+end
+
+_same_args(a, b) = length(a) == length(b) && all(k -> a[k] === b[k], eachindex(a))
+
 # `nothing` and `missing` keep Julia's meaning: Base's values, whether
 # written as names or interpolated by an AST emitter. A model name shadows
 # the name, as any Julia binding would.
-_resolve_module_calls(::Nothing, ::Module, ::Set{Symbol}, where) =
+_resolve_module_calls(::Nothing, ::Module, ::Set{Symbol}, where;
+        values::Bool = true, types::Bool = values) =
     GlobalRef(Base, :nothing)
-_resolve_module_calls(::Missing, ::Module, ::Set{Symbol}, where) =
+_resolve_module_calls(::Missing, ::Module, ::Set{Symbol}, where;
+        values::Bool = true, types::Bool = values) =
     GlobalRef(Base, :missing)
 
 # Base's named numbers keep Julia's meaning. Julia has no literal syntax for
@@ -4796,7 +4815,7 @@ function _base_number_literals(ex, mod::Module, model_names::AbstractSet)
         return number === nothing ? a : Expr(:kw, a, number)
     end
     args = Any[literal(k, a) for (k, a) in enumerate(ex.args)]
-    all(k -> args[k] === ex.args[k], eachindex(args)) && return ex
+    _same_args(args, ex.args) && return ex
     return Expr(ex.head, args...)
 end
 
@@ -4993,43 +5012,50 @@ function _map_rhs_arguments(f, ex, head = nothing, position = 0, nargs = 0; mod 
     # distribution object itself into an opaque model value.
     if head === :MixtureModel && position == 1 &&
             _is_dotted_call(ex) && ex.args[1] === :vcat
-        components = map(ex.args[2].args) do component
+        orig = ex.args[2].args
+        components = map(orig) do component
             _is_dotted_call(component) || return f(component, :vcat, 0, 0)
-            Expr(:., component.args[1], Expr(:tuple,
-                _map_rhs_positions(f, component.args[2].args,
-                    _rhs_head_symbol(component.args[1]); mod)...))
+            cargs = component.args[2].args
+            mapped = _map_rhs_positions(f, cargs, _rhs_head_symbol(component.args[1]); mod)
+            mapped === cargs ? component :
+                Expr(:., component.args[1], Expr(:tuple, mapped...))
         end
-        return Expr(:., :vcat, Expr(:tuple, components...))
+        return _same_args(components, orig) ? ex :
+            Expr(:., :vcat, Expr(:tuple, components...))
     end
     if ex isa Expr && ex.head === :call && !isempty(ex.args) &&
             _rhs_spelling_head(ex.args[1], false)
-        return Expr(:call, ex.args[1],
-            _map_rhs_positions(f, ex.args[2:end], _rhs_head_symbol(ex.args[1]); mod)...)
+        orig = ex.args[2:end]
+        mapped = _map_rhs_positions(f, orig, _rhs_head_symbol(ex.args[1]); mod)
+        return mapped === orig ? ex : Expr(:call, ex.args[1], mapped...)
     elseif _is_dotted_call(ex) && (_rhs_spelling_head(ex.args[1], true) ||
             (mod !== nothing && (head === nothing || _symbol_in(head, _DOT_WRAPPERS) && position == 1) &&
                 _location_scale_response(ex.args[1], mod) !== nothing))
-        return Expr(:., ex.args[1], Expr(:tuple,
-            _map_rhs_positions(f, ex.args[2].args, _rhs_head_symbol(ex.args[1]); mod)...))
+        orig = ex.args[2].args
+        mapped = _map_rhs_positions(f, orig, _rhs_head_symbol(ex.args[1]); mod)
+        return mapped === orig ? ex : Expr(:., ex.args[1], Expr(:tuple, mapped...))
     elseif ex isa Expr && ex.head === :parameters
-        return Expr(:parameters,
-            Any[_map_rhs_arguments(f, a, head, position, nargs; mod) for a in ex.args]...)
+        return _map_expr_args(a -> _map_rhs_arguments(f, a, head, position, nargs; mod), ex)
     elseif ex isa Expr && ex.head === :kw && length(ex.args) == 2
-        return Expr(:kw, ex.args[1],
-            _map_rhs_arguments(f, ex.args[2], head, ex.args[1], nargs; mod))
+        val = _map_rhs_arguments(f, ex.args[2], head, ex.args[1], nargs; mod)
+        return val === ex.args[2] ? ex : Expr(:kw, ex.args[1], val)
     end
     return f(ex, head, position, nargs)
 end
 
 function _map_rhs_positions(f, args, head; mod = nothing)
     nargs = count(a -> !Meta.isexpr(a, :parameters), args)
-    out, position = Any[], 0
-    for a in args
-        Meta.isexpr(a, :parameters) ||
-            (position += 1)
-        push!(out, _map_rhs_arguments(f, a, head,
-            Meta.isexpr(a, :parameters) ? 0 : position, nargs; mod))
+    out, position = nothing, 0
+    for (k, a) in enumerate(args)
+        Meta.isexpr(a, :parameters) || (position += 1)
+        b = _map_rhs_arguments(f, a, head,
+            Meta.isexpr(a, :parameters) ? 0 : position, nargs; mod)
+        if b !== a
+            out === nothing && (out = copy(args))
+            out[k] = b
+        end
     end
-    return out
+    return out === nothing ? args : out
 end
 
 _rhs_head_symbol(fn::Symbol) = fn
@@ -5073,7 +5099,7 @@ function _bind_module_calls(bind, ex)
         _module_call(ex) && return bind(ex)
         _symbol_in(ex.head, _DEFERRED_VALUE_HEADS) && return bind(ex)
     end
-    return Expr(ex.head, Any[_bind_module_calls(bind, a) for a in ex.args]...)
+    return _map_expr_args(a -> _bind_module_calls(bind, a), ex)
 end
 
 # The names a statement's left-hand side observes or declares, including
@@ -5188,7 +5214,7 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
                         name!(call, stem, role)
                     end
                 end
-                rhs == st.args[3] ||
+                rhs === st.args[3] ||
                     (st = Expr(:call, st.args[1], st.args[2], rhs))
             end
         end
@@ -5211,8 +5237,8 @@ function _categorical_logit_slice_names(name, rhs)
         Expr(:call, rhs.args[1], new...)
     if _symbol_in(head, (:weighted, :truncated, :censored, :interval_censored)) &&
             !isempty(args)
-        return rebuild(Any[_categorical_logit_slice_names(name, args[1]),
-            args[2:end]...])
+        inner = _categorical_logit_slice_names(name, args[1])
+        return inner === args[1] ? rhs : rebuild(Any[inner, args[2:end]...])
     end
     head === :CategoricalLogit && length(args) == 1 &&
         _is_slice_iterator(only(args)) && only(args).args[2] isa Expr ||
@@ -5288,12 +5314,14 @@ function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module;
         ex isa Expr || return ex
         ex.head in (:macrocall, :quote) && return ex
         ex.head in _DEFERRED_VALUE_HEADS && return ex
-        args = Any[walk(a, stem) for a in ex.args]
-        if ex.head === :ref && length(args) >= 2 &&
-                _gathered_value(args[1]) && !_data_only(args[1], data, detmap)
+        mapped = _map_expr_args(a -> walk(a, stem), ex)
+        if mapped.head === :ref && length(mapped.args) >= 2 &&
+                _gathered_value(mapped.args[1]) && !_data_only(mapped.args[1], data, detmap)
+            args = mapped === ex ? copy(ex.args) : mapped.args
             args[1] = name!(args[1], stem)
+            return Expr(mapped.head, args...)
         end
-        return Expr(ex.head, args...)
+        return mapped
     end
     defined = Set{Symbol}(keys(detmap))
     for st in ast.args
@@ -5306,7 +5334,7 @@ function _gathered_value_definitions(ast::Expr, data::Set{Symbol}, mod::Module;
                     (_is_broadcast_sample(st) && any(in(defined), observed))
                 stem = first(sort!(collect(observed)))
                 rhs = _map_rhs_values(ex -> walk(ex, stem), st.args[3]; mod)
-                rhs == st.args[3] ||
+                rhs === st.args[3] ||
                     (st = Expr(:call, st.args[1], st.args[2], rhs))
             end
         end
@@ -8466,24 +8494,35 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
         end
         part(e) = e === ivar ? hoist(e) : !(e isa Expr) ? e :
             _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound) ? hoist(e) :
-            Expr(e.head, Any[part(a) for a in e.args]...)
-        walk(e) = !(e isa Expr) ? e :
-            e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
-                !(e.args[1] in locals) ?
-            Expr(:ref, e.args[1], Any[_cell_composed_position(i, ivar) ? part(i) : walk(i)
-                for i in e.args[2:end]]...) :
-            Expr(e.head, Any[walk(a) for a in e.args]...)
+            _map_expr_args(part, e)
+        function walk(e)
+            e isa Expr || return e
+            if e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
+                    !(e.args[1] in locals)
+                args = nothing
+                for k in 2:length(e.args)
+                    a = e.args[k]
+                    b = _cell_composed_position(a, ivar) ? part(a) : walk(a)
+                    if b !== a
+                        args === nothing && (args = copy(e.args))
+                        args[k] = b
+                    end
+                end
+                return args === nothing ? e : Expr(:ref, args...)
+            end
+            return _map_expr_args(walk, e)
+        end
         return walk(ex)
     end
     binders(ex) = union!(_cell_inner_binders!(Set{Symbol}(), ex), (:begin, :end))
     for c in body
         if _is_cell_scan_block(c) && c.args[end] isa Expr
             block = rewrite(c.args[end], binders(c.args[end]))
-            block == c.args[end] || (c = Expr(c.head, c.args[1:end-1]..., block))
+            block === c.args[end] || (c = Expr(c.head, c.args[1:end-1]..., block))
         elseif Meta.isexpr(c, :(=), 2) || (c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)))
             k = length(c.args)
             rhs = rewrite(c.args[k], binders(c.args[k]))
-            rhs == c.args[k] || (c = Expr(c.head, c.args[1:k-1]..., rhs))
+            rhs === c.args[k] || (c = Expr(c.head, c.args[1:k-1]..., rhs))
         end
         push!(cells, c)
         # A later statement reads a part again from the same binding, unless
@@ -10559,7 +10598,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
                     values = false)
             end
         end
-        return rhs == st.args[3] ? st : Expr(:call, st.args[1], st.args[2], rhs)
+        return rhs === st.args[3] ? st : Expr(:call, st.args[1], st.args[2], rhs)
     end
     (st.head === :(=) && length(st.args) == 2 &&
         (st.args[1] isa Symbol || Meta.isexpr(st.args[1], :ref))) || return st
@@ -12588,8 +12627,7 @@ function _module_observation_laws(ex, observed::Set{Symbol}, mod::Module)
         !isempty(names) && issubset(names, observed) || return ex
         return _module_observation_law(ex, mod)
     end
-    args = Any[_module_observation_laws(a, observed, mod) for a in ex.args]
-    return args == ex.args ? ex : Expr(ex.head, args...)
+    return _map_expr_args(a -> _module_observation_laws(a, observed, mod), ex)
 end
 
 # The scalar response families `_lower_response_base` lowers by name, beside
@@ -12820,7 +12858,7 @@ end
 # or structurally equal scale-predictor spellings (bare or one
 # `exp.`/`logistic.` wrapper over the same predictor). Anything else —
 # mixed wrappers, distinct predictors — is a mismatch, never a merge.
-_same_aux(a, b) = a == b
+_same_aux(a, b) = isequal(a, b)
 
 const _BETA_MSG = "`Beta.(logistic.(mu) .* kappa, (1 .- logistic.(mu)) .* kappa)`"
 
@@ -12836,7 +12874,7 @@ function _lower_beta_args(lhs, args, ctx)
             c = a2.args[2]
             if c isa Expr && c.head === :call && length(c.args) == 3 &&
                     c.args[1] === :.- && c.args[2] == 1 &&
-                    a1.args[2] == c.args[3] && _same_aux(a1.args[3], a2.args[3])
+                    isequal(a1.args[2], c.args[3]) && _same_aux(a1.args[3], a2.args[3])
                 mu = a1.args[2]
                 if mu isa Symbol || mu isa Real ||
                         (_is_dotted_call(mu) && _symbol_haskey(_AUXILIARY_LINKS, mu.args[1]) &&
@@ -15844,12 +15882,15 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             i += 1
             r = role(i, nargs)
             stem = r === nothing ? Symbol(lhs, :_arg, i) : Symbol(lhs, :_, r)
-            push!(res, a isa Expr && a.head === :vect ?
-                Expr(:vect, (bind(lhs, Symbol(stem, :_, j), x; scalar_only)
-                    for (j, x) in enumerate(a.args))...) :
-                bind(lhs, stem, a; scalar_only))
+            if a isa Expr && a.head === :vect
+                elems = Any[bind(lhs, Symbol(stem, :_, j), x; scalar_only)
+                    for (j, x) in enumerate(a.args)]
+                push!(res, _same_args(elems, a.args) ? a : Expr(:vect, elems...))
+            else
+                push!(res, bind(lhs, stem, a; scalar_only))
+            end
         end
-        return res == args ? args : res
+        return _same_args(res, args) ? args : res
     end
     family_role(head) = (i, n) -> _distribution_role(head, i, n)
     # A multivariate prior reads each argument whole, so a computed mean,
@@ -15904,7 +15945,7 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             stem = r === nothing ? Symbol(lhs, :_arg, i) : Symbol(lhs, :_, r)
             push!(new, whole_value(lhs, stem, a, dotted, dims))
         end
-        new == args && return rhs
+        _same_args(new, args) && return rhs
         return dotted ? Expr(:., rhs.args[1], Expr(:tuple, new...)) :
             Expr(:call, rhs.args[1], new...)
     end
@@ -15915,7 +15956,7 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
             conditions, laws = _law_branches(rhs, "the law of $lhs")
             hoisted = (Any[bind(lhs, Symbol(lhs, :_condition), c) for c in conditions],
                 Any[hoist_call(lhs, law; scalar_only) for law in laws])
-            hoisted == (conditions, laws) && return rhs
+            _same_args(hoisted[1], conditions) && _same_args(hoisted[2], laws) && return rhs
             return _law_branch_expr(hoisted...)
         end
         rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
@@ -15932,9 +15973,10 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
         end
         if _symbol_in(rhs.args[1], (:truncated, :restricted)) && length(rhs.args) == 4
             inner = hoist_call(lhs, rhs.args[2]; scalar_only)
-            bounds = hoist_args(lhs, rhs.args[3:end]; scalar_only,
+            orig_bounds = rhs.args[3:end]
+            bounds = hoist_args(lhs, orig_bounds; scalar_only,
                 role = (i, n) -> (:lower, :upper)[i])
-            inner === rhs.args[2] && bounds == rhs.args[3:end] && return rhs
+            inner === rhs.args[2] && bounds === orig_bounds && return rhs
             return Expr(:call, rhs.args[1], inner, bounds...)
         end
         _symbol_in(rhs.args[1], _HOIST_FAMILIES) || return rhs
@@ -15957,7 +15999,7 @@ function _hoist_prior_args!(sample::Vector{SampleStmt}, det, data::Set{Symbol},
         bound(side, a) = a isa Union{Real,Symbol} || _is_signed_inf(a) ? a :
             bind(lhs, Symbol(lhs, :_, side), a; scalar_only = false, whole = true)
         bounds = Any[bound(side, a) for (side, a) in zip((:lower, :upper), args[2:3])]
-        bounds == args[2:3] && return rhs
+        bounds[1] === args[2] && bounds[2] === args[3] && return rhs
         return Expr(:., rhs.args[1], Expr(:tuple, args[1], bounds...))
     end
     for (i, s) in enumerate(sample)

@@ -144,6 +144,30 @@ end
     end
 end
 
+@testset "authored_values accepts models and bindings like build_kernel" begin
+    prior = @rkppl begin
+        s ~ Exponential(1)
+        t = 2s
+    end
+    built = build_kernel(prior)
+    records = authored_values(built, prior)
+    @test records == authored_values(built, bind_data(prior()))
+    @test [r.name for r in records] == [:s, :t]
+
+    model = @rkppl begin
+        z[1:n] .~ Normal.(0, 1)
+    end
+    built = build_kernel(model(; n = 2))
+    for n in (2, 5)
+        binding = model(; n)
+        u0 = fill(0.25, n)
+        records = authored_values(built, binding; u0, args = ())
+        @test records == authored_values(built, bind_data(binding); u0)
+        @test only(records) == (; name = :z, shape = (n,), reads = collect(1:n), positive = false)
+        @test_throws ContractValidationError authored_values(built, binding; u0 = zeros(n + 1))
+    end
+end
+
 @testset "authored_values needs a bound plan" begin
     plan = lower_rkppl(AST, DATA; conditioned = (:y,), mod = @__MODULE__)
     built = build_kernel(bind_data(plan, DATA))

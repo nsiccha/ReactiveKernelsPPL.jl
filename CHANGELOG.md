@@ -171,7 +171,13 @@ Generated kernels on ReactiveKernels 0.2
   density column of an observed `@scan` per group, read by the cell that
   sums it.
 
-## 0.1.414
+## 0.1.418
+
+Plain JAX export of a matrix draw in a plate now takes both dimensions
+from each member. For example, a 2×2 draw followed by a 1×3 draw uses
+seven coordinates in Julia column-major order.
+
+## 0.1.417
 
 ReactiveKernelsPPL now supports ReactiveKernels 0.2 as well as 0.1.694
 and later 0.1 releases.
@@ -196,12 +202,39 @@ and later 0.1 releases.
   density column of an observed `@scan` per group, read by the cell that
   sums it.
 
-## 0.1.413
+## 0.1.416
 
 Requires ReactiveKernels 0.1.694. Update older pins before resolving.
 JavaScript export again supports prediction queries that check the length of
 the packed input. A short or long vector raises `ContractValidationError`
 in native Julia and a JuliaError of that name in JavaScript.
+
+## 0.1.415
+
+`authored_values(built, source)` now accepts a binding or a model that
+needs no further inputs. It returns the same records as the bound plan.
+
+## 0.1.414
+
+Count likelihoods now read observed counts and trials of any integer type,
+such as `Int32`, `UInt8`, `UInt64` or `Bool` columns, as they read `Int`
+columns. Before, these bound and built but failed at the first evaluation
+with a `MethodError` from the law's `Int` argument check. The law reads an
+exact `Int` copy, and every bound column keeps its own type for other
+readers. This covers Binomial with any link or a probability,
+BetaBinomial2, ZeroInflatedBinomial, Binomial mixtures, NegativeBinomial
+and ZeroInflatedPoisson. `bind_data` refuses a count or trial above
+`typemax(Int)`.
+
+## 0.1.413
+
+AST rewriting passes in surface lowering now track child object identity (`===`)
+instead of comparing argument arrays or subexpressions with `==`, and
+`_resolve_module_calls` resolves interpolated `nothing`/`missing` values under
+keyword calls identically to their spelled names. Previously,
+`_module_observation_laws` (and sibling AST passes) threw
+`TypeError: non-boolean (Missing) used in boolean context` when lowering
+expressions carrying an interpolated `$missing` argument.
 
 ## 0.1.412
 

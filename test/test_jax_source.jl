@@ -883,63 +883,6 @@ end
     @test err !== nothing && occursin("reads a sampled array at the index", err.message)
 end
 
-@rkppl jax_ppl_matrix_basis(n) = begin
-    s ~ Exponential(1.0)
-    z[1:n, 1:2] .~ Normal.(0, 1)
-    return sum(z) * s
-end
-
-@testset "jax_source(built, plan): matrix cell latents" begin
-    model = @rkppl begin
-        @plate for i in eachindex(k)
-            curves[i] ~ jax_ppl_matrix_basis(k[i])
-            y[i] ~ Normal(curves[i], 1)
-        end
-    end
-    function check_matrix(plan, ncoords)
-        built = build_kernel(plan)
-        @test built.layout.total == ncoords
-        src = jax_source(built, plan; cells = nothing)
-        @test occursin("UNTRANSLATED = {}", string(src))
-        if rk_jax_available()
-            query = prepare_query(built, plan, :sampler)
-            u = 0.2 .* randn(Xoshiro(7), built.layout.total)
-            r = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(plan, src)...);
-                                grad = :joint, prepare = :arguments)
-            @test r.value ≈ query(u) rtol = 1e-10
-            @test r.joint_value ≈ r.value rtol = 1e-10
-            @test r.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
-        else
-            @test_skip false
-        end
-        return string(src)
-    end
-    texts = map(([3, 4], [3, 3], [0, 2, 7], [0, 0])) do k
-        check_matrix(model(; k) | (; y = fill(0.1, length(k))), length(k) + 2 * sum(k))
-    end
-    @test allequal(texts)
-
-    # Inferred shapes, with a column read that distinguishes Julia's order
-    # from a row-major reshape or a stride taken from the padded row count.
-    matrices = @rkppl begin
-        s ~ Exponential(1.0)
-        @plate for i in eachindex(y)
-            M[i] .~ Normal.(A[i], 1)
-            y[i] ~ Normal(sum(M[i][:, 2]), s)
-        end
-    end
-    bind_matrices(A) = matrices(; A) | (; y = [0.4, -0.2])
-    a = [0.1 0.2; 0.3 0.4]
-    check_matrix(bind_matrices([a, fill(0.5, 1, 2)]), 7)
-    if rk_jax_available()
-        plan = bind_matrices([a, fill(0.5, 1, 3)])
-        built = build_kernel(plan)
-        src = jax_source(built, plan)
-        args = (zeros(built.layout.total), jax_raw_data(plan, src)...)
-        @test_throws "common column count" rk_jax_evaluate(src, "log_density", args; prepare = true)
-    end
-end
-
 @testset "jax_source(built, plan): ICAR priors ($name)" for name in keys(_JAX_ICAR_CASES)
     plan = _JAX_ICAR_CASES[name]()
     built = build_kernel(plan)

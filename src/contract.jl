@@ -3120,7 +3120,7 @@ end
 _valueless_external_eltype(p) =
     _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ||
         _mentions(p.args.rhs, _MULTINOMIAL_LOGDENSITY) ? Int : Float64
-_mentions(ex, target) = ex == target || ex isa Expr && any(a -> _mentions(a, target), ex.args)
+_mentions(ex, target) = isequal(ex, target) || ex isa Expr && any(a -> _mentions(a, target), ex.args)
 
 function _prepare_missing_external_observation!(plan::StructuralPlan, columns::AbstractDict, p)
     maskable = _external_observation_maskable(plan, p)
@@ -7716,6 +7716,8 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
         # atom can likewise lie outside that support, or between integers.
         eltype(col) <: Real && all(isfinite, col) ||
             _fail(r.label, "evidence observations must be finite numerics")
+        _int_count_family(r.family) &&
+            _check_int_counts(r.label, col, "evidence observations")
         return nothing
     end
     if _is_bernoulli_family(r.family)
@@ -7726,21 +7728,21 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
         eltype(col) <: Integer && all(>=(0), col) && return nothing
         return _fail(r.label, "Poisson response must be non-negative integers")
     elseif _is_binomial_family(r.family)
-        _is_count_column(col) && return nothing
         what = r.family === BetaBinomial2Fam ? "BetaBinomial2" :
             r.family === ZeroInflatedBinomialFam ? "ZeroInflatedBinomial" : "Binomial"
+        _is_count_column(col) && return _check_int_counts(r.label, col, "$what response")
         return _fail(r.label, "$what response must be non-negative integers")
     elseif r.family === NegativeBinomial2Fam
         _is_count_column(col) && return nothing
         return _fail(r.label, "NB2 response must be non-negative integers")
     elseif r.family === NegativeBinomialFam
-        _is_count_column(col) && return nothing
+        _is_count_column(col) && return _check_int_counts(r.label, col, "NB1 response")
         return _fail(r.label, "NB1 response must be non-negative integers")
     elseif r.family === HurdlePoissonFam
         _is_count_column(col) && return nothing
         return _fail(r.label, "Hurdle response must be non-negative integers")
     elseif r.family === ZeroInflatedPoissonFam
-        _is_count_column(col) && return nothing
+        _is_count_column(col) && return _check_int_counts(r.label, col, "ZIP response")
         return _fail(r.label, "ZIP response must be non-negative integers")
     elseif r.family === InverseGaussianFam
         # Strictly positive: the Wald kernel guards y > 0 (SB
@@ -7908,7 +7910,8 @@ function _validate_mixture_response_column(r::LikelihoodSpec,
         return _fail(r.label,
             "mixture response must be non-negative integers (Poisson components)")
     elseif f === BinomialLogitFam
-        _is_count_column(col) && return nothing
+        _is_count_column(col) &&
+            return _check_int_counts(r.label, col, "mixture response (Binomial components)")
         return _fail(r.label,
             "mixture response must be non-negative integers (Binomial components)")
     elseif f === NegativeBinomial2Fam
@@ -7937,6 +7940,22 @@ end
 # Integer column, all non-negative. Bool is an Integer with values zero/one.
 _is_count_column(col) =
     eltype(col) <: Integer && all(>=(0), col)
+
+# The families whose owned laws read counts at `Int` ports (`n::Int` trials,
+# `observed::Int`). Lowering reads a bound integer value of another type
+# (`Int32`, `UInt8`, `UInt64`, `Bool`) through an exact `Int` copy
+# (`_int_count_ref!`). Binding therefore refuses a value that an `Int` cannot
+# hold, such as a `UInt64` count above `typemax(Int)`, instead of failing when
+# the law reads it.
+_int_count_family(f) = _is_binomial_family(f) ||
+    f === NegativeBinomialFam || f === ZeroInflatedPoissonFam
+function _check_int_counts(label::Symbol, col, what::AbstractString)
+    eltype(col) <: Integer && !(eltype(col) <: Int) || return nothing
+    all(x -> typemin(Int) <= x <= typemax(Int), col) ||
+        _fail(label, "$what must fit in Int (at most $(typemax(Int))): " *
+            "its law reads counts as Int")
+    return nothing
+end
 
 # Bernoulli spans three link variants (logit + slice-2 probit/cloglog);
 # Binomial spans those three plus prob-space (BinomialProbFam, a
@@ -8356,6 +8375,7 @@ function _validate_trials_values(r::LikelihoodSpec, plan::StructuralPlan,
         _fail(r.label, "trials $t must hold integers")
     all(>=(0), col) ||
         _fail(r.label, "trials $t must be non-negative")
+    _check_int_counts(r.label, col, "trials $t")
     # The observation domain validates every broadcast dimension.
     if r.mi_jobs !== nothing && !(col isa Number)
         n = _response_rows(plan, r)

@@ -7,7 +7,7 @@
 # package:snag.automatic-centre-a02a8e04/decisions/2026-12-11T20-20-15-390-0cmrdw8`).
 
 """
-    authored_values(built, plan; u0 = nothing, args = ())
+    authored_values(built, source; u0 = nothing, args = ())
         -> Vector{NamedTuple{(:name, :shape, :reads, :positive)}}
 
 One record per value the model's author wrote, in authoring order: every name
@@ -38,6 +38,11 @@ that `prepare_query` does not serve.
 `u0` is the point the values and footprints are evaluated at, defaulting
 to zeros of the current binding's dimension. `args` are the further arguments a
 query of this model takes after `u`, such as its integer state.
+
+`source` can be a bound plan, a binding, or a model that needs no further
+inputs. For example, if `binding = model(; x)` needs no observations,
+`authored_values(built, binding)` lists the same records as
+`authored_values(built, bind_data(binding))`.
 
 A plan that was not lowered from an `@rkppl` program has no authored
 statements to list and is refused.
