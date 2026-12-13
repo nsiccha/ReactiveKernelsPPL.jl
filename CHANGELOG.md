@@ -171,6 +171,13 @@ Generated kernels on ReactiveKernels 0.2
   density column of an observed `@scan` per group, read by the cell that
   sums it.
 
+## 0.1.421
+
+When a deterministic `@plate` calls a helper such as `pick(i, n, z)`, the
+helper now receives the loop index and the whole vector `z` on each
+iteration. The vector can have a different length from the response,
+just as when the helper's comprehension is written directly in the loop.
+
 ## 0.1.420
 
 A free name in a nested submodel now resolves in the call that makes it,

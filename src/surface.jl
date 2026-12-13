@@ -7269,9 +7269,10 @@ function _value_array_entries(ast::Expr, data::Set{Symbol},
     return arrays
 end
 
-# A per-index value: a read at the loop index (`x[i]`, `v[g[i]]`, `t[i][k]`)
-# or a cell local computed from one.
-_cell_reads_index(ex, ivar, perlocals) = ex isa Symbol && ex in perlocals
+# The loop index itself varies just like an indexed read (`x[i]`, `v[g[i]]`)
+# or a cell local computed from either. A call `f(i, z)` needs the whole
+# shared value `z` on each iteration.
+_cell_reads_index(ex, ivar, perlocals) = ex isa Symbol && (ex === ivar || ex in perlocals)
 function _cell_reads_index(ex::Expr, ivar, perlocals)
     ex.head === :ref && _expr_has_sym(ex, ivar) && return true
     start = ex.head === :call || (ex.head === :. && length(ex.args) == 2) ? 2 : 1
