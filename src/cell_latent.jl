@@ -740,8 +740,8 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             cx.arrays[c.args[1].args[1]] = (shape.args[1], pos)
         elseif _is_cell_latent_block(c) && Meta.isexpr(c.args[1], :ref, 2) &&
                 c.args[1].args[2] === ivar && Meta.isexpr(c.args[2].args[3], :ref, 2)
-            # An array of multivariate slices (`_expand_cell_slice_latents`)
-            # has its declared dimensions at the index.
+            # A checked joint draw or an array of multivariate slices has
+            # its declared dimensions at the index.
             shape = c.args[2].args[3]
             cx.arrays[c.args[1].args[1]] = (shape.args[1], shape.args[2])
         elseif Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[1], :ref, 2) &&
@@ -888,7 +888,8 @@ _cell_latent_block_expr(block, dims, pos) =
 # is.
 _is_cell_latent_block(c) = Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[2], :call) &&
     (c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_latent_block) ||
-     c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_joint_constrain))
+     c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_joint_constrain) ||
+     c.args[2].args[1] == GlobalRef(@__MODULE__, :_ppl_cell_joint_checked))
 
 # --- Joint cell latents: `c[i] ~ F(args…)` with a joint geometry ---
 #
@@ -926,7 +927,80 @@ _is_cell_joint_candidate(c, ivar::Symbol, data::Set{Symbol}) =
     Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[1] isa Symbol &&
     c.args[2].args[2] === ivar && !(_symbol_in(c.args[2].args[1], data)) &&
     Meta.isexpr(c.args[3], :call) &&
-    (_external_rhs(c.args[3]) || _is_lkj_cholesky_call(c.args[3]))
+    (_external_rhs(c.args[3]) || _is_lkj_cholesky_call(c.args[3]) ||
+     _is_dirichlet_call(c.args[3]))
+
+# A cell's simplex has K entries but only K-1 coordinates. Keep the two
+# operands of a symmetric concentration separate: its width is data even
+# when the concentration is sampled, and no device-side fill needs a
+# dynamically sized array.
+struct _CellDirichlet end
+
+function _cell_dirichlet_call(rhs, mod, names)
+    args = _plain_args(rhs, "`Dirichlet`")
+    if length(args) == 1
+        a = only(args)
+        if Meta.isexpr(a, :call, 3) && a.args[1] === :fill && :fill ∉ names &&
+                isdefined(mod, :fill) && getglobal(mod, :fill) === fill
+            args = Any[a.args[3], a.args[2]]
+        end
+    end
+    if length(args) == 2
+        _slice_scalar_arg("cell parameter", :Dirichlet, "concentration", args[2])
+    else
+        _mv_slice_args(Val(:Dirichlet), "cell parameter", args)
+    end
+    return Expr(:call, GlobalRef(@__MODULE__, :_CellDirichlet), args...)
+end
+
+@traceable function _cell_dirichlet_length(a)
+    a isa AbstractVector || throw(ArgumentError("Dirichlet concentration must be a vector"))
+    return length(a)
+end
+
+function sampling_geometry(::Type{_CellDirichlet}, args, shape)
+    k = length(args) == 1 ?
+        Expr(:call, GlobalRef(@__MODULE__, :_cell_dirichlet_length), only(args)) :
+        Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_extent), first(args))
+    return ParameterGeometry((k,), :($k - 1); support = :simplex,
+        constrain = (u, shape, args...) -> simplex_constrain(u),
+        unconstrain = (p, shape, args...) -> simplex_unconstrain(p),
+        logjac = (u, shape, args...) -> simplex_logjac(u))
+end
+
+@traceable function _cell_dirichlet_logprior(logp, concentration)
+    alpha = Float64.(concentration)
+    if all(isfinite.(alpha) .& (alpha .> 0))
+        normalizer = DistributionKernelSources.loggamma(sum(alpha)) -
+            sum(DistributionKernelSources.loggamma.(alpha))
+        normalizer + sum((alpha .- 1.0) .* logp)
+    else
+        -Inf
+    end
+end
+
+@traceable function _cell_symmetric_dirichlet_logprior(logp, concentration)
+    a = Float64(concentration)
+    if isfinite(a) && a > 0
+        k = length(logp)
+        normalizer = DistributionKernelSources.loggamma(k * a) -
+            k * DistributionKernelSources.loggamma(a)
+        normalizer + (a - 1.0) * sum(logp)
+    else
+        -Inf
+    end
+end
+
+function _cell_dirichlet_terms!(cells, value, block, args, shape, pos, prior, jac, logp)
+    # Share the normalized log probabilities across all three projections.
+    # Taking log of the rounded simplex would lose finite tails.
+    ref(f) = GlobalRef(@__MODULE__, f)
+    density = ref(length(args) == 1 ? :_cell_dirichlet_logprior : :_cell_symmetric_dirichlet_logprior)
+    push!(cells, :($logp = $(ref(:_simplex_log))($block)),
+        :($value = $(ref(:_ppl_cell_joint_checked))(exp.($logp), $shape, $pos)),
+        :($prior = $density($logp, $(last(args)))),
+        :($jac = sum($logp) + log(length($logp)) / 2))
+end
 
 # The resolved RHS and its geometry, when that geometry is not one scalar
 # coordinate; `nothing` leaves the statement to the scalar cell path, which
@@ -940,6 +1014,9 @@ function _cell_joint_geometry(rhs::Expr, mod::Module, names::Set{Symbol})
         call = Expr(:call, GlobalRef(@__MODULE__, :_CellLKJ), args...)
         length(args) == 2 && push!(call.args, 'L')
         return call, sampling_geometry(_CellLKJ, Tuple(call.args[2:end]), ())
+    elseif _is_dirichlet_call(rhs)
+        call = _cell_dirichlet_call(rhs, mod, names)
+        return call, sampling_geometry(_CellDirichlet, Tuple(call.args[2:end]), ())
     end
     head = rhs.args[1]
     head isa Symbol && (head in names || !isdefined(mod, head)) && return nothing
@@ -1065,6 +1142,16 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
         # Keep the view visible to footprint analysis when an endpoint is an
         # ordinary Julia call. Both endpoints receive only this cell's block.
         push!(cells, Expr(:(=), block, Expr(:call, GlobalRef(Base, :view), site, :($blocks[$pos]))))
+        push!(priors, prior)
+        push!(post, :($prior = sum($(Symbol(prior, :_cells)))))
+        push!(post, :($logjac = sum($(Symbol(logjac, :_cells)))))
+        sites[site] = CellGeometry(name, g, shapes, offsets, arguments, hostkeywords, logjac, prior)
+        if _call_head_value(call.args[1]) === _CellDirichlet
+            _cell_dirichlet_terms!(cells, c.args[2], block, positional, :($shapes[$pos]), pos,
+                :($(Symbol(prior, :_cells))[$ivar]), :($(Symbol(logjac, :_cells))[$ivar]),
+                fresh(Symbol(prefix, :_logp)))
+            continue
+        end
         # The composed transform has the same shape check as the numerical
         # endpoint. Keep the checked value in the dependency chain.
         if g.constrain isa _SamplingGraphEndpoint
@@ -1095,10 +1182,6 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
         end
         push!(cells, Expr(:(=), Expr(:ref, Symbol(logjac, :_cells), ivar),
             endpoint(:_ppl_cell_joint_logjac, :logjac)))
-        push!(priors, prior)
-        push!(post, :($prior = sum($(Symbol(prior, :_cells)))))
-        push!(post, :($logjac = sum($(Symbol(logjac, :_cells)))))
-        sites[site] = CellGeometry(name, g, shapes, offsets, arguments, hostkeywords, logjac, prior)
     end
     return prelude, Expr(st.head, st.args[1:2]...,
         Expr(:for, loop.args[1], Expr(:block, cells...))), sites, priors, post
