@@ -341,6 +341,7 @@ const _PPL_TEST_FILES = (
     "test_distribution_defaults.jl",
     "test_distribution_defaults_plate.jl",
     "test_boolean_response_values.jl",
+    "test_integer_count_widths.jl",
     "test_parameter_priors.jl",
     "test_dirichlet_data_size.jl",
     "test_restricted_priors.jl",

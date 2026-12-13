@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.414
+
+Count likelihoods now read observed counts and trials of any integer type,
+such as `Int32`, `UInt8`, `UInt64` or `Bool` columns, as they read `Int`
+columns. Before, these bound and built but failed at the first evaluation
+with a `MethodError` from the law's `Int` argument check. The law reads an
+exact `Int` copy, and every bound column keeps its own type for other
+readers. This covers Binomial with any link or a probability,
+BetaBinomial2, ZeroInflatedBinomial, Binomial mixtures, NegativeBinomial
+and ZeroInflatedPoisson. `bind_data` refuses a count or trial above
+`typemax(Int)`.
+
 ## 0.1.413
 
 AST rewriting passes in surface lowering now track child object identity (`===`)
