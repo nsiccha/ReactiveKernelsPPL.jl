@@ -34,6 +34,12 @@ and later 0.1 releases.
 - Generated parameter transforms follow the definitions of their bounds,
   including intermediate values such as `h = a + 1`. Packed coordinates
   keep their original positions.
+- A plate cell that reads a value it holds takes that value as an
+  argument of the same name, as a Julia closure argument shadows the name
+  it captures. It no longer assigns the captured name, which
+  ReactiveKernels 0.2 refuses in a plate cell. For example, each group's
+  density column of an observed `@scan` per group, read by the cell that
+  sums it.
 
 ## 0.1.413
 

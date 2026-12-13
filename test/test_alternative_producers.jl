@@ -121,4 +121,98 @@ end
     end
 end
 
+# The plain assignments in each `plate(...) do` or `scan(...) do` cell of a
+# kernel definition that rebind a name the cell already has: one of its
+# arguments, a name it captures from an enclosing scope, or a name it
+# assigned above. A Julia closure assigning a captured name would rebind it,
+# and RK 0.2 refuses each of these in a cell (its `@recipe` declaration
+# aside). Checked on the definition, so on any ReactiveKernels.
+function cell_rebindings(def)
+    scope = Set{Symbol}()
+    for a in def.args[1].args[2:end]
+        a isa Symbol ? push!(scope, a) :
+            Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol && push!(scope, a.args[1])
+    end
+    for s in statements(def)
+        nm = R._assigned_name(s)
+        nm isa Symbol && push!(scope, nm)
+    end
+    return cell_rebindings!(Pair{Symbol,Any}[], def.args[2], scope)
+end
+function cell_rebindings!(found, ex, scope::Set{Symbol})
+    ex isa Expr || return found
+    if Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
+            ex.args[1].args[1] in (:plate, :scan)
+        lambda = ex.args[2]
+        params = Meta.isexpr(lambda.args[1], :tuple) ? lambda.args[1].args : Any[lambda.args[1]]
+        inner = union(scope, Set{Symbol}(p for p in params if p isa Symbol))
+        foreach(a -> cell_rebindings!(found, a, scope), ex.args[1].args)
+        for s in statements(lambda)
+            nm = Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol ? s.args[1] : nothing
+            nm !== nothing && nm in inner && push!(found, nm => s)
+            cell_rebindings!(found, s, inner)
+            nm === nothing || push!(inner, nm)
+        end
+        return found
+    end
+    foreach(a -> cell_rebindings!(found, a, scope), ex.args)
+    return found
+end
+
+@testset "the cell check finds a cell rebinding a captured name or an argument" begin
+    def = :(f(x) = begin
+        h = g(x)
+        v = plate(h, x) do a, b
+            h = a
+            b = 2a
+            c = a + b
+            c = 1
+            @recipe a = b
+            c
+        end
+    end)
+    @test first.(cell_rebindings(def)) == [:h, :b, :c]
+end
+
+# An observed `@scan` per group holds each row's density in a column of the
+# model, `_rkppl_scan_density_y`, which the cell that sums it reads by that
+# name. The cell takes the column through an argument of the column's name,
+# as a Julia closure argument shadows the name it captures, instead of
+# assigning the captured name (`_name_held_lanes!`).
+@testset "a plate cell reads the values it holds through arguments" begin
+    ast = quote
+        phi ~ Normal(0, 0.5)
+        ls ~ Normal(0, 1)
+        sigma = exp(ls)
+        @plate for g in eachindex(y)
+            @scan begin
+                y[g][1] ~ Normal(mu[g][1], sigma)
+                for t in 2:length(y[g])
+                    y[g][t] ~ Normal(mu[g][t] + phi * (y[g][t - 1] - mu[g][t - 1]), sigma)
+                end
+            end
+        end
+    end
+    for lengths in ([3, 1, 2], [1, 4])
+        y = [[0.3sin(3g + t) for t in 1:n] for (g, n) in enumerate(lengths)]
+        mu = [[0.1g - 0.05t for t in 1:n] for (g, n) in enumerate(lengths)]
+        data = (; y, mu)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        def = kernel_expr(bound, assign_layout(bound))
+        @test isempty(cell_rebindings(def))
+        built = build_kernel(bound)
+        @test coordinate_names(built.layout) == [:phi, :ls]
+        q = prepare_query(built, bound, :likelihood)
+        for (phi, ls) in ((0.3, -0.2), (-0.6, 0.4))
+            sigma = exp(ls)
+            expected = sum(zip(y, mu)) do (yg, m)
+                logpdf(Normal(m[1], sigma), yg[1]) +
+                    sum(logpdf(Normal(m[t] + phi * (yg[t - 1] - m[t - 1]), sigma), yg[t])
+                        for t in 2:length(yg); init = 0.0)
+            end
+            @test Base.invokelatest(q, [phi, ls]) ≈ expected rtol = 1e-12
+        end
+    end
+end
+
 end # module

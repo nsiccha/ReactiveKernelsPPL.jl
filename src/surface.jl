@@ -7367,9 +7367,38 @@ function _plate_column_expr(nm::Symbol, call::Expr,
     # evaluates once, outside the loop.
     sources = Any[Expr(:(=), nm2, sharedsources[nm2])
         for nm2 in sort!(collect(keys(sharedsources)))]
+    outx = _name_held_lanes!(stmts, outx, lanevars, inputs,
+        _cell_free_syms!(Set{Symbol}([ivar]), Expr(:block, sources...)))
     lam = Expr(:->, Expr(:tuple, lanevars...),
         Expr(:block, LineNumberNode(0, :rkppl_plate), sources..., stmts..., outx))
     return Expr(:do, Expr(:call, :plate, inputs...), lam)
+end
+
+# A value the cell holds reads its own column under that column's name
+# (`_emit_cell_values!`): the cell value `h` binds `h = _ppl_pv_h`. Julia
+# reads that as an assignment to the column `h` the cell captures, and
+# ReactiveKernels 0.2 refuses it in a plate cell. The lane takes the
+# column's name instead, as other plate cells name their arguments after
+# the values they read (`_name_plate_cell`): the argument `h` shadows the
+# column, and the alias statement goes. A name in `kept` (the loop index,
+# what a shared source reads) keeps its alias, since an argument of that
+# name would shadow what those read. Returns the cell result.
+function _name_held_lanes!(stmts::Vector{Any}, out, lanes::Vector{Symbol},
+        inputs::Vector{Any}, kept::Set{Symbol})
+    held = Dict{Symbol,Symbol}()
+    filter!(stmts) do st
+        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || return true
+        name, lane = st.args[1]::Symbol, st.args[2]
+        k = findfirst(x -> x === lane, lanes)
+        k !== nothing && inputs[k] === name && lane === Symbol(:_ppl_pv_, name) &&
+            !(name in kept) && !(name in lanes) && !haskey(held, lane) || return true
+        held[lane] = name
+        return false
+    end
+    isempty(held) && return out
+    map!(lane -> get(held, lane, lane), lanes, lanes)
+    map!(st -> _subst_syms(st, held), stmts, stmts)
+    return _subst_syms(out, held)
 end
 
 # The names an array plate cell reads from the model: what its statements
