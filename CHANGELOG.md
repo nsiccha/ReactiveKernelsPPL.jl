@@ -164,6 +164,12 @@ Generated kernels on ReactiveKernels 0.2
   keep their original positions.
 - A scan step can use a scale defined above the scan, and a later
   definition can read the resulting trajectory.
+- A plate cell that reads a value it holds takes that value as an
+  argument of the same name, as a Julia closure argument shadows the name
+  it captures. It no longer assigns the captured name, which
+  ReactiveKernels 0.2 refuses in a plate cell. For example, each group's
+  density column of an observed `@scan` per group, read by the cell that
+  sums it.
 
 ## 0.1.413
 
