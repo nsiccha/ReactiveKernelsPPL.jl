@@ -16,6 +16,37 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.420
+
+A free name in a nested submodel now resolves in the call that makes it,
+as a free name in any submodel resolves in its caller. In
+
+```julia
+@rkppl inner(n) = begin
+    rho = exp(w)
+    b[1:n] .~ Normal.(0, rho)
+    return sum(b)
+end
+@rkppl outer(n) = begin
+    w ~ Normal(0, 1)
+    v ~ inner(n)
+    return v
+end
+```
+
+`inner`'s `w` is `outer`'s local: `c.w` for `c ~ outer(n)`, `c[i].w` for
+`c[i] ~ outer(ns[i])` in a plate cell. Lowering refused both before, with
+`[c.v.rho] assignment references unknown name w` (or `array plate column
+reads unknown name w`). A free name reads the arguments and locals of the
+calls around it, innermost first, then the model; a replacement made with
+`merge(submodel, …)` reads them the same way. A lambda, generator or `let`
+in the body that binds the name keeps it its own, and a caller's value
+that one of those binders would capture is refused.
+
+**Breaking:** a nested submodel that reads a name which both a call
+around it and the model bind now reads the call's value, where it read the
+model's before. To keep reading the model's value, pass it as an argument.
+
 ## 0.1.419
 
 Each call to a plate submodel can now draw its own simplex with

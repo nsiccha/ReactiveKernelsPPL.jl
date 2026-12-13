@@ -133,7 +133,12 @@ and calls to other submodels. Scope access is static:
   observe (`~` / `.~`) an argument bound to a data column, and binding an
   argument name any other way fails;
 - function names, keyword names and every name the body does not bind are
-  left as written (a free name refers to the calling program);
+  left as written: a free name resolves in the caller, as a Julia closure
+  reads the scopes around it. In a nested call that is the enclosing call's
+  arguments and locals first, then each call around it in turn, then the
+  calling program: `rho = exp(w)` in `inner` reads the `w ~ Normal(0, 1)` of
+  the `outer` that calls it (`z.w` for `z ~ outer(…)`), not a model-level
+  `w`. A lambda, generator or `let` in the body that binds the name keeps it;
 - a nested call expands after the enclosing body is substituted, so paths
   compose (`z ~ outer(…)` → `w ~ inner(…)` → `b` gives `z.w.b`); it resolves
   in the module that defined the enclosing submodel. Recursion fails.
@@ -4151,7 +4156,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         # in a cell `@scan` step), where names stay unresolved values only so
         # that a local's property read (`carry.s_lag1`) is not a module path.
         # Their locals shadow it. A submodel body resolves no free name
-        # (`types = false`): those refer to the calling program.
+        # (`types = false`): those resolve in its caller (§12).
         return types ? _resolve_type_name(ex, mod, names) : ex
     end
     ex isa Expr || return ex
@@ -8946,8 +8951,11 @@ end
 #     argument bound to a DATA column (`y .~ Normal.(mu, s)` with `y` passed
 #     in); any other statement binding an argument name fails closed.
 #   • Call heads, dotted function names, keyword names and macro names are
-#     never renamed; every other name is left as written (a free name refers
-#     to the calling program).
+#     never renamed; every other name is left as written. A free name
+#     resolves in the caller: a nested call's body reads the arguments and
+#     locals of each call around it, innermost first, then the calling
+#     program (`_caller_reads`), unless a lambda, generator or `let` in the
+#     body binds it.
 #   • A nested submodel call in a body expands after the enclosing body is
 #     substituted, so scopes compose: `z ~ outer(...)` whose body holds
 #     `w ~ inner(...)` whose body binds `b` exposes `z.w.b`. A nested call
@@ -9204,26 +9212,34 @@ end
 # its generated statements are expanded in turn (nested calls resolve in the
 # defining module of the enclosing submodel); a plate with per-cell submodel
 # cells is rewritten cell by cell; anything else passes through.
+#
+# `enclosing` maps each name the calls around `arg` bind (their arguments and
+# locals, innermost winning) to its value in the expanded program; a call's
+# body reads it for its free names (§12, `_caller_reads`).
 function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
         used::_ScopeExpansion,
-        chain::Vector{RKPPLSubmodel}; generated=false)
+        chain::Vector{RKPPLSubmodel}; generated=false,
+        enclosing::AbstractDict = Dict{Symbol,Any}())
     if _is_generate(arg)
         body = Any[]
         for child in _generated_statements(arg)
-            _expand_submodel_stmt!(body, child, mod, data, used, chain; generated=true)
+            _expand_submodel_stmt!(body, child, mod, data, used, chain; generated=true,
+                enclosing)
         end
         push!(out, Expr(:macrocall, Symbol("@generate"), arg.args[2], Expr(:block, body...)))
     elseif _stmt_is_submodel_call(arg, mod)
         st = _unwrap_trivia(arg)
-        sm, gen, returns = _expand_one_submodel(st.args[2], st.args[3], mod, data,
-            used, chain)
+        sm, gen, returns, visible = _expand_one_submodel(st.args[2], st.args[3], mod,
+            data, used, chain; enclosing)
         inner = RKPPLSubmodel[chain; sm]
-        gen = _scope_program_edits(sm, gen, st, used, data, returns)
+        gen = _scope_program_edits(sm, gen, st, used, data, returns; enclosing)
         for g in gen
-            _expand_submodel_stmt!(out, g, sm.mod, data, used, inner; generated)
+            _expand_submodel_stmt!(out, g, sm.mod, data, used, inner; generated,
+                enclosing = visible)
         end
     elseif _plate_has_submodel_cell(arg, mod)
-        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain; generated))
+        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain; generated,
+            enclosing))
     else
         push!(out, arg)
     end
@@ -9260,10 +9276,12 @@ end
 # Rewrite the declaration before its child calls expand. Replacing or pinning
 # a submodel use site therefore removes the entire former child program.
 # `returns` says that `gen` ends in the call's return binding.
-function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
+function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
+        enclosing::AbstractDict = Dict{Symbol,Any}())
     scope = ctx.by_binding[call.args[2]::Symbol]
     args = _bind_submodel_arguments(call.args[3], sm)
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
+    reads = _caller_reads(enclosing, substitutions)
     variant_edits = Tuple{Expr,Module}[]
     for raw in sm.rewrites
         # A relative edit may name a local of a call made in a plate cell of
@@ -9276,9 +9294,11 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool)
                 "merge scoped target `$(repr(_merge_edit_lhs(st)))` of submodel " *
                 "`$(sm.name)` names its cell index `$(last(cell))`, which is also " *
                 "an argument or local of `$(sm.name)`; give the index another name")
+            # The replacement reads the callers' names as the body does.
+            rhs = _hsubst_scoped(last(st.args), substitutions, reads)
             st = _hsubst(st, substitutions)
             lhs = _replace_scope_path(_merge_edit_lhs(st), (scope.path..., target.path...), cell)
-            _replace_statement(st, lhs, last(st.args))
+            _replace_statement(st, lhs, rhs)
         end
         push!(variant_edits, (edit, sm.mod))
     end
@@ -9492,8 +9512,10 @@ end
 # expands to `k = <renamed>` when `k` is renamed. QuoteNodes remain opaque.
 # A `->`/`do` parameter is renamed with its uses by default: submodel scoping
 # puts the body's own binders in `map`. With `shadow = true` the map names
-# outer values instead: a parameter keeps its name and hides its entry in the
-# body, and a value that would land under a parameter it mentions fails closed.
+# outer values instead: a name a `->`/`do` parameter, a generator's iteration
+# or a `let` binds keeps its name and hides its entry where Julia scopes it
+# (the body; a generator's filters; a `let`'s later bindings), and a value
+# that would land under a binder it mentions fails closed.
 _hsubst(ex::Symbol, map::AbstractDict{Symbol}; shadow::Bool = false) = get(map, ex, ex)
 _hsubst(ex::Symbol, map::AbstractDict; shadow::Bool = false) = get(map, _untyped(ex), ex)
 _hsubst(ex, ::AbstractDict; shadow::Bool = false) = ex
@@ -9509,6 +9531,35 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
     if shadow && h === :-> && length(ex.args) == 2
         inner = _shadowed_map(map, ex)
         return Expr(:->, ex.args[1], _hsubst(ex.args[2], inner; shadow))
+    elseif shadow && h === :generator && length(ex.args) >= 2
+        # Each range reads the enclosing values (`_generator_symbols!`).
+        filters = Any[it.args[1] for it in ex.args[2:end]
+            if Meta.isexpr(it, :filter) && !isempty(it.args)]
+        inner = _shadowed_map(map, _generator_binders(ex), Any[ex.args[1]; filters], ex)
+        clause(i) = Meta.isexpr(i, :(=), 2) ? Expr(:(=), i.args[1], sub(i.args[2])) : i
+        iterations = Any[Meta.isexpr(it, :filter) && !isempty(it.args) ?
+            Expr(:filter, _hsubst(it.args[1], inner; shadow), Any[clause(i) for i in it.args[2:end]]...) :
+            clause(it) for it in ex.args[2:end]]
+        return Expr(:generator, _hsubst(ex.args[1], inner; shadow), iterations...)
+    elseif shadow && h === :let && length(ex.args) == 2
+        # A binding's value reads the names bound before it; the body all.
+        head = ex.args[1]
+        bound = Set{Symbol}()
+        bindings = Any[]
+        for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+            if Meta.isexpr(b, :(=), 2)
+                push!(bindings, Expr(:(=), b.args[1], _hsubst(b.args[2],
+                    _shadowed_map(map, bound, Any[b.args[2]], ex); shadow)))
+                b = b.args[1]
+            else
+                push!(bindings, b)
+            end
+            Meta.isexpr(b, :(::)) && (b = b.args[1])
+            _binder_symbols!(bound, b)
+        end
+        head = Meta.isexpr(head, :block) ? Expr(:block, bindings...) : only(bindings)
+        return Expr(:let, head, _hsubst(ex.args[2],
+            _shadowed_map(map, bound, Any[ex.args[2]], ex); shadow))
     elseif h === :call && !isempty(ex.args)
         f = ex.args[1]
         if f isa Symbol && _hsubst(f, map) isa GlobalRef
@@ -9544,18 +9595,50 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
 end
 
 # The map inside the body of `lambda` under `shadow = true`.
-function _shadowed_map(map::AbstractDict, lambda::Expr)
-    params = _param_names!(Set{Symbol}(), lambda.args[1])
+_shadowed_map(map::AbstractDict, lambda::Expr) = _shadowed_map(map,
+    _param_names!(Set{Symbol}(), lambda.args[1]), Any[lambda.args[2]], lambda)
+# The map where `params` (the names `scope` binds) hide their entries: a
+# value that the code in `parts` reads and that mentions one fails closed.
+function _shadowed_map(map::AbstractDict, params::Set{Symbol}, parts, scope)
     inner = filter(kv -> !(_symbol_in(first(kv), params)), map)
-    read = _all_symbols!(Set{Symbol}(), lambda.args[2])
+    read = Set{Symbol}()
+    foreach(p -> _all_symbols!(read, p), parts)
     for (k, v) in inner
         _symbol_in(k, read) || continue
         captured = intersect(_all_symbols!(Set{Symbol}(), v), params)
         isempty(captured) || throw(ArgumentError(
-            "substituting `$k` → `$v` into `$lambda` would capture its " *
+            "substituting `$k` → `$v` into `$scope` would capture its " *
             "parameter(s) $(join(("`$p`" for p in sort!(collect(captured))), ", "))"))
     end
     return inner
+end
+
+# The names a call's body reads from the calls around it (§12 "free names
+# resolve in the caller"): every name of `enclosing` the call neither takes
+# as an argument nor binds (`own`).
+_caller_reads(enclosing::AbstractDict, own::AbstractDict) =
+    Dict{Symbol,Any}(k => v for (k, v) in enclosing if !_hsubst_haskey(own, k))
+
+# `ex` with the call's own names (`own`: arguments and binders) and the
+# names it reads from its callers (`reads`) substituted in one pass, so that
+# neither replaces a name inside a value the other inserts. A caller's value
+# stays out of a lambda, generator or `let` in the body that binds its name,
+# and one that would land under such a binder fails closed (`shadow`).
+function _hsubst_scoped(ex, own::AbstractDict, reads::AbstractDict)
+    isempty(reads) && return _hsubst(ex, own)
+    _hsubst(ex, reads; shadow = true)
+    marks = Dict{Symbol,Any}()
+    values = Dict{Symbol,Any}()
+    for (name, value) in reads
+        if value isa Union{Symbol,Expr}
+            mark = gensym(name)
+            marks[name] = mark
+            values[mark] = value
+        else
+            marks[name] = value
+        end
+    end
+    return _hsubst(_hsubst(ex, marks; shadow = true), merge(own, values))
 end
 
 # The names a `->` parameter list binds: `x`, `(x, y; k)`, `x::T`, `x = d`, `xs...`.
@@ -9757,7 +9840,8 @@ end
 
 function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
                               data::Set{Symbol},
-                              used::_ScopeExpansion, chain)
+                              used::_ScopeExpansion, chain;
+                              enclosing::AbstractDict = Dict{Symbol,Any}())
     sm = _resolve_submodel(callexpr, mod)::RKPPLSubmodel
     _check_submodel_cycle(sm, chain)
     callargs = _bind_submodel_arguments(callexpr, sm)
@@ -9802,6 +9886,7 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     _instantiate_documentation!(used, scope, sm)
     submap = _submodel_substitution(sm, stmts, ret,
         callargs, data, _NsRoot(lhs, nothing, scope, used), keep)
+    reads = _caller_reads(enclosing, submap)
     # Body definitions call functions visible in the submodel's OWN module
     # (functions as values); resolution precedes substitution (`GlobalRef`
     # heads and function values pass `_hsubst` intact).
@@ -9813,19 +9898,20 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     observes = Set{Symbol}(a for a in _submodel_args(sm)
         if get(submap, a, nothing) isa Symbol && _symbol_in(submap[a], data))
     observed && ret isa Symbol && push!(observes, ret)
-    out = Any[_hsubst(_resolve_submodel_stmt(_hsubst(
+    out = Any[_hsubst_scoped(_resolve_submodel_stmt(_hsubst(
         _module_observation_laws(st, observes, sm.mod), functions),
-        sm, bodynames; observes), submap)
+        sm, bodynames; observes), submap, reads)
         for st in stmts]
     stream && !observed && (out = _generative_stream_stmts(out, submap[ret], data))
     # Every latent call binds its return value. An observed stream already
     # binds the response column, so it has no trailing assignment.
-    observed || push!(out, Expr(:(=), lhs, _hsubst(_resolve_module_calls(
+    observed || push!(out, Expr(:(=), lhs, _hsubst_scoped(_resolve_module_calls(
         _hsubst(ret, functions),
         sm.mod, bodynames, "submodel `$(sm.name)` return `$(repr(ret))`";
-        values = false), submap)))
-    # The third value says whether the statements end in that return binding.
-    return sm, out, !observed
+        values = false), submap, reads)))
+    # The third value says whether the statements end in that return binding;
+    # the fourth is what a call the body makes reads as its callers' names.
+    return sm, out, !observed, merge(enclosing, submap)
 end
 
 function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
@@ -9876,8 +9962,8 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
         (st.args[1] isa Symbol || Meta.isexpr(st.args[1], :ref))) || return st
     rhs = st.args[2]
     _is_levels_binding_rhs(rhs) && return st
-    # Free value names refer to the calling program (§12): the caller's
-    # lowering resolves them once the expansion has scoped the locals.
+    # Free value names resolve in the caller (§12): the expansion substitutes
+    # the enclosing calls' names, and the calling program's lowering the rest.
     return Expr(:(=), st.args[1], _resolve_module_calls(rhs, sm.mod, names,
         "submodel `$(sm.name)` definition `$(st.args[1]) = $(repr(rhs))`";
         values = false))
@@ -9935,14 +10021,15 @@ end
 # Rewrite a `@plate` block, replacing each per-cell submodel-call cell with the
 # submodel's inlined `i`-indexed cell statements; other cells pass through.
 function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
-        used::_ScopeExpansion, chain; generated)
+        used::_ScopeExpansion, chain; generated,
+        enclosing::AbstractDict = Dict{Symbol,Any}())
     loop = pl.args[end]::Expr
     asg = loop.args[1]::Expr
     ivar = asg.args[1]::Symbol
     body = loop.args[2]::Expr
     cells = Any[]
     for c in body.args
-        _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; generated)
+        _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; generated, enclosing)
     end
     newloop = Expr(:for, asg, Expr(:block, cells...))
     return Expr(:macrocall, pl.args[1:end-1]..., newloop)
@@ -9951,16 +10038,18 @@ end
 # Expand one plate cell into `cells`, recursively (a per-cell body may call a
 # per-cell submodel in turn; it resolves in the enclosing submodel's module).
 function _expand_cell_stmt!(cells, c, ivar::Symbol, mod::Module,
-        data::Set{Symbol}, used::_ScopeExpansion, chain; generated)
+        data::Set{Symbol}, used::_ScopeExpansion, chain; generated,
+        enclosing::AbstractDict = Dict{Symbol,Any}())
     call = _cell_submodel_call(c, ivar, mod)
     if call === nothing
         push!(cells, c)
     else
-        sm, gen = _expand_cell_submodel(call[1], call[2], ivar, mod, data,
-            used, chain; generated)
+        sm, gen, visible = _expand_cell_submodel(call[1], call[2], ivar, mod, data,
+            used, chain; generated, enclosing)
         inner = RKPPLSubmodel[chain; sm]
         for g in gen
-            _expand_cell_stmt!(cells, g, ivar, sm.mod, data, used, inner; generated)
+            _expand_cell_stmt!(cells, g, ivar, sm.mod, data, used, inner; generated,
+                enclosing = visible)
         end
     end
     return cells
@@ -9998,7 +10087,8 @@ end
 # desugar the inlined statements flow through.
 function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
                                mod::Module, data::Set{Symbol},
-                               used::_ScopeExpansion, chain; generated)
+                               used::_ScopeExpansion, chain; generated,
+                               enclosing::AbstractDict = Dict{Symbol,Any}())
     col = colref.args[1]::Symbol
     sm = _resolve_submodel(callexpr, mod)::RKPPLSubmodel
     _check_submodel_cycle(sm, chain)
@@ -10100,22 +10190,24 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         haskey(scope.locals, nm) || continue
         submap[nm] = pop!(scope.locals, nm)
     end
+    reads = _caller_reads(enclosing, submap)
     body_names = union(argset, Set{Symbol}(keys(submap)))
     out = Any[]
     for st in stmts
         if generated || _plate_loop(st) !== nothing
             st = _resolve_submodel_stmt(st, sm, body_names; observes=argset, generated)
         end
-        push!(out, _hsubst(st, submap))
+        push!(out, _hsubst_scoped(st, submap, reads))
     end
-    out = _cell_program_edits(sm, out, scope, ivar, used, callargs)
+    out = _cell_program_edits(sm, out, scope, ivar, used, callargs; enclosing)
     # Compound-return latent: bind `col[i]` to the substituted return value.
     if (slot === nothing || latent_stream) && !scan_return
         value = generated ? _resolve_module_calls(ret, sm.mod, body_names,
             "submodel `$(sm.name)` return"; values=false) : ret
-        push!(out, Expr(:(=), colref, _hsubst(value, submap)))
+        push!(out, Expr(:(=), colref, _hsubst_scoped(value, submap, reads)))
     end
-    return sm, out
+    # A call the body makes reads these as its callers' names.
+    return sm, out, merge(enclosing, submap)
 end
 
 # The position in a per-cell call's path of the plate column the cell index
@@ -10173,7 +10265,8 @@ end
 # the end of the cell's body, and a variant's relative edits and those to
 # nested calls apply at every cell. `stmts` are the call's cell statements,
 # already written in the calling program's names.
-function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs)
+function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs;
+        enclosing::AbstractDict = Dict{Symbol,Any}())
     position = _scope_cell_position(ctx, scope)
     if !isempty(sm.fixed)
         key = minimum(keys(sm.fixed))
@@ -10187,6 +10280,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     for (local_name, identifier) in scope.locals
         substitutions[local_name] = Expr(:ref, identifier, ivar)
     end
+    reads = _caller_reads(enclosing, substitutions)
     variant_edits = Tuple{Expr,Module}[]
     for raw in sm.rewrites
         edit = _map_scoped_merge(raw; transform=st -> _hsubst(st, substitutions)) do st
@@ -10195,10 +10289,12 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
                 "`$(repr(_merge_edit_lhs(st)))` of submodel `$(sm.name)` names a cell " *
                 "of a plate in its body, and `$(sm.name)` is itself called in a " *
                 "plate cell; nested plate cells are not supported")
+            # The replacement reads the callers' names as the body does.
+            rhs = _hsubst_scoped(last(st.args), substitutions, reads)
             st = _hsubst(st, substitutions)
             lhs = _replace_scope_path(_merge_edit_lhs(st), (scope.path..., target.path...),
                 (position, ivar))
-            _replace_statement(st, lhs, last(st.args))
+            _replace_statement(st, lhs, rhs)
         end
         push!(variant_edits, (edit, sm.mod))
     end
