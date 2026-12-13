@@ -60,8 +60,8 @@ coordinate_names(reopened.layout)
 In a `merge` edit, declare new inputs before reading them. For example, to
 replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
 The splice inserts `z` before the replacement for `b`. A declaration with no
-earlier use goes at the end of its scope. The same rule applies within
-submodels and plate cells.
+earlier use goes at the end of its scope, also within submodels and plate
+cells.
 
 See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
 
@@ -85,14 +85,14 @@ without_sum_factor(; n=3, scale=1.0, sum_scale=0.1)
 
 ## Coordinates
 
-The layout maps structured constrained parameters to a packed unconstrained vector. Use the layout conversion rather than constructing that vector from an assumed ordering.
+The layout maps structured constrained parameters to a packed unconstrained vector. Convert through the layout rather than assuming an ordering.
 
 ```@example ppl
 parameters = constrain(built.layout, u)
 (; names=coordinate_names(built.layout), parameters)
 ```
 
-The sampler target includes the prior, likelihood and support-transform log Jacobian. A likelihood query excludes the other terms, and a pointwise query retains observation contributions under their response names.
+The sampler target includes the prior, likelihood and support-transform log Jacobian. A likelihood query excludes the other terms; a pointwise query keeps observation contributions under their response names.
 
 ```@example ppl
 likelihood = prepare_query(built, bound, :likelihood)
@@ -180,12 +180,12 @@ Compiled callers may need `Base.invokelatest` for `prepare_query` results.
 `ReactiveKernels.prepare(built.spec; have, want)` accepts public per-cell columns
 such as `Symbol("cells.idx")` and `Symbol("cells.z")` in `have`, cutting their
 producers. Supply one value per authored iteration, in iterator order; values
-may be ragged arrays. Other live parameters can retain the fitted unconstrained
-point and its fitted packing inputs.
+may be ragged arrays. Other live parameters can keep the fitted unconstrained
+point and its packing inputs.
 
 ## Integrating out a linear-Gaussian recurrence
 
-A latent `@scan` whose steps are linear in the previous state with Normal innovations, observed through a Normal law whose location is affine in it, can be integrated out exactly. `marginalize(model, :x)` keeps the model source as written and lowers the recurrence and its observation into a Kalman filter. The sampler then has no coordinates for `x` or its innovations, and the likelihood is the exact marginal density of the observations given the remaining parameters.
+A latent `@scan` linear in its previous state with Normal innovations, observed through a Normal law affine in it, integrates out exactly. `marginalize(model, :x)` keeps the source as written and lowers the recurrence and its observation into a Kalman filter. The sampler then has no coordinates for `x` or its innovations, and the likelihood is the exact marginal density of the observations given the other parameters.
 
 ```@example marginal
 using ReactiveKernelsPPL, Random
@@ -214,7 +214,7 @@ built = build_kernel(plan)
 (; latent=coordinate_names(latent.layout), marginal=coordinate_names(built.layout))
 ```
 
-Each step's coefficients may read parameters, data and the loop index, so irregular gaps and resets where a new series begins are covered. The pointwise query holds each observation's one-step-ahead predictive density. Draws of the integrated-out trajectory come afterward, one per parameter draw, by forward filtering and backward sampling:
+Each step's coefficients may read parameters, data and the loop index, covering irregular gaps and resets where a new series begins. The pointwise query holds each observation's one-step-ahead predictive density. Forward filtering and backward sampling then draw the integrated-out trajectory, one per parameter draw:
 
 ```@example marginal
 u = unconstrain(built.layout, (; level=0.2, sd=0.3, length_scale=1.5, noise=0.2))
@@ -222,7 +222,7 @@ latents = prepare_marginalized_latents(built, plan)
 marginalized_latent_draws(latents, u, Xoshiro(1)).x
 ```
 
-The filter's own values become values of the program when the call names them. These are each observation's one-step-ahead predictive location, variance or scale given the observations before it, and the filtered mean and variance of the state given the observations up to each step. They are queried by name and emitted by `jax_source(built, plan; values = …)` like any other value. The density stays as it was:
+Named in the call, the filter's own values become program values: each observation's one-step-ahead predictive location, variance or scale given earlier observations, and the state's filtered mean and variance up to each step. They are queried by name and emitted by `jax_source(built, plan; values = …)` like any other value. The density is unchanged:
 
 ```@example marginal
 named = marginalize(model(; gap, T = length(y)), :x;
@@ -233,7 +233,7 @@ values_of = prepare_query(built_named, named, (:y_loc, :y_sd, :x_mean))
 values_of(u)
 ```
 
-A `missing` entry of `y` is a step that only predicts: the filter carries the state through it without an update, and the likelihood has no term for it. The draws then condition on the present entries alone, and one program serves every pattern of missing entries:
+A `missing` entry of `y` is a step that only predicts: the filter carries the state through it without an update or likelihood term. The draws condition on the present entries alone, and one program serves every pattern of missing entries:
 
 ```@example marginal
 y_gaps = Union{Missing,Float64}[0.3, missing, -0.1, 0.0, missing, 0.2]
@@ -243,7 +243,7 @@ latents_gaps = prepare_marginalized_latents(built_gaps, with_gaps)
 marginalized_latent_draws(latents_gaps, u, Xoshiro(1)).x
 ```
 
-The observed vector may also be one the model computes, as long as it does not read `x`. Censored rows enter the filter this way (data augmentation). Each censored row's unknown value is a latent bounded by its own range (per-element bounds), and the measured rows join those values in time order. The scan's length is then supplied, and the measured rows are conditioned: their entries' one-step-ahead predictive densities are the likelihood and `:pointwise.measured`, and the censored rows' densities are prior factors. Bound as inputs instead, the measured rows are not conditioned, and the whole density is a prior factor:
+The observed vector may also be computed by the model if it does not read `x`. Censored rows enter the filter this way (data augmentation): each censored row's unknown value is a latent bounded by its own range (per-element bounds), and the measured rows join those values in time order. The scan's length is then supplied, and the measured rows are conditioned: their one-step-ahead predictive densities are the likelihood and `:pointwise.measured`, and the censored rows' densities are prior factors. Bound as inputs instead, the measured rows are not conditioned, and the whole density is a prior factor:
 
 ```@example marginal
 censored = @rkppl begin
@@ -271,7 +271,7 @@ v = zeros(built_censored.layout.total)
 (; coordinates = coordinate_names(built_censored.layout), pointwise = censored_pointwise(v))
 ```
 
-Rows may also observe the state at their steps, `x[step]` with `step` bound integer data, so that a step has several rows or none (several sensors, irregular sampling). The filter then runs over the steps and their rows in order, and the scan's length is supplied:
+Rows may also observe the state at their steps, `x[step]` with `step` bound integer data, so a step has several rows or none (several sensors, irregular sampling). The filter then runs over the steps and their rows in order, and the scan's length is supplied:
 
 ```@example marginal
 sensors = @rkppl begin
@@ -297,7 +297,7 @@ u = zeros(built_rows.layout.total)
     x=marginalized_latent_draws(prepare_marginalized_latents(built_rows, rows), u, Xoshiro(1)).x)
 ```
 
-A `@scan` carrying several arrays, or reading one at a lag above one, has a vector state: name every array it carries, and the filter carries them as one Gaussian state. A local linear trend:
+A `@scan` carrying several arrays, or reading one at a lag above one, has a vector state: name every array it carries, and the filter carries them as one Gaussian state, as in a local linear trend:
 
 ```@example marginal
 trend = @rkppl begin
@@ -361,10 +361,9 @@ The filter requires Normal observations. Nested plates, missing entries or gathe
 ## Adaptive partial centering
 
 Select affine cells when setting up WarmupHMC. Declare their location and
-log-scale as ordinary named values in the model, then pass those names to
-`adaptive_centering_problem`. It is public but not exported, because
-BayesianRegressionModels exports another function of that name; import it
-explicitly:
+log-scale as named model values, then pass those names to
+`adaptive_centering_problem`, which is public but not exported
+(BayesianRegressionModels exports another function of that name); import it:
 
 ```@example adaptive_centering
 using ReactiveKernelsPPL, WarmupHMC, LogDensityProblems, Enzyme
@@ -396,16 +395,16 @@ adaptive = adaptive_centering_problem(built, plan, problem, AutoEnzyme();
 Pass `adaptive` to WarmupHMC with nonlinear adaptation enabled. The selected
 latent starts in its authored non-centered coordinates; the sampler can adapt
 its centering and returns draws in the original model frame. A cell can set
-`target = 1.0` for an authored centered coordinate and `source` for a different
-initial sampler frame. Zero means non-centered; one means centered.
+`target = 1.0` for an authored centered coordinate and `source` for a
+different initial sampler frame (0 non-centered, 1 centered).
 
-Each location or log-scale accepts either a `Real` constant shared by the
-block or a symbol naming a scalar or latent-shaped array in the model graph.
-For a zero-centered block, use
-`cells = (z = (location = 0.0, log_scale = :z_log_scale),)`;
-the zero needs no declaration in the model. Graph values and their derivatives
+Each location or log-scale is a `Real` constant shared by the block or a
+symbol naming a scalar or latent-shaped array in the model graph. A
+zero-centered block uses
+`cells = (z = (location = 0.0, log_scale = :z_log_scale),)`,
+with no declaration for the zero. Graph values and their derivatives
 may depend on unselected latent parameters. The adapter selects identity, positive or bounded
-coordinates, without changing their priors. A real ICAR block, for example, keeps its density
+coordinates without changing their priors; a real ICAR block, for example, keeps its density
 and soft sum constraint.
 
 Any latent or definition can be named. Append a missing one before binding,
@@ -422,15 +421,14 @@ Such a read sees the other cell's model-frame values. The reads order the
 cells into levels, which WarmupHMC maps in order, so re-centering a parent level
 keeps the meaning of the coordinates centred on it. The adapter checks these
 graph dependencies before sampling and refuses own reads and cycles. Nested
-levels need RKPPL 0.1.185 and WarmupHMC 0.3.0 or later.
+levels need WarmupHMC 0.3.0 or later.
 
 A latent random walk or AR(1) series observed only in parts has no good
 fixed frame: written in its innovations, the step size falls as the series
 grows; written in its states, it mixes badly where nothing is observed.
-Mark its `@scan` with `markov_chains(model, :w)` before binding. The
-recurrence qualifies when it is linear-Gaussian in its previous state, as
-for `marginalize`, written centred or non-centred, at top level or in a
-`@plate` cell. RKPPL lowers it in its states, and `adaptive_centering_problem`
+Mark its `@scan` with `markov_chains(model, :w)` before binding. It
+qualifies when linear-Gaussian in its previous state, as for `marginalize`,
+centred or non-centred, at top level or in a `@plate` cell. RKPPL lowers it in its states, and `adaptive_centering_problem`
 gives it one WarmupHMC `MarkovChain` (WarmupHMC 0.3.1 or later), which adapts
 how far to centre each time step. `cells` may then be omitted, or given in the
 same call when neither reads the other's latents. In a `@plate`
@@ -439,14 +437,14 @@ restarting at each index, so no index's centring reads another's states.
 `WarmupHMC.reparam_sources` lists one `(; phi, c)` per marked array, with one
 entry per state; the `markov_chains` docstring gives the count.
 
-RKPPL 0.1.175 with WarmupHMC
-0.2.21 or later prepares one joint endpoint kernel, sharing common graph work
+With WarmupHMC 0.2.21 or later, RKPPL
+prepares one joint endpoint kernel, sharing common graph work
 across selected cells and their location/log-scale roles. It runs once per
 vector and level on a map or inverse, and shares results across scoring
-candidates. Within a level, cells are ordered by packed coordinate, regardless
-of keyword order. Identity
+candidates. Within a level, cells follow packed coordinate order, not
+keyword order. Identity
 maps skip endpoint evaluation. Ordinary AD differentiates the joint graph;
-arrays remain read-only, without concatenation into a new endpoint buffer.
+arrays stay read-only, never concatenated into a new endpoint buffer.
 For Enzyme differentiation through cached matrix endpoints, use the
 `const_array_reshape` repair (dogfood `9c4df614` or later); the acceptance
 suite checks ordinary reverse differentiation and unchanged cached inputs.
