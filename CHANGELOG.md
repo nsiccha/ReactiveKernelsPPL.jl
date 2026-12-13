@@ -171,6 +171,31 @@ Generated kernels on ReactiveKernels 0.2
   density column of an observed `@scan` per group, read by the cell that
   sums it.
 
+## 0.1.414
+
+ReactiveKernelsPPL now supports ReactiveKernels 0.2 as well as 0.1.694
+and later 0.1 releases.
+
+- Generated kernels use `@recipe name = …` when they define a supplied
+  argument or give a name a second producer. Examples include a bound
+  scalar `T` and the checked values of an observed `@scan` array.
+  The same declarations appear in `kernel_expr`, fresh builds and
+  cached builds.
+- A generated plate follows the definitions of values its cells capture.
+  For example, a scan whose initial distribution uses `h = mu + T` emits
+  `h` before the plate that scores the first observation.
+- Generated kernels reconstruct a scan trajectory before computing a
+  quantity such as `sqrt.(h)` from it, including inline scale arguments.
+- Generated parameter transforms follow the definitions of their bounds,
+  including intermediate values such as `h = a + 1`. Packed coordinates
+  keep their original positions.
+- A plate cell that reads a value it holds takes that value as an
+  argument of the same name, as a Julia closure argument shadows the name
+  it captures. It no longer assigns the captured name, which
+  ReactiveKernels 0.2 refuses in a plate cell. For example, each group's
+  density column of an observed `@scan` per group, read by the cell that
+  sums it.
+
 ## 0.1.413
 
 Requires ReactiveKernels 0.1.694. Update older pins before resolving.
