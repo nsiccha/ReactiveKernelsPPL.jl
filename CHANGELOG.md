@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.2
+
+A plate cell can bound its draw by a value it computes from data on
+ReactiveKernels 0.2, as on 0.1. For example,
+
+```julia
+@plate for i in eachindex(bases)
+    lo = mean_floor(bases[i])
+    r[i] ~ restricted(LogNormal(0.0, 1.0), lo, Inf)
+end
+```
+
+and the same prior in a submodel that the cell calls. `build_kernel` failed
+with `Statements are read in order, as in Julia` for these bounds in
+`restricted`, `truncated` and `Uniform`: the generated kernel read the bounds
+above the statement computing them. Generated statements now follow the
+definitions they read in every model.
+
 ## 0.2.1
 
 Plain JAX export of a matrix draw in a plate now works when the matrix

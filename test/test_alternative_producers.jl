@@ -7,7 +7,7 @@
 # declaration, so a model means the same on both.
 module AlternativeProducersTests
 using Test, ReactiveKernelsPPL
-using Distributions: Normal, logpdf
+using Distributions: LogNormal, Normal, Uniform, logpdf
 const R = ReactiveKernelsPPL
 
 statements(def) = filter(s -> !(s isa LineNumberNode), def.args[2].args)
@@ -117,6 +117,85 @@ end
                 variance = exp(a) + 0.5 * variance
             end
             @test Base.invokelatest(q, [a]) ≈ expected
+        end
+    end
+end
+
+# The names a kernel's statements read above the statement that defines them,
+# each with the statement reading it. ReactiveKernels 0.2 refuses these; this
+# finds them in the definition, so on any ReactiveKernels. An argument is
+# defined from the start, and a name with two producers from its first.
+function forward_reads(def)
+    body = statements(def)
+    first_definition = Dict{Symbol,Int}()
+    for (i, s) in enumerate(body), name in R._assigned_names(s)
+        get!(first_definition, name, i)
+    end
+    for a in def.args[1].args[2:end], name in R._bound_target_names(a)
+        delete!(first_definition, name)
+    end
+    return [name => s for (i, s) in enumerate(body) if Meta.isexpr(s, :(=), 2)
+        for name in sort!(collect(R._statement_value_reads!(Set{Symbol}(), s.args[2])))
+        if get(first_definition, name, 0) > i]
+end
+
+# A plate cell's bound computed from data is a column the program reads by
+# name, while binding folds its numbers into the layout. The transform must
+# follow the column (snag `rkppl-bounded-la-c0713d3a`).
+mean_floor(x) = 0.1 * sum(x) / length(x)
+@rkppl floored_scale(basis) = begin
+    floor = mean_floor(basis)
+    rho ~ restricted(LogNormal(0.0, 1.0), floor, Inf)
+    return rho
+end
+
+@testset "a transform follows the data column its bound reads" begin
+    # A forward read, and the same statements in order.
+    @test only(forward_reads(:(f(x) = begin
+        y = z + x
+        z = 2x
+    end))).first === :z
+    @test isempty(forward_reads(:(f(x) = begin
+        z = 2x
+        y = z + x
+    end)))
+
+    data = (; bases = [[1.0, 2.0, 3.0], [4.0, 6.0]], y = [0.3, -0.2])
+    lo = mean_floor.(data.bases)
+    above(u) = (lo .+ exp.(u), sum(u))
+    cell(law) = quote
+        @plate for i in eachindex(bases)
+            lo = mean_floor(bases[i])
+            r[i] ~ $law
+        end
+        y .~ Normal.(r, 1.0)
+    end
+    models = [
+        # One floor per member, from the submodel each cell calls.
+        (quote
+            @plate for i in eachindex(bases)
+                m[i] ~ floored_scale(bases[i])
+                r[i] = m[i]
+            end
+            y .~ Normal.(r, 1.0)
+        end, LogNormal(0, 1), above),
+        (cell(:(restricted(LogNormal(0.0, 1.0), lo, Inf))), LogNormal(0, 1), above),
+        (cell(:(restricted(Normal(0.0, 1.0), -Inf, lo))), Normal(),
+            u -> (lo .- exp.(u), sum(u))),
+        (cell(:(Uniform(lo, lo + 2.0))), Uniform.(lo, lo .+ 2),
+            u -> (p = @.(inv(1 + exp(-u))); (lo .+ 2 .* p, sum(@.(log(2 * p * (1 - p))))))),
+    ]
+    for (ast, prior, transform) in models
+        plan = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        @test isempty(forward_reads(kernel_expr(plan, assign_layout(plan))))
+        cache = KernelBuildCache()
+        for built in (build_kernel(plan), build_kernel(plan; cache), build_kernel(plan; cache))
+            density = prepare_query(built, plan, :sampler)
+            for u in ([0.4, -0.7], [-1.1, 0.2])
+                r, logjac = transform(u)
+                @test Base.invokelatest(density, u) ≈
+                    sum(logpdf.(prior, r)) + sum(logpdf.(Normal.(r, 1), data.y)) + logjac
+            end
         end
     end
 end
