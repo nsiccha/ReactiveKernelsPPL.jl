@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.422
+
+ReactiveKernelsPPL now depends on Treebars (0.1.14, at ReactiveKernels' own
+source pin) instead of loading it as an extension trigger.
+
+- `prepare_sampler(...; progress = node)` and every `prepare_query_ad` method
+  take a Treebars node and show their preparation on it in phases: "prepare
+  the density program" (or "the query program") and then "prepare its
+  gradient" (or "its derivative"), under which ReactiveKernels' `prepare_ad`
+  shows its own three phases, including the native compile. A vector of factor
+  selections shows one child per selection. `progress = nothing`, the default,
+  records nothing and prepares the same operator, which is called without a
+  `progress` keyword. The form that takes a plan, binding or model with its
+  initial values passes `progress` on in the same way.
+
 ## 0.1.421
 
 When a deterministic `@plate` calls a helper such as `pick(i, n, z)`, the

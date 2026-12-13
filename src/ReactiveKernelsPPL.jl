@@ -31,6 +31,7 @@ using Statistics: mean, std, var
 using SparseArrays: sparsevec
 using PrecompileTools: @setup_workload, @compile_workload
 import MutatingFunctions
+import Treebars
 
 export ColumnRef, ParamName, ColumnData
 export LikelihoodFamily, GaussianFam, BernoulliLogitFam, PoissonLogFam,

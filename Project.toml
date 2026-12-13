@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.421"
+version = "0.1.422"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -16,6 +16,7 @@ Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [weakdeps]
 CategoricalArrays = "324d7699-5711-5eae-9e2f-1d82baa6b597"
@@ -26,7 +27,6 @@ EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
-Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
 WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
 WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
@@ -36,7 +36,7 @@ ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
 ReactiveKernelsPPLDistributionsExt = "Distributions"
 ReactiveKernelsPPLEnzymeExt = "Enzyme"
 ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", "EnzymeCore", "ReactiveKernels", "MutatingFunctions"]
-ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC", "Treebars"]
+ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
 ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
 ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems"]
@@ -47,13 +47,15 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # Runtime source requirements only. Test dependencies and their inherited
 # fork pins live in test/Project.toml; downstream environments do not need them.
 # ReactiveKernels and ReactiveKernelsDistributionKernels use one repository
-# commit. MutatingFunctions is unregistered, and SpecialFunctions carries the
-# numerical repairs used by this package.
+# commit. MutatingFunctions and Treebars are unregistered (Treebars at
+# ReactiveKernels' own pin), and SpecialFunctions carries the numerical repairs
+# used by this package.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e7ec06eb2c8cadd608e1517c73e71a4c42a940d9"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e7ec06eb2c8cadd608e1517c73e71a4c42a940d9", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
+Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
 [compat]
 CategoricalArrays = "0.10, 1"
@@ -66,7 +68,7 @@ LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
 MutatingFunctions = "0.1.6"
 SequentialMonteCarlo = "0.7"
-Treebars = "0.1.5"
+Treebars = "0.1.14"
 WarmupHMC = "0.2.21, 0.3"
 WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
@@ -99,6 +101,7 @@ PrecompileTools = "1.2"
 # A nested plate cell holding a number beside an array copies with concrete
 # types, and JAX lets a callee translate its anonymous function (0.1.593).
 # A law constructed with values is a value a function takes (0.1.610).
+# `prepare_ad` and its siblings take `progress` (0.1.671).
 # Generated kernels declare alternative producers with @recipe for RK 0.2.
 # JAX density functions accept the runtime_checks keyword (0.1.679).
 # JavaScript export preserves package-defined errors in input checks (0.1.694).
