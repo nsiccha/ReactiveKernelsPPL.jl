@@ -117,4 +117,72 @@ end
     check_matrix(bind_matrices([a, [0.5 0.6 0.7]]), 8)
 end
 
+# A matrix draw scaled by a row or a column vector, or multiplied by a matrix,
+# as in BayesianRegressionModels' grouped HSGP, Student-t and correlated
+# varying effects (snag jax-export-of-a-abc4dd7b).
+@rkppl jax_ppl_row_scaled(m, n) = begin
+    s[1:n] .~ LogNormal.(0, 1)
+    z[1:m, 1:n] .~ Normal.(0, 1)
+    b = z .* transpose(s)
+    return sum(b)
+end
+
+@rkppl jax_ppl_column_scaled(m, n) = begin
+    tau ~ LogNormal(0, 1)
+    w[1:m] .~ Gamma.(2, 0.5)
+    z[1:m, 1:n] .~ Normal.(0, 1)
+    b = sqrt.(w) .* (z .* tau)
+    return sum(b)
+end
+
+@rkppl jax_ppl_correlated(m, n, L) = begin
+    tau[1:n] .~ LogNormal.(0, 1)
+    z[1:m, 1:n] .~ Normal.(0, 1)
+    b = z * transpose(tau .* L)
+    return sum(b)
+end
+
+const ROW_SCALED = @rkppl begin
+    @plate for i in eachindex(m)
+        c[i] ~ jax_ppl_row_scaled(m[i], n[i])
+        y[i] ~ Normal(c[i], 1)
+    end
+end
+
+const COLUMN_SCALED = @rkppl begin
+    @plate for i in eachindex(m)
+        c[i] ~ jax_ppl_column_scaled(m[i], n[i])
+        y[i] ~ Normal(c[i], 1)
+    end
+end
+
+# One correlation factor shared by all members, as in BRM.
+const CORRELATED = @rkppl begin
+    @plate for i in eachindex(m)
+        c[i] ~ jax_ppl_correlated(m[i], n, L)
+        y[i] ~ Normal(c[i], 1)
+    end
+end
+
+@testset "A matrix draw broadcasts with vectors and multiplies a matrix" begin
+    # ReactiveKernels before 0.2.5 refused these at export, with "mixing a
+    # packed matrix and an unpacked array" or "`*` on a packed matrix", also
+    # when every member has the same column count.
+    shapes = (([3, 2], [2, 2]), ([3, 2], [1, 1]), ([0, 2, 4], [3, 3, 3]),
+        ([3, 2], [2, 3]), ([1, 3], [3, 1]), ([2, 0, 3], [1, 4, 2]))
+    observed(m) = (; y = 0.1 .* collect(eachindex(m)))
+    for (model, ncoords) in ((ROW_SCALED, (m, n) -> sum(n .+ m .* n)),
+            (COLUMN_SCALED, (m, n) -> sum(1 .+ m .+ m .* n)))
+        texts = map(shapes) do (m, n)
+            check_matrix(model(; m, n) | observed(m), ncoords(m, n)).text
+        end
+        @test allequal(texts)
+    end
+    L = [1.0 0.0; 0.3 0.9]
+    texts = map(([3, 2], [0, 2, 4], [1, 3])) do m
+        check_matrix(CORRELATED(; m, n = 2, L) | observed(m), sum(2 .+ 2 .* m)).text
+    end
+    @test allequal(texts)
+end
+
 end

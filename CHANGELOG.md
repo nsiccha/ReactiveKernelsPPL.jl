@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.1
+
+Plain JAX export of a matrix draw in a plate now works when the matrix
+meets a vector or a matrix, as it did before 0.1.418. On the
+ReactiveKernels 0.2 line this release needs 0.2.5; the source pins move
+to it.
+
+Since 0.1.418, `jax_source` refused, for example,
+`z .* transpose(s)`, `sqrt.(w) .* (z .* tau)` and
+`z * transpose(tau .* L)` for `z[1:m, 1:n] .~ Normal.(0, 1)` in a plate
+member. The errors were "mixing a packed matrix and an unpacked array"
+and "`*` on a packed matrix". This happened even when every member had
+the same column count. ReactiveKernels 0.2.5 exports these, and row and
+column counts can both differ by member.
+
+On ReactiveKernels 0.1, export still refuses these expressions.
+`transpose(z)`, `A * z`, `sum(z; dims)` and a product of two matrix
+draws are still refused on every ReactiveKernels release. A one-row or
+one-column `z` beside a longer array, which Julia would repeat, raises
+`DimensionMismatch` when the module runs.
+
 ## 0.2.0
 
 **Breaking.** Julia syntax in a model means what it means in Julia, and
