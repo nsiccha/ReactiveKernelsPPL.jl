@@ -1683,30 +1683,8 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         positions * "]", Vector{E}))
 end
 
-# JAX traces one body for every cell. Each matrix has a dynamic row count
-# and a shared column count. Only the storage shape is static at trace time.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_capacity), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_capacity, args)
-    dims, axis = args
-    N = _jax_cell_dims_rank(ctx, ReactiveKernels._jax_eltype(dims.T), "a cell latent")
-    N == 2 || return ReactiveKernels._jax_literal(0)
-    helper = ReactiveKernels._jax_helper!(ctx, "_ppl_cell_matrix_capacity", """
-def _ppl_cell_matrix_capacity(dims, axis):
-    if axis == 1:
-        return max((d[0] for d in dims), default=0)
-    width = dims[0][1] if dims else 0
-    if any(d[1] != width for d in dims):
-        raise ValueError("matrix cell latents need a common column count in JAX")
-    return width
-""")
-    ReactiveKernels._PyVal(helper * "(" * dims.code * ", " * axis.code * ")", Int, true)
-end
-
-# The packed vector has padding at the end of the entire block. Index
-# columns at the true row stride, repeating the last row as in _rk_pad_rows.
-# Reductions mask those extra rows with the same logical extent.
+# The valid prefix of the padded block is already in Julia column order.
+# RK keeps both runtime dimensions with that prefix across plate boundaries.
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ppl_cell_latent_block), args::Vector{ReactiveKernels._PyVal})
     block, dims = args
@@ -1716,15 +1694,7 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         fieldcount(D) == 2 || ReactiveKernels._jax_error("a dotted cell latent holding a ",
             "rank-", fieldcount(D), " array at each index has no JAX translation yet",
             ReactiveKernels._jax_where(ctx))
-        shape = map(a -> ReactiveKernels._jax_static_scalar!(ctx, a).code, args[3:4])
-        rows = ReactiveKernels._jax_record_field(dims, 1).code
-        helper = ReactiveKernels._jax_helper!(ctx, "_ppl_cell_matrix", """
-def _ppl_cell_matrix(block, rows, height, width):
-    i = jnp.minimum(jnp.arange(height), jnp.maximum(rows - 1, 0))
-    return block[i[:, None] + rows * jnp.arange(width)[None, :]]
-""")
-        code = helper * "(" * join((block.code, rows, shape...), ", ") * ")"
-        return ReactiveKernels._PyVal(code, Matrix{eltype(block.T)}, false, rows, "", 1)
+        return ReactiveKernels._jax_function_call(ctx, reshape, args)
     end
-    ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_block, [block, dims])
+    ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_block, args)
 end
