@@ -325,6 +325,219 @@ _merge_same_program(a, b) = _merge_no_lines(a.ast) == _merge_no_lines(b.ast)
         sum(logpdf.(Normal.(u[2:4][G], 1), Y))
 end
 
+# An added observation of data may read a value defined by an earlier base
+# statement that itself passed that data name (e.g. a submodel call reading `w`,
+# followed by `w .~ Normal.(v.gw, 1.0)`). `_place_merge_inputs!` must keep the
+# added statement after the statements whose names it reads, instead of moving
+# it above its own prerequisite (snag `merge-moves-a-da-85237b8f`).
+@rkppl merge_obs_call(n, w) = begin
+    z[1:n] .~ Normal.(0, 1)
+    gw = 2.0 .* z
+    return z
+end
+
+@testset "merge keeps an added data observation after the definitions it reads" begin
+    base = @rkppl begin
+        v ~ merge_obs_call(n, w)
+    end
+    hand = @rkppl begin
+        v ~ merge_obs_call(n, w)
+        w .~ Normal.(v.gw, 1.0)
+    end
+    before = deepcopy(base.ast)
+    merged = Base.merge(base, quote
+        w .~ Normal.(v.gw, 1.0)
+    end)
+    @test base.ast == before
+    @test _merge_same_program(merged, hand)
+    for n in (0, 3, 5)
+        W = [0.1 * k for k in 1:n]
+        pm = merged(; n) | (; w = W)
+        ph = hand(; n) | (; w = W)
+        @test _plans_equal(lower_rkppl(merged, (; n, w = W); conditioned = (:w,)),
+            lower_rkppl(hand, (; n, w = W); conditioned = (:w,)))
+        bm, bh = build_kernel(pm), build_kernel(ph)
+        @test coordinate_names(bm.layout) == coordinate_names(bh.layout)
+        u = [0.2 * cos(k) for k in 1:n]
+        @test _query(bm.spec, pm, :posterior, u) == _query(bh.spec, ph, :posterior, u)
+        @test _query(bm.spec, pm, :posterior, u) ≈
+            sum(logpdf.(Normal(0, 1), u)) + sum(logpdf.(Normal.(2.0 .* u, 1.0), W))
+        n > 0 && @test _check_gradient(bm.spec, pm, u) ≈ _check_gradient(bh.spec, ph, u)
+    end
+
+    # Combined scoped + model-scope overlay: re-spell a call's local while
+    # appending an observation of the data argument the call passes.
+    scoped_overlay = quote
+        v.r[1:n] .~ Normal.(0, 1)
+        v.z = 0.5 .* v.r
+        w .~ Normal.(v.gw, 1.0)
+    end
+    scoped_merged = Base.merge(base, scoped_overlay)
+    scoped_hand = Base.merge(hand, quote
+        v.r[1:n] .~ Normal.(0, 1)
+        v.z = 0.5 .* v.r
+    end)
+    W = [0.1, -0.2, 0.4]
+    ps, psh = scoped_merged(; n = 3) | (; w = W), scoped_hand(; n = 3) | (; w = W)
+    bs, bsh = build_kernel(ps), build_kernel(psh)
+    @test coordinate_names(bs.layout) == coordinate_names(bsh.layout) ==
+        Symbol.(["v.r.1", "v.r.2", "v.r.3"])
+    u3 = [0.3, -0.1, 0.5]
+    @test _query(bs.spec, ps, :posterior, u3) == _query(bsh.spec, psh, :posterior, u3)
+    @test _check_gradient(bs.spec, ps, u3) ≈ _check_gradient(bsh.spec, psh, u3)
+
+    # Indirect dependency chain through an intermediate base definition.
+    base_ind = @rkppl begin
+        v ~ merge_obs_call(n, w)
+        mu = v.gw .+ 1.0
+    end
+    hand_ind = @rkppl begin
+        v ~ merge_obs_call(n, w)
+        mu = v.gw .+ 1.0
+        w .~ Normal.(mu, 1.0)
+    end
+    merged_ind = Base.merge(base_ind, :(w .~ Normal.(mu, 1.0)))
+    @test _merge_same_program(merged_ind, hand_ind)
+    p_ind, p_hind = merged_ind(; n = 3) | (; w = W), hand_ind(; n = 3) | (; w = W)
+    b_ind, b_hind = build_kernel(p_ind), build_kernel(p_hind)
+    @test _query(b_ind.spec, p_ind, :posterior, u3) == _query(b_hind.spec, p_hind, :posterior, u3)
+
+    # Non-cycle: base reads data `w` early, defines an unrelated latent `mu`
+    # later, and the edit observes `w` using `mu` and `z`.
+    base_nc = @rkppl begin
+        n = length(w)
+        mu ~ Normal(0, 1)
+        z[1:n] .~ Normal.(0, 1)
+    end
+    hand_nc = @rkppl begin
+        n = length(w)
+        mu ~ Normal(0, 1)
+        z[1:n] .~ Normal.(0, 1)
+        w .~ Normal.(mu .+ z, 1.0)
+    end
+    merged_nc = Base.merge(base_nc, :(w .~ Normal.(mu .+ z, 1.0)))
+    @test _merge_same_program(merged_nc, hand_nc)
+    p_nc, p_hnc = merged_nc() | (; w = W), hand_nc() | (; w = W)
+    b_nc, b_hnc = build_kernel(p_nc), build_kernel(p_hnc)
+    u4 = [0.2, 0.3, -0.1, 0.5]
+    @test _query(b_nc.spec, p_nc, :posterior, u4) == _query(b_hnc.spec, p_hnc, :posterior, u4)
+
+    # Added `@plate` and `@scan` observations of data stay after their prerequisites.
+    base_plate = @rkppl begin
+        @plate for i in eachindex(w)
+            mu[i] ~ Normal(0, 1)
+        end
+    end
+    hand_plate = @rkppl begin
+        @plate for i in eachindex(w)
+            mu[i] ~ Normal(0, 1)
+        end
+        @plate for i in eachindex(w)
+            w[i] ~ Normal(mu[i], 1.0)
+        end
+    end
+    merged_plate = Base.merge(base_plate, quote
+        @plate for i in eachindex(w)
+            w[i] ~ Normal(mu[i], 1.0)
+        end
+    end)
+    @test _merge_same_program(merged_plate, hand_plate)
+    bp, bhp = build_kernel(merged_plate() | (; w = W)), build_kernel(hand_plate() | (; w = W))
+    @test _query(bp.spec, merged_plate() | (; w = W), :posterior, u3) ==
+        _query(bhp.spec, hand_plate() | (; w = W), :posterior, u3)
+
+    base_scan = @rkppl begin
+        T = length(w)
+        mu ~ Normal(0, 1)
+    end
+    hand_scan = @rkppl begin
+        T = length(w)
+        mu ~ Normal(0, 1)
+        @scan begin
+            w[1] ~ Normal(mu, 1.0)
+            for t in 2:T
+                w[t] ~ Normal(0.5 * w[t - 1] + mu, 1.0)
+            end
+        end
+    end
+    merged_scan = Base.merge(base_scan, quote
+        @scan begin
+            w[1] ~ Normal(mu, 1.0)
+            for t in 2:T
+                w[t] ~ Normal(0.5 * w[t - 1] + mu, 1.0)
+            end
+        end
+    end)
+    @test _merge_same_program(merged_scan, hand_scan)
+    bsc, bhsc = build_kernel(merged_scan() | (; w = W)), build_kernel(hand_scan() | (; w = W))
+    @test _query(bsc.spec, merged_scan() | (; w = W), :posterior, [0.2]) ==
+        _query(bhsc.spec, hand_scan() | (; w = W), :posterior, [0.2])
+
+    # Mixed edit: a new input moves above the call while the data observation stays below it.
+    mixed = Base.merge(base, quote
+        n = 3
+        w .~ Normal.(v.gw, 1.0)
+    end)
+    hand_mixed = @rkppl begin
+        n = 3
+        v ~ merge_obs_call(n, w)
+        w .~ Normal.(v.gw, 1.0)
+    end
+    @test _merge_same_program(mixed, hand_mixed)
+
+    # Transitive added chain ending in a data observation stays below the call it reads.
+    chained = Base.merge(base, quote
+        mu = v.gw .+ 0.5
+        w .~ Normal.(mu, 1.0)
+    end)
+    hand_chained = @rkppl begin
+        v ~ merge_obs_call(n, w)
+        mu = v.gw .+ 0.5
+        w .~ Normal.(mu, 1.0)
+    end
+    @test _merge_same_program(chained, hand_chained)
+
+    # Pre-conditioned data name stays appended even without base reads on the RHS.
+    base_cond = @rkppl begin
+        s = length(w)
+        a ~ Normal(0, s)
+    end
+    merged_cond = Base.merge(base_cond | (; w = W), :(w .~ Normal.(0, 1.0)))
+    @test _merge_same_program(merged_cond, @rkppl begin
+        s = length(w)
+        a ~ Normal(0, s)
+        w .~ Normal.(0, 1.0)
+    end)
+
+    # A fixed observation of data after an earlier read of that data does not
+    # block placing a new declaration that reads it above its consumer.
+    base_prior_obs = @rkppl begin
+        mu = a .+ b .* x
+        x .~ Normal.(0, 1.0)
+        y .~ Normal.(mu, 1.0)
+    end
+    merged_prior_obs = Base.merge(base_prior_obs, :(b ~ Normal(0, length(x))))
+    @test _merge_same_program(merged_prior_obs, @rkppl begin
+        b ~ Normal(0, length(x))
+        mu = a .+ b .* x
+        x .~ Normal.(0, 1.0)
+        y .~ Normal.(mu, 1.0)
+    end)
+    bpo = build_kernel(merged_prior_obs(; a = 0.0) | (; x = [1.0, 2.0], y = [0.5, 1.5]))
+    @test collect(coordinate_names(bpo.layout)) == [:b]
+
+    # Negative control: when the LHS is NOT data, a true cycle is still refused
+    # by definition-before-use (decision 1c6l3c5).
+    base_cycle = @rkppl begin
+        a = b + 1
+        c ~ Normal(0, 1)
+    end
+    merged_cycle = Base.merge(base_cycle, :(b ~ Normal(c, 1)))
+    @test_throws "reads `b` before" lower_rkppl(merged_cycle, (;))
+    # Conditioned on `b`, the same merged model is valid.
+    @test collect(coordinate_names(build_kernel(merged_cycle() | (; b = 2.0)).layout)) == [:c]
+end
+
 # A model text states a law (`c[levels(g)] .~ Normal.(0, sg)`), and an overlay
 # passed to `merge` re-spells it non-centred without editing that text: the
 # overlay's definition of `c` takes the declaration's place and its fresh
