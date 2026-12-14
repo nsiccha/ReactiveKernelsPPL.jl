@@ -70,6 +70,10 @@ the program.
 The analysis runs once, when the model lowers. The program the sampler fits
 is the authored program without its generated statements.
 
+`marginalize` follows the same rule. A latent it names that reaches no
+likelihood term is a generated quantity: its sum is 1, so there is nothing to
+sum out, and `prepare_generated` draws it.
+
 ## Draws
 
 `prepare_generated(bound)` prepares the draw. Call it with packed
