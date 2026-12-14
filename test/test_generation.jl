@@ -412,3 +412,195 @@ end
         @test vg(p) == reference
     end
 end
+
+# A value a fitted `@plate` defines is the model's array, one entry per cell
+# in the range's order. A draw that reads it runs the plate's cell: a
+# generated draw computes its definitions from the supplied parameters, a
+# prior draw from its own draws.
+@testset "draws read the values of a fitted plate" begin
+    model = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            mu[i] = s * x[i]
+            y[i] ~ Normal(mu[i], 1)
+        end
+        @generate begin
+            @plate for i in eachindex(y)
+                yrep[i] ~ Normal(mu[i], 1)
+            end
+            total = sum(mu)
+        end
+    end
+    sources = Tuple[]
+    for n in (0, 3, 11)
+        x = collect(range(0.5, 2.0; length = n))
+        p = model(; x) | (; y = x .+ 0.25)
+        q = prepare_generated(p)
+        cell_sources = map(cell -> ReactiveKernels._program_expression(cell.native), q.inputs.cells)
+        push!(sources, map(ex -> Base.remove_linenums!(deepcopy(ex)), (code_expr(q), cell_sources...)))
+        @test length(cell_sources) == 2
+        @test isconcretetype(only(Base.return_types(q.program,
+            Tuple{Xoshiro,typeof(q.inputs),@NamedTuple{s::Float64}})))
+        for s in (0.7, 1.9), seed in (3, 4)
+            rng = Xoshiro(seed)
+            draw = q((; s), rng)
+            @test draw == q([log(s)], rng)
+            @test keys(draw) == (:yrep, :total)
+            oracle = copy(rng)
+            @test draw.yrep == [rand(oracle, Normal(s * xi, 1)) for xi in x]
+            @test draw.total == sum(s .* x)
+            @test rand(rng) == rand(Xoshiro(seed))
+        end
+    end
+    @test all(==(first(sources)), sources)
+
+    # A prior draw computes the same values from the draws above them.
+    prior = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(x)
+            mu[i] = s * x[i]
+        end
+        w[1:n] .~ Normal.(mu, 1)
+    end
+    for x in (Float64[], [0.5, 1.5, 4.0])
+        q = prepare_prior(prior(; x, n = length(x)))
+        draw = q(Xoshiro(5))
+        oracle = Xoshiro(5)
+        s = rand(oracle, Exponential(1))
+        @test draw == (; s, w = [rand(oracle, Normal(s * xi, 1)) for xi in x])
+    end
+end
+
+# A sampled plate column is a parameter: a generated draw reads it from the
+# supplied draw, while a prior draw draws it in the cell, beside the values
+# that cell computes for its law.
+@testset "draws read the sampled values of a fitted plate" begin
+    model = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            m[i] = s * x[i]
+            z[i] ~ Normal(m[i], 1)
+            mu[i] = 2 * z[i]
+            y[i] ~ Normal(mu[i], 1)
+        end
+        @generate begin
+            @plate for i in eachindex(y)
+                yrep[i] ~ Normal(mu[i], 1)
+            end
+            latent = z
+        end
+    end
+    for x in (Float64[], [0.5, -1.0, 2.0])
+        p = model(; x) | (; y = x .- 0.5)
+        layout = assign_layout(p)
+        q = prepare_generated(p)
+        z = collect(range(-0.4, 0.6; length = length(x)))
+        rng = Xoshiro(11)
+        draw = q((; s = 0.8, z), rng)
+        @test draw == q(unconstrain(layout, (; s = 0.8, z)), rng)
+        oracle = copy(rng)
+        @test draw.yrep == [rand(oracle, Normal(2 * zi, 1)) for zi in z]
+        @test draw.latent == z
+
+        prior = prepare_prior(p)(Xoshiro(12))
+        oracle = Xoshiro(12)
+        s = rand(oracle, Exponential(1))
+        @test prior == (; s, z = [rand(oracle, Normal(s * xi, 1)) for xi in x])
+        @test constrain(layout, unconstrain(layout, prior)).z ≈ prior.z
+    end
+end
+
+# Values computed from other values of the same cell, of an earlier plate and
+# of a definition between them, each from the one cell that defines it.
+@testset "draws read chained values of fitted plates" begin
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            eta[i] = a + b * x[i]
+            rate[i] = exp(eta[i])
+            y[i] ~ Normal(rate[i], 1)
+        end
+        total = sum(rate)
+        @plate for i in eachindex(y)
+            share[i] = rate[i] / total
+            y2[i] ~ Normal(share[i], 1)
+        end
+        @generate begin
+            @plate for i in eachindex(y)
+                yrep[i] ~ Normal(rate[i], 1)
+            end
+            shares = share
+        end
+    end
+    x = [0.1, -0.4, 0.8]
+    q = prepare_generated(model(; x) | (; y = [1.0, 0.0, 3.0], y2 = [0.2, 0.3, 0.5]))
+    for (a, b) in ((0.3, -0.2), (-1.1, 0.9))
+        rng = Xoshiro(9)
+        draw = q((; a, b), rng)
+        rate = exp.(a .+ b .* x)
+        oracle = copy(rng)
+        @test draw.yrep == [rand(oracle, Normal(r, 1)) for r in rate]
+        @test draw.shares ≈ rate ./ sum(rate)
+    end
+end
+
+# A plate's loop variable and its bare cell locals stay in its cell, as in a
+# Julia loop, so a generated statement may use the same names.
+@testset "generated names beside a fitted plate's cell names" begin
+    model = @rkppl begin
+        theta ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            t = theta * x[i]
+            y[i] ~ Normal(t, 1)
+        end
+        @generate begin
+            i = theta
+            @plate for i in eachindex(x)
+                u[i] = x[i] + 1
+            end
+            w = i
+            t = 2 * theta
+        end
+    end
+    x = [1.0, 3.0]
+    q = prepare_generated(model(; x) | (; y = [0.7, 0.1]))
+    @test q((; theta = 1.25), Xoshiro(1)) == (; i = 1.25, u = x .+ 1, w = 1.25, t = 2.5)
+
+    # A function's argument is its own name, not a read of the definition
+    # it computes.
+    lambda = @rkppl begin
+        theta ~ Normal(0, 1)
+        @generate v = map(v -> v + theta, x)
+    end
+    @test prepare_generated(lambda(; x))((; theta = 1.25), Xoshiro(1)) == (; v = x .+ 1.25)
+
+    # A cell that reads its own column other than at its own index is a
+    # recurrence over the plate's index, and is refused as such.
+    function refusal(cell)
+        source = quote
+            theta ~ Normal(0, 1)
+            @generate begin
+                @plate for i in eachindex(groups)
+                    $(cell.args...)
+                end
+            end
+        end
+        data = (; groups = [1.0, 3.0])
+        try
+            prepare_generated(bind_data(lower_rkppl(source, data; mod = @__MODULE__), data))
+        catch e
+            e isa ReactiveKernelsPPL.SurfaceLoweringError || rethrow()
+            return sprint(showerror, e)
+        end
+        return "prepared"
+    end
+    @test occursin("reads `x` without an index", refusal(quote
+        x[i] = groups[i]
+        u[i] = sum(x)
+    end))
+    @test occursin("reads `x[1]`, an entry of `x` other than its own", refusal(quote
+        x[i] = groups[i]
+        u[i] = x[1]
+    end))
+end
