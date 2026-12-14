@@ -131,3 +131,39 @@ end
         _vpo_check(bound, sum; values = (:cnt_cells => identity,))
     end
 end
+
+@testset "a comprehension over a tuple is a vector" begin
+    # As in Julia, where `map` over the same tuple is a tuple.
+    X = [1.0 2.0; 0.5 -1.0]
+    lowered(v) = lower_rkppl(quote
+        b ~ Normal(0.0, 1.0)
+        t = (2.0, -3.0)
+        v = $v
+        m = X * v
+        obs .~ Normal.(m, 1.0)
+    end, (; X, c = [2.0, -3.0], obs = _VPO_OBS); conditioned = (:obs,))
+    for v in (:([b * x for x in (2.0, -3.0)]), :([b * x for x in t]),
+              :([b * x for x in c]), :([b * (5.0k - 2.0) for k in (0.8, -0.2)]))
+        bound = bind_data(lowered(v), (; X, c = [2.0, -3.0], obs = _VPO_OBS))
+        built = build_kernel(bound)
+        sampler = prepare_sampler(built, bound, [0.3];
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        for b in (0.3, -1.2)
+            location(b) = X * [b * x for x in (2.0, -3.0)]
+            expected = logpdf(Normal(), b) + sum(logpdf.(Normal.(location(b), 1.0), _VPO_OBS))
+            g = zeros(1)
+            value, _ = sampler_value_and_gradient!(sampler, g, [b])
+            @test value ≈ expected rtol = 1e-12
+            @test g[1] ≈ -b + sum((_VPO_OBS .- location(b)) .* location(1.0)) rtol = 1e-10
+            @test _vpo_query(built, bound, :v, [b]) ≈ b .* [2.0, -3.0]
+        end
+    end
+    # A range that is an array already is not collected again.
+    source(v) = (bound = bind_data(lowered(v), (; X, c = [2.0, -3.0], obs = _VPO_OBS));
+        string(ReactiveKernelsPPL.kernel_expr(bound, build_kernel(bound).layout)))
+    @test occursin("collect", source(:([b * x for x in t])))
+    @test !occursin("collect", source(:([b * x for x in c])))
+    # refused: as in Julia, a matrix times the tuple `map` returns is not defined.
+    @test_throws ReactiveKernelsPPL.ContractValidationError bind_data(
+        lowered(:(map(x -> b * x, (2.0, -3.0)))), (; X, c = [2.0, -3.0], obs = _VPO_OBS))
+end

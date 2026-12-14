@@ -3,23 +3,19 @@ using Test, LinearAlgebra, Distributions, ReactiveKernels, ReactiveKernelsPPL
 import DifferentiationInterface as DI
 import Enzyme
 
-mutable struct CountingDefinitions
-    entries::Dict{Symbol,Any}
-    reads::Int
-end
-Base.haskey(d::CountingDefinitions, s) = haskey(d.entries, s)
-Base.getindex(d::CountingDefinitions, s) = (d.reads += 1; d.entries[s])
-
 @testset "shared affine definitions are classified once per data analysis" begin
-    entries = Dict{Symbol,Any}(:a0 => :input, :b0 => :input)
+    defs = Dict{Symbol,Any}(:a0 => :input, :b0 => :input)
     for i in 1:24
         a, b = Symbol(:a, i-1), Symbol(:b, i-1)
-        entries[Symbol(:a, i)] = :($a + $b)
-        entries[Symbol(:b, i)] = :($a - $b)
+        defs[Symbol(:a, i)] = :($a + $b)
+        defs[Symbol(:b, i)] = :($a - $b)
     end
-    defs = CountingDefinitions(entries, 0)
-    @test ReactiveKernelsPPL._data_only(:(a24 + b24), Set([:input]), defs)
-    @test defs.reads == length(entries)
+    checked = Dict{Symbol,Bool}()
+    @test ReactiveKernelsPPL._data_only(:(a24 + b24), Set([:input]), defs, Set{Symbol}(), checked)
+    @test checked == Dict(name => true for name in keys(defs))
+    # Walking a definition again at each read takes 2^24 walks here.
+    ReactiveKernelsPPL._data_only(:(a24 + b24), Set([:input]), defs)
+    @test (@allocated ReactiveKernelsPPL._data_only(:(a24 + b24), Set([:input]), defs)) < 10^6
     # A new data environment must not reuse the previous classification.
     @test !ReactiveKernelsPPL._data_only(:(a24 + b24), Set{Symbol}(), defs)
     @test !ReactiveKernelsPPL._data_only(:(a24 + parameter), Set([:input]), defs)

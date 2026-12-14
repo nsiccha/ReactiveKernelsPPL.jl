@@ -23,15 +23,16 @@ function _prior_selection_fixture(n, nobs; prior=:data, iterator=:eachindex)
     definitions = prior === :derived ? Any[:(mu = 2 .* x)] : Any[]
     mean = prior === :mapped ? :(scale[index[j]]) :
         prior === :derived ? :(mu[j]) : :(x[j])
+    extent = iterator === :value ? Any[:(cells = anchor .+ domain)] : Any[]
     ast = quote
         anchor ~ Normal(0, 1)
+        $(extent...)
         @plate for j in $range
             z[j] ~ Normal($mean, 1)
         end
         y .~ Normal.(anchor + sum(z), 1)
     end
-    extent = iterator === :value ? Any[:(cells = anchor .+ domain)] : Any[]
-    ast = Expr(:block, declarations..., definitions..., ast.args..., extent...)
+    ast = Expr(:block, declarations..., definitions..., ast.args...)
     bound = bind_data(lower_rkppl(ast, inputs; conditioned=(:y,)), inputs)
     built = build_kernel(bound)
     z = Float64[0.04i - 0.2 for i in 1:n]
@@ -88,13 +89,12 @@ function _iterator_extent_fixture(n, nobs; iterator=:scan)
     source = iterator === :scan ? :h : iterator === :plate ? :w : :cells
     iterator === :scan_alias && push!(head.args, :(cells = 2 .* h))
     tail = quote
-        anchor ~ Normal(0, 1)
         @plate for j in eachindex($source)
             z[j] ~ Normal($source[j], 1)
         end
         y .~ Normal.(anchor + sum(z), 1)
     end
-    ast = Expr(:block, head.args..., tail.args...)
+    ast = Expr(:block, :(anchor ~ Normal(0, 1)), head.args..., tail.args...)
     inputs = (; domain, y)
     bound = bind_data(lower_rkppl(ast, inputs; conditioned=(:y,)), inputs)
     built = build_kernel(bound)

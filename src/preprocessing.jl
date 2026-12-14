@@ -118,7 +118,7 @@ function preprocessing_recipes(plan::StructuralPlan)
         offset_columns = Any[b.column for b in shape.blocks if b.kind === OffsetTerm]
         offset_sum = isempty(offset_columns) ? nothing :
             foldl((a, c) -> :($a .+ $c), offset_columns)
-        retain_axes = _broadcast_affine(plan, pred) ||
+        retain_axes = _broadcast_affine(plan, pred) || _gathered_location(plan, pred) ||
             _has_located_axes(plan, pred, offset_sum) ||
             (shape.width > 0 && _proven_scalar(plan, offset_sum))
         rows = isempty(scalars) || retain_axes ? 0 : _located_rows_source(plan, pred)
@@ -471,6 +471,89 @@ end
 @inline _ppl_cell_gather(x::ReactiveKernels._CellWindow, index) =
     ReactiveKernels._cell_gather_view(x, index)
 ReactiveKernels._cell_gather_call(::typeof(_ppl_cell_gather)) = true
+
+# Validate that a cross-cell read from an earlier stage of the same `@plate`
+# indexes only entries already computed at or before the current iteration
+# `cur` along `range`. Returns `idx` unchanged so range-offset passes compose
+# without shifting twice. Error paths stay out of line so the hot integer check
+# allocates nothing and remains inactive for Enzyme reverse mode.
+@noinline _throw_plate_index_bounds(range, idx) = throw(BoundsError(range, idx))
+@noinline _throw_plate_later_entry(name::Symbol, idx, cur) = throw(ArgumentError(
+    "plate cell at index $cur reads `$name[$idx]`, a later entry that is not " *
+    "computed yet (only entries up to $cur exist at this iteration)"))
+@noinline _throw_plate_invalid_index(idx) = throw(ArgumentError(
+    "invalid index: $(repr(idx)) of type $(typeof(idx))"))
+
+@inline function _ppl_range_step(range::AbstractUnitRange{<:Integer}, i::Integer)
+    pos = Int(i) - Int(first(range)) + 1
+    (pos < 1 || pos > length(range)) && _throw_plate_index_bounds(range, i)
+    return pos
+end
+@inline function _ppl_range_step(range::StepRange{<:Integer,<:Integer}, i::Integer)
+    q, rem = divrem(Int(i) - Int(first(range)), Int(step(range)))
+    pos = q + 1
+    (rem != 0 || pos < 1 || pos > length(range)) && _throw_plate_index_bounds(range, i)
+    return pos
+end
+function _ppl_range_step(range::AbstractVector, i)
+    pos = findfirst(isequal(i), range)
+    pos === nothing && _throw_plate_index_bounds(range, i)
+    return pos
+end
+
+@inline function _ppl_earlier_index(idx::Integer, cur::Integer,
+        range::AbstractRange{<:Integer}, name::Symbol)
+    idx isa Bool && _throw_plate_index_bounds(range, idx)
+    cur_pos = _ppl_range_step(range, cur)
+    idx_pos = _ppl_range_step(range, idx)
+    idx_pos > cur_pos && _throw_plate_later_entry(name, idx, cur)
+    return idx
+end
+@inline function _ppl_earlier_index(idx::AbstractUnitRange{<:Integer}, cur::Integer,
+        range::AbstractUnitRange{<:Integer}, name::Symbol)
+    isempty(idx) && return idx
+    cur_pos = _ppl_range_step(range, cur)
+    _ppl_range_step(range, first(idx))
+    hi_pos = _ppl_range_step(range, last(idx))
+    hi_pos > cur_pos && _throw_plate_later_entry(name, last(idx), cur)
+    return idx
+end
+function _ppl_earlier_index(idx::AbstractArray, cur, range, name::Symbol)
+    eltype(idx) === Bool && _throw_plate_invalid_index(idx)
+    cur_pos = _ppl_range_step(range, cur)
+    for i in idx
+        if range isa AbstractRange{<:Integer}
+            (i isa Integer && !(i isa Bool)) || _throw_plate_invalid_index(i)
+            idx_pos = _ppl_range_step(range, i)
+            idx_pos > cur_pos && _throw_plate_later_entry(name, i, cur)
+        else
+            idx_pos = _ppl_range_step(range, i)
+            idx_pos > cur_pos && _throw_plate_later_entry(name, i, cur)
+        end
+    end
+    return idx
+end
+function _ppl_earlier_index(::Colon, cur, range, name::Symbol)
+    cur_pos = _ppl_range_step(range, cur)
+    cur_pos < length(range) && _throw_plate_later_entry(name, :(:), cur)
+    return Colon()
+end
+function _ppl_earlier_index(idx, cur, range, name::Symbol)
+    if range isa AbstractVector
+        cur_pos = _ppl_range_step(range, cur)
+        idx_pos = _ppl_range_step(range, idx)
+        idx_pos > cur_pos && _throw_plate_later_entry(name, idx, cur)
+        return idx
+    end
+    _throw_plate_invalid_index(idx)
+end
+
+# Level-plate twin: `cur_level` is the current level label in `lvls = levels(g)`
+# while `idx` indexes the level output vector at 1-based positions `1:length(lvls)`.
+function _ppl_earlier_level_index(idx, cur_level, lvls::AbstractVector, name::Symbol)
+    cur_pos = _ppl_range_step(lvls, cur_level)
+    return _ppl_earlier_index(idx, cur_pos, Base.OneTo(length(lvls)), name)
+end
 
 # Stage lanes of a stopping-ratio response (SB `brm_ordinal` structure 2):
 # observation `i` with level `y[i]` passes stages `1..min(y[i], K-1)` —

@@ -37,7 +37,7 @@ function _rvc_beta_reference(fx, u)
 end
 
 function _rvc_scan(n; singleton = false, family = :stopping, alias = false)
-    hi = singleton || n == 0 ? 1 : :T
+    hi = singleton || n == 0 ? 1 : :(length(y))
     ast = quote
         phi ~ Normal(0, 1)
     end

@@ -20,7 +20,7 @@ include("fixtures/latent_prior_selection.jl")
     @test inputs == saved
     bad = merge(inputs, (; y1=zeros(4)))
     # refused: the whole x likelihood still pairs nine x entries with y1.
-    @test_throws "[x] column length 9 ≠ n_obs 4" bind_data(
+    @test_throws "its laws, of size (9,), do not broadcast with its left side, of size (4,)" bind_data(
         lower_rkppl(ast, bad; conditioned=(:y, :y1)), bad)
 end
 

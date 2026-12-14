@@ -608,7 +608,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
                     st
                 end
             else
-                _merge_plate_override!(out, raw, fixed)
+                _merge_plate_override!(out, raw, fixed, added, edits)
                 push!(added, raw)
             end
             continue
@@ -658,7 +658,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
             match = _merge_declaration_for(matches, !remove && st.head === :(=))
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
-                out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
+                _merge_remove_output!(out, nm, match.definition, added, edits)
                 if !remove
                     push!(out, raw)
                     push!(added, raw)
@@ -817,16 +817,31 @@ function _merge_declaration_for(matches, definition)
     same === nothing ? only(matches) : matches[same]
 end
 
-function _merge_remove_declarations(args, names; inplate = false, definition = nothing)
+# Removing a plate's output rebuilds the plates in `out`, and
+# `_place_merge_inputs!` finds an edit's own statements by identity. Put the
+# rebuilt plates in the edit's lists too, or a plate this edit added stays at
+# the end, below the statement that reads it.
+function _merge_remove_output!(out, name, definition, lists...)
+    rebuilt = IdDict{Any,Any}()
+    kept = _merge_remove_declarations(out, Set{Symbol}((name,)); definition, rebuilt)
+    empty!(out)
+    append!(out, kept)
+    foreach(list -> replace!(st -> get(rebuilt, st, st), list), lists)
+    return out
+end
+
+function _merge_remove_declarations(args, names; inplate = false, definition = nothing,
+        rebuilt = IdDict{Any,Any}())
     out = Any[]
     for raw in args
         loop = _plate_loop(raw)
         if loop !== nothing
             body = _merge_remove_declarations(loop.args[2].args, names;
-                inplate = true, definition)
+                inplate = true, definition, rebuilt)
             any(a -> !(a isa LineNumberNode), body) || continue
-            push!(out, Expr(:macrocall, raw.args[1:end-1]...,
-                Expr(:for, loop.args[1], Expr(:block, body...))))
+            rebuilt[raw] = Expr(:macrocall, raw.args[1:end-1]...,
+                Expr(:for, loop.args[1], Expr(:block, body...)))
+            push!(out, rebuilt[raw])
             continue
         end
         if raw isa Expr && !_is_block_macro(raw)
@@ -844,7 +859,7 @@ function _merge_remove_declarations(args, names; inplate = false, definition = n
     return out
 end
 
-function _merge_plate_override!(out, raw, fixed)
+function _merge_plate_override!(out, raw, fixed, lists...)
     declarations = _complete_plate_declarations(Any[raw])
     names = [_merge_stem(d.lhs) for d in declarations]
     roles = [(name, d.definition) for (name, d) in zip(names, declarations)]
@@ -858,9 +873,7 @@ function _merge_plate_override!(out, raw, fixed)
         match = _merge_declaration_for(matches, d.definition)
         _merge_check_lhs(lhs, match.lhs)
         if match.position == 0
-            kept = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
-            empty!(out)
-            append!(out, kept)
+            _merge_remove_output!(out, nm, match.definition, lists...)
         else
             deleteat!(out, match.position)
         end
@@ -1196,7 +1209,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
-    ast = _authored_statements(source, data, m.mod)
+    ast = _authored_statements(source, union(data, observing), m.mod)
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
@@ -1226,6 +1239,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
+    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
@@ -1634,9 +1648,9 @@ end
 # before either lowering expands scopes or synthesizes definitions.
 function _authored_statements(source, data, mod)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
-    ast = _module_own_heads(_julia_surface_forms(ast), mod)
+    ast = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(ast)), mod)
     _check_definition_order(ast, data)
-    return ast
+    return _separate_plate_locals(ast, data)
 end
 
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
@@ -1649,7 +1663,9 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    ast = _authored_statements(ast, data, mod)
+    # A name in `conditioned` is an input, also when binding has no value for it
+    # yet, as before a first prediction: `eachindex(y)` reads the input `y`.
+    ast = _authored_statements(ast, union(data, observing), mod)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
@@ -1663,6 +1679,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
+    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes)
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
@@ -1690,6 +1707,13 @@ end
 # statement defines, or the statement's own, is Julia's `UndefVarError` and is
 # refused here, naming both lines (user decision `1c6l3c5`). Inside a
 # `@plate` body the same holds for its cells' statements.
+#
+# A cell's own names (`t = …` in the loop body) are not definitions of the
+# enclosing scope. Where that scope defines the same name, Julia has one
+# variable and the loop rebinds it. The two values can be kept apart
+# (`_separate_plate_locals`) unless something would see the other one, which
+# is refused: a read after the loop, and a model-level name defined above the
+# loop, since each of those is an output of the model.
 function _check_definition_order(ast::Expr, data)
     _definition_order!(Any[a for a in ast.args], Set{Symbol}(data), Set{Symbol}(), "")
     return nothing
@@ -1728,8 +1752,12 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
     for (st, line, defs, _) in Iterators.reverse(entries), d in defs
         later[d] = line === nothing ? st : line
     end
+    above = Set{Symbol}()
+    looped = Dict{Symbol,Any}()
     for (st, line, defs, reads) in entries
         for r in sort!(collect(reads))
+            haskey(looped, r) && haskey(later, r) &&
+                _rebound_read_failure(r, st, line, looped[r], where)
             r in defined && continue
             haskey(later, r) || continue
             if cell_index !== nothing && r in _cell_indexed_names(stmts, cell_index, defined)
@@ -1739,9 +1767,86 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
             at = own ? "its own statement" : _order_where(later[r])
             _definition_order_failure(r, st, line, at, where)
         end
+        for (name, at) in _plate_cell_assignments(st)
+            isempty(where) && name in above && _sfail("single assignment: `$name` is " *
+                "defined at $(_order_where(later[name])), and the `@plate` cell at " *
+                "$(_order_where(at)) assigns it again. In Julia the loop's assignment " *
+                "rebinds `$name`; a model defines each name once: give the cell's " *
+                "value its own name")
+            looped[name] = at
+        end
+        foreach(d -> delete!(looped, d), defs)
+        union!(above, defs)
         union!(defined, defs)
     end
     return nothing
+end
+
+function _rebound_read_failure(r, st, line, at, where)
+    here = line === nothing ? "`$(repr(st))`" : "the statement at line $(line.line)"
+    _sfail("$where$here reads `$r` after the `@plate` cell at $(_order_where(at)) " *
+        "assigns it: in Julia both are one variable, so this would read the last " *
+        "cell's value. Give the cell's value its own name")
+end
+
+# The names a `@plate`'s cells assign for themselves, each with its line (or
+# statement): `t = …`, also in an inner `@plate`, and what a cell `@scan`
+# computes, its carried arrays (`s[t] = …`, indexed by the scan's variable)
+# included. An output (`c[i] = …`) is indexed by the plate's own variable.
+function _plate_cell_assignments(st)
+    out = Pair{Symbol,Any}[]
+    loop = _plate_loop(st)
+    loop === nothing || _cell_assignments!(out, loop.args[2], _for_variables(loop.args[1]), nothing)
+    return out
+end
+function _cell_assignments!(out, ex, vars, line)
+    ex isa Expr || return out
+    if Meta.isexpr(ex, :(=), 2)
+        lhs = ex.args[1]
+        name = lhs isa Symbol ? lhs : Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
+            !any(v -> any(a -> _expr_has_sym(a, v), lhs.args[2:end]), vars) ? lhs.args[1] : nothing
+        name === nothing || any(p -> first(p) === name, out) ||
+            push!(out, name => something(line, ex))
+    elseif _order_macro(ex) || Meta.isexpr(ex, :block)
+        for a in ex.args
+            a isa LineNumberNode ? (line = a) : _cell_assignments!(out, a, vars, line)
+        end
+    elseif Meta.isexpr(ex, :for)
+        _cell_assignments!(out, ex.args[2], vars, line)
+    end
+    return out
+end
+
+# Give a cell's own name its own spelling (`t#2`) where the enclosing program
+# defines that name too, after the loop (`_check_definition_order`). Every
+# later pass then sees two names for the two values.
+function _separate_plate_locals(ast::Expr, data)
+    any(a -> _plate_loop(a) !== nothing, ast.args) || return ast
+    assigned = Set{Symbol}(_definition_base(st.args[1]) for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && _definition_base(st.args[1]) isa Symbol)
+    defined = Set{Symbol}()
+    foreach(st -> union!(defined, _statement_definitions(st, assigned)), ast.args)
+    taken = union!(_expr_names(ast), data)
+    statements = map(ast.args) do st
+        own = filter(in(defined), first.(_plate_cell_assignments(st)))
+        setdiff!(own, _statement_definitions(st, assigned))
+        isempty(own) && return st
+        spelling = Dict{Symbol,Any}(name => _plate_local_spelling!(taken, name) for name in own)
+        loop = _plate_loop(st)
+        cells = _hsubst(loop.args[2], spelling; shadow = true)
+        return Expr(st.head, st.args[1:end-1]..., Expr(:for, loop.args[1], cells))
+    end
+    return Expr(ast.head, statements...)
+end
+
+function _plate_local_spelling!(taken::Set{Symbol}, name::Symbol)
+    k = 2
+    while Symbol(name, "#", k) in taken
+        k += 1
+    end
+    spelling = Symbol(name, "#", k)
+    push!(taken, spelling)
+    return spelling
 end
 
 # Moving x[i] earlier can resolve a forward read of x[i], but a read of
@@ -1774,7 +1879,8 @@ _order_macro(st) = Meta.isexpr(st, :macrocall) && !isempty(st.args) &&
 
 # The names a statement defines: an assignment's name, a `~`/`.~` left side
 # that no assignment defines (a declaration; observing an assigned name
-# reads it), and what a `@plate` or `@scan` body writes.
+# reads it), and what a `@plate` or `@scan` body writes for the enclosing
+# scope.
 function _statement_definitions(st, assigned::Set{Symbol})
     out = Symbol[]
     if Meta.isexpr(st, :(=), 2)
@@ -1785,6 +1891,7 @@ function _statement_definitions(st, assigned::Set{Symbol})
         b isa Symbol && !(b in assigned) && push!(out, b)
     elseif _order_macro(st)
         _macro_definitions!(out, last(st.args))
+        setdiff!(out, first.(_plate_cell_assignments(st)))
     end
     return out
 end
@@ -4280,6 +4387,47 @@ end
 # (decisions `0qvzfus`, `05g605p`).
 @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
+# A comprehension is always an array, while `map` over a tuple is a tuple:
+# `[f(x) for x in (a, b)]` is `collect(map(x -> f(x), (a, b)))`. `names` are the
+# tuples the model defines, so `t = (a, b); [f(x) for x in t]` reads the same.
+# Every other range keeps the `map` of `_julia_scope_form`, whose result is
+# already an array. A scan keeps its comprehensions (`_julia_surface_forms`).
+_tuple_comprehensions(ast) = _tuple_comprehensions(ast, _tuple_definitions(ast))
+function _tuple_comprehensions(ex, names::Set{Symbol})
+    ex isa Expr || return ex
+    (_symbol_in(ex.head, (:quote, :inert, :meta, :line)) || _is_cell_scan_block(ex)) && return ex
+    out = Expr(ex.head, Any[_tuple_comprehensions(a, names) for a in ex.args]...)
+    Meta.isexpr(out, :comprehension, 1) && Meta.isexpr(only(out.args), :generator, 2) || return out
+    body, range = only(out.args).args
+    Meta.isexpr(range, :(=), 2) && range.args[1] isa Symbol || return out
+    x, itr = range.args
+    Meta.isexpr(itr, :tuple) || itr isa Symbol && itr in names || return out
+    return Expr(:call, GlobalRef(Base, :collect), Expr(:call, :map, Expr(:->, x, body), itr))
+end
+
+# The names a model defines as a tuple: by a tuple literal, or as another name
+# of one. A name that is also defined as anything else is not among them.
+function _tuple_definitions(ast)
+    definitions = Dict{Symbol,Vector{Any}}()
+    _collect_definitions!(definitions, ast)
+    names = Set{Symbol}()
+    while true
+        found = Symbol[n for (n, values) in definitions if n ∉ names &&
+            all(v -> Meta.isexpr(v, :tuple) || v isa Symbol && v in names, values)]
+        isempty(found) && return names
+        union!(names, found)
+    end
+end
+_collect_definitions!(out, ex) = out
+function _collect_definitions!(out, ex::Expr)
+    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return out
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        push!(get!(() -> Any[], out, ex.args[1]), _value_block(ex.args[2]))
+    end
+    foreach(a -> _collect_definitions!(out, a), ex.args)
+    return out
+end
+
 # Outside scans, a one-iterator comprehension or generator uses map.
 # A rectangular comprehension collects a single Julia generator. Its
 # ranges are independent and its result keeps one axis per range.
@@ -6412,6 +6560,696 @@ function _value_design_matrices(defs, data::Set{Symbol})
     return out
 end
 
+_is_earlier_index_head(fn) =
+    fn == GlobalRef(@__MODULE__, :_ppl_earlier_index) ||
+    fn == GlobalRef(@__MODULE__, :_ppl_earlier_level_index)
+
+_contains_earlier_index(ex) = false
+function _contains_earlier_index(ex::Expr)
+    ex.head === :call && !isempty(ex.args) && _is_earlier_index_head(ex.args[1]) && return true
+    return any(_contains_earlier_index, ex.args)
+end
+
+# Non-throwing range classifier for plate splitting: unsupported iterators stay
+# untouched so `_desugar_plate` reports its usual error.
+function _plate_split_range(R)
+    R isa Expr && R.head === :call && !isempty(R.args) || return nothing
+    if R.args[1] === :(:) && length(R.args) in (3, 4)
+        return (:coloncall, R)
+    elseif R.args[1] === :eachindex && length(R.args) == 2 && R.args[2] isa Symbol
+        return (:eachindex, R.args[2])
+    elseif R.args[1] === :axes && length(R.args) == 3 && R.args[2] isa Symbol &&
+            R.args[3] isa Integer && !(R.args[3] isa Bool) && R.args[3] >= 1
+        return (:axes, R.args[2], Int(R.args[3]))
+    elseif R.args[1] === :levels && length(R.args) == 2 && R.args[2] isa Symbol
+        return (:levels, R.args[2])
+    end
+    return nothing
+end
+
+function _plate_split_range_expr(rkind)
+    rkind[1] === :coloncall && return rkind[2]
+    rkind[1] === :eachindex && return Expr(:call, GlobalRef(Base, :eachindex), rkind[2])
+    rkind[1] === :axes && return Expr(:call, GlobalRef(Base, :axes), rkind[2], rkind[3])
+    rkind[1] === :levels && return Expr(:call, GlobalRef(DataAPI, :levels), rkind[2])
+    return nothing
+end
+
+# Names a `@scan` block inside a `@plate` cell exposes to later statements in
+# the same cell: carried arrays (`s[1] = …`, `s[t] = …`, `s[t] ~ …`) and
+# top-level bindings outside its `for` loop.
+function _cell_scan_defined_locals!(out::Set{Symbol}, ex, data::Set{Symbol})
+    ex isa Expr || return out
+    stmts = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+    for st in stmts
+        st isa Expr || continue
+        if Meta.isexpr(st, :(=), 2)
+            b = _definition_base(st.args[1])
+            b isa Symbol && !(b in data) && push!(out, b)
+        elseif _is_sample(st) || _is_broadcast_sample(st)
+            b = _definition_base(st.args[2])
+            b isa Symbol && !(b in data) && push!(out, b)
+        elseif Meta.isexpr(st, :for, 2)
+            body = Meta.isexpr(st.args[2], :block) ? st.args[2].args : Any[st.args[2]]
+            for inner in body
+                inner isa Expr || continue
+                lhs = Meta.isexpr(inner, :(=), 2) ? inner.args[1] :
+                    (_is_sample(inner) || _is_broadcast_sample(inner)) ? inner.args[2] : nothing
+                Meta.isexpr(lhs, :ref) || continue
+                b = _definition_base(lhs)
+                b isa Symbol && !(b in data) && push!(out, b)
+            end
+        end
+    end
+    return out
+end
+
+# Replace `:begin` / `:end` at the top level of an index expression (stopping at
+# nested `:ref`s, whose own endpoints belong to the inner container).
+function _plate_replace_endpoints(ex, first_ex, last_ex)
+    ex === :begin && return first_ex
+    ex === :end && return last_ex
+    ex isa Expr && !(ex.head in (:ref, :quote, :inert)) || return ex
+    changed = false
+    args = Any[]
+    for a in ex.args
+        b = _plate_replace_endpoints(a, first_ex, last_ex)
+        changed |= (b !== a)
+        push!(args, b)
+    end
+    return changed ? Expr(ex.head, args...) : ex
+end
+
+# Split any `@plate` whose cells read another already-computed entry of an
+# indexed output or per-cell latent defined earlier in the same `@plate` (such
+# as `x[c] = b * adm[c]; loc[c] = x[1] + x[c]` or `x[g[c]]`) into sequential
+# `@plate`s over the same range, guarding each cross-cell index with
+# `_ppl_earlier_index` so reading a later (not-yet-computed) entry is an error
+# as in Julia. True recurrences (`x` depending on another cell's `x`) and
+# plates with no cross-cell reads are left unchanged.
+function _split_plate_own_reads(ast::Expr, data::Set{Symbol})
+    taken = union(data, _expr_names(ast))
+    stmts = _split_plate_list(ast.args, data, taken)
+    stmts === ast.args && return ast
+    return Expr(ast.head, stmts...)
+end
+
+function _split_plate_list(args, data::Set{Symbol}, taken::Set{Symbol})
+    changed = false
+    out = Any[]
+    for st in args
+        if _is_generate(st) && length(st.args) == 3
+            body = st.args[3]
+            inner = Meta.isexpr(body, :block) ? body.args : Any[body]
+            split_inner = _split_plate_list(inner, data, taken)
+            if split_inner !== inner
+                changed = true
+                push!(out, Expr(st.head, st.args[1:2]..., Expr(:block, split_inner...)))
+            else
+                push!(out, st)
+            end
+            continue
+        end
+        parts = _split_one_plate(st, data, taken)
+        if length(parts) == 1 && parts[1] === st
+            push!(out, st)
+        else
+            changed = true
+            append!(out, parts)
+        end
+    end
+    return changed ? out : args
+end
+
+function _split_one_plate(st, data::Set{Symbol}, taken::Set{Symbol})
+    st isa Expr && st.head === :macrocall && length(st.args) == 3 &&
+        st.args[1] === Symbol("@plate") || return Any[st]
+    loop = st.args[3]
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol || return Any[st]
+    ivar = loop.args[1].args[1]::Symbol
+    R = loop.args[1].args[2]
+    rkind = _plate_split_range(R)
+    rkind === nothing && return Any[st]
+    raw_stmts = Meta.isexpr(loop.args[2], :block) ? loop.args[2].args : Any[loop.args[2]]
+    entries = Tuple{Union{Nothing,LineNumberNode},Any}[]
+    cur_line = nothing
+    for a in _statement_sequence!(Any[], raw_stmts)
+        if a isa LineNumberNode
+            cur_line = a
+        else
+            push!(entries, (cur_line, a))
+            cur_line = nothing
+        end
+    end
+    m = length(entries)
+    m <= 1 && return Any[st]
+
+    # Step 1: classify definitions of each statement in this plate.
+    def_of = Dict{Symbol,Int}()
+    indexed_names = Set{Symbol}()
+    local_names = Set{Symbol}()
+    is_param = falses(m)
+    function claim_def(nm::Symbol, k::Int, indexed::Bool)
+        if haskey(def_of, nm)
+            def_of[nm] == k && return true
+            return false
+        end
+        def_of[nm] = k
+        push!(indexed ? indexed_names : local_names, nm)
+        return true
+    end
+    for (k, (_, s)) in enumerate(entries)
+        s isa Expr || continue
+        if Meta.isexpr(s, :(=), 2)
+            lhs = s.args[1]
+            if lhs isa Symbol
+                claim_def(lhs, k, false) || return Any[st]
+            elseif Meta.isexpr(lhs, :tuple)
+                for nm in _collect_lhs_binders!(Set{Symbol}(), lhs)
+                    claim_def(nm, k, false) || return Any[st]
+                end
+            elseif Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 &&
+                    lhs.args[1] isa Symbol && lhs.args[2] === ivar
+                nm = lhs.args[1]::Symbol
+                nm in data && continue
+                claim_def(nm, k, true) || return Any[st]
+            end
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs = s.args[2]
+            if Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 &&
+                    lhs.args[1] isa Symbol && lhs.args[2] === ivar
+                nm = lhs.args[1]::Symbol
+                if !(nm in data) && !haskey(def_of, nm)
+                    claim_def(nm, k, true) || return Any[st]
+                    is_param[k] = true
+                end
+            elseif Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) &&
+                    lhs.args[1].args[1] isa Symbol && lhs.args[1].args[2] === ivar
+                nm = lhs.args[1].args[1]::Symbol
+                if !(nm in data) && !haskey(def_of, nm)
+                    claim_def(nm, k, true) || return Any[st]
+                    is_param[k] = true
+                end
+            else
+                sized = _cell_sized_declaration(s)
+                if sized !== nothing && sized.args[1] isa Symbol
+                    nm = sized.args[1]::Symbol
+                    if !(nm in data) && !haskey(def_of, nm)
+                        claim_def(nm, k, false) || return Any[st]
+                        is_param[k] = true
+                    end
+                end
+            end
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            scan_defs = _cell_scan_defined_locals!(Set{Symbol}(), s.args[end], data)
+            for nm in scan_defs
+                claim_def(nm, k, false) || return Any[st]
+            end
+            is_param[k] = _cell_scan_has_sample(s.args[end])
+        elseif _plate_loop(s) !== nothing
+            inner_loop = _plate_loop(s)
+            for c in (Meta.isexpr(inner_loop.args[2], :block) ? inner_loop.args[2].args : Any[inner_loop.args[2]])
+                Meta.isexpr(c, :(=), 2) || continue
+                lhs = c.args[1]
+                if Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) &&
+                        lhs.args[1].args[1] isa Symbol && lhs.args[1].args[2] === ivar
+                    nm = lhs.args[1].args[1]::Symbol
+                    nm in data && continue
+                    claim_def(nm, k, true) || return Any[st]
+                end
+            end
+        end
+    end
+    isempty(indexed_names) && return Any[st]
+
+    # Step 2: collect same-cell, cross-cell, and bare indexed reads per statement.
+    plate_names = keys(def_of)
+    same_reads = [Set{Symbol}() for _ in 1:m]
+    cross_reads = [Set{Symbol}() for _ in 1:m]
+    bare_indexed = [Set{Symbol}() for _ in 1:m]
+
+    function walk_expr!(sr, cr, br, ex, shadow::Set{Symbol})
+        if ex isa Symbol
+            if !(ex in shadow) && ex in plate_names
+                push!(sr, ex)
+                ex in indexed_names && push!(br, ex)
+            end
+            return
+        end
+        ex isa Expr || return
+        h = ex.head
+        h in (:quote, :inert, :meta, :line) && return
+        if h === :kw && length(ex.args) == 2
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        elseif h === :parameters
+            for a in ex.args
+                Meta.isexpr(a, :kw, 2) ? walk_expr!(sr, cr, br, a.args[2], shadow) :
+                    walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+            walk_expr!(sr, cr, br, ex.args[1], shadow)
+            return
+        elseif h === :tuple
+            for a in ex.args
+                Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol ?
+                    walk_expr!(sr, cr, br, a.args[2], shadow) :
+                    walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :generator
+            for it in ex.args[2:end], cl in _generator_clauses(it)
+                Meta.isexpr(cl, :(=), 2) && walk_expr!(sr, cr, br, cl.args[2], shadow)
+            end
+            inner = union(shadow, _generator_binders(ex))
+            for it in ex.args[2:end]
+                Meta.isexpr(it, :filter) && walk_expr!(sr, cr, br, it.args[1], inner)
+            end
+            walk_expr!(sr, cr, br, ex.args[1], inner)
+            return
+        elseif h === :let && length(ex.args) == 2
+            inner = copy(shadow)
+            head = ex.args[1]
+            for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+                b isa LineNumberNode && continue
+                if Meta.isexpr(b, :(=), 2)
+                    walk_expr!(sr, cr, br, b.args[2], inner)
+                    b = b.args[1]
+                end
+                Meta.isexpr(b, :(::)) && (b = b.args[1])
+                _binder_symbols!(inner, b)
+            end
+            _lambda_assigned!(inner, ex.args[2])
+            walk_expr!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif (h === :-> || h === :function) && length(ex.args) == 2
+            inner = union(shadow, _lambda_locals(ex))
+            walk_expr!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif h === :do && length(ex.args) == 2
+            walk_expr!(sr, cr, br, ex.args[1], shadow)
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        elseif h === :for && length(ex.args) == 2
+            for r in _for_ranges(ex.args[1])
+                walk_expr!(sr, cr, br, r, shadow)
+            end
+            inner = union(shadow, _for_variables(ex.args[1]))
+            walk_block!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif h === :ref && !isempty(ex.args)
+            base = ex.args[1]
+            idxs = ex.args[2:end]
+            for idx in idxs
+                walk_expr!(sr, cr, br, idx, shadow)
+            end
+            if base isa Symbol && !(base in shadow) && base in indexed_names
+                if !isempty(idxs) && idxs[1] === ivar && !(ivar in shadow)
+                    push!(sr, base)
+                else
+                    push!(cr, base)
+                end
+            else
+                walk_expr!(sr, cr, br, base, shadow)
+            end
+            return
+        elseif h === :call && !isempty(ex.args)
+            head = ex.args[1]
+            if head isa Expr
+                walk_expr!(sr, cr, br, head, shadow)
+            end
+            for a in ex.args[2:end]
+                walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :(=) && length(ex.args) == 2
+            # Local assignment inside a branch block (`if c; t = 2a; ... end`).
+            lhs = ex.args[1]
+            lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, shadow)
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        end
+        for a in ex.args
+            walk_expr!(sr, cr, br, a, shadow)
+        end
+    end
+
+    function _walk_lhs_indices!(sr, cr, br, lhs, shadow)
+        Meta.isexpr(lhs, :ref) || return
+        for idx in lhs.args[2:end]
+            walk_expr!(sr, cr, br, idx, shadow)
+        end
+        lhs.args[1] isa Expr && _walk_lhs_indices!(sr, cr, br, lhs.args[1], shadow)
+    end
+
+    function walk_block!(sr, cr, br, ex, shadow::Set{Symbol})
+        inner = copy(shadow)
+        stmts = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+        for s in stmts
+            s isa Expr || continue
+            if Meta.isexpr(s, :(=), 2)
+                lhs = s.args[1]
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, inner)
+                walk_expr!(sr, cr, br, s.args[2], inner)
+                lhs isa Symbol && push!(inner, lhs)
+                Meta.isexpr(lhs, :tuple) && _collect_lhs_binders!(inner, lhs)
+            elseif _is_sample(s) || _is_broadcast_sample(s)
+                lhs = s.args[2]
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, inner)
+                walk_expr!(sr, cr, br, s.args[3], inner)
+            else
+                walk_expr!(sr, cr, br, s, inner)
+            end
+        end
+    end
+
+    for (k, (_, s)) in enumerate(entries)
+        sr, cr, br = same_reads[k], cross_reads[k], bare_indexed[k]
+        s isa Expr || continue
+        empty_shadow = Set{Symbol}()
+        if Meta.isexpr(s, :(=), 2)
+            lhs = s.args[1]
+            lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, empty_shadow)
+            walk_expr!(sr, cr, br, s.args[2], empty_shadow)
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs = s.args[2]
+            b = _definition_base(lhs)
+            if b isa Symbol && get(def_of, b, 0) == k
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, empty_shadow)
+            else
+                walk_expr!(sr, cr, br, lhs, empty_shadow)
+            end
+            walk_expr!(sr, cr, br, s.args[3], empty_shadow)
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            walk_block!(sr, cr, br, s.args[end], empty_shadow)
+        elseif _plate_loop(s) !== nothing
+            walk_expr!(sr, cr, br, _plate_loop(s), empty_shadow)
+        else
+            walk_expr!(sr, cr, br, s, empty_shadow)
+        end
+    end
+
+    all(isempty, cross_reads) && return Any[st]
+
+    # Step 3: refuse to split a true recurrence or forward cross-cell read.
+    for k in 1:m, x in cross_reads[k]
+        def_of[x] >= k && return Any[st]
+    end
+
+    # Step 4: two-pass stage assignment (forward min_stage, backward compact).
+    # Keeps parameter declarations in authored order and delays independent
+    # setup statements to their consumer's stage so paired statements stay
+    # together without exporting locals needlessly.
+    min_stage = ones(Int, m)
+    last_param_stage = 0
+    for k in 1:m
+        st_k = 1
+        for nm in same_reads[k]
+            j = def_of[nm]
+            j < k && (st_k = max(st_k, min_stage[j]))
+        end
+        for x in cross_reads[k]
+            j = def_of[x]
+            st_k = max(st_k, min_stage[j] + 1)
+        end
+        if is_param[k] && last_param_stage > 0
+            st_k = max(st_k, last_param_stage)
+        end
+        min_stage[k] = st_k
+        is_param[k] && (last_param_stage = st_k)
+    end
+    n_stages = maximum(min_stage)
+    n_stages <= 1 && return Any[st]
+
+    stage = copy(min_stage)
+    max_allowed = fill(typemax(Int), m)
+    next_param_stage = typemax(Int)
+    for k in m:-1:1
+        bound = max_allowed[k]
+        is_param[k] && (bound = min(bound, next_param_stage))
+        if bound < typemax(Int)
+            stage[k] = max(min_stage[k], bound)
+        end
+        for nm in same_reads[k]
+            j = def_of[nm]
+            j < k && (max_allowed[j] = min(max_allowed[j], stage[k]))
+        end
+        for x in cross_reads[k]
+            j = def_of[x]
+            max_allowed[j] = min(max_allowed[j], stage[k] - 1)
+        end
+        is_param[k] && (next_param_stage = min(next_param_stage, stage[k]))
+    end
+
+    # Do not let splitting silently expose an unindexed whole-vector read of a
+    # plate output defined in an earlier stage (which would read later entries).
+    for k in 1:m, x in bare_indexed[k]
+        stage[def_of[x]] < stage[k] && return Any[st]
+    end
+
+    # Step 5: export cell locals defined in an earlier stage and read in a later one.
+    stage_exports = [Pair{Symbol,Symbol}[] for _ in 1:n_stages]
+    stage_imports = [Pair{Symbol,Symbol}[] for _ in 1:n_stages]
+    for nm in sort!(collect(local_names))
+        s_def = stage[def_of[nm]]
+        readers = Int[]
+        for k in 1:m
+            stage[k] > s_def && nm in same_reads[k] && !(stage[k] in readers) &&
+                push!(readers, stage[k])
+        end
+        isempty(readers) && continue
+        col = _cell_scan_fresh!(taken, Symbol(:_rkppl_split_, nm))
+        push!(stage_exports[s_def], col => nm)
+        for s_use in sort!(readers)
+            push!(stage_imports[s_use], nm => col)
+        end
+    end
+
+    # Step 6: build each stage plate, wrapping cross-cell reads with the
+    # iteration-order check `_ppl_earlier_index` (or `_ppl_earlier_level_index`).
+    range_expr = _plate_split_range_expr(rkind)
+    checker = GlobalRef(@__MODULE__,
+        rkind[1] === :levels ? :_ppl_earlier_level_index : :_ppl_earlier_index)
+    first_ex = rkind[1] === :levels ? 1 : Expr(:call, GlobalRef(Base, :first), range_expr)
+    last_ex = rkind[1] === :levels ? Expr(:call, GlobalRef(Base, :length), range_expr) :
+        Expr(:call, GlobalRef(Base, :last), range_expr)
+    plate_lnn = st.args[2]
+
+    function rewrite_stage_stmt(s, earlier::Set{Symbol}, outer_idx::Ref{Symbol},
+            need_outer::Ref{Bool})
+        isempty(earlier) && return s
+        function rw(ex, shadow::Set{Symbol})
+            ex isa Expr || return ex
+            h = ex.head
+            h in (:quote, :inert, :meta, :line) && return ex
+            if h === :kw && length(ex.args) == 2
+                v = rw(ex.args[2], shadow)
+                return v === ex.args[2] ? ex : Expr(:kw, ex.args[1], v)
+            elseif h === :parameters
+                return _map_expr_args(a -> Meta.isexpr(a, :kw, 2) ?
+                    (v = rw(a.args[2], shadow); v === a.args[2] ? a : Expr(:kw, a.args[1], v)) :
+                    rw(a, shadow), ex)
+            elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+                v = rw(ex.args[1], shadow)
+                return v === ex.args[1] ? ex : Expr(:., v, ex.args[2])
+            elseif h === :tuple
+                return _map_expr_args(a -> Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol ?
+                    (v = rw(a.args[2], shadow); v === a.args[2] ? a : Expr(:(=), a.args[1], v)) :
+                    rw(a, shadow), ex)
+            elseif h === :generator
+                inner = union(shadow, _generator_binders(ex))
+                iters = Any[]
+                changed = false
+                for it in ex.args[2:end]
+                    if Meta.isexpr(it, :filter)
+                        cond = rw(it.args[1], inner)
+                        clauses = Any[Meta.isexpr(cl, :(=), 2) ?
+                            Expr(:(=), cl.args[1], rw(cl.args[2], shadow)) : cl
+                            for cl in it.args[2:end]]
+                        new_it = Expr(:filter, cond, clauses...)
+                        changed |= (new_it != it)
+                        push!(iters, new_it)
+                    elseif Meta.isexpr(it, :(=), 2)
+                        r = rw(it.args[2], shadow)
+                        changed |= (r !== it.args[2])
+                        push!(iters, r === it.args[2] ? it : Expr(:(=), it.args[1], r))
+                    else
+                        push!(iters, it)
+                    end
+                end
+                body_w = rw(ex.args[1], inner)
+                changed |= (body_w !== ex.args[1])
+                return changed ? Expr(:generator, body_w, iters...) : ex
+            elseif h === :let && length(ex.args) == 2
+                inner = copy(shadow)
+                head = ex.args[1]
+                bindings = Meta.isexpr(head, :block) ? head.args : Any[head]
+                new_bindings = Any[]
+                changed = false
+                for b in bindings
+                    if b isa LineNumberNode
+                        push!(new_bindings, b)
+                        continue
+                    end
+                    if Meta.isexpr(b, :(=), 2)
+                        v = rw(b.args[2], inner)
+                        changed |= (v !== b.args[2])
+                        push!(new_bindings, v === b.args[2] ? b : Expr(:(=), b.args[1], v))
+                        lhs_b = Meta.isexpr(b.args[1], :(::)) ? b.args[1].args[1] : b.args[1]
+                        _binder_symbols!(inner, lhs_b)
+                    else
+                        push!(new_bindings, b)
+                        lhs_b = Meta.isexpr(b, :(::)) ? b.args[1] : b
+                        _binder_symbols!(inner, lhs_b)
+                    end
+                end
+                _lambda_assigned!(inner, ex.args[2])
+                body_w = rw(ex.args[2], inner)
+                changed |= (body_w !== ex.args[2])
+                changed || return ex
+                new_head = Meta.isexpr(head, :block) ? Expr(:block, new_bindings...) : only(new_bindings)
+                return Expr(:let, new_head, body_w)
+            elseif (h === :-> || h === :function) && length(ex.args) == 2
+                inner = union(shadow, _lambda_locals(ex))
+                body_w = rw(ex.args[2], inner)
+                return body_w === ex.args[2] ? ex : Expr(h, ex.args[1], body_w)
+            elseif h === :do && length(ex.args) == 2
+                c1 = rw(ex.args[1], shadow)
+                c2 = rw(ex.args[2], shadow)
+                return (c1 === ex.args[1] && c2 === ex.args[2]) ? ex : Expr(:do, c1, c2)
+            elseif h === :for && length(ex.args) == 2
+                head_w = rw_for_head(ex.args[1], shadow)
+                inner = union(shadow, _for_variables(ex.args[1]))
+                body_w = rw_block(ex.args[2], inner)
+                return (head_w === ex.args[1] && body_w === ex.args[2]) ? ex :
+                    Expr(:for, head_w, body_w)
+            elseif h === :ref && length(ex.args) >= 2
+                base = ex.args[1]
+                idxs = Any[rw(a, shadow) for a in ex.args[2:end]]
+                if base isa Symbol && !(base in shadow) && base in earlier
+                    if !(idxs[1] === ivar && !(ivar in shadow))
+                        cur = ivar
+                        if ivar in shadow
+                            if !need_outer[]
+                                need_outer[] = true
+                                outer_idx[] = _cell_scan_fresh!(taken, Symbol(:_rkppl_plate_idx_, ivar))
+                            end
+                            cur = outer_idx[]
+                        end
+                        idx1 = _plate_replace_endpoints(idxs[1], first_ex, last_ex)
+                        idxs[1] = Expr(:call, checker, idx1, cur, range_expr, QuoteNode(base))
+                    end
+                    return Expr(:ref, base, idxs...)
+                end
+                base_w = rw(base, shadow)
+                if base_w === base && all(a === b for (a, b) in zip(idxs, ex.args[2:end]))
+                    return ex
+                end
+                return Expr(:ref, base_w, idxs...)
+            elseif h === :call && !isempty(ex.args)
+                head_w = ex.args[1] isa Expr ? rw(ex.args[1], shadow) : ex.args[1]
+                args_w = Any[rw(a, shadow) for a in ex.args[2:end]]
+                if head_w === ex.args[1] && all(a === b for (a, b) in zip(args_w, ex.args[2:end]))
+                    return ex
+                end
+                return Expr(:call, head_w, args_w...)
+            elseif h === :(=) && length(ex.args) == 2
+                lhs_w = rw_lhs(ex.args[1], shadow)
+                rhs_w = rw(ex.args[2], shadow)
+                return (lhs_w === ex.args[1] && rhs_w === ex.args[2]) ? ex : Expr(:(=), lhs_w, rhs_w)
+            end
+            return _map_expr_args(a -> rw(a, shadow), ex)
+        end
+        function rw_for_head(head, shadow)
+            Meta.isexpr(head, :(=), 2) &&
+                (r = rw(head.args[2], shadow); return r === head.args[2] ? head : Expr(:(=), head.args[1], r))
+            Meta.isexpr(head, :block) && return _map_expr_args(a -> rw_for_head(a, shadow), head)
+            return head
+        end
+        function rw_lhs(lhs, shadow)
+            Meta.isexpr(lhs, :ref) || return lhs
+            b = lhs.args[1] isa Expr ? rw_lhs(lhs.args[1], shadow) : lhs.args[1]
+            idxs = Any[rw(a, shadow) for a in lhs.args[2:end]]
+            b === lhs.args[1] && all(x === y for (x, y) in zip(idxs, lhs.args[2:end])) && return lhs
+            return Expr(:ref, b, idxs...)
+        end
+        function rw_block(ex, shadow::Set{Symbol})
+            inner = copy(shadow)
+            stmts_in = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+            stmts_out = Any[]
+            changed = false
+            for a in stmts_in
+                if !(a isa Expr)
+                    push!(stmts_out, a)
+                    continue
+                end
+                if Meta.isexpr(a, :(=), 2)
+                    lhs_w = rw_lhs(a.args[1], inner)
+                    rhs_w = rw(a.args[2], inner)
+                    b = (lhs_w === a.args[1] && rhs_w === a.args[2]) ? a : Expr(:(=), lhs_w, rhs_w)
+                    a.args[1] isa Symbol && push!(inner, a.args[1])
+                    Meta.isexpr(a.args[1], :tuple) && _collect_lhs_binders!(inner, a.args[1])
+                elseif _is_sample(a) || _is_broadcast_sample(a)
+                    lhs_w = rw_lhs(a.args[2], inner)
+                    rhs_w = rw(a.args[3], inner)
+                    b = (lhs_w === a.args[2] && rhs_w === a.args[3]) ? a : Expr(:call, a.args[1], lhs_w, rhs_w)
+                else
+                    b = rw(a, inner)
+                end
+                changed |= (b !== a)
+                push!(stmts_out, b)
+            end
+            changed || return ex
+            return Meta.isexpr(ex, :block) ? Expr(:block, stmts_out...) : only(stmts_out)
+        end
+        empty_shadow = Set{Symbol}()
+        if Meta.isexpr(s, :(=), 2)
+            lhs_w = rw_lhs(s.args[1], empty_shadow)
+            rhs_w = rw(s.args[2], empty_shadow)
+            return (lhs_w === s.args[1] && rhs_w === s.args[2]) ? s : Expr(:(=), lhs_w, rhs_w)
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs_w = rw_lhs(s.args[2], empty_shadow)
+            rhs_w = rw(s.args[3], empty_shadow)
+            return (lhs_w === s.args[2] && rhs_w === s.args[3]) ? s : Expr(:call, s.args[1], lhs_w, rhs_w)
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            blk = rw_block(s.args[end], empty_shadow)
+            return blk === s.args[end] ? s : Expr(s.head, s.args[1:end-1]..., blk)
+        elseif _plate_loop(s) !== nothing
+            lp = rw(_plate_loop(s), empty_shadow)
+            return lp === _plate_loop(s) ? s : Expr(s.head, s.args[1:end-1]..., lp)
+        end
+        return rw(s, empty_shadow)
+    end
+
+    plates = Any[]
+    for s_idx in 1:n_stages
+        earlier = Set{Symbol}(x for x in indexed_names if stage[def_of[x]] < s_idx)
+        outer_idx = Ref{Symbol}(ivar)
+        need_outer = Ref(false)
+        body_stmts = Any[]
+        for (nm, col) in stage_imports[s_idx]
+            push!(body_stmts, Expr(:(=), nm, Expr(:ref, col, ivar)))
+        end
+        for k in 1:m
+            stage[k] == s_idx || continue
+            lnn, stmt = entries[k]
+            lnn === nothing || push!(body_stmts, lnn)
+            push!(body_stmts, rewrite_stage_stmt(stmt, earlier, outer_idx, need_outer))
+        end
+        for (col, nm) in stage_exports[s_idx]
+            push!(body_stmts, Expr(:(=), Expr(:ref, col, ivar), nm))
+        end
+        if need_outer[]
+            pushfirst!(body_stmts, Expr(:(=), outer_idx[], ivar))
+        end
+        push!(plates, Expr(:macrocall, Symbol("@plate"), plate_lnn,
+            Expr(:for, Expr(:(=), ivar, R), Expr(:block, body_stmts...))))
+    end
+    return plates
+end
+
 # Pre-pass: expand top-level `@plate for i in R ... end` blocks into
 # spliced top-level statements (desugar slice: observations +
 # deterministic cells; per-cell sampled arrays deferred). Spliced
@@ -6425,6 +7263,7 @@ function _expand_plates(args, data::Set{Symbol};
         cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}} = Dict{Symbol,Tuple{Symbol,Symbol}}(),
         cell_geometries::Dict{Symbol,CellGeometry} = Dict{Symbol,CellGeometry}(),
         mod::Module = Main)
+    args = _split_plate_list(args, data, union(data, _expr_names(Expr(:block, args...))))
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
             arg.args[1] isa Symbol)
@@ -6442,6 +7281,7 @@ function _expand_plates(args, data::Set{Symbol};
     # The names a joint cell latent's RHS resolves module bindings around.
     value_names = _program_value_names!(copy(data), Expr(:block, args...))
     plate_locals = Set{Symbol}()
+    prior_defs = Set{Symbol}()
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
     line = 0
     for arg in args
@@ -6463,7 +7303,7 @@ function _expand_plates(args, data::Set{Symbol};
             # value to compute and check in every cell. The program's value
             # names shadow them.
             arg = _base_number_literals(arg, mod, value_names)
-            arg = _hoist_cell_composed_reads(arg, taken, value_names, data)
+            arg = _hoist_cell_composed_reads(arg, taken, value_names, data; prior_defs)
             _check_cell_reads(arg, value_names, data, mod, pl)
             arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
@@ -6494,13 +7334,19 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
-                names = value_names, scalars = _scalar_parameter_names(args))
+                names = value_names, scalars = _scalar_parameter_names(args),
+                prior_defs)
             _array_entry_values!(arrays, definitions)
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
                 push!(expanded, st)
-                Meta.isexpr(st, :(=), 2) && _symbol_haskey(locals, st.args[1]) &&
-                    (spliced[st.args[1]] = (locals[st.args[1]::Symbol], pl))
+                if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+                    if _symbol_haskey(locals, st.args[1])
+                        spliced[st.args[1]] = (locals[st.args[1]::Symbol], pl)
+                    else
+                        push!(prior_defs, st.args[1])
+                    end
+                end
             end
             append!(ctx, stx)
             append!(params, prm)
@@ -6582,12 +7428,8 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
     for name in names
         spelling = name
         if name in plate_locals
-            k = 2
-            while Symbol(name, "#", k) in taken
-                k += 1
-            end
-            spelling = Symbol(name, "#", k)
-            body = _respell_value(body, name, spelling)
+            spelling = _plate_local_spelling!(taken, name)
+            body = _hsubst(body, Dict{Symbol,Any}(name => spelling); shadow = true)
         end
         push!(taken, spelling)
         push!(plate_locals, name)
@@ -6597,26 +7439,10 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
     return Expr(st.head, st.args[1:2]..., Expr(:for, loop.args[1], body)), locals
 end
 
-# Rename a value symbol (never a call head, keyword name or field name).
-_respell_value(ex, from::Symbol, to::Symbol) = ex === from ? to : ex
-function _respell_value(ex::Expr, from::Symbol, to::Symbol)
-    if ex.head === :call && !isempty(ex.args)
-        return Expr(:call, ex.args[1],
-            (_respell_value(a, from, to) for a in ex.args[2:end])...)
-    elseif ex.head === :kw && length(ex.args) == 2
-        return Expr(:kw, ex.args[1], _respell_value(ex.args[2], from, to))
-    elseif ex.head === :. && length(ex.args) == 2 && !(Meta.isexpr(ex.args[2], :tuple))
-        return Expr(:., _respell_value(ex.args[1], from, to), ex.args[2])
-    elseif ex.head === :. && length(ex.args) == 2
-        return Expr(:., ex.args[1], _respell_value(ex.args[2], from, to))
-    end
-    return Expr(ex.head, (_respell_value(a, from, to) for a in ex.args)...)
-end
-
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
-        scalars::Set{Symbol} = Set{Symbol}())
+        scalars::Set{Symbol} = Set{Symbol}(), prior_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -6676,13 +7502,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names)
+            broadcasts, arrays, mod, names, prior_defs)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
-            plate_defs; scalars)
+            plate_defs; scalars, prior_defs)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names)
+            broadcasts, arrays, mod, names, prior_defs)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -6695,10 +7521,10 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         push!(pidx, indexname)
         cells = Any[_cell_index_values(c, ivar, indexname) for c in cells]
     end
-    own = _cell_indexed_names(cells, ivar, data)
+    own = setdiff!(_cell_indexed_names(cells, ivar, data), prior_defs)
     for c in cells
         push!(out, _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx,
-            params, pidx; own)...)
+            params, pidx; own, prior_defs)...)
     end
     return out, ctx, params
 end
@@ -6899,7 +7725,8 @@ end
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
-        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data)
+        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
+        prior_defs::Set{Symbol} = Set{Symbol}())
     indices = _plate_index_values(rkind)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
@@ -6920,13 +7747,46 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     cell_latents = Set{Symbol}(c.args[2].args[1] for c in cells
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
             c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], data) &&
+            !_symbol_in(c.args[2].args[1], prior_defs) &&
             c.args[2].args[2] === ivar)
-    own = _cell_indexed_names(cells, ivar, data)
+    own = setdiff!(_cell_indexed_names(cells, ivar, data), prior_defs)
     scanned = any(_is_cell_scan_fold, cells)
-    function checkrefs(ex)
+    function checkrefs(ex, shadowed::Bool = false)
         ex isa Expr || return
+        if _is_scope_expr(ex)
+            if ex.head === :generator
+                for it in ex.args[2:end], cl in _generator_clauses(it)
+                    Meta.isexpr(cl, :(=), 2) && checkrefs(cl.args[2], shadowed)
+                end
+                inner = shadowed || (ivar in _generator_binders(ex))
+                for it in ex.args[2:end]
+                    Meta.isexpr(it, :filter) && checkrefs(it.args[1], inner)
+                end
+                checkrefs(ex.args[1], inner)
+                return
+            elseif ex.head === :let
+                inner = shadowed
+                head = ex.args[1]
+                for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+                    b isa LineNumberNode && continue
+                    if Meta.isexpr(b, :(=), 2)
+                        checkrefs(b.args[2], inner)
+                        b = b.args[1]
+                    end
+                    Meta.isexpr(b, :(::)) && (b = b.args[1])
+                    inner |= ivar in _binder_symbols!(Set{Symbol}(), b)
+                end
+                inner |= ivar in _lambda_assigned!(Set{Symbol}(), ex.args[2])
+                checkrefs(ex.args[2], inner)
+                return
+            else
+                inner = shadowed || (ivar in _lambda_locals(ex))
+                checkrefs(ex.args[2], inner)
+                return
+            end
+        end
         base = ex.head === :ref ? ex.args[1] : nothing
-        if ex.head === :ref && _expr_has_sym(ex, ivar) && !(base isa Expr) &&
+        if !shadowed && ex.head === :ref && _expr_has_sym(ex, ivar) && !(base isa Expr) &&
                 !any(l -> first(l) === base, locals)
             for index in ex.args[2:end]
                 index === ivar && continue
@@ -6938,11 +7798,16 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 end
             end
         end
-        foreach(checkrefs, ex.args)
+        foreach(a -> checkrefs(a, shadowed), ex.args)
     end
     values = _CellValues(ivar, nothing, indices, data)
     for c in cells
         checkrefs(c)
+        # An indexed output an earlier statement defined (`x[i] = …`) is this
+        # cell's own value from here on, so any read of it but `x[i]` would
+        # read that value in place of the entry it names.
+        read = _other_entry_read(c, ivar, indexedlocals)
+        read === nothing || _cell_read_error(read, ivar, own; scanned)
         if Meta.isexpr(c, :(=), 2)
             lhs, rhs = c.args
             col = lhs isa Symbol ? lhs :
@@ -6971,7 +7836,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1],)) : data
-        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data
+        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data &&
+            lhs.args[1] ∉ prior_defs
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         function arg(ex; object=false, link_family=nothing, mixture_component=false)
@@ -7087,7 +7953,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         end
         response_range = observed_local ? (:eachindex, lhs.args[1]) : rkind
         append!(out, _desugar_cell_sample(Expr(:call, c.args[1], c.args[2], obj),
-            ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx))
+            ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx;
+            prior_defs))
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
@@ -7402,7 +8269,8 @@ _has_crossed_cell_index(ex) = ex isa Expr &&
 # `_plate_column_expr`). Observations in the same plate read those
 # columns (`y[i] ~ Normal(r1[i], s)`) and lower as in a scalar plate.
 function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
-        plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}())
+        plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}(),
+        prior_defs::Set{Symbol} = Set{Symbol}())
     axis = rkind[1] === :levels ? rkind[2] : nothing
     indices = axis === nothing ? _plate_index_values(rkind) : nothing
     locals = Pair{Symbol,Any}[]
@@ -7512,7 +8380,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             "`$(repr(c))` reads a cell local of an array plate; define a " *
             "per-index column (`eta[$ivar] = ...`) and observe it")
         append!(out, _desugar_cell_sample(c, ivar, rkind, line, data,
-            plate_defs, ctx, params, pidx))
+            plate_defs, ctx, params, pidx; prior_defs))
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
@@ -7851,7 +8719,7 @@ end
 # (visible model-wide — documented looseness: desugared locals leak like
 # any top-level det).
 function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
-        pidx::Set{Symbol}; own = ())
+        pidx::Set{Symbol}; own = (), prior_defs::Set{Symbol} = Set{Symbol}())
     c isa Expr || _sfail("cells hold `~` observations and `=` " *
                          "assignments only")
     if c.head === :macrocall && !isempty(c.args) &&
@@ -7864,7 +8732,7 @@ function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
         data)
     if _is_sample(c) || _is_broadcast_sample(c)
         return _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs,
-            ctx, params, pidx; own)
+            ctx, params, pidx; own, prior_defs)
     end
     if c.head === :(=) && length(c.args) == 2
         # A deterministic cell binds a bare local (`t = expr`) or an i-indexed
@@ -8240,7 +9108,7 @@ _expr_has_sym(ex, s::Symbol) = ex === s ||
 # Returns the spliced top-level statement(s); a per-cell parameter records its
 # spec in `params` and emits no top-level statement.
 function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
-        params, pidx::Set{Symbol}; own = ())
+        params, pidx::Set{Symbol}; own = (), prior_defs::Set{Symbol} = Set{Symbol}())
     lhs = c.args[2]
     lhs isa Symbol && _sfail("bare per-cell sample `$lhs ~ ...` does not " *
                              "lower — index the latent (`$lhs[$ivar] ~ ...`) " *
@@ -8256,7 +9124,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         _cell_lhs_error(lhs, ivar)
     col = lhs.args[1]
     obj = c.args[3]
-    if !_symbol_in(col, data) && !_symbol_in(col, plate_defs)
+    if !_symbol_in(col, data) && !_symbol_in(col, plate_defs) && !_symbol_in(col, prior_defs)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         # Per-cell latent PARAMETER: a scalar (undotted) distribution. Its args
         # are shared across cells (a captured scalar) or per-cell (`eta[$ivar]`,
@@ -8305,7 +9173,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
     # The column is packed in this plate's order, so its factor has no
     # further indexed selection. Model-level classification then keeps
     # parameter-derived factors separate from data-derived observations.
-    if _symbol_in(col, plate_defs) && !_symbol_in(col, data)
+    if (_symbol_in(col, plate_defs) || _symbol_in(col, prior_defs)) && !_symbol_in(col, data)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         return Expr[Expr(:call, :.~, col, obj)]
     end
@@ -8410,7 +9278,29 @@ function _cell_read_error(read, ivar, own = (); scanned::Bool = false)
         "`$base` is defined in this `@plate`'s cells, and each cell reads its own " *
         "entry, `$base[$ivar]`. A cell that reads another cell's entry makes the " *
         "cells a recurrence over `$ivar`, which a `@plate` does not express: write " *
-        "the loop over `$ivar` as a top-level `@scan`." * note)
+        "the loop over `$ivar` as a top-level `@scan`, or, if computing `$base` " *
+        "reads no other cell, read `$read` in a later `@plate`." * note)
+end
+
+# The first read in a cell statement of one of `names` at an index other than
+# the cell's own: `x[1]`, `x[min(i, 1)]`, `x[g[i]]`, or nothing. A name a
+# function, `let` or generator rebinds is that scope's own (`_scope_reads!`).
+function _other_entry_read(ex, ivar, names)
+    isempty(names) && return nothing
+    reads = Dict{Symbol,Expr}()
+    function walk(out, e)
+        e isa Expr && !(e.head in (:quote, :inert)) || return out
+        _is_scope_expr(e) && return _scope_reads!(walk, out, e)
+        if Meta.isexpr(e, :ref) && e.args[1] isa Symbol && e.args[1] in names &&
+                !(length(e.args) == 2 && e.args[2] === ivar)
+            push!(out, e.args[1])
+            get!(reads, e.args[1], e)
+        end
+        foreach(a -> walk(out, a), e.args)
+        return out
+    end
+    found = walk(Set{Symbol}(), ex)
+    return isempty(found) ? nothing : reads[minimum(found)]
 end
 
 # The names a plate's cells define per index, other than bound data: indexed
@@ -8494,7 +9384,7 @@ end
 # `taken` and the program's value names (`names`), as an authored cell local
 # would.
 function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Symbol},
-        data::Set{Symbol})
+        data::Set{Symbol}; prior_defs::Set{Symbol} = Set{Symbol}())
     length(st.args) == 3 || return st
     loop = st.args[3]
     (Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
@@ -8512,7 +9402,7 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
             _cell_inner_binders!(locals, c)
         elseif _is_sample(c) || _is_broadcast_sample(c)
             latent = _collect_lhs_binders!(Set{Symbol}(), c.args[2])
-            union!(locals, setdiff!(latent, data))
+            union!(locals, setdiff!(latent, data, prior_defs))
         end
     end
     hoisted = Dict{Any,Symbol}()
@@ -8523,23 +9413,107 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
             # A position inside the part is bound before it: `h[g[i - 1]]`
             # binds `k = i - 1`, then `w = g[k]`, and reads `h[w]`, as the
             # cell lowers that spelling.
-            value = walk(part)
+            value = walk(part, false, false, false)
             name = _cell_scan_fresh!(taken, :_rkppl_cell_read)
             push!(names, name)
             push!(cells, Expr(:(=), name, value))
             return hoisted[part] = name
         end
-        part(e) = e === ivar ? hoist(e) : !(e isa Expr) ? e :
-            _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound) ? hoist(e) :
-            _map_expr_args(part, e)
-        function walk(e)
+        function part(e, conditional::Bool, deferred::Bool, shadowed::Bool)
+            e === ivar && !shadowed && return hoist(e)
             e isa Expr || return e
-            if e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
+            if !conditional && !(deferred && _contains_earlier_index(e)) && !shadowed &&
+                    _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound)
+                return hoist(e)
+            end
+            return _map_expr_args(a -> part(a, conditional, deferred, shadowed), e)
+        end
+        function walk(e, conditional::Bool = false, deferred::Bool = false, shadowed::Bool = false)
+            e isa Expr || return e
+            e.head in (:quote, :inert) && return e
+            if e.head === :if || e.head === :elseif
+                cond = walk(e.args[1], conditional, deferred, shadowed)
+                arms = Any[walk(a, true, deferred, shadowed) for a in e.args[2:end]]
+                cond === e.args[1] && all(a === b for (a, b) in zip(arms, e.args[2:end])) && return e
+                return Expr(e.head, cond, arms...)
+            elseif e.head === :&& || e.head === :||
+                lhs = walk(e.args[1], conditional, deferred, shadowed)
+                rhs = walk(e.args[2], true, deferred, shadowed)
+                lhs === e.args[1] && rhs === e.args[2] && return e
+                return Expr(e.head, lhs, rhs)
+            elseif e.head === :for && length(e.args) == 2
+                head = walk(e.args[1], conditional, deferred, shadowed)
+                inner = shadowed || (ivar in _for_variables(e.args[1]))
+                body_w = walk(e.args[2], conditional, true, inner)
+                head === e.args[1] && body_w === e.args[2] && return e
+                return Expr(:for, head, body_w)
+            elseif _is_scope_expr(e)
+                if e.head === :generator
+                    inner = shadowed || (ivar in _generator_binders(e))
+                    iters = Any[]
+                    changed = false
+                    for it in e.args[2:end]
+                        if Meta.isexpr(it, :filter)
+                            cond = walk(it.args[1], conditional, true, inner)
+                            clauses = Any[Meta.isexpr(cl, :(=), 2) ?
+                                Expr(:(=), cl.args[1], walk(cl.args[2], conditional, deferred, shadowed)) : cl
+                                for cl in it.args[2:end]]
+                            new_it = Expr(:filter, cond, clauses...)
+                            changed |= (new_it != it)
+                            push!(iters, new_it)
+                        elseif Meta.isexpr(it, :(=), 2)
+                            r = walk(it.args[2], conditional, deferred, shadowed)
+                            changed |= (r !== it.args[2])
+                            push!(iters, r === it.args[2] ? it : Expr(:(=), it.args[1], r))
+                        else
+                            push!(iters, it)
+                        end
+                    end
+                    body_w = walk(e.args[1], conditional, true, inner)
+                    changed |= (body_w !== e.args[1])
+                    return changed ? Expr(:generator, body_w, iters...) : e
+                elseif e.head === :let
+                    inner = shadowed
+                    head = e.args[1]
+                    bindings = Meta.isexpr(head, :block) ? head.args : Any[head]
+                    new_bindings = Any[]
+                    changed = false
+                    for b in bindings
+                        if b isa LineNumberNode
+                            push!(new_bindings, b)
+                            continue
+                        end
+                        if Meta.isexpr(b, :(=), 2)
+                            rhs_w = walk(b.args[2], conditional, deferred, inner)
+                            changed |= (rhs_w !== b.args[2])
+                            push!(new_bindings, rhs_w === b.args[2] ? b : Expr(:(=), b.args[1], rhs_w))
+                            lhs_b = Meta.isexpr(b.args[1], :(::)) ? b.args[1].args[1] : b.args[1]
+                            inner |= ivar in _binder_symbols!(Set{Symbol}(), lhs_b)
+                        else
+                            push!(new_bindings, b)
+                            lhs_b = Meta.isexpr(b, :(::)) ? b.args[1] : b
+                            inner |= ivar in _binder_symbols!(Set{Symbol}(), lhs_b)
+                        end
+                    end
+                    inner |= ivar in _lambda_assigned!(Set{Symbol}(), e.args[2])
+                    body_w = walk(e.args[2], conditional, deferred, inner)
+                    changed |= (body_w !== e.args[2])
+                    changed || return e
+                    new_head = Meta.isexpr(head, :block) ? Expr(:block, new_bindings...) : only(new_bindings)
+                    return Expr(:let, new_head, body_w)
+                else
+                    inner = shadowed || (ivar in _lambda_locals(e))
+                    body_w = walk(e.args[2], conditional, true, inner)
+                    return body_w === e.args[2] ? e : Expr(e.head, e.args[1], body_w)
+                end
+            elseif e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
                     !(e.args[1] in locals)
                 args = nothing
                 for k in 2:length(e.args)
                     a = e.args[k]
-                    b = _cell_composed_position(a, ivar) ? part(a) : walk(a)
+                    b = (!shadowed && _cell_composed_position(a, ivar)) ?
+                        part(a, conditional, deferred, shadowed) :
+                        walk(a, conditional, deferred, shadowed)
                     if b !== a
                         args === nothing && (args = copy(e.args))
                         args[k] = b
@@ -8547,9 +9521,9 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
                 end
                 return args === nothing ? e : Expr(:ref, args...)
             end
-            return _map_expr_args(walk, e)
+            return _map_expr_args(a -> walk(a, conditional, deferred, shadowed), e)
         end
-        return walk(ex)
+        return walk(ex, false, false, false)
     end
     binders(ex) = union!(_cell_inner_binders!(Set{Symbol}(), ex), (:begin, :end))
     for c in body
@@ -10398,13 +11372,14 @@ end
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
 function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
-    source = _module_own_heads(_julia_surface_forms(source), sm.mod)
+    source = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(source)), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.
     if check_order
         inputs = union(Set{Symbol}(_submodel_args(sm)), keys(sm.fixed))
         _check_definition_order(Expr(:block, _desugar_destructuring(source.args)...), inputs)
     end
+    source = _separate_plate_locals(source, _submodel_args(sm))
     items = Any[a for a in source.args if !(a isa LineNumberNode)]
     isempty(items) && _sfail("submodel `$(sm.name)` has an empty body")
     ret = last(items)

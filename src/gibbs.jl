@@ -82,7 +82,8 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
     # As `kernel_expr` does: marginalized integers are summed out of `prior`
     # and `likelihood` by one runtime plate over their joint states.
     isempty(plan.marginalized_integers) || (def = _integer_marginal_program(plan, def))
-    statements = Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return]
+    statements = _forward_statements(
+        Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return])
     terms = Any[]
     for name in (:prior, :likelihood, :log_jacobian)
         st = only(s for s in statements if _assigned_name(s) === name)
@@ -151,8 +152,8 @@ end
 """
 One declared integer array updated as a block of a Gibbs sweep.
 
-When every density term that reads the array is a sum over plate cells, each
-reading the array only at its own element, the elements are conditionally
+When every density term that reads the array is a sum over plate cells, one per
+element and each reading the array only at its own, the elements are conditionally
 independent given everything else. All of them are then drawn together and
 exactly: for each support value `s`, one evaluation of those cells with every
 element set to `s` gives each element's log weight for `s`. Otherwise the
@@ -246,6 +247,9 @@ function _gibbs_elementwise_expr(ex, elementwise, dependent, positions=Set{Symbo
             _gibbs_callee(ex.args[1], :_ppl_range_values)
         # A response's selection of a location at every position, in order.
         return item(ex.args[2]) && free(ex.args[3]) && all_positions(ex.args[3])
+    elseif ex.head === :call && length(ex.args) == 3 && _gibbs_callee(ex.args[1], :_ppl_rows)
+        # A location given its response's rows: Julia's broadcast against them.
+        return item(ex.args[2]) && free(ex.args[3])
     end
     return false
 end
@@ -306,6 +310,29 @@ function _gibbs_elementwise_plate(statements, term, elementwise, dependent,
     return rhs.args[2]
 end
 
+_declared_cells(plan, p::ArrayParameter) = prod(_array_dims(plan, p))
+_declared_cells(plan, p::PlateParameter) = _plate_rows(plan, p)
+_declared_cells(plan, p) = p.size
+# How many cells the density term `term` sums: its response's rows, or the
+# entries of the parameter whose prior it is. `nothing` for another term.
+function _term_cells(plan, term::Symbol)
+    for r in plan.responses
+        _lik_name(r.label) === term && return _response_rows(plan, r)
+    end
+    for group in (plan.array_parameters, plan.plate_parameters, plan.vector_parameters), p in group
+        Symbol(:_ppl_prior_, p.name) === term && return _declared_cells(plan, p)
+    end
+    return nothing
+end
+# Whether the cells of `term` read the array `p` one element each. Broadcasting
+# repeats an axis of length one, so several cells can read the same element:
+# one class per row of a matrix (`y .~ Normal.(z, 1)`), or `z[1:1]` beside
+# every row. Those cells belong together.
+function _one_cell_per_element(plan, p, term)
+    n = _term_cells(plan, term)
+    return n === nothing || n == _declared_cells(plan, p)
+end
+
 function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, on_error)
     path = get(layout.name_paths, p.name, (p.name,))
     at = findfirst(st -> _assigned_name(st) === p.name, statements)
@@ -317,7 +344,8 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
     elementwise = _gibbs_elementwise(statements, p.name, dependent, positions)
     plates = [_gibbs_elementwise_plate(statements, t, elementwise, dependent, positions)
         for t in selected]
-    separable = !isempty(plates) && all(!isnothing, plates)
+    separable = !isempty(plates) && all(!isnothing, plates) &&
+        all(t -> _one_cell_per_element(plan, p, t), selected)
     support = _integer_support_expr(p)
     bound, have = _query_bound(plan), _query_have(plan)
     if separable
@@ -476,6 +504,21 @@ function _draw_array_block(block::GibbsArrayBlock, rng, position, values, suppor
         draw[i] = own[_integer_draw_index(rng, _gibbs_weights(logweights))]
     end
     return _gibbs_set(values, block.path, draw)
+end
+
+# The statements that compute the program from the packed coordinates. A name
+# defined again further down, as the unconstrained value `_ppl_int_x` is by its
+# inverse in `x`, serves queries that supply `x`. An update never does, and a
+# plate cell holds one definition per name.
+function _forward_statements(statements)
+    defined = Set{Symbol}()
+    return filter(statements) do st
+        names = _assigned_names(st)
+        isempty(names) && return true
+        again = all(in(defined), names)
+        union!(defined, names)
+        return !again
+    end
 end
 
 # Only split the addition tree the PPL emitter uses for density aggregates.

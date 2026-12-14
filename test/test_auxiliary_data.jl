@@ -67,10 +67,10 @@ function _aux_cell_scale_fixture(n)
     # Preserve the original transform and the cell prior; theta is not a
     # coefficient, and its normal prior is conditional on mu and tau.
     ast = Expr(:block,:(mu ~ Normal(0,5)),:(tau ~ HalfNormal(5)),
-        :(_t2 = theta .+ 1),
         Expr(:macrocall,Symbol("@plate"),LineNumberNode(1),
             Expr(:for,:(i = eachindex(y)),Expr(:block,
                 :(theta[i] ~ Normal(mu,tau)),
+                :(_t2[i] = theta[i] + 1),
                 :(y[i] ~ Normal.(theta[i],_t2[i]))))))
     data = (; y=repeat([0.2,0.5,0.8],cld(n,3))[1:n])
     plan = bind_data(lower_rkppl(ast,data; conditioned=(:y,)),data)

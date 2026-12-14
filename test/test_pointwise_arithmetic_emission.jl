@@ -399,6 +399,39 @@ _gather_vector_only(x::Vector{Float64}) = 2 .* x
     @test transformed == 2 .* u[idx]
 end
 
+# A gather the author names is one value that all its readers share, as in
+# Julia (user decision `0fbe312`). Each reads the name, so a query that supplies
+# the value reaches every one of them, not only those outside arithmetic.
+@testset "a supplied gather reaches every reader" begin
+    g, x = [1, 2, 1, 3, 2], [0.1, 0.5, -0.3, 1.2, 0.7]
+    c, y = [1.1, 0.4, 0.9, 2.0, 1.3], [0.2, 0.9, 0.1, 1.5, 0.8]
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        z[levels(g)] .~ Normal.(0, 1)
+        zg = z[g]
+        mu1 = a .+ zg
+        mu2 = b .* zg .* x
+        c .~ Normal.(mu1, s)
+        y .~ Normal.(mu2, s)
+    end
+    plan = model(; g, x) | (; c, y)
+    built = build_kernel(plan)
+    source = string(kernel_expr(plan, built.layout))
+    @test count("_readonly_gather(", source) == 1
+    u = [0.3, 0.7, 0.2, 0.5, -0.4, 0.9]
+    a, b, s, z = u[1], u[2], exp(u[3]), u[4:6]
+    loglik(zg) = sum(logpdf.(Normal.(a .+ zg, s), c)) +
+        sum(logpdf.(Normal.(b .* zg .* x, s), y))
+    own = prepare(built.spec; have = (:unconstrained, :g, :x, :c, :y), want = :likelihood)
+    @test Base.invokelatest(own, u, g, x, c, y) ≈ loglik(z[g])
+    supplied = prepare(built.spec; have = (:unconstrained, :zg, :x, :c, :y),
+        want = :likelihood)
+    zg = [1.6, 1.7, 1.8, 1.9, 2.0]
+    @test Base.invokelatest(supplied, u, zg, x, c, y) ≈ loglik(zg)
+end
+
 # A level-axis gather `z[g]` reads level codes, a compiler-owned data-only
 # vector (`_ppl_lvx_… = _declared_codes(g, labels)`), not a bound integer
 # column. The codes are one integer position per entry of `g`, so the gather
