@@ -20,6 +20,11 @@ const MIXTURE = @rkppl begin
     z[axes(y, 1)] .~ Categorical(w)
     y .~ Normal.(mu[z], 1.0)
 end
+const WEIGHTED = @rkppl begin
+    mu[1:K] .~ Normal.(0, 5)
+    z[axes(y, 1)] .~ Categorical(w)
+    y .~ Normal.(mu[z], 1.0)
+end
 const Y = [-2.1, -1.9, 2.0, 2.2, 1.8]
 const POINT = (; w = [0.2, 0.3, 0.5], mu = [-2.0, 0.1, 2.0])
 
@@ -98,10 +103,11 @@ end
     @test plan isa ReactiveKernelsPPL.StructuralPlan
     reference = marginalize(COUNTS(; n = 5), :k, :flag) | (; y = [1.2, 2.1])
     same_marginal(marginalize(plan, :k, :flag), reference, (; p = 0.4))
-    # A mixture written in @rkppl, translated to Wren and back.
-    translated = from_wren(to_wren(MIXTURE(; K = 3) | (; y = Y)))
+    # A mixture written in @rkppl, translated to Wren and back. Its weights
+    # are data: `from_wren` has no `Dirichlet` law to read back.
+    translated = from_wren(to_wren(WEIGHTED(; K = 3, w = POINT.w) | (; y = Y)))
     same_marginal(marginalize(translated, :z),
-        marginalize(MIXTURE(; K = 3), :z) | (; y = Y), POINT)
+        marginalize(WEIGHTED(; K = 3, w = POINT.w), :z) | (; y = Y), (; mu = POINT.mu))
 end
 
 @testset "what a bound plan cannot marginalize is refused by name" begin
@@ -116,8 +122,9 @@ end
         @test occursin("not a finite integer parameter", sprint(showerror, err))
     end
     # An observed integer has no state to sum out.
-    conditioned = MIXTURE(; K = 3) | (; y = Y, z = [1, 1, 3, 3, 3])
-    @test_throws ArgumentError marginalize(conditioned, :z)
+    err = try marginalize(COUNTS(; n = 5) | (; y = [1.2, 2.1], k = 3), :k); nothing catch e; e end
+    @test err isa ArgumentError
+    @test occursin("observed", sprint(showerror, err))
     # A recurrence is rewritten before lowering: it needs the model.
     walk = @rkppl begin
         s ~ HalfNormal(1)

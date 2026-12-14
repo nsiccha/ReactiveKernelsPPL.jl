@@ -50,7 +50,7 @@ point(K) = (; alpha = 0.8, v = [0.5 + 0.3 * sin(k) for k in 1:(K - 1)],
     mu = [3 * cos(1.7k) for k in 1:K])
 
 @testset "the stick-breaking weights are a simplex" begin
-    plan = STICK_BREAKING(; K = 5, s0 = S0, s = S) | (; y = Y)
+    plan = marginalize(STICK_BREAKING(; K = 5, s0 = S0, s = S), :z) | (; y = Y)
     built = build_kernel(plan)
     p = point(5)
     u = unconstrain(built.layout, p)
@@ -76,7 +76,8 @@ end
     explicit = STICK_BREAKING(; K = 3, s0 = S0, s = S) | (; y = short)
     explicit_built = build_kernel(explicit)
     p3 = point(3)
-    ue = unconstrain(explicit_built.layout, p3)
+    # The labels are integer state, passed beside the packed coordinates.
+    ue = unconstrain(explicit_built.layout, merge(p3, (; z = ones(Int, length(short)))))
     joint = prepare_query(explicit_built, explicit, :sampler)
     states = vec(collect(Iterators.product(1:3, 1:3, 1:3)))
     summed = logsumexp([joint(ue, (; z = collect(z))) for z in states])
