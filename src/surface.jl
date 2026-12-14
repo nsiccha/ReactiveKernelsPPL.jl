@@ -548,7 +548,9 @@ Statement splice: `override` is one `~` / `.~` / `name = ...` statement, a
 top-level `@plate` / `@scan` block, or a `quote ... end` block of them. An
 override whose LHS names a base declaration replaces it; a
 fresh declaration appends unless a base statement or a later edit needs it
-earlier. In that case it goes immediately before its first use. Declare new
+earlier and moving it there does not place it above a statement whose name
+it reads (such as an added observation of data reading a base call's result).
+In that case it goes immediately before its first use. Declare new
 inputs before reading them in the override, as in `z[1:N] .~ Normal.(0, 1)`
 followed by `b = s .* z`. Indexed outputs
 inside `@plate` match their complete declarations too: replacing `c` removes
@@ -711,52 +713,255 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
         end
         delete!(fixed, nm)
     end
-    _place_merge_inputs!(out, added, edits, scope)
+    _place_merge_inputs!(out, added, edits, scope, keys(m.conditioned))
     docs = _merge_documentation(m.documentation, last(_documentation_source(override)))
     return RKPPLModel(Expr(:block, out...), m.mod, fixed, rewrites, copy(m.conditioned), docs,
         copy(m.marginalized), copy(m.chains), copy(m.marginal_values))
+end
+
+function _merge_assigned_names(stmts)
+    assigned = Set{Symbol}()
+    for raw in stmts
+        raw isa Expr || continue
+        if _plate_loop(raw) !== nothing
+            for d in _complete_plate_declarations(Any[raw])
+                d.definition || continue
+                nm = _merge_stem(d.lhs)
+                nm isa Symbol && push!(assigned, nm)
+            end
+            continue
+        elseif _is_block_macro(raw)
+            continue
+        elseif raw.head === :block
+            union!(assigned, _merge_assigned_names(raw.args))
+            continue
+        end
+        st = try
+            _unwrap_trivia(raw)
+        catch
+            continue
+        end
+        Meta.isexpr(st, :(=), 2) || continue
+        lhs = st.args[1]
+        if Meta.isexpr(lhs, :tuple)
+            foreach(a -> a isa Symbol && push!(assigned, a), lhs.args)
+        else
+            nm = _merge_stem(lhs)
+            nm isa Symbol && push!(assigned, nm)
+        end
+    end
+    return assigned
+end
+
+function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
+    raw isa Expr || return Symbol[]
+    if _plate_loop(raw) !== nothing
+        out = Symbol[]
+        for d in _complete_plate_declarations(Any[raw])
+            nm = _merge_stem(d.lhs)
+            nm isa Symbol || continue
+            (d.definition || !(nm in assigned || nm in conditioned)) || continue
+            nm in out || push!(out, nm)
+        end
+        return out
+    elseif _is_cell_scan_block(raw)
+        return Symbol[nm for nm in _scan_carried_arrays(raw)
+            if !(nm in assigned || nm in conditioned)]
+    elseif _is_block_macro(raw)
+        return Symbol[]
+    elseif raw.head === :block
+        out = Symbol[]
+        for a in raw.args
+            for nm in _merge_statement_defs(a, assigned, conditioned)
+                nm in out || push!(out, nm)
+            end
+        end
+        return out
+    end
+    st = try
+        _unwrap_trivia(raw)
+    catch
+        return Symbol[]
+    end
+    members = _joint_statement_members(st)
+    if members !== nothing
+        return Symbol[nm for nm in members if !(nm in assigned || nm in conditioned)]
+    elseif Meta.isexpr(st, :(=), 2)
+        lhs = st.args[1]
+        if Meta.isexpr(lhs, :tuple)
+            return Symbol[a for a in lhs.args if a isa Symbol]
+        end
+        nm = _merge_stem(lhs)
+        return nm isa Symbol ? Symbol[nm] : Symbol[]
+    elseif _is_sample(st) || _is_broadcast_sample(st)
+        nm = _merge_stem(_stmt_lhs(st))
+        return nm isa Symbol && !(nm in assigned || nm in conditioned) ?
+            Symbol[nm] : Symbol[]
+    end
+    return Symbol[]
+end
+
+function _merge_statement_reads(raw, scope, assigned::Set{Symbol})
+    reads = Set{Symbol}()
+    raw isa Expr || return reads
+    # At a use site, v[i].z is the cell's private z. Resolve paths
+    # for the read check only, leaving the actual splice untouched.
+    resolved = scope === nothing ? raw : _resolve_scope_properties(raw, scope)
+    return _merge_expr_reads!(reads, resolved, assigned)
+end
+
+function _merge_expr_reads!(reads::Set{Symbol}, ex, assigned::Set{Symbol})
+    ex isa Expr || return reads
+    loop = _plate_loop(ex)
+    if loop !== nothing
+        foreach(r -> _value_reads!(reads, r), _for_ranges(loop.args[1]))
+        vars = Set{Symbol}(_for_variables(loop.args[1]))
+        body = loop.args[2]
+        stmts = Meta.isexpr(body, :block) ? body.args : Any[body]
+        inner_assigned = copy(assigned)
+        for a in stmts
+            a isa Expr && !_is_block_macro(a) || continue
+            st = try
+                _unwrap_trivia(a)
+            catch
+                continue
+            end
+            Meta.isexpr(st, :(=), 2) || continue
+            lhs = st.args[1]
+            if Meta.isexpr(lhs, :tuple)
+                foreach(x -> x isa Symbol && push!(inner_assigned, x), lhs.args)
+            else
+                b = _definition_base(lhs)
+                b isa Symbol && push!(inner_assigned, b)
+            end
+        end
+        own = union(vars, Set{Symbol}(first.(_plate_cell_assignments(ex))))
+        for d in _complete_plate_declarations(Any[ex])
+            nm = _merge_stem(d.lhs)
+            nm isa Symbol && (d.definition || !(nm in inner_assigned)) && push!(own, nm)
+        end
+        body_reads = Set{Symbol}()
+        for a in stmts
+            _merge_expr_reads!(body_reads, a, inner_assigned)
+        end
+        setdiff!(body_reads, own)
+        return union!(reads, body_reads)
+    elseif _is_cell_scan_block(ex)
+        scan_reads = Set{Symbol}()
+        _value_reads!(scan_reads, last(ex.args))
+        own = Set{Symbol}(_scan_carried_arrays(ex))
+        _scan_scoped_names!(own, ex)
+        setdiff!(scan_reads, own)
+        return union!(reads, scan_reads)
+    elseif _is_block_macro(ex)
+        return _value_reads!(reads, ex)
+    elseif ex.head === :block
+        for a in ex.args
+            _merge_expr_reads!(reads, a, assigned)
+        end
+        return reads
+    end
+    st = try
+        _unwrap_trivia(ex)
+    catch
+        return _value_reads!(reads, ex)
+    end
+    if Meta.isexpr(st, :(=), 2)
+        lhs = st.args[1]
+        lhs isa Expr && _lhs_index_reads!(reads, _merge_array_lhs(lhs))
+        _value_reads!(reads, st.args[2])
+    elseif _is_sample(st) || _is_broadcast_sample(st)
+        lhs = st.args[2]
+        nm = _merge_stem(lhs)
+        nm isa Symbol && nm in assigned && push!(reads, nm)
+        lhs isa Expr && _lhs_index_reads!(reads, _merge_array_lhs(lhs))
+        _value_reads!(reads, st.args[3])
+    else
+        _value_reads!(reads, st)
+    end
+    return reads
 end
 
 # Only the splice can introduce an ordering problem here. For example, an
 # edit declaring z and then replacing b with s .* z puts b in its old slot
 # and z at the end. Move just the new declaration. Work backwards so that
 # an input of z can follow it to that slot. Leave the base statements in
-# their original order and never repair a forward read in the edit itself
+# their original order, never move an added statement above a statement that
+# defines a name it reads (such as an added data observation reading a base
+# call's result), and never repair a forward read in the edit itself
 # (decision 1c6l3c5).
-function _place_merge_inputs!(out, added, edits, scope)
+function _place_merge_inputs!(out, added, edits, scope, conditioned = ())
     isempty(added) && return out
     rank = IdDict(st => i for (i, st) in enumerate(edits))
     slot = collect(eachindex(out))
+    added_pos = Set{Int}()
+    for raw in added
+        pos = findfirst(st -> st === raw, out)
+        pos === nothing || push!(added_pos, pos)
+    end
+    isempty(added_pos) && return out
+    assigned = _merge_assigned_names(out)
+    defs = [_merge_statement_defs(st, assigned, conditioned) for st in out]
+    reads = [_merge_statement_reads(st, scope, assigned) for st in out]
+    # Map each name defined in `out` to its defining statement. A fixed `~`/`.~`
+    # statement whose name an earlier fixed statement already reads observes
+    # data rather than defining it, so it does not block placing an added
+    # statement that reads that data above it.
+    def_pos = Dict{Symbol,Int}()
+    fixed_reads = Set{Symbol}()
+    for k in eachindex(out)
+        if k ∉ added_pos
+            for nm in defs[k]
+                if !(nm in assigned) && nm in fixed_reads
+                    continue
+                end
+                get!(def_pos, nm, k)
+            end
+            union!(fixed_reads, reads[k])
+        else
+            for nm in defs[k]
+                get!(def_pos, nm, k)
+            end
+        end
+    end
+    # Latest fixed statement each added statement (or any earlier added
+    # statement it reads) depends on. Moving it to or above that position would
+    # place a read before its definition.
+    after = Dict{Int,Int}()
+    for k in sort!(collect(added_pos))
+        bound = 0
+        for r in reads[k]
+            d = get(def_pos, r, 0)
+            (d == 0 || d == k) && continue
+            if d ∉ added_pos
+                bound = max(bound, d)
+            elseif d < k
+                bound = max(bound, get(after, d, 0))
+            end
+        end
+        after[k] = bound
+    end
     for raw in Iterators.reverse(added)
         pos = findfirst(st -> st === raw, out)
         pos === nothing && continue # removed or replaced by another edit
-        names = if _plate_loop(raw) !== nothing
-            [_merge_stem(d.lhs) for d in _complete_plate_declarations(Any[raw])]
-        elseif _is_cell_scan_block(raw)
-            _scan_carried_arrays(raw)
-        elseif _is_block_macro(raw)
-            continue
-        else
-            st = _merge_unwrap_override(raw)
-            members = _joint_statement_members(st)
-            members === nothing ? (_merge_stem(_stmt_lhs(st)),) : members
-        end
+        names = defs[pos]
+        isempty(names) && continue
+        bound = after[pos]
         for i in eachindex(out)
             i == pos && continue
+            any(in(reads[i]), names) || continue
             consumer = out[i]
-            consumer isa Expr || continue
-            # At a use site, v[i].z is the cell's private z. Resolve paths
-            # for the read check only, leaving the actual splice untouched.
-            resolved = scope === nothing ? consumer : _resolve_scope_properties(consumer, scope)
-            reads = _value_reads!(Set{Symbol}(), resolved)
-            any(in(reads), names) || continue
             if 0 < get(rank, consumer, 0) < rank[raw]
                 # Direct scoped edits run after the caller's order check.
                 # Leave ordinary forward reads for the lowering diagnostic.
                 if scope !== nothing
-                    name = first(n for n in names if n in reads)
+                    name = first(n for n in names if n in reads[i])
                     _definition_order_failure(name, consumer, nothing, _order_where(raw), "in a scoped merge, ")
                 end
+                slot[pos] = pos
+                break
+            end
+            if slot[i] <= bound
                 slot[pos] = pos
                 break
             end

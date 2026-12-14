@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.17
+
+`Base.merge` no longer moves an added statement above a statement that defines a
+name it reads:
+
+- Adding an observation of bound data that reads an earlier base statement or
+  submodel call — such as `v ~ law(n, w)` followed by an overlay adding
+  `w .~ Normal.(v.gw, 1.0)` (or an indirect chain, `@plate` or `@scan`
+  observation) — keeps the observation after the definitions it reads instead of
+  hoisting it in front of `v ~ law(n, w)` and failing definition-before-use.
+- An added declaration that reads only earlier inputs still moves immediately
+  before its first use, and a true cycle on a non-data name is still refused at
+  lowering.
+
 ## 0.2.16
 
 Data-only definitions in `@rkppl` that return a structured or custom read-only
