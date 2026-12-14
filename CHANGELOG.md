@@ -31,6 +31,8 @@ not the length of the cell's vector raises
 `DimensionMismatch: MvNormal observes a vector whose length differs from the
 sizes of its covariance` when the module runs (`factor` for
 `MvNormalCholesky`), as native evaluation throws `DimensionMismatch`.
+Tested with ReactiveKernels 0.2.5; the 0.1 line runs the same translation,
+untested there.
 
 ## 0.2.6
 

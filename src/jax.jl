@@ -1010,6 +1010,13 @@ def _rkppl_mvnormal_logpdf(x, mu, S, n, factor, shape=None):
              - 0.5 * n * jnp.log(2 * jnp.pi))
     return value, ok
 """
+# A padded row of a `:chains` cell can be lazy: ReactiveKernels 0.2.5 reads
+# it into an array and passes any other row through unchanged. The 0.1 line,
+# which this package still supports, has no such reader, so there the row is
+# passed as it is: the same for every other layout, untested for `:chains`.
+_jax_row_array(ctx, v) = isdefined(ReactiveKernels, :_jax_row_array) ?
+    ReactiveKernels._jax_row_array(ctx, v) : v
+
 # A matrix that does not factor fails the check as the native law throws:
 # a `FactorizationFailure`, which a density function `jax_source` emits as
 # rejecting answers with `-inf` (`_FactorizationFailure`, `mv_slices.jl`).
@@ -1036,8 +1043,7 @@ function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, wha
                                          "the sizes of its " * (factor ? "factor" : "covariance")),
                                     DimensionMismatch)])
         shape = ", " * ReactiveKernels._py_atom(S.extent)
-        S = ReactiveKernels._PyVal(
-            ReactiveKernels._jax_row_array(ctx, ReactiveKernels._jax_packed_vector(S)).code, S.T)
+        S = ReactiveKernels._PyVal(_jax_row_array(ctx, ReactiveKernels._jax_packed_vector(S)).code, S.T)
     end
     n = something(findfirst(!isempty, (x.extent, mu.extent, S.extent)), 0)
     count = n == 0 ? "None" : (x.extent, mu.extent, S.extent)[n]
