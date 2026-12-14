@@ -1985,10 +1985,53 @@ function validate_data(plan::StructuralPlan)
         _validate_mixture_complement_support(r, plan)
     end
     _validate_plate_parameters_data(plan)
+    _validate_submodel_broadcasts(plan)
     for s in plan.scans
         _scan_length(plan, s)
     end
     return nothing
+end
+
+# A dotted submodel call `y .~ sm.(x, s)` is one call per entry of its axis,
+# and call `i` takes entry `i` of every array argument. Its plate cells read
+# `x[i]` only at the axis's indices, so binding checks the sizes Julia's
+# broadcast requires: each array an argument reads has the axis's size. A
+# size the bound data do not establish is not checked here.
+function _validate_submodel_broadcasts(plan::StructuralPlan)
+    for scope in plan.submodel_scopes
+        source = scope.source
+        source isa NamedTuple && haskey(source, :broadcast) || continue
+        b = source.broadcast
+        axis = _broadcast_value_size(plan, b.axis)
+        axis === nothing && continue
+        for name in b.operands
+            n = _broadcast_value_size(plan, name)
+            n === nothing || n == axis || _fail(name, "`$(b.statement)` " *
+                "broadcasts submodel `$(b.callee)`: one call per entry of " *
+                "`$(b.axis)`, of size $axis, each taking its entry of `$name`, " *
+                "of size $n. " * (prod(n) == 1 ?
+                    "Julia's broadcast would repeat that one entry for every " *
+                    "call, which this lowering refuses: bind a number instead, " :
+                    "Julia's broadcast throws a `DimensionMismatch` for these " *
+                    "sizes: ") *
+                "pass `Ref($name)` for every call to take the whole array, or " *
+                "write the calls with their indices in a `@plate`")
+        end
+    end
+    return nothing
+end
+
+# The bound size of a value a broadcast reads, or nothing when the data do
+# not establish it (an absent observation, an opaque value).
+function _broadcast_value_size(plan::StructuralPlan, name::Symbol)
+    if _symbol_haskey(plan.columns, name)
+        col = plan.columns[name]
+        return col isa AbstractArray ? size(col) : nothing
+    end
+    shape = _value_axes(plan, name, Set{Symbol}(); data_axes = true)
+    shape === nothing && return nothing
+    return Tuple(d isa Integer ? Int(d) : _array_dim_size(plan, name, name, d)
+        for d in shape)
 end
 
 # A latent plate owns its declared domain; aligned response uses must cover
@@ -2402,17 +2445,24 @@ end
 # Its positions must not be indexed a second time by the original indices.
 # A predictor over one such column keeps that order under any link: the link
 # is applied to each entry.
+function _selected_cell_definition(plan::StructuralPlan, r::LikelihoodSpec, name::Symbol)
+    exprs, _ = _definition_exprs(plan)
+    ex = get(exprs, name, nothing)
+    return ex !== nothing &&
+        _authored_spelling(_selected_plate_indices(ex)) == r.range.args[2]
+end
+
 function _selected_cell_value(plan::StructuralPlan, r::LikelihoodSpec, value::Symbol)
-    d = findfirst(d -> d.name === value, plan.derived)
-    d !== nothing && _authored_spelling(_selected_plate_indices(plan.derived[d].expr)) ==
-        r.range.args[2] && return true
+    _selected_cell_definition(plan, r, value) && return true
     i = findfirst(p -> p.name === value, plan.predictors)
     i === nothing && return false
     p = plan.predictors[i]
-    length(p.terms) == 1 && p.terms[1].kind === OffsetTerm || return false
-    d = findfirst(d -> d.name === only(p.terms[1].columns), plan.derived)
-    return d !== nothing && _authored_spelling(
-        _selected_plate_indices(plan.derived[d].expr)) == r.range.args[2]
+    length(p.terms) == 1 || return false
+    term = only(p.terms)
+    source = term.kind === OffsetTerm && length(term.columns) == 1 ? only(term.columns) :
+        term.kind === ComposedTerm && term.options.tree isa Symbol ? term.options.tree :
+        nothing
+    return source !== nothing && _selected_cell_definition(plan, r, source)
 end
 
 function _response_slot_column(plan, r, name, what;
@@ -3792,7 +3842,7 @@ function _validate_columns(plan::StructuralPlan)
             name in managed || length(col) == n || length(col) == 1 ||
                 _fail(name, "column length $(length(col)) ≠ n_obs $n")
         end
-        name in labelcols || !_supplied(col) || !any(ismissing, col) ||
+        name in labelcols || !_supplied(col) || !(Missing <: eltype(col)) || !any(ismissing, col) ||
             _fail(name, "column contains missing (slice 1 has no missingness machinery)")
     end
     return nothing
@@ -7763,7 +7813,7 @@ function _validate_response_cell(plan::StructuralPlan, r::LikelihoodSpec,
         checked::LikelihoodSpec, current::StructuralPlan, cell)
     r.response in plan.nested_broadcasts && _holds_arrays(current.columns[r.response]) &&
         return _validate_cell_broadcast_data(current, checked)
-    _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+    _supplied(cell) && Missing <: eltype(cell) && any(ismissing, cell) && _fail(r.label,
         "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
     # Fixed actual argument values determine known broadcast axes.
     # A raw dependency of a reduction is not itself an operand;
@@ -10234,14 +10284,32 @@ function _materialize_module_data!(plan::StructuralPlan,
     return names
 end
 
-# The value a data definition binds as a column. Dense storage retains every
-# observation operand's rank and axes. An `Array` is dense already, and no step
-# writes a bound value. A sparse value keeps its axes too, and its stored
-# entries are structure a cell reads through (`L * eta`, RK's
-# `_cell_sparse_products`).
-_bound_column_value(v) = v isa _Absent || v isa Array ||
-        ReactiveKernels._cell_sparse_type(typeof(v)) ? v :
-    v isa AbstractVector ? collect(v) : v isa AbstractArray ? Array(v) : v
+# Dense storage views, ranges and bit arrays whose backing is already dense:
+# normalizing these to dense `Array` keeps `Vector`/`Matrix` downstream paths
+# (plate fusion, `design_recipe`, `cpp_source`, Enzyme's BitArray avoidance)
+# intact while leaving structured, sparse and custom `AbstractArray` values
+# (`SparseMatrixCSC`, `Diagonal`, lazy linear operators, and wrappers over
+# them such as `A'`) untouched without elementwise densification.
+_is_dense_backing(v::Array) = true
+_is_dense_backing(v::BitArray) = true
+_is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+        Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
+    _is_dense_backing(parent(v))
+_is_dense_backing(v) = false
+
+_is_normalized_dense_array(v::BitArray) = true
+_is_normalized_dense_array(v::AbstractRange) = true
+_is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+        Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
+    _is_dense_backing(parent(v))
+_is_normalized_dense_array(v) = false
+
+# The value a data definition binds as a column. Dense views/masks/ranges
+# materialize to dense `Array` storage; `Array`, `_Absent`, sparse, structured
+# and custom read-only `AbstractArray` values keep their concrete type and
+# storage verbatim, matching caller-supplied `bind_data` columns.
+_bound_column_value(v) = _is_normalized_dense_array(v) ?
+    (v isa AbstractVector ? collect(v) : Array(v)) : v
 
 # The definitions of `plan` by name, and the names of its derived (per
 # observation) ones. Once per structure (shared: callers only read them).

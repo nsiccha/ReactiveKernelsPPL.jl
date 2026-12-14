@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.14
+## 0.2.19
 
 **Breaking:** `@generate` is removed, and a model's generated quantities come
 from its activity analysis. An author does not mark them: whether an
@@ -56,6 +56,10 @@ What changes for an existing model:
   parameter with its prior as density. `prepare_generated` now draws it at
   each parameter draw, and `coordinate_names`, the layout and the sampler's
   dimension no longer hold it.
+- **A latent `marginalize` names that reaches no likelihood term is drawn,
+  not summed out.** Its sum is 1, so the density is the same, and
+  `prepare_generated` draws the latent. `marginalize` then has nothing to do
+  for that name and says nothing.
 
 `prepare_generated(bound)` prepares the generated quantities. `q(u, rng)`,
 or `q(draw, rng)` with a constrained NamedTuple, returns each one under its
@@ -100,6 +104,115 @@ not ask. `prepare_generated(bound, names)` prepares only the generated
 quantities `names`: it returns those and draws only what they read, so a
 site without a draw that they do not read does not stop them.
 `prepare_prior` draws every site and refuses when it is prepared, as before.
+
+## 0.2.18
+
+Inverse links written inside dotted `@plate` observations (for example
+`counts[i] .~ BetaBinomial2.(trials[i], logistic.(argeta[i]), 5.0)` or
+`y[i] .~ Normal.(mu[i], exp.(log_sd[i]))`), as well as auxiliary inverse links
+and compound `Gamma(alpha, exp(eta) / alpha)` /
+`Beta(logistic(eta) * phi, (1 - logistic(eta)) * phi)` spellings in plate
+cells, now fold into the law's link-space ports (`logit_mu`, `log_rate`,
+`log_scale`, etc.) instead of materializing the link in an opaque plate column
+(snag `per-row-logit-li-5719e8c2`). Before, dotted `@plate` cells kept
+`IdentityLink` and materialized `_ppl_logistic.(argeta[i])` into a per-row
+vector before calling the probability-space density, losing precision around
+`eta = 30`, returning `-Inf` with a wrong gradient from `eta = 36` onward, and
+allocating one vector per row on every evaluation. Julia semantics are
+preserved: an undotted scalar-only link (`logistic`, `normcdf`, `cexpexp`) on a
+non-scalar value inside a dotted cell is still refused, and undotted `exp(M[i])`
+on a matrix is left as matrix exponential.
+
+In addition, `PPLGeneratedModels._ppl_logistic(x::Real)` now uses a lazy sign
+branch instead of `exp(-log1pexp(-x))`, so Julia infers `foldable = true` and
+`nothrow = true` and `ReactiveKernels` composes materialized cell broadcasts
+such as `Normal.(logistic.(argeta[i]), 1.0)` lazily without per-row vector
+allocations, while keeping finite Enzyme Reverse gradients on both tails.
+
+## 0.2.17
+
+`Base.merge` no longer moves an added statement above a statement that defines a
+name it reads:
+
+- Adding an observation of bound data that reads an earlier base statement or
+  submodel call — such as `v ~ law(n, w)` followed by an overlay adding
+  `w .~ Normal.(v.gw, 1.0)` (or an indirect chain, `@plate` or `@scan`
+  observation) — keeps the observation after the definitions it reads instead of
+  hoisting it in front of `v ~ law(n, w)` and failing definition-before-use.
+- An added declaration that reads only earlier inputs still moves immediately
+  before its first use, and a true cycle on a non-data name is still refused at
+  lowering.
+
+## 0.2.16
+
+Data-only definitions in `@rkppl` that return a structured or custom read-only
+`AbstractArray` / `AbstractMatrix` (for example a lazy linear operator whose
+storage is `O(n + M)` and whose `*` / `LinearAlgebra.mul!` action avoids dense
+`n × M` materialization) now keep their concrete type and storage through
+`bind_data`, `entry_data`, `frozen_values`, and `prepare_query(...; inputs=...)`
+instead of being densified to `Matrix`/`Array`:
+
+- `_bound_column_value` preserves non-dense `AbstractArray` values (and
+  wrappers over them such as `A'`) verbatim, matching caller-supplied columns
+  in `bind_data`, while still normalizing `BitArray`, `AbstractRange`, and
+  dense-`Array`-backed view/reshape/permute/reinterpret/adjoint/transpose
+  wrappers to dense `Array`s.
+- Column and cell missing-value checks (`_validate_columns`,
+  `_validate_response_cell`) short-circuit when `!(Missing <: eltype(col))`,
+  eliminating the `O(n × M)` `getindex` scan on non-`Missing`-typed bound
+  arrays (both data-only definitions and caller-supplied columns).
+- `prepare_query(...; inputs=...)` compares re-evaluated non-dense
+  `AbstractArray` values by type, size, and fields (`_same_shape` /
+  `_same_derived_value`) without calling elementwise `isequal`/`getindex`.
+
+## 0.2.15
+
+A dotted call of a submodel is Julia's broadcast of the call (todo
+`0c906cu`): `y .~ sm.(x, s)` is `y[i] ~ sm(x[i], s)` for each `i`. It
+lowers as the `@plate` spelling `@plate for i in eachindex(y); y[i] ~
+sm(x[i], s); end`, so it has that spelling's program, coordinates, values and
+gradients, and the program does not grow with the number of entries. An array
+argument, also an array expression such as `x .* 2`, supplies entry `i`; a
+number or scalar datum is shared by every call; `Ref(v)` passes `v` whole; and
+keywords are passed unchanged, since Julia broadcasts no keyword argument.
+Each call owns its locals, read as `y[i].b` with coordinates `y.b.1`, `y.b.2`,
+…. The calls run over the entries of an observed left side, else of the first
+array argument, and with neither, `z .~ sm.(1.0)` is the one call
+`z ~ sm(1.0)`. The same holds in `@generate` and in a submodel body called as a
+latent (`w .~ inner.(x)` in `z ~ outer(x)` gives `z.w.b`). Before, every dotted
+submodel call failed with "calls submodel `sm` with `=`".
+
+Binding refuses an array argument whose size differs from the axis, where
+Julia's broadcast throws a `DimensionMismatch`, and an array with one entry,
+which Julia's broadcast would repeat for every call. Lowering refuses, with the
+spelling to use: an argument whose shape the model does not show (pass
+`Ref(v)` or write the plate), `y ~ sm.(x)` without the dotted tilde, an indexed
+left side, a dotted call inside a per-cell call's body, and a stream call
+`y ~ outer(x)` whose body returns a broadcast of calls (as for a body that
+returns a nested stream call). `to_wren` and `wren_source` do not translate a
+dotted submodel call yet: they refuse it with a `TranslationError` naming the
+`@plate` spelling, whose calls translate when they are latent.
+
+A per-cell observation submodel may end in a plain scalar draw
+`yy ~ Normal(m, sc)`, as a hand-written cell `y[i] ~ Normal(x[i], s)` does.
+Before, `y[i] ~ sm(x[i], s)` on data `y` required the dotted
+`yy ~ Normal.(m, sc)`.
+
+A submodel called inside an expression (`m = sm(1.0, s)`) now says that a
+submodel call is a statement of its own, instead of describing it as a
+binding with `=`.
+
+## 0.2.14
+
+`marginalize` of integer arrays whose elements are shared by several observations or latent-array entries.
+
+- `marginalize(model, :z)` now sums out an integer array element by element whenever every density term reading `z` sums cells that each read one element of `z`, including elements shared across cells:
+  - one element per row or column of a matrix response through broadcasting (`z[axes(y, 1)]`, `z[axes(y, 1), 1:1]`, `z[1:1, axes(y, 2)]`);
+  - one element for all observations (`z[1:1]`, or `z[1:J]` with `J = 1`);
+  - one element per group through a data index (`y .~ Normal.(mu[z[g]], s)`, `zg = z[g]; y .~ Normal.(mu[zg], s)`, `y .~ Normal.(z[g], 1.0)`, `z[levels(grp)]`, or `@plate for i in eachindex(y); y[i] ~ Normal(mu[z[g[i]]], s); end`);
+  - a latent array whose prior reads `z` in any of these forms (`t[1:4] .~ Normal.(z, 1.0)`, `t[1:6] .~ Normal.(mu[z[g]], 1.0)`).
+  Cost stays linear in cells and support size at runtime, with ordinary Enzyme reverse gradients, sequential `:pointwise` predictive factors, element posteriors in `prepare_discrete_latents`, element-sharing draws in `prepare_predictive`, and emitted JAX (`jax_source`) parity wherever `jax_source` translates the plate's ranks. Models with one observation per element keep the existing fused per-element fast path, and terms that couple several elements of `z` together (`sum(z)`, `z[g1] .+ z[g2]`, `z .+ z[g]`) remain refused.
+- Nested integer gathers (`mu[z[g]]`, `zg = z[g]; mu[zg]`, `centers[z[g]]`) are now accepted in explicit and marginalized models alike, validating the outer data index against `z`'s axis and keeping runtime bounds checks on `z`.
 
 ## 0.2.13
 

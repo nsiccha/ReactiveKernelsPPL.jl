@@ -1139,6 +1139,22 @@ end
 _statement_call(ex, mod::Module) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :~ ?
     _submodel_call(mod, ex.args[3]) : nothing
 
+# A dotted call of a submodel, `y .~ sm.(x, s)`, is one call per entry of its
+# arguments (§12), which is not translated yet: the Wren model would have to
+# check that its arrays have the sizes Julia's broadcast requires, as binding
+# does (todo 14svmpz). An authored program reaches here with the dotted call,
+# which would otherwise read `sm` as a distribution; a lowered plan's program
+# with the plate cells the call lowers to (`_authored_cells`).
+function _refuse_broadcast_call(t::RKPPLTranslation, rhs, statement)
+    call = ReactiveKernelsPPL._dotted_submodel_call(rhs, t.program.mod)
+    call === nothing || _refuse_broadcast(_shown(statement), call.args[1])
+    return nothing
+end
+_refuse_broadcast(statement::AbstractString, callee) = _refuse("`$statement` broadcasts " *
+    "submodel `$(_shown(callee))`, one call per entry, which is not translated yet. Its " *
+    "calls written in a `@plate`, `@plate for i in eachindex(…); z[i] ~ " *
+    "$(_shown(callee))(…); end`, translate when they are latent")
+
 # The value of a data-only expression `ex` of the program, or `nothing`.
 function _data_value(t::RKPPLTranslation, ex)
     ex isa Symbol && haskey(t.program.values, ex) && return Some(t.program.values[ex])
@@ -1745,6 +1761,9 @@ function _authored_cells(plate::Expr, owner, paths, written)
             continue
         end
         s = only(owners)
+        # The cells a dotted call `y .~ sm.(x)` lowers to.
+        haskey(s.source, :broadcast) &&
+            _refuse_broadcast(s.source.broadcast.statement, s.source.broadcast.callee)
         s in written && continue
         push!(written, s)
         definition = s.source.definition
@@ -1761,6 +1780,8 @@ function _translate!(t::RKPPLTranslation, statement)
     statement isa LineNumberNode && return push!(t.statements, statement)
     statement isa Expr || return t
     statement = _label_reads!(t, _call_reads(t, statement))
+    Meta.isexpr(statement, :call, 3) && statement.args[1] in (:~, :.~) &&
+        _refuse_broadcast_call(t, statement.args[3], statement)
     if Meta.isexpr(statement, :call, 3) && statement.args[1] === :~
         lhs, rhs = statement.args[2], statement.args[3]
         if lhs isa Symbol

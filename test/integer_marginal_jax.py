@@ -142,7 +142,10 @@ def check_array(name):
 
 checks = {"mixture": check_mixture, "joint": check_joint, "rag": check_rag}
 for array_model in ("array_guide", "array_counts", "array_matrix", "array_joint",
-                    "array_uniform", "array_categorical"):
+                    "array_uniform", "array_categorical",
+                    "shared_cols", "shared_rows_binom", "shared_one",
+                    "shared_group", "shared_group_loop", "shared_prior",
+                    "shared_prior_group"):
     checks[array_model] = lambda name=array_model: check_array(name)
 for name in sys.argv[2:] or checks:
     checks[name]()

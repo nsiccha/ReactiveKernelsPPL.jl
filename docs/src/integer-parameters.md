@@ -292,25 +292,20 @@ prepare_query(loop_built, loop_plan, :sampler)(loop_u, (; z = mixture_z)) ≈
 ```
 
 A cell's `Categorical` reads its probabilities as one whole vector: a sampled
-simplex (`w`) or bound data. Integers index data arrays too: known component
-centers read `y .~ Normal.(centers[z], s)`, and a scalar integer reads one
-entry (`centers[k]`), sampled or observed: with `k = 2` observed it reads
-`centers[2]`. Binding refuses an observed `2.0` or `true`: neither indexes in
-Julia.
+simplex (`w`) or bound data. Integers index data arrays too: known centers
+read `y .~ Normal.(centers[z], s)`, and a sampled or observed scalar integer
+reads `centers[k]` (`k = 2` reads `centers[2]`; binding refuses observed
+`2.0` or `true`).
 
-The assignments can instead be summed out, `marginalize(model, :z)`, when
-every term that reads `z` sums cells that read only their own element, as in
-both spellings above. The density then holds each observation's log-sum-exp
-over the components, at a cost linear in observations and components, and
-equals the components written out as `MixtureModel.(…)` in value and
-gradient. Each element's posterior is under `parameters.elements`. A coupling
-term such as `sum(z)` is refused: summing it out would enumerate every joint
-assignment.
-For each response entry, `predictive_laws` returns the mixture weighted by
-that element's posterior. A joint `predictive_draws` call draws the element's
-component once and uses it for every response that reads the element. In JAX,
-request `values = (:pointwise, :_ppl_latents)` to recover the per-entry log
-likelihoods and component probabilities alongside the density.
+`marginalize(model, :z)` sums `z` out by element when each cell reads one
+element: one-to-one (above), broadcast rows/columns or `z[1:1]`, group indices
+(`mu[z[g]]`, `zg = z[g]`, `@plate` `z[g[i]]`), or latent-array priors. Cost is
+linear in cells and support, matching `MixtureModel.(…)` in value and gradient;
+coupling terms (`sum(z)`, `z[g1] .+ z[g2]`) stay refused. Element posteriors
+live under `parameters.elements`, `predictive_laws` returns each owning
+element's mixture, `predictive_draws` reuses one draw per element across its
+cells, and JAX `values = (:pointwise, :_ppl_latents)` returns sequential
+pointwise factors and probabilities.
 
 ```@example integer
 summed_plan = marginalize(mixture(; K = 2), :z) | (; y = mixture_y)

@@ -430,7 +430,379 @@ function _integer_shared_support(plan, p)
     p.family === :bernoulli && return true
     p.family === :binomial && return realarg(p.args.arg1)
     p.family === :discrete_uniform && return all(realarg, (p.args.arg1, p.args.arg2))
-    return p.family === :categorical && argtype(p.args.arg1) <: AbstractVector{<:Real}
+    if p.family === :categorical
+        a = p.args.arg1
+        a = Meta.isexpr(a, :call, 2) && _gibbs_callee(a.args[1], :Ref) ? a.args[2] : a
+        return argtype(a) <: AbstractVector{<:Real}
+    end
+    return false
+end
+
+# ── Single-element access analysis for integer arrays ─────────────────────
+#
+# A density term reading an integer array `x` leaves `x`'s elements
+# conditionally independent whenever every cell of the term reads `x` at a
+# single element: directly through Julia broadcasting (`y .~ Normal.(z, 1)` on
+# a matrix `y`, or `z[1:1]` beside every observation), through `vec(x)`, or
+# through a `x`-free data index (`y .~ Normal.(mu[z[g]], s)`, or a `@plate`
+# loop reading `z[g[i]]`). Elements are coupled (and refused) only when a
+# single cell reads several elements together (e.g. `sum(z)`, `z[g1] + z[g2]`,
+# or a recurrence).
+
+struct _IntegerAccess
+    kind::Symbol      # :direct, :flat, or :indexed
+    owner::Any        # `nothing` for :direct/:flat; element-index expr for :indexed
+    exact_shape::Bool # true when shape matches `dims` / `(prod(dims),)` / `size(owner)`
+end
+
+_same_integer_access(a::_IntegerAccess, b::_IntegerAccess) =
+    a.kind === b.kind && a.owner == b.owner
+
+function _combine_integer_accesses(accs, exact::Bool)
+    found = nothing
+    for a in accs
+        a === :free && continue
+        a isa _IntegerAccess || return nothing
+        if found === nothing
+            found = a
+        elseif !_same_integer_access(found, a)
+            return nothing
+        else
+            found = _IntegerAccess(found.kind, found.owner, found.exact_shape && a.exact_shape)
+        end
+    end
+    found === nothing && return :free
+    return _IntegerAccess(found.kind, found.owner, exact && found.exact_shape)
+end
+
+# Linear index into a multi-axis integer array `dims` from per-axis indices.
+_integer_linear_index(dims::Tuple{Vararg{Int}}, idx...) = LinearIndices(dims)[idx...]
+
+# Analyze how each `dependent` statement reads `roots = (x, flat...)`.
+function _integer_access_map(statements, roots, dependent, positions, dims)
+    accesses = Dict{Symbol,_IntegerAccess}()
+    accesses[first(roots)] = _IntegerAccess(:direct, nothing, true)
+    for f in roots[2:end]
+        accesses[f] = _IntegerAccess(:flat, nothing, true)
+    end
+    for st in statements
+        name = _assigned_name(st)
+        (name === nothing || _symbol_in(name, roots) || !_symbol_in(name, dependent)) && continue
+        acc = _integer_access_expr(st.args[2], accesses, dependent, positions, dims)
+        acc isa _IntegerAccess && (accesses[name] = acc)
+    end
+    return accesses
+end
+
+function _integer_access_expr(ex, accesses, dependent, positions, dims)
+    free(a) = !_gibbs_reads(a, dependent)
+    free(ex) && return :free
+    ex isa Symbol && return get(accesses, ex, nothing)
+    ex isa Expr || return nothing
+    all_positions(a) = a isa Symbol ? a in positions : _gibbs_all_positions(a)
+    acc_of(a) = _integer_access_expr(a, accesses, dependent, positions, dims)
+    if ex.head === :ref && length(ex.args) >= 2
+        return _integer_ref_access(ex.args[1], ex.args[2:end], accesses, dependent, positions, dims)
+    elseif ex.head === :call && length(ex.args) == 3 &&
+            _gibbs_callee(ex.args[1], :_readonly_gather)
+        return _integer_ref_access(ex.args[2], Any[ex.args[3]], accesses, dependent, positions, dims)
+    elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        free(ex.args[1]) || return nothing
+        args = ex.args[2].args
+        exact = all(a -> !free(a) || a isa Number, args)
+        return _combine_integer_accesses(Any[acc_of(a) for a in args], exact)
+    elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
+            startswith(string(ex.args[1]), ".")
+        args = ex.args[2:end]
+        exact = all(a -> !free(a) || a isa Number, args)
+        return _combine_integer_accesses(Any[acc_of(a) for a in args], exact)
+    elseif ex.head === :call && length(ex.args) == 3 &&
+            _gibbs_callee(ex.args[1], :_ppl_rows)
+        free(ex.args[3]) || return nothing
+        a = acc_of(ex.args[2])
+        return a isa _IntegerAccess ? _IntegerAccess(a.kind, a.owner, false) : nothing
+    elseif ex.head === :call && length(ex.args) == 3 &&
+            _gibbs_callee(ex.args[1], :_ppl_range_values)
+        free(ex.args[3]) || return nothing
+        a = acc_of(ex.args[2])
+        a isa _IntegerAccess || return nothing
+        all_positions(ex.args[3]) && return _IntegerAccess(a.kind, a.owner, false)
+        a.exact_shape || return nothing
+        idx = ex.args[3]
+        owner = a.kind === :indexed ? Expr(:ref, a.owner, idx) : idx
+        return _IntegerAccess(:indexed, owner, true)
+    elseif ex.head === :call && length(ex.args) == 2 && _gibbs_callee(ex.args[1], :vec)
+        a = acc_of(ex.args[2])
+        a isa _IntegerAccess && a.exact_shape || return nothing
+        a.kind === :direct && return _IntegerAccess(
+            length(dims.args) == 1 ? :direct : :flat, nothing, true)
+        a.kind === :flat && return a
+        return _IntegerAccess(:indexed, :(vec($(a.owner))), true)
+    elseif ex.head === :call && length(ex.args) == 3 &&
+            _gibbs_callee(ex.args[1], :_one_distribution_argument)
+        return acc_of(ex.args[2])
+    elseif _gibbs_plate_parts(ex) !== nothing
+        operands, captured = _gibbs_plate_parts(ex)
+        if isempty(intersect(captured, dependent))
+            return _combine_integer_accesses(Any[acc_of(a) for a in operands], false)
+        end
+        # A loop cell capturing `dependent` values: every read of `dependent`
+        # inside the cell must index into an exact-shape value at the same
+        # single element index.
+        all(free, operands) || return nothing
+        lam_params = ex.args[2].args[1]
+        params = lam_params isa Symbol ? Symbol[lam_params] :
+            Symbol[a for a in lam_params.args if a isa Symbol]
+        resolved = _integer_cell_single_index(ex.args[2].args[2], params, accesses,
+            dependent, dims)
+        resolved === nothing && return nothing
+        if length(params) == 1 && resolved === first(params) && all_positions(first(operands))
+            return _IntegerAccess(:direct, nothing, false)
+        end
+        # Build the `dependent`-free owner expression for the plate's cells.
+        used_params = _statement_value_reads!(Set{Symbol}(), resolved)
+        active_idx = [i for (i, p) in enumerate(params) if p in used_params]
+        if isempty(active_idx)
+            return _IntegerAccess(:indexed, resolved, false)
+        elseif length(active_idx) == 1 && resolved === params[only(active_idx)]
+            return _IntegerAccess(:indexed, operands[only(active_idx)], false)
+        end
+        owner_ops = Any[operands[i] for i in active_idx]
+        owner_params = Symbol[params[i] for i in active_idx]
+        owner = Expr(:do, Expr(:call, :plate, owner_ops...),
+            Expr(:->, Expr(:tuple, owner_params...), Expr(:block, resolved)))
+        return _IntegerAccess(:indexed, owner, false)
+    end
+    return nothing
+end
+
+function _integer_ref_access(base, idxs, accesses, dependent, positions, dims)
+    free(a) = !_gibbs_reads(a, dependent)
+    acc_of(a) = _integer_access_expr(a, accesses, dependent, positions, dims)
+    if free(base)
+        # Gather from a `dependent`-free table (e.g. `mu[z]`, `mu[z[g]]`, `M[z, 1]`).
+        if length(idxs) == 1
+            return acc_of(idxs[1])
+        end
+        dep_pos = findall(a -> !free(a), idxs)
+        length(dep_pos) == 1 || return nothing
+        k = only(dep_pos)
+        all(i -> i == k || idxs[i] isa Integer, eachindex(idxs)) || return nothing
+        return acc_of(idxs[k])
+    elseif all(free, idxs)
+        # Indexing an exact-shape `dependent` array by a `dependent`-free index
+        # (`z[g]`, `z[1]`, `mu[z][g]`, `z[g, 1]`).
+        base_acc = acc_of(base)
+        base_acc isa _IntegerAccess && base_acc.exact_shape || return nothing
+        if length(idxs) == 1
+            idx = idxs[1]
+            if idx === :(:)
+                base_acc.kind === :direct && return _IntegerAccess(
+                    length(dims.args) == 1 ? :direct : :flat, nothing, true)
+                base_acc.kind === :flat && return base_acc
+                return _IntegerAccess(:indexed, :(vec($(base_acc.owner))), true)
+            end
+            owner = base_acc.kind === :indexed ? Expr(:ref, base_acc.owner, idx) : idx
+            return _IntegerAccess(:indexed, owner, true)
+        elseif base_acc.kind === :direct && length(idxs) == length(dims.args) &&
+                all(a -> a !== :(:), idxs)
+            owner = Expr(:call, GlobalRef(@__MODULE__, :_integer_linear_index),
+                dims, idxs...)
+            return _IntegerAccess(:indexed, owner, true)
+        end
+    end
+    return nothing
+end
+
+# Substitute `dependent`-free local bindings into an index expression.
+function _subst_local_free(ex, local_free::Dict{Symbol,Any})
+    isempty(local_free) && return ex
+    if ex isa Symbol
+        return get(local_free, ex, ex)
+    elseif ex isa Expr
+        return Expr(ex.head, Any[_subst_local_free(a, local_free) for a in ex.args]...)
+    end
+    return ex
+end
+
+# Walk a `plate` cell body that captures `dependent` values. Returns the single
+# resolved element-index expression read by every `dependent` access in the
+# cell (with local `dependent`-free aliases expanded), or `nothing` if the cell
+# reads several elements or reads a `dependent` array whole.
+function _integer_cell_single_index(body, params, accesses, dependent, dims)
+    local_free = Dict{Symbol,Any}()
+    local_dep = Set{Symbol}()
+    found = Ref{Any}(nothing)
+    has_read = Ref{Bool}(false)
+    ok = Ref{Bool}(true)
+    param_set = Set{Symbol}(params)
+
+    function record_index!(idx)
+        if !has_read[]
+            found[] = idx
+            has_read[] = true
+        elseif found[] != idx
+            ok[] = false
+        end
+    end
+
+    function check_expr(ex)
+        ok[] || return
+        if ex isa Symbol
+            if _symbol_in(ex, dependent) && !(ex in local_dep) && !haskey(local_free, ex)
+                ok[] = false
+            end
+            return
+        end
+        ex isa Expr || return
+        if ex.head === :ref && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
+                _symbol_in(ex.args[1], dependent) && !(ex.args[1] in local_dep) &&
+                !haskey(local_free, ex.args[1])
+            v = ex.args[1]
+            acc = get(accesses, v, nothing)
+            if !(acc isa _IntegerAccess && acc.exact_shape)
+                ok[] = false
+                return
+            end
+            idxs = ex.args[2:end]
+            for a in idxs
+                if _gibbs_reads(a, dependent) || _gibbs_reads(a, local_dep)
+                    ok[] = false
+                    return
+                end
+            end
+            expanded = Any[_subst_local_free(a, local_free) for a in idxs]
+            if length(expanded) == 1
+                idx = only(expanded)
+                resolved = acc.kind === :indexed ? Expr(:ref, acc.owner, idx) : idx
+                record_index!(resolved)
+            elseif acc.kind === :direct && length(expanded) == length(dims.args)
+                resolved = Expr(:call, GlobalRef(@__MODULE__, :_integer_linear_index),
+                    dims, expanded...)
+                record_index!(resolved)
+            else
+                ok[] = false
+            end
+            return
+        elseif ex.head === :call && length(ex.args) == 3 &&
+                _gibbs_callee(ex.args[1], :_readonly_gather) && ex.args[2] isa Symbol &&
+                _symbol_in(ex.args[2], dependent) && !(ex.args[2] in local_dep) &&
+                !haskey(local_free, ex.args[2])
+            check_expr(Expr(:ref, ex.args[2], ex.args[3]))
+            return
+        elseif ex.head === :block
+            for st in ex.args
+                st isa LineNumberNode && continue
+                ok[] || return
+                lhs = _assigned_name(st)
+                if lhs !== nothing
+                    (lhs in param_set || _symbol_in(lhs, dependent)) && (ok[] = false; return)
+                    rhs = st.args[2]
+                    if _gibbs_reads(rhs, dependent) || _gibbs_reads(rhs, local_dep)
+                        check_expr(rhs)
+                        push!(local_dep, lhs)
+                    else
+                        local_free[lhs] = _subst_local_free(rhs, local_free)
+                    end
+                else
+                    check_expr(st)
+                end
+            end
+            return
+        end
+        for a in ex.args
+            check_expr(a)
+        end
+    end
+
+    check_expr(body)
+    return ok[] && has_read[] ? found[] : nothing
+end
+
+# The plate and single-element access of a density term `term = sum(P)`, or
+# `nothing` if `term` does not sum a single-element-per-cell plate.
+function _integer_term_plate(statements, term, accesses, dependent, positions, dims)
+    term isa Symbol || return nothing
+    st = _named_statement(statements, term)
+    st === nothing && return nothing
+    rhs = st.args[2]
+    Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ||
+        return nothing
+    plate_name = rhs.args[2]
+    pst = _named_statement(statements, plate_name)
+    pst === nothing && return nothing
+    _gibbs_plate_parts(pst.args[2]) === nothing && return nothing
+    acc = get(accesses, plate_name, nothing)
+    acc === nothing && (acc = _integer_access_expr(pst.args[2], accesses, dependent,
+        positions, dims))
+    acc isa _IntegerAccess || return nothing
+    return plate_name, acc
+end
+
+# Structural axes of `term` as expressions matching `_integer_array_axes`,
+# or `nothing` if unknown.
+function _term_structural_axes(plan, p, term::Symbol)
+    term === Symbol(:_ppl_prior_, p.name) && return _integer_array_axes(plan, p)
+    for r in plan.responses
+        _lik_name(r.label) === term || continue
+        if r.range === nothing
+            col = get(plan.columns, r.response, nothing)
+            col isa AbstractArray || return nothing
+            return Tuple(_read_size(r.response, d) for d in 1:ndims(col))
+        else
+            if p isa PlateParameter && p.range == r.range
+                return _integer_array_axes(plan, p)
+            end
+            return (_read_length(_range_index_expr(r)),)
+        end
+    end
+    for ap in plan.array_parameters
+        Symbol(:_ppl_prior_, ap.name) === term && return _integer_array_axes(plan, ap)
+    end
+    for pp in plan.plate_parameters
+        Symbol(:_ppl_prior_, pp.name) === term && return _integer_array_axes(plan, pp)
+    end
+    return nothing
+end
+
+# Whether every binding of this program is guaranteed to have one cell of
+# `term` per element of `p`, with no broadcast repetition or data indexing.
+function _structurally_one_to_one(plan, p, term::Symbol, acc::_IntegerAccess)
+    acc.kind === :direct || return false
+    extents = _integer_array_axes(plan, p)
+    tax = _term_structural_axes(plan, p, term)
+    tax === nothing && return false
+    length(extents) == length(tax) || return false
+    return all(eachindex(extents)) do d
+        extents[d] == tax[d] || (extents[d] isa Int && extents[d] != 1)
+    end
+end
+
+# Runtime shape expression of a likelihood plate (used only when the integer
+# support is empty and no candidate cells were evaluated).
+function _plate_shape_expr(plan, statements, plate_name::Symbol, dependent)
+    for r in plan.responses
+        _pw_name(r.label) === plate_name || continue
+        if r.range === nothing && haskey(plan.columns, r.response)
+            return :($(GlobalRef(Base, :size))($(r.response)))
+        elseif r.range !== nothing
+            return :((length($(_response_range_input(r.label))),))
+        end
+    end
+    for ap in plan.array_parameters
+        Symbol(:_ppl_pw_prior_, ap.name) === plate_name &&
+            return Expr(:tuple, _integer_array_axes(plan, ap)...)
+    end
+    pst = _named_statement(statements, plate_name)
+    if pst !== nothing && _gibbs_plate_parts(pst.args[2]) !== nothing
+        operands, _ = _gibbs_plate_parts(pst.args[2])
+        for op in operands
+            !_gibbs_reads(op, dependent) && op isa Symbol && haskey(plan.columns, op) &&
+                plan.columns[op] isa AbstractArray &&
+                return :($(GlobalRef(Base, :size))($op))
+        end
+    end
+    return :((0,))
 end
 
 function _integer_array_marginal_program(plan, p, def)
@@ -448,10 +820,14 @@ function _integer_array_marginal_program(plan, p, def)
         "different constrained points in different integer states"))
     :_ppl_latents in dependent && _integer_array_fail(x, "the observation latents " *
         "(a mixture or hidden Markov response) read `$x`, which is not supported yet")
+    dims = Expr(:tuple, extents...)
     positions = _gibbs_position_names(statements, plan)
     elementwise = _gibbs_elementwise(statements, roots, dependent, positions)
+    accesses = _integer_access_map(statements, roots, dependent, positions, dims)
     plates = Dict(:prior => Symbol[], :likelihood => Symbol[])
+    plate_access = Dict{Symbol,_IntegerAccess}()
     kept = Dict(:prior => Any[], :likelihood => Any[])
+    fast_one_to_one = true
     for role in (:prior, :likelihood)
         st = _named_statement(statements, role)
         for term in _gibbs_sum_terms(st.args[2])
@@ -459,17 +835,21 @@ function _integer_array_marginal_program(plan, p, def)
                 push!(kept[role], term)
                 continue
             end
-            plate = _gibbs_elementwise_plate(statements, term, elementwise, dependent,
-                positions)
-            plate === nothing && _integer_array_fail(x, _integer_array_term_label(role, term) *
+            found = _integer_term_plate(statements, term, accesses, dependent,
+                positions, dims)
+            found === nothing && _integer_array_fail(x, _integer_array_term_label(role, term) *
                 " reads several of its elements together (as `sum($x)` or a recurrence " *
                 "over `$x` does), and summing those out jointly costs exponentially many " *
                 "states; keep `$x` explicit (`prepare_gibbs` updates it)")
-            _one_cell_per_element(plan, p, term) || _integer_array_fail(x,
-                _integer_array_term_label(role, term) * " has $(_term_cells(plan, term)) " *
-                "cells for the $(_declared_cells(plan, p)) element(s) of `$x`, so several " *
-                "cells read one element; keep `$x` explicit (`prepare_gibbs` updates it)")
-            push!(plates[role], plate)
+            plate_name, acc = found
+            # Keep the fused per-element fast path only when every term is
+            # structurally one cell per element across every binding.
+            fast_one_to_one &= _structurally_one_to_one(plan, p, term, acc) &&
+                _gibbs_elementwise_plate(statements, term, elementwise, dependent,
+                    positions) !== nothing &&
+                _one_cell_per_element(plan, p, term)
+            push!(plates[role], plate_name)
+            plate_access[plate_name] = acc
         end
     end
     # Pointwise fields holding a likelihood's cells take its sequential
@@ -485,38 +865,46 @@ function _integer_array_marginal_program(plan, p, def)
     rhs = _integer_support_expr(p)
     isempty(intersect(_statement_value_reads!(Set{Symbol}(), rhs), dependent)) ||
         throw(ArgumentError("marginalize needs data-bounded support for `$x`"))
-    dims = Expr(:tuple, extents...)
     here = @__MODULE__
     candidate = Expr[:($x = $(GlobalRef(here, :_integer_array_candidate))($support, $value, $dims))]
     foreach(f -> push!(candidate, :($f = vec($x))), flat)
     prior_term, likelihood_term = Symbol(:_ppl_array_prior_, x), Symbol(:_ppl_array_likelihood_, x)
     joint_term = Symbol(:_ppl_array_joint_, x)
     probabilities = Symbol(:_ppl_array_probabilities_, x)
-    masses = [Symbol(:_ppl_array_mass_, x, :_, k) for k in 0:length(likelihoods)]
     shared = _integer_shared_support(plan, p)
     checked = shared ? rhs : :($(GlobalRef(here, :_integer_checked_support))($rhs, $dims))
     added = Expr[:($support = $checked),
         :($values = $(GlobalRef(here, :_integer_array_values))($support))]
-    score(k; kwargs...) = _integer_score_plate(plan, added, Symbol(masses[k+1], :_components),
-        x, roots, statements, plates[:prior], likelihoods[1:k], dependent, elementwise,
-        dims, support, values, value, shared; kwargs...)
-    for k in unique([0:length(order); length(likelihoods)])
-        push!(added, :($(masses[k+1]) = $(score(k))))
+    owner_vars = Dict{Symbol,Any}()
+    owner_by_expr = Dict{Any,Any}()
+    if fast_one_to_one
+        masses = [Symbol(:_ppl_array_mass_, x, :_, k) for k in 0:length(likelihoods)]
+        score(k; kwargs...) = _integer_score_plate(plan, added, Symbol(masses[k+1], :_components),
+            x, roots, statements, plates[:prior], likelihoods[1:k], dependent, elementwise,
+            dims, support, values, value, shared; kwargs...)
+        for k in unique([0:length(order); length(likelihoods)])
+            push!(added, :($(masses[k+1]) = $(score(k))))
+        end
+        push!(added,
+            :($prior_term::Float64 = sum($(first(masses)))),
+            :($joint_term::Float64 = sum($(last(masses)))),
+            :($likelihood_term::Float64 = $prior_term == -Inf ? -Inf : $joint_term - $prior_term))
+        rows = Symbol(:_ppl_probability_rows_, x)
+        push!(added, :($rows = $(score(length(likelihoods); probabilities = true))),
+            :($probabilities = $(GlobalRef(here, :_integer_probability_columns))($rows, $values, $dims)),
+            :($(Symbol(:_ppl_integer_element_, x)) = (; values = plate($values) do value
+                value
+            end, probabilities = $probabilities)))
+        points = [:(plate($(masses[k+1]), $(masses[k])) do current, previous
+            previous == -Inf ? -Inf : current - previous
+        end) for k in eachindex(order)]
+        isempty(points) || push!(added, :($pointwise_name = ($(points...),)))
+    else
+        _integer_shared_marginal!(added, owner_vars, owner_by_expr, plan, x, extents, dims, flat, roots,
+            statements, dependent, plates[:prior], likelihoods, order, plate_access,
+            support, values, value, shared, prior_term, likelihood_term, joint_term,
+            probabilities, pointwise_name)
     end
-    push!(added,
-        :($prior_term::Float64 = sum($(first(masses)))),
-        :($joint_term::Float64 = sum($(last(masses)))),
-        :($likelihood_term::Float64 = $prior_term == -Inf ? -Inf : $joint_term - $prior_term))
-    rows = Symbol(:_ppl_probability_rows_, x)
-    push!(added, :($rows = $(score(length(likelihoods); probabilities = true))),
-        :($probabilities = $(GlobalRef(here, :_integer_probability_columns))($rows, $values, $dims)),
-        :($(Symbol(:_ppl_integer_element_, x)) = (; values = plate($values) do value
-            value
-        end, probabilities = $probabilities)))
-    points = [:(plate($(masses[k+1]), $(masses[k])) do current, previous
-        previous == -Inf ? -Inf : current - previous
-    end) for k in eachindex(order)]
-    isempty(points) || push!(added, :($pointwise_name = ($(points...),)))
     # Values reading the array have no single value once it is summed out;
     # queries of them are refused by name. The density aggregates follow the
     # values they read.
@@ -526,12 +914,15 @@ function _integer_array_marginal_program(plan, p, def)
     append!(out, added)
     if :_ppl_predictive in dependent
         _integer_array_predictive!(out, statements, dependent, roots, candidate, value,
-            values, probabilities, dims)
+            values, probabilities, dims, accesses, owner_vars, owner_by_expr)
     end
     for st in statements
         name = _assigned_name(st)
-        if name === :prior || name === :likelihood
-            terms = Any[kept[name]..., name === :prior ? prior_term : likelihood_term]
+        if name === :prior
+            push!(out, Expr(:(=), st.args[1], _sum_terms(Any[kept[:prior]..., prior_term])))
+        elseif name === :likelihood
+            terms = isempty(likelihoods) ? kept[:likelihood] :
+                Any[kept[:likelihood]..., likelihood_term]
             push!(out, Expr(:(=), st.args[1], _sum_terms(terms)))
         elseif name === :pointwise
             push!(out, Expr(:(=), st.args[1], pointwise_rhs))
@@ -546,11 +937,147 @@ function _integer_array_marginal_program(plan, p, def)
     return Expr(:(=), def.args[1], Expr(:block, out...))
 end
 
+# Shared-element elimination: for each candidate value in the support union,
+# evaluate every reading term once, sum each term's cells into their owning
+# elements in O(observations + elements), then combine candidate scores per
+# element with log-sum-exp. Keeps all sizes runtime and translates to JAX.
+function _integer_shared_marginal!(added, owner_vars, owner_by_expr, plan, x, extents, dims, flat, roots,
+        statements, dependent, prior_plates, likelihoods, order, plate_access,
+        support, values, value, shared, prior_term, likelihood_term, joint_term,
+        probabilities, pointwise_name)
+    here = @__MODULE__
+    n_elements = isempty(extents) ? 1 : foldl(_read_mul, extents)
+    if shared
+        mask_expr = nothing
+        cand_stmt = :($x = $(GlobalRef(Base, :fill))($value, $(extents...)))
+    else
+        lo_name = Symbol(:_ppl_support_lo_, x)
+        hi_name = Symbol(:_ppl_support_hi_, x)
+        mask_name = Symbol(:_ppl_support_mask_, x)
+        push!(added,
+            :($lo_name = $(GlobalRef(here, :_integer_support_lo))($support, $dims)),
+            :($hi_name = $(GlobalRef(here, :_integer_support_hi))($support, $dims)),
+            :($mask_name = $(GlobalRef(here, :_integer_bounds_mask))($values, $lo_name, $hi_name)))
+        mask_expr = mask_name
+        cand_stmt = :($x = $(GlobalRef(here, :_integer_candidate_from_bounds))(
+            $value, $lo_name, $hi_name))
+    end
+    # Bind each indexed owner once outside the candidate loop (data-only).
+    owner_count = 0
+    for tp in [prior_plates; likelihoods]
+        acc = plate_access[tp]
+        acc.kind === :indexed || continue
+        if acc.owner isa Symbol || acc.owner isa Integer
+            owner_vars[tp] = acc.owner
+            owner_by_expr[acc.owner] = acc.owner
+        else
+            owner_vars[tp] = get!(owner_by_expr, acc.owner) do
+                owner_count += 1
+                nm = Symbol(:_ppl_owner_, x, :_, owner_count)
+                push!(added, :($nm = $(acc.owner)))
+                nm
+            end
+        end
+    end
+    function candidate_prefix(needed)
+        prefix = Expr[cand_stmt]
+        for f in flat
+            _symbol_in(f, needed) && push!(prefix, :($f = vec($x)))
+        end
+        return prefix
+    end
+    function score_plate(term_plates)
+        if isempty(term_plates)
+            return Expr(:do, Expr(:call, :plate, values),
+                Expr(:->, Expr(:tuple, value),
+                    Expr(:block, LineNumberNode(0, :generator), :(zeros(Float64, $n_elements)))))
+        end
+        needed = _gibbs_ancestors!(Set{Symbol}(term_plates), statements; stop = Set{Symbol}(roots))
+        body_stmts = Expr[st for st in statements if _symbol_in(_assigned_name(st), needed) &&
+            _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
+        red_stmts = Expr[]
+        red_names = Symbol[]
+        for (i, tp) in enumerate(term_plates)
+            acc = plate_access[tp]
+            rn = Symbol(:_ppl_elem_score_, x, :_, i)
+            rhs = if acc.kind === :direct
+                :($(GlobalRef(here, :_integer_reduce_broadcast))($tp, $dims))
+            elseif acc.kind === :flat
+                :($(GlobalRef(here, :_integer_reduce_broadcast))($tp, ($n_elements,)))
+            else
+                :($(GlobalRef(here, :_integer_reduce_indexed))($tp, $(owner_vars[tp]), $n_elements))
+            end
+            push!(red_stmts, :($rn = $rhs))
+            push!(red_names, rn)
+        end
+        total = length(red_names) == 1 ? only(red_names) :
+            foldl((a, b) -> :($a .+ $b), red_names)
+        body = Expr(:block, LineNumberNode(0, :generator), candidate_prefix(needed)...,
+            body_stmts..., red_stmts..., total)
+        return Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), body))
+    end
+    prior_raw = Symbol(:_ppl_array_prior_rows_, x)
+    prior_scores = Symbol(:_ppl_array_prior_scores_, x)
+    prior_mass = Symbol(:_ppl_array_prior_mass_, x)
+    push!(added,
+        :($prior_raw = $(score_plate(prior_plates))),
+        :($prior_scores = $(GlobalRef(here, :_integer_score_matrix))($prior_raw, $n_elements)),
+        :($prior_mass = $(GlobalRef(here, :_integer_shared_logmass))(
+            $prior_scores, $mask_expr, $n_elements)),
+        :($prior_term::Float64 = sum($prior_mass)))
+    if isempty(likelihoods)
+        joint_scores = prior_scores
+        joint_mass = prior_mass
+        push!(added, :($joint_term::Float64 = $prior_term))
+    else
+        joint_raw = Symbol(:_ppl_array_joint_rows_, x)
+        joint_scores = Symbol(:_ppl_array_joint_scores_, x)
+        joint_mass = Symbol(:_ppl_array_joint_mass_, x)
+        push!(added,
+            :($joint_raw = $(score_plate([prior_plates; likelihoods]))),
+            :($joint_scores = $(GlobalRef(here, :_integer_score_matrix))($joint_raw, $n_elements)),
+            :($joint_mass = $(GlobalRef(here, :_integer_shared_logmass))(
+                $joint_scores, $mask_expr, $n_elements)),
+            :($joint_term::Float64 = sum($joint_mass)))
+    end
+    isempty(likelihoods) || push!(added,
+        :($likelihood_term::Float64 = $prior_term == -Inf ? -Inf : $joint_term - $prior_term))
+    push!(added,
+        :($probabilities = $(GlobalRef(here, :_integer_shared_probabilities))(
+            $joint_scores, $mask_expr, $joint_mass, $dims)),
+        :($(Symbol(:_ppl_integer_element_, x)) = (; values = plate($values) do value
+            value
+        end, probabilities = $probabilities)))
+    if !isempty(order)
+        pw_cells = Symbol(:_ppl_array_pw_cells_, x)
+        pw_stack = Symbol(:_ppl_array_pw_stack_, x)
+        pw_needed = _gibbs_ancestors!(Set{Symbol}(order), statements; stop = Set{Symbol}(roots))
+        pw_body_stmts = Expr[st for st in statements if _symbol_in(_assigned_name(st), pw_needed) &&
+            _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
+        pw_body = Expr(:block, LineNumberNode(0, :generator), candidate_prefix(pw_needed)...,
+            pw_body_stmts..., Expr(:tuple, order...))
+        pw_loop = Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), pw_body))
+        owners_tuple = Expr(:tuple, (let acc = plate_access[tp]
+            acc.kind === :direct ? dims :
+                acc.kind === :flat ? :(($n_elements,)) : owner_vars[tp]
+        end for tp in order)...)
+        shapes_tuple = Expr(:tuple, (_plate_shape_expr(plan, statements, tp, dependent)
+            for tp in order)...)
+        push!(added,
+            :($pw_cells = $pw_loop),
+            :($pw_stack = $(GlobalRef(here, :_integer_pw_stack))($pw_cells, $shapes_tuple)),
+            :($pointwise_name = $(GlobalRef(here, :_integer_shared_pointwise))(
+                $prior_scores, $mask_expr, $n_elements, $pw_stack, $owners_tuple)))
+    end
+    return nothing
+end
+
 # Only the responses reading this array need conditional law columns. Keep
 # the array's name on those records so a draw can reuse one set of component
 # indices across all responses that read it, including after vectorization.
 function _integer_array_predictive!(out, statements, dependent, roots, candidate, value,
-        values, probabilities, dims)
+        values, probabilities, dims, accesses = Dict{Symbol,_IntegerAccess}(),
+        owner_vars = Dict{Symbol,Any}(), owner_by_expr = Dict{Any,Any}())
     x = first(roots)
     fields = _named_statement(statements, :_ppl_predictive).args[2].args
     selected = filter(field -> _gibbs_reads(field.args[2], dependent), fields)
@@ -565,14 +1092,42 @@ function _integer_array_predictive!(out, statements, dependent, roots, candidate
     loop = Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), body))
     columns = GlobalRef(@__MODULE__, :_integer_array_law_columns)
     push!(out, :($conditional = $columns($loop, $dims)))
+    # Find the element access of each selected predictive field so shared
+    # observations reuse one drawn element per row/group in `predictive_laws`
+    # and `predictive_draws`.
+    function field_owner(f)
+        rhs = f.args[2]
+        law_sym = Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 && rhs.args[2] isa Symbol ?
+            rhs.args[2] : nothing
+        acc = law_sym === nothing ? nothing : get(accesses, law_sym, nothing)
+        if acc === nothing
+            pw_sym = Symbol(:_ppl_pw_, f.args[1], :_resp)
+            acc = get(accesses, pw_sym, nothing)
+            if acc !== nothing && haskey(owner_vars, pw_sym)
+                return owner_vars[pw_sym]
+            end
+        end
+        acc === nothing && return nothing
+        acc.kind === :direct && return nothing
+        acc.kind === :flat && return :(collect(1:$(foldl(_read_mul, dims.args))))
+        raw = get(owner_by_expr, acc.owner, acc.owner)
+        return :($(GlobalRef(@__MODULE__, :_integer_predictive_owners))($raw))
+    end
     entries = map(fields) do f
         f in selected || return f
         name = f.args[1]
-        record = :((; probabilities = $probabilities, conditional = $conditional.$name))
+        owner = field_owner(f)
+        record = owner === nothing ?
+            :((; probabilities = $probabilities, conditional = $conditional.$name)) :
+            :((; probabilities = $probabilities, conditional = $conditional.$name,
+                owners = $owner))
         Expr(:(=), name, :((; _integer_element = (; $x = $record))))
     end
     push!(out, Expr(:(=), :_ppl_predictive, Expr(:tuple, entries...)))
 end
+
+_integer_predictive_owners(x::AbstractArray{<:Integer}) = x
+_integer_predictive_owners(x::Integer) = fill(Int(x), 1)
 
 function _integer_array_law_columns(cells, dims)
     isempty(cells) && 0 in dims && return ReactiveKernels._replicated_output(eltype(cells), 0)
@@ -659,6 +1214,305 @@ _integer_element_support(supports::AbstractArray{<:AbstractRange}, i) = supports
 
 _integer_array_allowed(::AbstractRange{<:Integer}, i, value) = true
 _integer_array_allowed(supports::AbstractArray{<:AbstractRange}, i, value) = value in supports[i]
+
+# Per-element support bounds as plain integer arrays (data-only). Every support
+# range is a contiguous UnitRange; an empty range carries `(1, 0)` so no value
+# lies in `lo:hi`.
+_integer_support_lo(support::AbstractRange, dims::NTuple{R,Int}) where {R} =
+    fill(isempty(support) ? 1 : Int(first(support)), dims)
+_integer_support_hi(support::AbstractRange, dims::NTuple{R,Int}) where {R} =
+    fill(isempty(support) ? 0 : Int(last(support)), dims)
+function _integer_support_lo(supports::AbstractArray{<:AbstractRange}, dims::NTuple{R,Int}) where {R}
+    out = Array{Int,R}(undef, dims)
+    for (i, r) in enumerate(supports)
+        @inbounds out[i] = isempty(r) ? 1 : Int(first(r))
+    end
+    return out
+end
+function _integer_support_hi(supports::AbstractArray{<:AbstractRange}, dims::NTuple{R,Int}) where {R}
+    out = Array{Int,R}(undef, dims)
+    for (i, r) in enumerate(supports)
+        @inbounds out[i] = isempty(r) ? 0 : Int(last(r))
+    end
+    return out
+end
+function _integer_bounds_mask(values::AbstractVector{<:Integer},
+        lo::AbstractArray{Int}, hi::AbstractArray{Int})
+    v, n = length(values), length(lo)
+    mask = Matrix{Bool}(undef, v, n)
+    lo_flat, hi_flat = vec(lo), vec(hi)
+    for e in 1:n
+        l, h = @inbounds lo_flat[e], hi_flat[e]
+        for j in 1:v
+            s = @inbounds values[j]
+            @inbounds mask[j, e] = l <= s <= h
+        end
+    end
+    return mask
+end
+function _integer_candidate_from_bounds(value::Integer,
+        lo::Array{Int,R}, hi::Array{Int,R}) where {R}
+    s = Int(value)
+    out = Array{Int,R}(undef, size(lo))
+    for i in eachindex(lo, hi)
+        l, h = @inbounds lo[i], hi[i]
+        @inbounds out[i] = l <= s <= h ? s : l
+    end
+    return out
+end
+
+function _integer_broadcast_strides(dims::NTuple{R,Int}) where {R}
+    return ntuple(Val(R)) do d
+        s = 1
+        for k in 1:(d - 1)
+            s *= dims[k]
+        end
+        s
+    end
+end
+
+# Sum cells broadcast from `dims` into a flat Float64 vector of length `prod(dims)`.
+@traceable function _integer_reduce_broadcast(cells::AbstractArray{<:Real,M},
+        dims::NTuple{R,Int}) where {M,R}
+    n = prod(dims)
+    n == 0 && return Float64[]
+    isempty(cells) && return zeros(Float64, n)
+    if M == R && size(cells) == dims
+        return cells isa Array{Float64} ? vec(cells) : collect(Float64, vec(cells))
+    end
+    for d in 1:R
+        od = dims[d]
+        cd = d <= M ? size(cells, d) : 1
+        od == 1 || cd == od || throw(DimensionMismatch(
+            "marginalize: cells of size $(size(cells)) do not broadcast from element shape $dims"))
+    end
+    out = zeros(Float64, n)
+    strides = _integer_broadcast_strides(dims)
+    for I in CartesianIndices(cells)
+        e = 1
+        for d in 1:R
+            if d <= M && dims[d] > 1
+                e += (I[d] - 1) * strides[d]
+            end
+        end
+        @inbounds out[e] += Float64(cells[I])
+    end
+    return out
+end
+
+# Sum cells into their owning elements in `1:n`.
+@traceable function _integer_reduce_indexed(cells::AbstractArray{<:Real},
+        owner::Integer, n::Int)
+    idx = Int(owner)
+    1 <= idx <= n || throw(BoundsError(1:n, idx))
+    out = zeros(Float64, n)
+    isempty(cells) && return out
+    @inbounds out[idx] = Float64(sum(cells))
+    return out
+end
+@traceable function _integer_reduce_indexed(cells::AbstractArray{<:Real},
+        owner::AbstractArray{<:Integer}, n::Int)
+    n == 0 && isempty(cells) && return Float64[]
+    reduced = size(cells) == size(owner) ?
+        (cells isa Array{Float64} ? vec(cells) : collect(Float64, vec(cells))) :
+        _integer_reduce_broadcast(cells, size(owner))
+    out = zeros(Float64, n)
+    isempty(reduced) && return out
+    flat_owner = vec(owner)
+    for i in eachindex(reduced, flat_owner)
+        idx = Int(@inbounds flat_owner[i])
+        1 <= idx <= n || throw(BoundsError(1:n, idx))
+        @inbounds out[idx] += reduced[i]
+    end
+    return out
+end
+
+@inline function _logsumexp_col(W::Matrix{Float64}, e::Int, v::Int)
+    top = -Inf
+    for j in 1:v
+        w = @inbounds W[j, e]
+        (isnan(w) || w > top) && (top = w)
+    end
+    isfinite(top) || return top
+    acc = 0.0
+    for j in 1:v
+        acc += exp((@inbounds W[j, e]) - top)
+    end
+    return top + log(acc)
+end
+
+# Pack candidate score rows (Vector of V length-n vectors) into a plain V×n Matrix.
+@traceable function _integer_score_matrix(
+        scores::AbstractVector{<:AbstractVector{<:Real}}, n::Int)
+    v = length(scores)
+    out = Matrix{Float64}(undef, v, n)
+    for j in 1:v
+        col = scores[j]
+        for e in 1:n
+            @inbounds out[j, e] = Float64(col[e])
+        end
+    end
+    return out
+end
+
+# Pack candidate pointwise cell tuples into a tuple of plain (V, cell_dims...) arrays.
+@traceable function _integer_pw_stack(pw_cells::AbstractVector{<:Tuple}, shapes::Tuple)
+    v = length(pw_cells)
+    return ntuple(Val(length(shapes))) do r
+        cell_dims = v == 0 ? shapes[r] : size(pw_cells[1][r])
+        out = Array{Float64}(undef, v, cell_dims...)
+        for j in 1:v
+            arr = pw_cells[j][r]
+            for c in eachindex(arr)
+                @inbounds out[j, c] = Float64(arr[c])
+            end
+        end
+        return out
+    end
+end
+
+# Per-element log-sum-exp across candidate score matrix (V × n).
+@traceable function _integer_shared_logmass(scores::AbstractMatrix{<:Real}, mask, n::Int)
+    n == 0 && return Float64[]
+    v = size(scores, 1)
+    v == 0 && return fill(-Inf, n)
+    out = Vector{Float64}(undef, n)
+    for e in 1:n
+        top = -Inf
+        for j in 1:v
+            if mask === nothing || (@inbounds mask[j, e])
+                w = Float64(@inbounds scores[j, e])
+                (isnan(w) || w > top) && (top = w)
+            end
+        end
+        if !isfinite(top)
+            @inbounds out[e] = top
+        else
+            acc = 0.0
+            for j in 1:v
+                if mask === nothing || (@inbounds mask[j, e])
+                    acc += exp(Float64(@inbounds scores[j, e]) - top)
+                end
+            end
+            @inbounds out[e] = top + log(acc)
+        end
+    end
+    return out
+end
+
+# Per-element posterior probabilities with element axes preceding the support axis.
+@traceable function _integer_shared_probabilities(
+        scores::AbstractMatrix{<:Real}, mask,
+        mass::AbstractVector{<:Real}, dims::NTuple{R,Int}) where {R}
+    v = size(scores, 1)
+    n = prod(dims)
+    out = zeros(Float64, n, v)
+    for j in 1:v
+        for e in 1:n
+            if (mask === nothing || (@inbounds mask[j, e])) && isfinite(@inbounds mass[e])
+                @inbounds out[e, j] = exp(Float64(scores[j, e]) - Float64(mass[e]))
+            end
+        end
+    end
+    return reshape(out, (dims..., v))
+end
+
+# Column-major vector mapping each cell of `cell_dims` to its owning element in `1:E`.
+function _integer_cell_owner_vector(owner::NTuple{R,Int}, cell_dims::NTuple{M,Int}) where {R,M}
+    for d in 1:R
+        od = owner[d]
+        cd = d <= M ? cell_dims[d] : 1
+        od == 1 || cd == od || throw(DimensionMismatch(
+            "marginalize: cells of size $cell_dims do not broadcast from element shape $owner"))
+    end
+    out = Vector{Int}(undef, prod(cell_dims))
+    strides = _integer_broadcast_strides(owner)
+    k = 0
+    for I in CartesianIndices(cell_dims)
+        k += 1
+        e = 1
+        for d in 1:R
+            if d <= M && owner[d] > 1
+                e += (I[d] - 1) * strides[d]
+            end
+        end
+        @inbounds out[k] = e
+    end
+    return out
+end
+_integer_cell_owner_vector(owner::Integer, cell_dims::Tuple{Vararg{Int}}) =
+    fill(Int(owner), prod(cell_dims))
+function _integer_cell_owner_vector(owner::AbstractArray{<:Integer},
+        cell_dims::NTuple{M,Int}) where {M}
+    size(owner) == cell_dims && return collect(Int, vec(owner))
+    odims = size(owner)
+    R = ndims(owner)
+    for d in 1:R
+        od = odims[d]
+        cd = d <= M ? cell_dims[d] : 1
+        od == 1 || cd == od || throw(DimensionMismatch(
+            "marginalize: cells of size $cell_dims do not broadcast from owner shape $odims"))
+    end
+    out = Vector{Int}(undef, prod(cell_dims))
+    strides = _integer_broadcast_strides(odims)
+    flat = vec(owner)
+    k = 0
+    for I in CartesianIndices(cell_dims)
+        k += 1
+        idx = 1
+        for d in 1:R
+            if d <= M && odims[d] > 1
+                idx += (I[d] - 1) * strides[d]
+            end
+        end
+        @inbounds out[k] = Int(flat[idx])
+    end
+    return out
+end
+
+# Sequential predictive log-densities in field and column-major order when
+# observations may share elements of the marginalized integer array.
+@traceable function _integer_shared_pointwise(
+        prior_scores::AbstractMatrix{<:Real}, mask, n::Int,
+        pw_stack::Tuple, owners::Tuple)
+    v = size(prior_scores, 1)
+    if v == 0
+        return ntuple(Val(length(pw_stack))) do r
+            cell_dims = Base.tail(size(pw_stack[r]))
+            prod(cell_dims) == 0 ? zeros(Float64, cell_dims) : fill(-Inf, cell_dims)
+        end
+    end
+    W = Matrix{Float64}(undef, v, n)
+    prev = Vector{Float64}(undef, n)
+    for e in 1:n
+        for j in 1:v
+            @inbounds W[j, e] = (mask === nothing || mask[j, e]) ?
+                Float64(prior_scores[j, e]) : -Inf
+        end
+        @inbounds prev[e] = _logsumexp_col(W, e, v)
+    end
+    return ntuple(Val(length(pw_stack))) do r
+        arr = pw_stack[r]
+        cell_dims = Base.tail(size(arr))
+        pw = Array{Float64}(undef, cell_dims)
+        isempty(pw) && return pw
+        cell_owners = _integer_cell_owner_vector(owners[r], cell_dims)
+        for c in eachindex(pw, cell_owners)
+            e = @inbounds cell_owners[c]
+            1 <= e <= n || throw(BoundsError(1:n, e))
+            for j in 1:v
+                if mask === nothing || (@inbounds mask[j, e])
+                    @inbounds W[j, e] += Float64(arr[j, c])
+                end
+            end
+            mass = _logsumexp_col(W, e, v)
+            p = @inbounds prev[e]
+            @inbounds pw[c] = p == -Inf ? -Inf : mass - p
+            @inbounds prev[e] = mass
+        end
+        return pw
+    end
+end
 
 # The element axes precede the support axis in a public recovery record.
 @traceable function _integer_probability_columns(rows, values, element_dims)
