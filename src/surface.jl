@@ -1203,7 +1203,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
-    ast = _authored_statements(source, data, m.mod)
+    ast = _authored_statements(source, union(data, observing), m.mod)
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
@@ -1656,7 +1656,9 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    ast = _authored_statements(ast, data, mod)
+    # A name in `conditioned` is an input, also when binding has no value for it
+    # yet, as before a first prediction: `eachindex(y)` reads the input `y`.
+    ast = _authored_statements(ast, union(data, observing), mod)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :

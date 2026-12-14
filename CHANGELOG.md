@@ -137,6 +137,10 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
   It threw a `DimensionMismatch` when the density ran, unless the location was
   computed in the loop.
+- `lower_rkppl(model, design; conditioned = (:y,))` again accepts a design
+  without `y` when the model reads `y`, as in `@plate for i in eachindex(y)`.
+  This is how predictions are made before there are observations. From 0.2.0 it
+  was refused with "reads `y` before its own statement defines it".
 - A matrix built from one factor per level may be multiplied again, as in
   `F = sd[s[i], :] .* L[s[i]]; row = F * z[g[i], :]` with
   `L[k] ~ LKJCholesky(2, 1)` in a loop over levels. From 0.2.0 it was refused,
