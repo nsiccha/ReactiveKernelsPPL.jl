@@ -16,6 +16,43 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.15
+
+A dotted call of a submodel is Julia's broadcast of the call (todo
+`0c906cu`): `y .~ sm.(x, s)` is `y[i] ~ sm(x[i], s)` for each `i`. It
+lowers as the `@plate` spelling `@plate for i in eachindex(y); y[i] ~
+sm(x[i], s); end`, so it has that spelling's program, coordinates, values and
+gradients, and the program does not grow with the number of entries. An array
+argument, also an array expression such as `x .* 2`, supplies entry `i`; a
+number or scalar datum is shared by every call; `Ref(v)` passes `v` whole; and
+keywords are passed unchanged, since Julia broadcasts no keyword argument.
+Each call owns its locals, read as `y[i].b` with coordinates `y.b.1`, `y.b.2`,
+…. The calls run over the entries of an observed left side, else of the first
+array argument, and with neither, `z .~ sm.(1.0)` is the one call
+`z ~ sm(1.0)`. The same holds in `@generate` and in a submodel body called as a
+latent (`w .~ inner.(x)` in `z ~ outer(x)` gives `z.w.b`). Before, every dotted
+submodel call failed with "calls submodel `sm` with `=`".
+
+Binding refuses an array argument whose size differs from the axis, where
+Julia's broadcast throws a `DimensionMismatch`, and an array with one entry,
+which Julia's broadcast would repeat for every call. Lowering refuses, with the
+spelling to use: an argument whose shape the model does not show (pass
+`Ref(v)` or write the plate), `y ~ sm.(x)` without the dotted tilde, an indexed
+left side, a dotted call inside a per-cell call's body, and a stream call
+`y ~ outer(x)` whose body returns a broadcast of calls (as for a body that
+returns a nested stream call). `to_wren` and `wren_source` do not translate a
+dotted submodel call yet: they refuse it with a `TranslationError` naming the
+`@plate` spelling, whose calls translate when they are latent.
+
+A per-cell observation submodel may end in a plain scalar draw
+`yy ~ Normal(m, sc)`, as a hand-written cell `y[i] ~ Normal(x[i], s)` does.
+Before, `y[i] ~ sm(x[i], s)` on data `y` required the dotted
+`yy ~ Normal.(m, sc)`.
+
+A submodel called inside an expression (`m = sm(1.0, s)`) now says that a
+submodel call is a statement of its own, instead of describing it as a
+binding with `=`.
+
 ## 0.2.14
 
 `marginalize` of integer arrays whose elements are shared by several observations or latent-array entries.
