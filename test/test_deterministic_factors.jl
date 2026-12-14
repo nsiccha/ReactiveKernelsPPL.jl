@@ -125,7 +125,9 @@ end
 
     # A shared structural consumer still needs the helper during binding.
     # Preparation uses that same value rather than calling the helper twice.
-    data = (; raw=exp.([-0.2, 0.5, 0.1]), y=[0.1, -0.4])
+    # The observation `seen` reads `beta`, so `beta` is a parameter whose axis
+    # is that consumer.
+    data = (; raw=exp.([-0.2, 0.5, 0.1]), y=[0.1, -0.4], seen=0.5)
     ast = :(begin
         mu ~ Normal(0, 1)
         logged = counted_log(raw)
@@ -133,17 +135,19 @@ end
         z = sum(logged)
         z ~ Normal(mu, 1)
         y .~ Normal.(mu, 1)
+        seen ~ Normal(sum(beta), 1.0)
     end)
     DeterministicFactorPreprocessing.calls[] = 0
     plan = bind_data(lower_rkppl(ast, data; mod=DeterministicFactorPreprocessing,
-        conditioned=(:z, :y)), data)
+        conditioned=(:z, :y, :seen)), data)
     @test DeterministicFactorPreprocessing.calls[] == 1
     @test plan.columns[:logged] ≈ log.(data.raw)
     built = build_kernel(plan)
     u = unconstrain(built.layout, (; mu=0.25, beta=zeros(3)))
     q = prepare_sampler(built, plan, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
     @test q(u) ≈ normal(0.25, 0) + 3normal(0, 0) +
-        normal(sum(log.(data.raw)), 0.25) + sum(normal.(data.y, 0.25))
+        normal(sum(log.(data.raw)), 0.25) + sum(normal.(data.y, 0.25)) +
+        normal(data.seen, 0)
     @test DeterministicFactorPreprocessing.calls[] == 1
 end
 

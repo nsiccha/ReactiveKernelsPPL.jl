@@ -81,13 +81,16 @@ function _sal_reference(kind, dependent, censor, fx, u)
         first, second)
     mu = reads[fx.data[:obs_index]]
     add = [th.add1, th.add2][fx.data[:assay]]
-    prop = [th.prop1, th.prop2][fx.data[:assay]]
+    # Where `sd` does not read `prop`, no observation reads `prop1` and
+    # `prop2`: they are generated quantities, absent from the density.
+    prop = dependent ? [th.prop1, th.prop2][fx.data[:assay]] : nothing
     sd = dependent ? hypot.(add, mu .* prop) : add
     ds = Normal.(mu, sd)
     censor && (ds = censored.(ds, fx.data[:lower], Inf))
     likelihood = sum(logpdf.(ds, fx.data[:y]))
     prior = logpdf(Normal(), th.a) + logpdf(Normal(), th.d) +
-        sum(logpdf.(Exponential(), [th.add1, th.add2, th.prop1, th.prop2]))
+        sum(logpdf.(Exponential(), dependent ?
+            [th.add1, th.add2, th.prop1, th.prop2] : [th.add1, th.add2]))
     if kind === :centered
         F = th.scale .* th.L
         prior += logpdf(LKJCholesky(2, 2), Cholesky(LowerTriangular(th.L))) +

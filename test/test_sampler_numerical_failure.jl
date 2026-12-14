@@ -84,13 +84,18 @@ const ROWS_COVARIANCE = @rkppl begin
     Sigma = exp(2log_sigma) .* I3 .+ exp(2log_tau) .* J3
     eachrow(b[1:2, 1:3]) .~ MvNormal(zeros(3), Sigma)
     y ~ MvNormal(zeros(3), Sigma)
+    seen ~ Normal(sum(b), 1.0)
 end
+# `seen` reads `b`, so the rows are parameters and their law is in the
+# density, and with them the scale matrix of that law and `log_tau`, which
+# only that matrix reads in `ROWS_STUDENT`.
 const ROWS_STUDENT = @rkppl begin
     log_sigma ~ Normal(0, 1)
     log_tau ~ Normal(0, 1)
     Sigma = exp(2log_sigma) .* I3 .+ exp(2log_tau) .* J3
     eachrow(b[1:2, 1:3]) .~ MvTDist(5, zeros(3), Sigma)
     y ~ Normal(log_sigma, 1)
+    seen ~ Normal(sum(b), 1.0)
 end
 const SHARED_COVARIANCE = @rkppl begin
     log_sigma ~ Normal(0, 1)
@@ -128,8 +133,8 @@ const FACTOR_POINTS = ((:log_tau => 800.0,), (:log_sigma => -800.0, :log_tau => 
 # Each model with its data, its observations and the points where it fails.
 const FAILURE_CASES = (
     (CELL_COVARIANCE, (; A = CELL_DATA.A, J = CELL_DATA.J), (; y = CELL_DATA.y), COVARIANCE_POINTS),
-    (ROWS_COVARIANCE, (; I3, J3), (; y = [0.2, -0.4, 0.1]), COVARIANCE_POINTS),
-    (ROWS_STUDENT, (; I3, J3), (; y = 0.3), COVARIANCE_POINTS),
+    (ROWS_COVARIANCE, (; I3, J3), (; y = [0.2, -0.4, 0.1], seen = 0.5), COVARIANCE_POINTS),
+    (ROWS_STUDENT, (; I3, J3), (; y = 0.3, seen = 0.5), COVARIANCE_POINTS),
     (SHARED_COVARIANCE, (; I3, J3, M = [0.1 0.0 -0.1; 0.2 0.1 0.0]),
         (; Y = [0.3 -0.2 0.5; 0.1 0.4 0.0]), COVARIANCE_POINTS),
     (FACTOR, (; L3 = [1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0]), (; y = [0.2, -0.4, 0.1]),

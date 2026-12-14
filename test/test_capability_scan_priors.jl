@@ -15,16 +15,21 @@ end
 # The log-Jacobian of Stan's simplex transform at the simplex p.
 _csi_simplex_logjac(p) = sum(log, p) + log(length(p)) / 2
 
+# The factor on `total` reads every site, so each is a parameter with its
+# transform. A factor is a prior term: the model has no response.
 const _CSI_PRIOR_ONLY = quote
     sigma ~ Exponential(1)
     c ~ Ordered(Normal(0, 1), 2)
     p ~ Dirichlet([2.0, 3.0])
+    total = sigma + sum(c) + sum(p)
+    total ~ Normal(0, 1)
 end
 function _csi_prior_oracle(layout, u)
     th = constrain(layout, u)
     return logpdf(Exponential(1), th.sigma) + sum(logpdf.(Normal(), th.c)) +
         logpdf(Dirichlet([2.0, 3.0]), th.p) + log(th.sigma) +
-        log(th.c[2]-th.c[1]) + _csi_simplex_logjac(th.p)
+        log(th.c[2]-th.c[1]) + _csi_simplex_logjac(th.p) +
+        logpdf(Normal(0, 1), th.sigma + sum(th.c) + sum(th.p))
 end
 
 const _CSI_SHARED_MONOTONIC = quote

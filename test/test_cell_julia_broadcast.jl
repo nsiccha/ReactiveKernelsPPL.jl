@@ -36,21 +36,26 @@ end
 
 @testset "cell constructor arguments keep their whole Julia values" begin
     data = (; mm=[[0.1, 0.3], [-0.2]], yy=[[0.4, 0.2], [0.5]], s=0.7)
+    # Each cell's observation `near[i]` reads `v[i]`, so `v` is a parameter
+    # and its law's arguments are checked.
+    observed = merge(data, (; near=zeros(2)))
     for rhs in (:(Normal(mm[i], s)), :(Normal(zeros(4), 1)))
         expr = quote
             @plate for i in eachindex(mm)
                 v[i] ~ $rhs
+                near[i] ~ Normal(v[i], 1.0)
             end
         end
-        _cjb_scalar_refusal(expr, data)
+        _cjb_scalar_refusal(expr, observed; conditioned=(:near,))
     end
     for st in (:(v[i] .~ Normal(mm[i], s)), :(v[i] ~ Normal.(mm[i], s)))
         expr = quote
             @plate for i in eachindex(mm)
                 $st
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end
-        @test occursin("must be numbers", _cjb_error(expr, data, zeros(3)))
+        @test occursin("must be numbers", _cjb_error(expr, observed, zeros(3); conditioned=(:near,)))
     end
     for rhs in (:(Normal(mm[i] .+ t, s)), :(Normal.(mm[i] .+ t, s)))
         expr = quote
@@ -310,14 +315,18 @@ _cjb_structure(built) = [(e.kind, e.depth) for e in recipe_inventory(built.spec)
     if e.kind !== :ordinary]
 
 @testset "inactive plate and scan cells do not evaluate constructor arguments" begin
-    for declaration in (:(z[i] ~ Normal(m,1)), :(z[1:K] .~ Normal(m,1)))
+    # Each cell's observation `near[i]` reads its draw, so the cell's law is
+    # the density's, in a plate with no active cell.
+    for (declaration, read) in ((:(z[i] ~ Normal(m,1)), :(z[i])),
+            (:(z[1:K] .~ Normal(m,1)), :(sum(z))))
         expr = quote
             @plate for i in eachindex(x)
                 $declaration
+                near[i] ~ Normal($read, 1.0)
             end
         end
-        d = (; x=Float64[], m=[0.2,0.3], K=2)
-        value, _, _ = _cjb_density(expr,d,Float64[])
+        d = (; x=Float64[], m=[0.2,0.3], K=2, near=Float64[])
+        value, _, _ = _cjb_density(expr,d,Float64[]; conditioned=(:near,))
         @test value == 0.0
     end
     scan = quote

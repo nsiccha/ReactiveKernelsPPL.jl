@@ -191,8 +191,11 @@ end
 
 @testset "a latent plate's size is its range" begin
     # `eachindex(v)` iterates `v`: the latent has one cell per entry of `v`.
-    # An independent iterator has two entries beside four observations.
-    cols = Dict{Symbol,AbstractVector}(:x => [0.2, 0.4], :y => [0.1, -0.3, 0.2, 0.5])
+    # An independent iterator has two entries beside four observations of `y`.
+    # Each cell's observation `near[i]` reads `eta[i]`, so `eta` is a
+    # parameter; `near` is a second observation axis, of two rows.
+    cols = Dict{Symbol,AbstractVector}(:x => [0.2, 0.4], :y => [0.1, -0.3, 0.2, 0.5],
+        :near => [0.3, -0.2])
     baseline = quote
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
@@ -200,8 +203,8 @@ end
     ast = Expr(:block, baseline.args...,
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
             Expr(:for, :(i = eachindex(x)), Expr(:block,
-                :(eta[i] ~ Normal(0, 1))))))
-    data = (:x, :y)
+                :(eta[i] ~ Normal(0, 1)), :(near[i] ~ Normal(eta[i], 1.0))))))
+    data = (:x, :y, :near)
     plan = lower_rkppl(ast, data; conditioned = data)
     @test only(plan.plate_parameters).range == :(eachindex(x))
     bound = bind_data(plan, cols)
@@ -209,11 +212,12 @@ end
     u = [0.1cos(i) for i in 1:built.layout.total]
     q = constrain(built.layout, u)
     @test length(q.eta) == length(cols[:x]) == 2
-    @test bound.n_obs == length(cols[:y]) == 4
+    @test bound.n_obs == length(cols[:y]) + length(cols[:near]) == 6
     basebound, basebuilt = _pl_bind(baseline, (:y,), Dict(:y => cols[:y]))
     @test built.layout.total == basebuilt.layout.total + 2
     baseu = unconstrain(basebuilt.layout, (; a = q.a))
-    @test _pl_q(built, bound, :likelihood, u) ≈ _pl_q(basebuilt, basebound, :likelihood, baseu)
+    @test _pl_q(built, bound, :likelihood, u) ≈ _pl_q(basebuilt, basebound, :likelihood, baseu) +
+        sum(logpdf.(Normal.(q.eta, 1.0), cols[:near]))
     @test _pl_q(built, bound, :prior, u) ≈ _pl_q(basebuilt, basebound, :prior, baseu) +
         sum(logpdf.(Normal(), q.eta))
     _check_gradient(built.spec, bound, u)

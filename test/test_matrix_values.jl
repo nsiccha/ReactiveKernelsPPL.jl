@@ -38,8 +38,9 @@ function _ma_surface_case(kind, n)
         ast = kind == :unused ?
             quote X=hcat(ones(length(x1)),x1); a~Normal(0,1); c~Normal(0,1); mu=a.+c.*x1; y .~Normal.(mu,1) end :
             quote X=hcat(ones(length(x1)),x1); b[axes(X,2)] .~Normal.(0,1); a~Normal(0,1); c~Normal(0,1); mu=a.+c.*x1; y .~Normal.(mu,1) end
+        # In `:unused_b` nothing reads `b`: it is a generated quantity, with
+        # no coordinate and no prior density.
         coords=[:a,:c]
-        kind==:unused_b && append!(coords,[Symbol("b.1"),Symbol("b.2")])
         loc = q ->[q[:a]+q[:c]*t for t in x]
     elseif kind == :data_product
         ast = quote X=hcat(ones(length(x1)),x1); mu=X*x1; y .~Normal.(mu,1) end
@@ -305,7 +306,7 @@ end
     end
 end
 
-@testset "matrix location through a submodel keeps the unused coefficient prior" begin
+@testset "matrix location through a submodel leaves the unread coefficient generated" begin
     case=_ma_surface_case(:raw_location,5)
     ast=quote
         X=hcat(ones(length(x1)),x1)
@@ -313,8 +314,11 @@ end
         mu=X*b
         y~_ma_stream(X,1.0)
     end
-    case=merge(case,(;ast,coords=[Symbol("b.1"),Symbol("b.2")]))
-    _ma_surface_check(case)
+    # Nothing reads `b` or `mu`: they are generated quantities, with no
+    # coordinate and no prior density.
+    case=merge(case,(;ast,coords=Symbol[]))
+    checked=_ma_surface_check(case)
+    @test authored_roles(checked.bound).generated==[:b,:mu]
 end
 
 # Columns of one per-observation product are ordinary observation values:
@@ -563,6 +567,9 @@ function _ma_contracted_case(kind, n, k)
             y .~ Normal.(a .+ B * (s .* exp.(-0.25 .* f .^ 2) .* z), 1)
         end, q -> q[:a] .+ B * weighted(q)
     elseif kind === :raw
+        # Nothing reads `s`: it is a generated quantity, with no coordinate
+        # and no prior density.
+        coords = [:a, (Symbol("z.", j) for j in 1:k)...]
         quote
             mu = a .+ B * (f .* z)
             y .~ Normal.(mu, 1)

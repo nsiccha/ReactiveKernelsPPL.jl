@@ -2019,6 +2019,9 @@ end
 
 @testset "surface parameters and assignments" begin
     # Flat, half-Normal (both spellings), hierarchical refs, temporaries.
+    # `spread` reads `t`, `h` and `h2`, and the law on it is a likelihood
+    # term, so each is a parameter. The term is held in `factors`, which this
+    # comparison skips; `spread` itself is an assignment.
     got = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -2030,6 +2033,8 @@ end
         half_n = length(x) / 2
         s2 = s
         k = 2
+        spread = t + h + h2
+        spread ~ Normal(0, 1)
         mu = a .+ b .* x
         y .~ Normal.(mu, s2)
     end, (:y, :x); conditioned = (:y, :x))
@@ -2054,7 +2059,8 @@ end
                 :h2)],
         AssignmentSpec[AssignmentSpec(:half_n, :(length(x) / 2), :half_n),
             AssignmentSpec(:s2, :s, :s2),
-            AssignmentSpec(:k, 2, :k)])
+            AssignmentSpec(:k, 2, :k),
+            AssignmentSpec(:spread, :(t + h + h2), :spread)])
     @test _plans_equal(got, want)
     # Inline predictor: sign belongs to the read, not the declared prior.
     got = lower_rkppl(quote
@@ -2347,12 +2353,14 @@ end
         :(mu = a .+ c[g]),
         :(y .~ Normal.(mu, 1.5))), (:y, :g); conditioned = (:y, :g)); true)
     # A levels declaration no predictor consumes is a declared array
-    # parameter (test_array_values.jl), not a refused coefficient prior.
+    # parameter (test_array_values.jl), not a refused coefficient prior. The
+    # observation `seen` reads `z` through `sum`, so `z` is a parameter.
     zplan = lower_rkppl(Expr(:block,
         Expr(:call, :.~, :(z[levels(g)]), :(Normal.(0, 1))),
         Expr(:call, :.~, :(c[levels(g)]), :(Normal.(0, 2))),
         :(mu = c[g]),
-        :(y .~ Normal.(mu, 1.5))), (:y, :g); conditioned = (:y, :g))
+        :(y .~ Normal.(mu, 1.5)),
+        :(seen ~ Normal(sum(z), 1.0))), (:y, :g, :seen); conditioned = (:y, :g, :seen))
     @test Set(p.name for p in zplan.array_parameters) == Set((:z, :c))
     # A bound levels-subset is plain metadata: it reuses the inline grammar
     # and is admitted by `=`, not by `~`.
@@ -2783,14 +2791,17 @@ end
         mu = a .+ b .* x
         y .~ truncated.(normal, 0, 10, mu, 1.0)
     end, Dn; conditioned = Dn)
-    # refused: lowercase flat() is undefined (Flat() is the spelling)
+    # refused: lowercase flat() is undefined (Flat() is the spelling). The
+    # law is read when the fitted program lowers, which holds `t` because the
+    # observation `seen` reads it.
     @test_throws SurfaceLoweringError lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         t ~ flat()
         mu = a .+ b .* x
         y .~ Normal.(mu, 1.0)
-    end, Dn; conditioned = Dn)
+        seen ~ Normal(t, 1.0)
+    end, (Dn..., :seen); conditioned = (Dn..., :seen))
     # refused: malformed weighted (old HOF argument order)
     @test_throws SurfaceLoweringError lower_rkppl(quote
         mu = a .+ b .* x
@@ -2991,14 +3002,16 @@ end
         y ~ Normal(mu, 1.0)
     end, Dn, first(_gen_columns())), :bind, "MethodError", "`.~`", "Normal.(…)")
     # A bare `.~` over a non-data name whose constructor is one scalar
-    # distribution declares a scalar (CHANGELOG 0.1.291).
+    # distribution declares a scalar (CHANGELOG 0.1.291). The observation
+    # `seen` reads `theta`, so `theta` is a parameter.
     # admitted: theta .~ Normal.(0, 1) declares scalar theta
     @test :theta in (p.name for p in lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         mu = a .+ b .* x
         theta .~ Normal.(0, 1)
-    end, Dn; conditioned = Dn).parameters)
+        seen ~ Normal(theta, 1.0)
+    end, (Dn..., :seen); conditioned = (Dn..., :seen)).parameters)
     # Undotted objects and links under `.~` name the dotted fix, where the
     # graph computes the argument (CHANGELOG 0.1.291).
     # refused: undotted Normal(vector, ...) under .~ (P3)
@@ -3086,7 +3099,8 @@ end
         mu = a .+ b .* x
         y .~ weighted.(truncated(Normal, 0, 10, mu, 1.0), w)
     end, (:y, :x, :w); conditioned = (:y, :x, :w))
-    # Expression prior arguments bind to a synthetic assignment.
+    # Expression prior arguments bind to a synthetic assignment. The
+    # observation `seen` reads `s`, so `s` and `m` are parameters.
     expr = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -3094,7 +3108,8 @@ end
         s ~ Normal(0, 2 * m)
         mu = a .+ b .* x
         y .~ Normal.(mu, 1.0)
-    end, Dn; conditioned = Dn)
+        seen ~ Normal(s, 1.0)
+    end, (Dn..., :seen); conditioned = (Dn..., :seen))
     @test only(p for p in expr.parameters if p.name === :s).args.arg2 ===
         :s_scale
     # Explicit prior-only declarations do not require an observation response.
@@ -3712,20 +3727,27 @@ end
     ]
     cell_cols = Dict{Symbol,AbstractVector}(:y => [0.2, 0.4, 0.1],
         :x => [0.3, 0.5, 0.8], :g => [1, 2, 1])
-    cell_program(domain, stmt) = Expr(:block,
+    cell_program(domain, stmts...) = Expr(:block,
         :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)), :(s ~ Exponential(1)),
         :(mu = a .+ b .* x),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
-            Expr(:for, Expr(:(=), :i, domain), Expr(:block, stmt))))
+            Expr(:for, Expr(:(=), :i, domain), Expr(:block, stmts...))))
     for (i, stmt) in enumerate(cells)
         program = cell_program(:(eachindex(y)), stmt)
         if i in (1, 4, 6)
-            admitted = lower_rkppl(program, Dn; conditioned=Dn)
+            # The non-data cell `z[i]` is a plate parameter where an
+            # observation in its cell reads it.
+            admitted = i == 6 ?
+                lower_rkppl(cell_program(:(eachindex(y)), stmt,
+                        :(seen[i] ~ Normal(z[i], 1.0))),
+                    (Dn..., :seen); conditioned = (Dn..., :seen)) :
+                lower_rkppl(program, Dn; conditioned=Dn)
             @test i == 6 ? length(admitted.plate_parameters) == 1 : length(admitted.responses) == 1
         elseif i == 3
             # x is input data. The domain determines whether x[i - 1]
             # is in bounds, exactly as in the Julia loop (0sf5lsf).
-            u = [0.1, -0.2, 0.3]
+            # No observation reads `a` or `b`, so `s` is the one coordinate.
+            u = [0.3]
             bound = bind_data(lower_rkppl(program, Dn; conditioned = Dn), cell_cols)
             err = try
                 ll = prepare_query(build_kernel(bound), bound, :likelihood)
@@ -4167,6 +4189,7 @@ end
     @test _plans_equal(gotv, wantv)
 
     # The same submodel used twice → per-use-site namespacing, no collision.
+    # The observation `seen` reads `s2`, so the second use's `r` is a parameter.
     two = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -4174,7 +4197,8 @@ end
         s2 ~ sub_scale(2.0)
         eta = a .+ b .* x
         y .~ Normal.(eta, s1)
-    end, (:y, :x); mod = @__MODULE__, conditioned = (:y, :x))
+        seen ~ Normal(s2, 1.0)
+    end, (:y, :x, :seen); mod = @__MODULE__, conditioned = (:y, :x, :seen))
     @test any(p -> _test_scope_name(two, p.name) === :s1_r, two.parameters)
     @test any(p -> _test_scope_name(two, p.name) === :s2_r, two.parameters)
 
@@ -4635,15 +4659,16 @@ _pcs(cells...) = Expr(:block,
         [t.kind for t in only(hando.predictors).terms]
     bo = bind_data(subo, cols)
     builto = build_kernel(bo)
-    uo = [0.3, -0.2, 0.05, 0.5, -0.25, 0.1, 0.4, -0.1, 0.2]  # mu, logsig, logtau, y_b[1:6]
+    # No observation reads `tau`, so it has no coordinate and no density term.
+    uo = [0.3, -0.2, 0.5, -0.25, 0.1, 0.4, -0.1, 0.2]  # mu, logsig, y_b[1:6]
     nto = constrain(builto.layout, uo)
     b = Vector(nto.y.b)
     q = nto.mu .+ b
     llo = sum(logpdf.(Normal.(q, nto.sigma), cols[:y]))
     pro = logpdf(Normal(0, 5), nto.mu) + logpdf(Exponential(1), nto.sigma) +
-        logpdf(Exponential(1), nto.tau) + sum(logpdf.(Normal(0, 1), b))
+        sum(logpdf.(Normal(0, 1), b))
     @test _query(builto.spec, bo, :posterior, uo) ≈
-        llo + pro + log(nto.sigma) + log(nto.tau)
+        llo + pro + log(nto.sigma)
     _check_gradient(builto.spec, bo, uo)
 
     # ── Explicit-`return` per-cell observation slot == the implicit twin.
@@ -4662,13 +4687,14 @@ end
              :(y[i] ~ Normal.(theta[i], sigma))), D; mod = M, conditioned = D)
     # A nested per-cell call expands per cell (the direct-bound slot `s` is a
     # per-cell call in turn): it equals the hand-written per-cell parameter.
+    # No observation reads `mu`, so the point holds sigma, tau and six cells.
     @test _surface_bound_density_equal(lower_rkppl(
         _pcs(:(theta[i] ~ pcs_nested(tau)),
              :(y[i] ~ Normal.(theta[i], sigma))), D; mod = M, conditioned = D),
         lower_rkppl(_pcs(:(theta_s[i] ~ Normal(0, tau)),
              :(theta[i] = theta_s[i]),
              :(y[i] ~ Normal.(theta[i], sigma))), D; conditioned = D),
-        first(_gen_columns()), [0.3, -0.2, 0.1, 0.5, -0.25, 0.1, 0.4, -0.1, 0.2])
+        first(_gen_columns()), [-0.2, 0.1, 0.5, -0.25, 0.1, 0.4, -0.1, 0.2])
     # No trailing return expression.
     # refused: submodel used as a value has no return expression
     @test_throws SurfaceLoweringError lower_rkppl(

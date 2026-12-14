@@ -78,10 +78,15 @@ const _NTV_MODELS = (
 )
 
 function _ntv_reference(kind, u, x, y1, y2)
-    scale, a, b = exp(u[1]), u[2], u[3]
+    scale = exp(u[1])
+    # No observation of `:unread` reads `k`, so `k.a` and `k.b` are generated
+    # quantities: no coordinate and no prior term.
+    kind === :unread && return logpdf(Exponential(1.0), scale) + u[1] +
+        sum(logpdf.(Normal.(2 .* x, 0.5), y1)) +
+        sum(logpdf.(Normal.(2 .* x .+ scale, 0.5), y2))
+    a, b = u[2], u[3]
     lo, hi = a .+ b .* x, a .- b .* x
     m1, m2 = kind in (:mixed, :mixed_reverse) ? (lo, lo .+ hi) :
-        kind === :unread ? (2 .* x, 2 .* x .+ scale) :
         kind === :locals ? (lo, 2 .* lo) : (lo, hi)
     return logpdf(Exponential(1.0), scale) + u[1] +
         logpdf(Normal(0.0, scale), a) + logpdf(Normal(1.0, 0.2), b) +
@@ -115,12 +120,15 @@ end
                 # More rows must not expand the generated program.
                 @test ReactiveKernelsPPL._same_program(programs[kind], built.program)
             end
-            @test coordinate_names(built.layout) == [:scale, Symbol("k.a"), Symbol("k.b")]
-            u = [0.1, -0.2, 0.7]
+            # A submodel's sites are parameters where an observation reads the
+            # call's value; `:unread` reads none of it.
+            fitted = kind === :unread ? [:scale] : [:scale, Symbol("k.a"), Symbol("k.b")]
+            @test coordinate_names(built.layout) == fitted
+            u = [0.1, -0.2, 0.7][eachindex(fitted)]
             sampler = prepare_sampler(built, plan, u;
                 backend = AutoEnzyme(; mode = Enzyme.Reverse))
             reference(v) = _ntv_reference(kind, v, x, y1, y2)
-            for v in (u, [-0.3, 0.4, 1.2])
+            for v in (u, [-0.3, 0.4, 1.2][eachindex(fitted)])
                 g = similar(v)
                 actual, _ = sampler_value_and_gradient!(sampler, g, v)
                 @test actual ≈ reference(v) rtol = 1e-12

@@ -38,10 +38,13 @@ function _gv_check(plan, data, lik)
 end
 
 @testset "zero-centered Normal vector prior scales before squaring" begin
+    # `seen` reads `beta`, so `beta` is a parameter. At `beta[2] = 0` its term
+    # is `logpdf(Normal(0, 1), 0.0)` and its gradient is zero.
     m = @rkppl begin
         beta[1:2] .~ Normal.(0, 1e150)
+        seen ~ Normal(beta[2], 1.0)
     end
-    plan = bind_data(m())
+    plan = m() | (; seen = 0.0)
     built = build_kernel(plan)
     u = [1e160, 0.0]
     expected = sum(logpdf.(Normal(0, 1e150), u))
@@ -51,7 +54,7 @@ end
     q = prepare_sampler(built, plan, u; backend = _GV_BACKEND)
     g = similar(u)
     value, _ = sampler_value_and_gradient!(q, g, u)
-    @test value ≈ expected rtol = 1e-12
+    @test value ≈ expected + logpdf(Normal(0, 1), 0.0) rtol = 1e-12
     @test g ≈ [-1e-140, 0.0] rtol = 1e-10
 end
 

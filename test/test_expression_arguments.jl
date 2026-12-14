@@ -173,14 +173,20 @@ function _expression_cases(n)
         form === :alias && push!(expr.args, :(m = a))
         form === :vector_named && push!(expr.args, :(m = exp.(a .+ b .* x)))
         push!(expr.args, :(y .~ MixtureModel.(vcat.(Normal.($loc,sigma),Normal.(0,1)),Ref([0.4,0.6]))))
-        push!(cases, (;label="mixture location $form",expr,data=Dict(:x=>x,:y=>y),
+        # Where the location does not read both `a` and `b`, the observation
+        # `seen` reads them, so both are parameters with their priors.
+        unread = form in (:alias, :scalar_expression, :data)
+        unread && push!(expr.args, :(seen ~ Normal(a + b, 1.0)))
+        push!(cases, (;label="mixture location $form",expr,
+            data=unread ? Dict{Symbol,Any}(:x=>x,:y=>y,:seen=>0.5) : Dict(:x=>x,:y=>y),
             q=(a=0.2,b=-0.3,sigma=0.8),oracle=q -> begin
                 means = form === :alias ? fill(q.a,n) : form === :scalar_expression ?
                     fill(exp(q.a),n) : form === :data ? x : exp.(q.a .+ q.b.*x)
                 D.logpdf(D.Normal(),q.a)+D.logpdf(D.Normal(),q.b)+
                     D.logpdf(D.Exponential(),q.sigma)+
                     sum(log(0.4D.pdf(D.Normal(means[i],q.sigma),y[i])+
-                        0.6D.pdf(D.Normal(),y[i])) for i in 1:n)
+                        0.6D.pdf(D.Normal(),y[i])) for i in 1:n)+
+                    (unread ? D.logpdf(D.Normal(q.a+q.b,1.0),0.5) : 0.0)
             end))
     end
     expr = quote
@@ -276,14 +282,20 @@ function _expression_cases(n)
         second = mismatch === :kappa ? :((1 .- logistic.(mu)) .* k2) :
             :((1 .- logistic.(mu .+ 0.2)) .* k)
         push!(expr.args, :(y .~ Beta.(logistic.(mu) .* k, $second)))
-        push!(cases, (;label="Beta $mismatch", expr, data=Dict(:x=>x,:y=>y),
+        # Where the response does not read `k2`, the observation `seen` reads
+        # it, so `k2` is a parameter with its prior.
+        reads_k2 = mismatch === :kappa
+        reads_k2 || push!(expr.args, :(seen ~ Normal(k2, 1.0)))
+        push!(cases, (;label="Beta $mismatch", expr,
+            data=reads_k2 ? Dict(:x=>x,:y=>y) : Dict{Symbol,Any}(:x=>x,:y=>y,:seen=>0.5),
             q=(a=0.2,b=-0.1,k=2.3,k2=1.7), oracle=q ->
                 D.logpdf(D.Normal(),q.a)+D.logpdf(D.Normal(),q.b)+
                 D.logpdf(D.Gamma(2,1),q.k)+D.logpdf(D.Gamma(2,1),q.k2)+
                 sum(D.logpdf.(D.Beta.(_expression_sigmoid.(q.a .+ q.b .* x).*q.k,
                     (1 .- _expression_sigmoid.(q.a .+ q.b .* x .+
                         (mismatch === :mu ? 0.2 : 0))) .*
-                    (mismatch === :kappa ? q.k2 : q.k)), y))))
+                    (mismatch === :kappa ? q.k2 : q.k)), y))+
+                (reads_k2 ? 0.0 : D.logpdf(D.Normal(q.k2,1.0),0.5))))
     end
     for endpoints in (:named, :data, :sampled)
         expr = quote a ~ Normal(0, 1) end
@@ -422,15 +434,19 @@ function _expression_cases(n)
         data=Dict(:y=>y,:w=>w), q=(alpha=1.7,), oracle=q ->
             D.logpdf(D.Normal(),q.alpha)+
             sum(w .* D.logpdf.(D.Beta(q.alpha,2),y))))
+    # The response reads neither `m` nor `k`. The observation `seen` reads
+    # `k`, whose law reads `m`, so both are parameters with their priors.
     expr = quote
         m ~ Normal(0, 1)
         k ~ Ordered(Normal(m, 1), 2)
         y .~ Normal.(0, 1)
+        seen ~ Normal(sum(k), 1.0)
     end
-    push!(cases, (;label="unused ordered live prior", expr, data=Dict(:y=>y),
+    push!(cases, (;label="ordered live prior outside the response", expr,
+        data=Dict{Symbol,Any}(:y=>y,:seen=>0.5),
         q=(m=0.2,k=[-0.3,0.7]), oracle=q ->
             D.logpdf(D.Normal(),q.m)+sum(D.logpdf.(D.Normal(q.m,1),q.k))+
-            sum(D.logpdf.(D.Normal(),y))))
+            sum(D.logpdf.(D.Normal(),y))+D.logpdf(D.Normal(sum(q.k),1.0),0.5)))
     return cases
 end
 

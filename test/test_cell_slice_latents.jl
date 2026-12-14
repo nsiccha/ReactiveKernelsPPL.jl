@@ -87,21 +87,27 @@ function _csl_blocks(u, n, K; cols = false)
     return out
 end
 _csl_rows_logpdf(D, B) = sum((logpdf(D, collect(r)) for r in eachrow(B)); init = 0.0)
+# The density of each index's observation `near[i] ~ Normal(sum(v[i]), 1.0)`,
+# which reads the index's block and so makes it a parameter.
+_csl_near(blocks, near) = sum((logpdf(Normal(sum(B), 1.0), y) for (B, y) in zip(blocks, near));
+    init = 0.0)
 
 @testset "cell slice latents: a per-cell submodel's row law" begin
     D = MvNormal(zeros(2), Symmetric(_CSL_L * _CSL_L'))
     law = @rkppl begin
         @plate for i in eachindex(n)
             v[i] ~ _csl_rows(n[i], 2, L)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     # Ragged extents with an empty index, as BRM's record members have.
-    data = (; n = [2, 0, 3], L = _CSL_L)
-    bound, built = _csl_build(law, data)
+    data = (; n = [2, 0, 3], L = _CSL_L, near = zeros(3))
+    bound, built = _csl_build(law, data; conditioned = (:near,))
     @test coordinate_names(built.layout) == Symbol.(["v.b.1.1.1", "v.b.1.2.1",
         "v.b.1.1.2", "v.b.1.2.2", "v.b.3.1.1", "v.b.3.2.1", "v.b.3.3.1", "v.b.3.1.2",
         "v.b.3.2.2", "v.b.3.3.2"])
-    oracle = u -> sum(_csl_rows_logpdf(D, B) for B in _csl_blocks(u, data.n, 2))
+    oracle = u -> sum(_csl_rows_logpdf(D, B) for B in _csl_blocks(u, data.n, 2)) +
+        _csl_near(_csl_blocks(u, data.n, 2), data.near)
     u = [0.3, -0.2, 0.5, 0.1, -0.7, 0.4, 0.2, -0.1, 0.6, -0.3]
     @test _csl_value(built, bound, u) ≈ oracle(u) rtol = 1e-14
     sampler = prepare_sampler(built, bound, u; backend = _CSL_AD)
@@ -114,15 +120,16 @@ _csl_rows_logpdf(D, B) = sum((logpdf(D, collect(r)) for r in eachrow(B)); init =
     # One lowering binds other cell counts and extents; the cells stay one
     # retained plate iteration each, whatever the binding's size.
     structure(spec) = [(e.kind, e.depth) for e in recipe_inventory(spec)]
-    plan = lower_rkppl(law, data)
+    plan = lower_rkppl(law, data; conditioned = (:near,))
     structures = map(([1, 4], [3, 0, 2, 5, 1, 2, 4, 3])) do n
-        d = (; n, L = _CSL_L)
+        d = (; n, L = _CSL_L, near = zeros(length(n)))
         bound = bind_data(plan, d)
         built = build_kernel(bound)
         @test built.layout.total == 2 * sum(n)
         w = collect(range(-0.6, 0.7; length = built.layout.total))
         @test _csl_value(built, bound, w) ≈
-            sum(_csl_rows_logpdf(D, B) for B in _csl_blocks(w, n, 2)) rtol = 1e-13
+            sum(_csl_rows_logpdf(D, B) for B in _csl_blocks(w, n, 2)) +
+            _csl_near(_csl_blocks(w, n, 2), d.near) rtol = 1e-13
         structure(built.spec)
     end
     @test structures[1] == structures[2]
@@ -131,81 +138,94 @@ end
 
 @testset "cell slice latents: Student-t rows, columns, one vector, cell spellings" begin
     S = _CSL_L * _CSL_L'
-    data = (; n = [2, 3], L = _CSL_L)
+    # Each index's observation `near[i]` reads `v[i]`, so its block is a parameter.
+    data = (; n = [2, 3], L = _CSL_L, near = zeros(2))
     u = collect(range(-0.8, 0.9; length = 10))
     cases = [
         (quote
             @plate for i in eachindex(n)
                 v[i] ~ _csl_t_rows(n[i], 2, 4.0, L)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, w -> sum(_csl_rows_logpdf(MvTDist(4.0, zeros(2), S), B)
-            for B in _csl_blocks(w, data.n, 2))),
+            for B in _csl_blocks(w, data.n, 2)) + _csl_near(_csl_blocks(w, data.n, 2), data.near)),
         (quote
             @plate for i in eachindex(n)
                 v[i] ~ _csl_cols(n[i], 2, L)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, w -> sum(_csl_rows_logpdf(MvNormal(zeros(2), Symmetric(S)), B)
-            for B in _csl_blocks(w, data.n, 2; cols = true))),
+            for B in _csl_blocks(w, data.n, 2; cols = true)) +
+            _csl_near(_csl_blocks(w, data.n, 2; cols = true), data.near)),
         # Written in the cell itself, over the indexed value or a local.
         (quote
             @plate for i in eachindex(n)
                 eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky(zeros(2), L)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, w -> sum(_csl_rows_logpdf(MvNormal(zeros(2), Symmetric(S)), B)
-            for B in _csl_blocks(w, data.n, 2))),
+            for B in _csl_blocks(w, data.n, 2)) + _csl_near(_csl_blocks(w, data.n, 2), data.near)),
         (quote
             @plate for i in eachindex(n)
                 eachrow(b[1:n[i], 1:2]) .~ MvNormalCholesky(zeros(2), L)
                 v[i] = b
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, w -> sum(_csl_rows_logpdf(MvNormal(zeros(2), Symmetric(S)), B)
-            for B in _csl_blocks(w, data.n, 2))),
+            for B in _csl_blocks(w, data.n, 2)) + _csl_near(_csl_blocks(w, data.n, 2), data.near)),
     ]
     for (ast, oracle) in cases
-        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), data)
+        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), data; conditioned = (:near,))
         @test built.layout.total == 10
         @test _csl_value(built, bound, u) ≈ oracle(u) rtol = 1e-14
     end
     vector = RKPPLModel(quote
         @plate for i in eachindex(n)
             v[i] ~ _csl_vector(2, L * L')
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end, @__MODULE__)
-    bound, built = _csl_build(vector, data)
+    bound, built = _csl_build(vector, data; conditioned = (:near,))
     w = [0.4, -0.3, 1.1, 0.2]
     @test coordinate_names(built.layout) == Symbol.(["v.c.1.1", "v.c.1.2", "v.c.2.1", "v.c.2.2"])
     @test _csl_value(built, bound, w) ≈ logpdf(MvNormal(zeros(2), Symmetric(S)), w[1:2]) +
-        logpdf(MvNormal(zeros(2), Symmetric(S)), w[3:4]) rtol = 1e-14
+        logpdf(MvNormal(zeros(2), Symmetric(S)), w[3:4]) +
+        _csl_near([w[1:2], w[3:4]], data.near) rtol = 1e-14
 
     # Per-slice arguments: each row's own mean, through a submodel and in the cell.
     M = [[0.5 -0.2; 0.1 0.3], [1.0 0.0; -0.4 0.2; 0.3 0.7]]
-    means = (; n = [2, 3], L = _CSL_L, M)
+    means = (; n = [2, 3], L = _CSL_L, M, near = zeros(2))
     means_oracle = w -> sum(sum(logpdf(MvNormal(M[c][r, :], Symmetric(S)), collect(B[r, :]))
-        for r in axes(B, 1)) for (c, B) in enumerate(_csl_blocks(w, means.n, 2)))
+        for r in axes(B, 1)) for (c, B) in enumerate(_csl_blocks(w, means.n, 2))) +
+        _csl_near(_csl_blocks(w, means.n, 2), means.near)
     for ast in (quote
             @plate for i in eachindex(n)
                 v[i] ~ _csl_row_means(n[i], 2, M[i], L)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, quote
             @plate for i in eachindex(n)
                 eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky.(eachrow(M[i]), Ref(L))
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end)
-        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), means)
+        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), means; conditioned = (:near,))
         @test _csl_value(built, bound, u) ≈ means_oracle(u) rtol = 1e-14
     end
     # The same means as a vector of vectors per index.
-    listed = (; n = [2, 3], L = _CSL_L, mus = [collect.(eachrow(m)) for m in M])
+    listed = (; n = [2, 3], L = _CSL_L, mus = [collect.(eachrow(m)) for m in M], near = zeros(2))
     for ast in (quote
             @plate for i in eachindex(n)
                 v[i] ~ _csl_listed_means(n[i], 2, mus[i], L)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end, quote
             @plate for i in eachindex(n)
                 eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky.(mus[i], Ref(L))
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end)
-        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), listed)
+        bound, built = _csl_build(RKPPLModel(ast, @__MODULE__), listed; conditioned = (:near,))
         @test _csl_value(built, bound, u) ≈ means_oracle(u) rtol = 1e-14
         sampler = prepare_sampler(built, bound, u; backend = _CSL_AD)
         @test last(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
@@ -213,19 +233,22 @@ end
     end
 
     # A later dotted latent of the cell reads the rows' shape at the index.
+    # The observation `near[i]` reads `e[i]`, whose law reads `v[i]`.
     shaped = RKPPLModel(quote
         @plate for i in eachindex(n)
             eachrow(v[i][1:n[i], 1:2]) .~ MvNormalCholesky(zeros(2), L)
             e[i] .~ Normal.(v[i], 1)
+            near[i] ~ Normal(sum(e[i]), 1.0)
         end
     end, @__MODULE__)
-    bound, built = _csl_build(shaped, data)
+    bound, built = _csl_build(shaped, data; conditioned = (:near,))
     w = collect(range(-0.5, 0.6; length = 20))
     nt = constrain(built.layout, w)
     @test map(size, nt.e) == [(2, 2), (3, 2)]
     D = MvNormal(zeros(2), Symmetric(S))
     @test _csl_value(built, bound, w) ≈ sum(_csl_rows_logpdf(D, B) for B in nt.v) +
-        sum(sum(logpdf.(Normal.(B, 1), E)) for (B, E) in zip(nt.v, nt.e)) rtol = 1e-14
+        sum(sum(logpdf.(Normal.(B, 1), E)) for (B, E) in zip(nt.v, nt.e)) +
+        _csl_near(nt.e, data.near) rtol = 1e-14
 end
 
 @testset "cell slice latents: a factor per index, and the non-centred overlay" begin
@@ -285,9 +308,11 @@ end
 end
 
 @testset "cell slice latents: refusals" begin
-    data = (; n = [2, 3], L = _CSL_L, g = [1, 2])
+    # Each cell's observation `near[i]` reads `v[i]`, so the array is a
+    # parameter and its declaration lowers into the fitted program.
+    data = (; n = [2, 3], L = _CSL_L, g = [1, 2], near = zeros(2))
     refused(ast) = try
-        lower_rkppl(RKPPLModel(ast, @__MODULE__), data)
+        lower_rkppl(RKPPLModel(ast, @__MODULE__), data; conditioned = (:near,))
         ""
     catch err
         err isa ReactiveKernelsPPL.SurfaceLoweringError || rethrow()
@@ -299,6 +324,7 @@ end
         refused(quote
             @plate for i in eachindex(n)
                 v[i] ~ _csl_dirichlet_rows(n[i], 2)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end))
     # Each slice is a vector: a scalar law is the elementwise `.~ D.(…)`.
@@ -306,18 +332,21 @@ end
         refused(quote
             @plate for i in eachindex(n)
                 eachrow(v[i][1:n[i], 1:2]) .~ Normal(0, 1)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end))
     # The extents of an index's array come from its declared `1:n` axes.
     @test occursin("declared with `1:n` axes", refused(quote
         @plate for i in eachindex(n)
             eachrow(v[i][n, 1:2]) .~ MvNormalCholesky(zeros(2), L)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end))
     # Arrays per index over `levels(…)` are not built (as for `v[k] .~ D.(…)`).
     @test occursin("over `levels(…)` are not built yet", refused(quote
         @plate for i in levels(g)
             eachrow(v[i][1:2, 1:2]) .~ MvNormalCholesky(zeros(2), L)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end))
 end

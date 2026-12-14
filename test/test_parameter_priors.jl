@@ -391,9 +391,12 @@ end
             (:(LogNormal(0,1)), D.LogNormal(), exp(9.0), Inf, exp(9.4)),
             (:(Exponential(1)), D.Exponential(), 40.0, 42.0, 40.4),
             (:(Weibull(2,1)), D.Weibull(2,1), 7.0, Inf, 7.2))
-        data = Dict(:y => [0.1])
-        _parameter_prior_check(quote x ~ truncated($ctor, $lo, $hi); y .~ Normal.(0,1) end,
-            data, (x=x,), q -> D.logpdf(D.truncated(dist,lo,hi),q.x) + D.logpdf(D.Normal(),0.1))
+        # `seen` observes `x`, so `x` is a parameter under its truncated prior.
+        data = Dict(:y => [0.1], :seen => x)
+        _parameter_prior_check(quote
+                x ~ truncated($ctor, $lo, $hi); y .~ Normal.(0,1); seen ~ Normal(x, 1.0)
+            end, data, (x=x,), q -> D.logpdf(D.truncated(dist,lo,hi),q.x) + D.logpdf(D.Normal(),0.1) +
+                D.logpdf(D.Normal(q.x, 1.0), x))
     end
 end
 
@@ -412,10 +415,14 @@ end
 end
 
 @testset "whole-vector Dirichlet folds bound factors with native reverse" begin
-    model = @rkppl begin p ~ Dirichlet(alpha) end
+    # `seen` observes the simplex's first entry, so `p` is a parameter.
+    model = @rkppl begin
+        p ~ Dirichlet(alpha)
+        seen ~ Normal(p[1], 1.0)
+    end
     for K in (3, 32, 256)
         alpha = fill(1.3, K)
-        plan = bind_data(model(; alpha))
+        plan = model(; alpha) | (; seen = 0.5)
         built = build_kernel(plan)
         p = fill(1.0 / K, K)
         u = collect(Float64, unconstrain(built.layout, (; p)))
@@ -423,7 +430,8 @@ end
             backend = AutoEnzyme(; mode = Enzyme.Reverse), warm = true)
         g = similar(u)
         value, _ = sampler_value_and_gradient!(sampler, g, u)
-        @test value ≈ D.logpdf(D.Dirichlet(alpha), p) + logjac(built.layout, u)
+        @test value ≈ D.logpdf(D.Dirichlet(alpha), p) + logjac(built.layout, u) +
+            D.logpdf(D.Normal(p[1], 1.0), 0.5)
         @test all(isfinite, g)
         source = sprint(show, built.program)
         prepared = sprint(show, MIME"text/plain"(),
@@ -448,7 +456,7 @@ end
         @test isfinite(value) && all(isfinite, g)
         @test varying == original
         @test value ≈ D.logpdf(D.Dirichlet(alpha), q.p) +
-            logjac(built.layout, varying) rtol = 1e-10 atol = 1e-10
+            logjac(built.layout, varying) + D.logpdf(D.Normal(q.p[1], 1.0), 0.5) rtol = 1e-10 atol = 1e-10
         for j in unique((1, max(1, length(varying) ÷ 2), length(varying)))
             h = 1e-5
             plus, minus = copy(varying), copy(varying)
@@ -458,11 +466,13 @@ end
         end
     end
 
+    # `seen` reads `p`, which reads `a`: both are parameters.
     active = @rkppl begin
         a ~ Normal(0, 1)
         p ~ Dirichlet(3, a)
+        seen ~ Normal(p[1], 1.0)
     end
-    plan = bind_data(active())
+    plan = active() | (; seen = 0.5)
     built = build_kernel(plan)
     u = collect(Float64, unconstrain(built.layout, (a = 1.7, p = [0.2, 0.3, 0.5])))
     sampler = prepare_sampler(built, plan, u;

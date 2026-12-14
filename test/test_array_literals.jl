@@ -57,6 +57,8 @@ end
         (:([[a,b], [b,a]]), :(Base.vect(Base.vect(a,b), Base.vect(b,a))),
             c -> [[c.a,c.b],[c.b,c.a]]),
     )
+        # The observation `seen` reads `a`, `b` and `z`, so all three are
+        # parameters whichever of them the literal holds.
         model(ex) = quote
             a ~ Normal(0,1)
             b ~ Normal(0,1)
@@ -64,9 +66,11 @@ end
             A = $ex
             loc = sum(sum.(A))
             y .~ Normal.(loc,1)
+            seen ~ Normal(a + b + sum(z), 1.0)
         end
-        data = (;y=[-0.3,0.2,0.8])
-        left, right = fixture(model(literal), data), fixture(model(call), data)
+        data = (;y=[-0.3,0.2,0.8], seen=0.5)
+        left = fixture(model(literal), data; conditioned=(:y, :seen))
+        right = fixture(model(call), data; conditioned=(:y, :seen))
         points = ([0.3,-0.2,0.5,0.1],[-0.7,0.6,-0.4,0.9])
         for fx in (left,right), u in points
             actual = Base.invokelatest(value_query(fx,:A),u)
@@ -75,7 +79,8 @@ end
             @test size(actual) == size(expected)
         end
         compare(left, right, points,
-            c -> sum(normal_logpdf.(data.y, sum(sum.(value(c))))))
+            c -> sum(normal_logpdf.(data.y, sum(sum.(value(c))))) +
+                normal_logpdf(data.seen, c.a + c.b + sum(c.z)))
     end
 end
 

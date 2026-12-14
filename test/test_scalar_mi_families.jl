@@ -38,7 +38,8 @@ function _scalar_mi_fixture(kind,n; selected_range=nothing, variant=:plain)
         push!(ast.args,:(cuts[1:2] .~ Normal.(0,1)))
         :(Ordinal.(StoppingRatio(),LogitLink(),eta,Ref(cuts)))
     elseif kind===:categorical
-        # Preserve the explicitly stated unused a/b priors too.
+        # No likelihood term reads `a`, `b` or `eta` here: they are generated
+        # quantities, with no coordinate and no prior term.
         push!(ast.args,:(s ~ Dirichlet([1.2,2.0,1.4])))
         :(Categorical(s))
     else
@@ -61,16 +62,20 @@ function _scalar_mi_fixture(kind,n; selected_range=nothing, variant=:plain)
     plan=ReactiveKernelsPPL._with(plan;responses=[r])
     bound=bind_data(plan,data)
     built=build_kernel(bound)
+    if kind===:categorical
+        @test authored_roles(plan).generated == [:a,:b,:eta]
+        @test !any(in((:a,:b)), coordinate_names(built.layout))
+    end
     values = kind===:categorical_logit ? (; a=0.2,b=-0.3,c=-0.1,d=0.15) :
         kind in (:ordered_logistic,:ordinal,:stopping) ? (; a=0.2,b=-0.3,cuts=[-0.4,0.7]) :
-        kind===:categorical ? (; a=0.2,b=-0.3,s=[0.2,0.5,0.3]) : (; a=0.2,b=-0.3)
+        kind===:categorical ? (; s=[0.2,0.5,0.3]) : (; a=0.2,b=-0.3)
     u=unconstrain(built.layout,values)
     positions=selected_range===nothing ? eachindex(jobs) :
         findall(j->j in selected_range,jobs)
     function pointwise(w)
         q=constrain(built.layout,w)
         map(positions) do k
-            j=jobs[k]; yy=data[:y][k]; eta=q.a+q.b*x[j]
+            j=jobs[k]; yy=data[:y][k]; eta=kind===:categorical ? nothing : q.a+q.b*x[j]
             lp = if kind===:bernoulli
                 logpdf(Bernoulli(cdf(Logistic(),eta)),yy)
             elseif kind===:poisson
@@ -104,7 +109,7 @@ function _scalar_mi_fixture(kind,n; selected_range=nothing, variant=:plain)
     end
     function prior_and_jacobian(w)
         q=constrain(built.layout,w)
-        prior=logpdf(Normal(),q.a)+logpdf(Normal(0,2),q.b)
+        prior=kind===:categorical ? 0.0 : logpdf(Normal(),q.a)+logpdf(Normal(0,2),q.b)
         jacobian=0.0
         if kind===:categorical_logit
             prior+=logpdf(Normal(),q.c)+logpdf(Normal(0,2),q.d)

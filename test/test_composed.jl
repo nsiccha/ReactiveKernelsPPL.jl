@@ -563,9 +563,10 @@ const _CMP_NG_COLS = Dict{Symbol,Any}(
     x, g, y = _CMP_NG_COLS[:x], _CMP_NG_COLS[:g], _CMP_NG_COLS[:y]
     q = (a0 = 0.4, s0 = 0.7, k = -0.2,
         z = [0.2, -0.5, 0.8], w = [-0.3, 0.6, 0.1])
-    priors(q) = logpdf(Normal(0, 1), q.a0) + logpdf(Normal(0, 1), q.s0) +
-        logpdf(Normal(0, 1), q.k) + sum(logpdf.(Normal(0, 1), q.z)) +
-        sum(logpdf.(Normal(0, 1), q.w))
+    # Every site has a standard Normal prior. A site the location does not
+    # read reaches no likelihood term: it is a generated quantity and adds no
+    # prior term, so each case lists the sites its location reads.
+    priors(q, read) = sum(sum(logpdf.(Normal(0, 1), q[n])) for n in read)
     head = quote
         a0 ~ Normal(0, 1); z[levels(g)] .~ Normal.(0, 1)
         s0 ~ Normal(0, 1); w[levels(g)] .~ Normal.(0, 1)
@@ -573,27 +574,28 @@ const _CMP_NG_COLS = Dict{Symbol,Any}(
         m = exp.(k) .* x
     end
     m(q) = exp(q.k) .* x
-    for (named, inline, value, leaves) in (
+    for (named, inline, value, leaves, read) in (
             (quote
                 mu_base = a0 .+ z[g]
                 slope = s0 .+ w[g]
                 mu = mu_base .+ slope .* m
             end, :(mu = (a0 .+ z[g]) .+ (s0 .+ w[g]) .* m),
                 q -> (q.a0 .+ q.z[g]) .+ (q.s0 .+ q.w[g]) .* m(q),
-                [:mu_base => :(a0 .+ z[g]), :slope => :(s0 .+ w[g])]),
+                [:mu_base => :(a0 .+ z[g]), :slope => :(s0 .+ w[g])],
+                (:a0, :z, :s0, :w, :k)),
             (quote
                 slope = s0 .+ w[g]
                 mu = slope .* m
             end, :(mu = (s0 .+ w[g]) .* m),
                 q -> (q.s0 .+ q.w[g]) .* m(q),
-                [:slope => :(s0 .+ w[g])]),
+                [:slope => :(s0 .+ w[g])], (:s0, :w, :k)),
             (quote
                 zs = s0 .* z[g]
                 mu = a0 .+ zs .* m
             end, :(mu = a0 .+ (s0 .* z[g]) .* m),
                 q -> q.a0 .+ (q.s0 .* q.z[g]) .* m(q),
-                [:zs => :(s0 .* z[g])]))
-        want = q -> sum(logpdf.(Normal.(value(q), 0.7), y)) + priors(q)
+                [:zs => :(s0 .* z[g])], (:a0, :z, :s0, :k)))
+        want = q -> sum(logpdf.(Normal.(value(q), 0.7), y)) + priors(q, read)
         for location in (named, inline)
             prog = Expr(:block, head.args...,
                 (Meta.isexpr(location, :block) ? location.args : Any[location])...,
@@ -622,23 +624,26 @@ const _CMP_LEAF_COLS = Dict{Symbol,Any}(
 @testset "composed leaves: named and inline spellings agree" begin
     x, y = _CMP_LEAF_COLS[:x], _CMP_LEAF_COLS[:y]
     q = (a = 0.4, s = 0.7, sd = [0.9, 1.3, 0.6], z = [0.2, -0.5, 0.8])
-    priors(q) = logpdf(Normal(0, 1), q.a) + logpdf(Normal(0, 1), q.s) +
-        sum(logpdf.(Exponential(1), q.sd)) + sum(logpdf.(Normal(0, 1), q.z))
+    # A site the location does not read reaches no likelihood term: it is a
+    # generated quantity and adds no prior term, so each case lists the
+    # sites its location reads.
+    prior = (a = Normal(0, 1), s = Normal(0, 1), sd = Exponential(1), z = Normal(0, 1))
+    priors(q, read) = sum(sum(logpdf.(prior[n], q[n])) for n in read)
     head = quote
         a ~ Normal(0, 1); s ~ Normal(0, 1)
         sd[1:3] .~ Exponential.(1); z[1:3] .~ Normal.(0, 1)
         w = a .* x
     end
-    for (leaf, value) in (
-            (:(z), q -> q.z),
-            (:(sd .* z), q -> q.sd .* q.z),
-            (:(log.(x .+ 2)), q -> log.(x .+ 2)),
-            (:(_cmp_leaf_f(x)), q -> 2 .* x .- 1),
-            (:(_cmp_leaf_g(s, x)), q -> q.s .* x .+ 1))
+    for (leaf, value, read) in (
+            (:(z), q -> q.z, (:a, :z)),
+            (:(sd .* z), q -> q.sd .* q.z, (:a, :sd, :z)),
+            (:(log.(x .+ 2)), q -> log.(x .+ 2), (:a,)),
+            (:(_cmp_leaf_f(x)), q -> 2 .* x .- 1, (:a,)),
+            (:(_cmp_leaf_g(s, x)), q -> q.s .* x .+ 1, (:a, :s)))
         want = q -> begin
             v = value(q)
             mu = v .+ (q.a .* x) .* v
-            sum(logpdf.(Normal.(mu, 0.7), y)) + priors(q)
+            sum(logpdf.(Normal.(mu, 0.7), y)) + priors(q, read)
         end
         for location in (quote
                     v = $leaf
@@ -715,22 +720,24 @@ end
         end
     end
     qa = (k = -0.3, a = 0.2, b = 0.6, lev = q.lev)
-    for (named, inline, value) in (
+    # Of `k`, `a` and `b`, a site the location does not read reaches no
+    # likelihood term: it is a generated quantity and adds no prior term, so
+    # each case lists the ones its location reads.
+    for (named, inline, value, read) in (
             (quote
                 sv = lev .+ x
                 mu = b .* sv
-            end, :(mu = b .* (lev .+ x)), q -> q.b .* (q.lev .+ x)),
+            end, :(mu = b .* (lev .+ x)), q -> q.b .* (q.lev .+ x), (:b,)),
             (quote
                 sv = b .* lev
                 mu = a .+ sv
-            end, :(mu = a .+ b .* lev), q -> q.a .+ q.b .* q.lev),
+            end, :(mu = a .+ b .* lev), q -> q.a .+ q.b .* q.lev, (:a, :b)),
             (quote
                 sv = lev .+ x
                 mu = sv .+ m
-            end, :(mu = (lev .+ x) .+ m), q -> (q.lev .+ x) .+ m(q)))
+            end, :(mu = (lev .+ x) .+ m), q -> (q.lev .+ x) .+ m(q), (:k,)))
         want = q -> sum(logpdf.(Normal.(value(q), 0.7), y)) +
-            logpdf(Normal(0, 1), q.k) + logpdf(Normal(0, 1), q.a) +
-            logpdf(Normal(0, 1), q.b) + walk(q.lev)
+            sum(logpdf(Normal(0, 1), q[n]) for n in read) + walk(q.lev)
         for location in (named, inline)
             prog = Expr(:block, ahead.args...,
                 (Meta.isexpr(location, :block) ? location.args : Any[location])...,
@@ -845,9 +852,12 @@ const _CMP_CALL_COLS = Dict{Symbol,AbstractVector}(
 @testset "composed leaves: a module call reading a sub-predictor" begin
     x, y = _CMP_CALL_COLS[:x], _CMP_CALL_COLS[:y]
     q = (a = 0.3, b = -0.4, c0 = 0.2, c1 = 0.5, s = 0.8)
-    priors(q) = logpdf(Normal(0, 1), q.a) + logpdf(Normal(0, 1), q.b) +
-        logpdf(Normal(0, 1), q.c0) + logpdf(Normal(0, 1), q.c1) +
-        logpdf(Exponential(1.0), q.s)
+    # A site the location does not read reaches no likelihood term: it is a
+    # generated quantity and adds no prior term, so each case lists the
+    # sites its location reads.
+    prior = (a = Normal(0, 1), b = Normal(0, 1), c0 = Normal(0, 1),
+        c1 = Normal(0, 1), s = Exponential(1.0))
+    priors(q, read) = sum(logpdf(prior[n], q[n]) for n in read)
     head = quote
         a ~ Normal(0, 1); b ~ Normal(0, 1)
         c0 ~ Normal(0, 1); c1 ~ Normal(0, 1)
@@ -857,7 +867,7 @@ const _CMP_CALL_COLS = Dict{Symbol,AbstractVector}(
     end
     base(q) = q.a .+ q.b .* x
     th(q) = q.c0 .+ q.c1 .* x
-    for (named, inline, value) in (
+    for (named, inline, value, read) in (
             # The reported shape: `@kernel` calls under a product and a map.
             (quote
                 r = _cmp_call_rise(base)
@@ -865,21 +875,22 @@ const _CMP_CALL_COLS = Dict{Symbol,AbstractVector}(
                 mu = base .* r .* exp.(f)
             end, :(mu = base .* _cmp_call_rise(base) .*
                 exp.(_cmp_call_fall(base, 0.5))),
-                q -> base(q) .* (2 .* base(q) .+ 1) .* exp.(base(q) .- 0.5)),
+                q -> base(q) .* (2 .* base(q) .+ 1) .* exp.(base(q) .- 0.5),
+                (:a, :b)),
             # A plain function beside a sub-predictor that stays one.
             (quote
                 r = _cmp_call_sq(base)
                 mu = th .* base .+ r
             end, :(mu = th .* base .+ _cmp_call_sq(base)),
-                q -> th(q) .* base(q) .+ base(q) .^ 2),
+                q -> th(q) .* base(q) .+ base(q) .^ 2, (:a, :b, :c0, :c1)),
             # A qualified head, a keyword and a computed argument.
             (quote
                 r = _CmpCallKernels._cmp_call_shift(base .* 2.0; by = s)
                 mu = th .* r
             end, :(mu = th .* _CmpCallKernels._cmp_call_shift(base .* 2.0;
                 by = s)),
-                q -> th(q) .* (base(q) .* 2 .* q.s .+ 0.5)))
-        want = q -> sum(logpdf.(Normal.(value(q), 0.7), y)) + priors(q)
+                q -> th(q) .* (base(q) .* 2 .* q.s .+ 0.5), (:a, :b, :c0, :c1, :s)))
+        want = q -> sum(logpdf.(Normal.(value(q), 0.7), y)) + priors(q, read)
         for location in (named, inline)
             prog = Expr(:block, head.args...,
                 (Meta.isexpr(location, :block) ? location.args : Any[location])...,
@@ -913,17 +924,20 @@ const _CMP_GATHER_COLS = Dict{Symbol,Any}(
     gathered = merge(cols, Dict{Symbol,Any}(:vg => v[g], :t => w[h]))
     q = (a = 0.4, b = -0.3, be = 0.7, k = 1.3, p = 0.8, s = 0.6,
         c = [0.9, 1.2, 0.6])
-    priors(q) = logpdf(Normal(0, 1), q.a) + logpdf(Normal(0, 1), q.b) +
-        logpdf(Normal(0, 1), q.be) + logpdf(LogNormal(0, 0.5), q.k) +
-        logpdf(LogNormal(0, 0.5), q.p) + logpdf(LogNormal(0, 0.7), q.s) +
-        sum(logpdf.(LogNormal(0, 1), q.c))
+    # A site the spellings do not read reaches no likelihood term: it is a
+    # generated quantity and adds no prior term, so each group lists the
+    # sites its spellings read.
+    prior = (a = Normal(0, 1), b = Normal(0, 1), be = Normal(0, 1),
+        k = LogNormal(0, 0.5), p = LogNormal(0, 0.5), s = LogNormal(0, 0.7),
+        c = LogNormal(0, 1))
+    priors(q, read) = sum(sum(logpdf.(prior[n], q[n])) for n in read)
     head = quote
         a ~ Normal(0, 1); b ~ Normal(0, 1); be ~ Normal(0, 1)
         k ~ LogNormal(0, 0.5); p ~ LogNormal(0, 0.5); s ~ LogNormal(0, 0.7)
         c[1:3] .~ LogNormal.(0, 1)
     end
     growth(q) = 1 .- exp.(-((w[h] ./ q.k) .^ q.p))
-    for (spellings, mean, scale) in (
+    for (spellings, mean, scale, read) in (
             # An affine sub-predictor beside an inline data gather.
             ([(quote
                     th = a .+ b .* x
@@ -941,7 +955,7 @@ const _CMP_GATHER_COLS = Dict{Symbol,Any}(
                     mu = be .* th .* vg
                     y .~ Normal.(mu, s)
                 end, gathered)],
-                q -> q.be .* (q.a .+ q.b .* x) .* v[g], q -> q.s),
+                q -> q.be .* (q.a .+ q.b .* x) .* v[g], q -> q.s, (:a, :b, :be, :s)),
             # An affine sub-predictor with a scalar summand.
             ([(quote
                     th = 1 .+ b .* x
@@ -952,7 +966,7 @@ const _CMP_GATHER_COLS = Dict{Symbol,Any}(
                     mu = be .* (1 .+ b .* x)
                     y .~ Normal.(mu, s)
                 end, cols)],
-                q -> q.be .* (1 .+ q.b .* x), q -> q.s),
+                q -> q.be .* (1 .+ q.b .* x), q -> q.s, (:b, :be, :s)),
             # A nonlinear curve over a data gather, scaled per group.
             ([(quote
                     t = w[h]
@@ -969,8 +983,8 @@ const _CMP_GATHER_COLS = Dict{Symbol,Any}(
                     mu = c[g] .* v[g] .* (1 .- exp.(-((w[h] ./ k) .^ p)))
                     y .~ Normal.(mu, s .* v[g])
                 end, cols)],
-                q -> q.c[g] .* v[g] .* growth(q), q -> q.s .* v[g]))
-        want = q -> sum(logpdf.(Normal.(mean(q), scale(q)), y)) + priors(q)
+                q -> q.c[g] .* v[g] .* growth(q), q -> q.s .* v[g], (:k, :p, :s, :c)))
+        want = q -> sum(logpdf.(Normal.(mean(q), scale(q)), y)) + priors(q, read)
         for (location, data) in spellings
             prog = Expr(:block, head.args..., location.args...)
             _cmp_ap_check(prog, q, want; cols = data)

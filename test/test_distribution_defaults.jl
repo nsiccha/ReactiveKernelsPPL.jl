@@ -45,16 +45,26 @@ function _defaults_response_case(name, n)
         insert!(ast.args, length(ast.args) - 1, :(mu2 = -a .+ b .* x))
         insert!(full.args, length(full.args) - 1, :(mu2 = -a .+ b .* x))
     end
+    # A response with literal arguments reads no parameter; there `seen`
+    # observes `mu` on the same rows, so `a` and `b` are parameters.
+    observes_mu = name in (:weibull, :von_mises_literal)
+    if observes_mu
+        push!(ast.args, :(seen .~ Normal.(mu, 1)))
+        push!(full.args, :(seen .~ Normal.(mu, 1)))
+    end
     x = collect(range(-0.4, 0.6; length=n))
     y = name === :negative_binomial ? [i % 3 for i in 1:n] :
         collect(range(0.2, 0.7; length=n))
     data = Dict(:x => x, :y => y)
+    seen = collect(range(-0.3, 0.5; length=n))
+    observes_mu && (data[:seen] = seen)
     q = (a=0.3, b=0.2)
     mu = q.a .+ q.b .* x
     ds = name === :uniform_mixture ?
         [MixtureModel([Normal(mu[i], 1), Normal(-q.a + q.b*x[i], 1)]) for i in 1:n] :
         distribution.(mu)
     expected = logpdf(Normal(), q.a) + logpdf(Normal(0.1), q.b) + sum(logpdf.(ds, y))
+    observes_mu && (expected += sum(logpdf.(Normal.(mu, 1), seen)))
     return ast, full, data, q, expected
 end
 

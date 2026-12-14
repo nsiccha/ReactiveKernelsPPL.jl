@@ -194,9 +194,12 @@ end
     @test occursin("observes the rows of data C", sprint(showerror, err))
     @test !occursin("slice declaration", sprint(showerror, err))
     # Rows of a name that is not data are not observed: the refusal says how
-    # to observe them instead of describing a slice declaration's shape.
+    # to observe them instead of describing a slice declaration's shape. The
+    # observation `seen` reads `C`, so `C` is a parameter and lowering reads
+    # its statement.
     err = try
-        lower_rkppl(Expr(:block, :(eachrow(C) .~ Multinomial.(6, Ref(p)))), (:p,))
+        lower_rkppl(Expr(:block, :(eachrow(C) .~ Multinomial.(6, Ref(p))),
+            :(seen ~ Normal(sum(C), 1.0))), (:p, :seen); conditioned = (:seen,))
         nothing
     catch e
         e
@@ -204,12 +207,14 @@ end
     @test err isa ReactiveKernelsPPL.SurfaceLoweringError
     @test occursin("C is not data", sprint(showerror, err))
     @test occursin("| (; C = ...)", sprint(showerror, err))
-    # Under `@rkppl`, counts that are not supplied are absent, as another
-    # observation is: a query that reads them names them.
+    # Counts conditioned on without a value are absent, as another observation
+    # is: a query that reads them names them. A model call that omits them
+    # observes nothing.
     counts = @rkppl begin
         eachrow(C) .~ Multinomial.(6, Ref(p))
     end
-    plan = counts(; p = [0.2, 0.5, 0.3])
+    inputs = (; p = [0.2, 0.5, 0.3])
+    plan = bind_data(lower_rkppl(counts, inputs; conditioned = (:C,)), inputs)
     built = build_kernel(plan)
     err = try
         query(built, plan, :likelihood, Float64[])

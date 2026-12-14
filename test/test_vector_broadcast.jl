@@ -92,10 +92,14 @@ end
             (:(Categorical.(ps)), (;ps), sum(log(ps[i][z[i]]) for i in eachindex(z))),
             (:(Categorical.(counts)), (;counts), -sum(log, counts)),
             (:(Categorical.(p1, p2)), (;p1=0.2, p2=0.8), log(0.2) + 2log(0.8)))
+        # The observation `seen` reads `z`, so `z` is an integer parameter
+        # with a prior density; `:prior` holds no observation's term.
         model = Core.eval(@__MODULE__, :(@rkppl begin
             z[axes(x, 1)] .~ $rhs
+            seen ~ Normal(sum(z), 1.0)
         end))
-        plan = Base.invokelatest(model; inputs..., x=zeros(length(z)))
+        plan = Base.invokelatest(|, Base.invokelatest(model; inputs..., x=zeros(length(z))),
+            (; seen = 0.5))
         built = build_kernel(plan)
         prior = prepare_query(built, plan, :prior)
         @test Base.invokelatest(prior, Float64[], (;z)) ≈ expected
@@ -237,7 +241,9 @@ end
             occursin("`$(first(absent))`", sprint(showerror, caught)) &&
             occursin("absent", sprint(showerror, caught))
     end
-    design = model(;x=x[1:2], L)
+    # A model call that omits its responses observes nothing. A design keeps
+    # the fit's coordinates by rebinding the fit without the responses.
+    design = bind_data(plan, (;x=x[1:2], L))
     rebuilt = build_kernel(design)
     @test ReactiveKernelsPPL._absent_observations(
         ReactiveKernelsPPL._bound_plan(design)) == [:y1, :y2]

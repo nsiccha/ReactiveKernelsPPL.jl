@@ -66,15 +66,18 @@ ReactiveKernelsPPL.sampling_logdensity(::CoupledVector, w) = -sum(abs2, w)/2
 
 function fixture(n; law=:identity)
     data = (;last=collect(1:n), key=[mod1(i, 2) for i in 1:n],
-        y=[0.1i for i in 1:n], rate=1.7)
+        y=[0.1i for i in 1:n], rate=1.7, seen=0.5)
     rhs = law === :identity ? :(IdentityVector(last)) :
         law === :nonlinear ? :(ShiftVector(last, a; rate=rate)) : :(CoupledVector(last))
+    # The observation `seen` reads `a`, so `a` is a parameter under every law
+    # and the rows of `w` follow its coordinate.
     ast = quote
         a ~ Normal(0, 1)
         w[1:length(last)] ~ $rhs
         y .~ Normal.(w, 1)
+        seen ~ Normal(a, 1.0)
     end
-    bound = bind_data(lower_rkppl(ast, data; mod=@__MODULE__, conditioned=(:y,)), data)
+    bound = bind_data(lower_rkppl(ast, data; mod=@__MODULE__, conditioned=(:y, :seen)), data)
     built = build_kernel(bound)
     (; data, bound, built, u=vcat(0.15, [0.04i for i in 1:n]))
 end
@@ -86,8 +89,9 @@ function oracle(fx, u, law)
     jacobian = law === :identity ? 0.0 : law === :nonlinear ?
         sum(z)-length(z)*log(fx.data.rate) : log1p(length(z))
     points = -log(2pi)/2 .- (fx.data.y .- w).^2 ./ 2
+    seen = -log(2pi)/2-(fx.data.seen-u[1])^2/2
     prior = -log(2pi)/2-u[1]^2/2-sum(abs2,w)/2
-    (;w, jacobian, points, posterior=prior+sum(points)+jacobian)
+    (;w, jacobian, points, seen, posterior=prior+sum(points)+seen+jacobian)
 end
 function finite_gradient(f, u)
     map(eachindex(u)) do i
@@ -115,7 +119,7 @@ end
         query = prepare_query((;spec=replayed, layout=fx.built.layout), fx.bound, :sampler)
         @test query(fx.u) ≈ expected.posterior
         whole = prepare_query(fx.built, fx.bound, :likelihood)
-        @test whole(fx.u) ≈ sum(expected.points)
+        @test whole(fx.u) ≈ sum(expected.points) + expected.seen
         if n > 0 && law === :coupled
             # The shared reduction reads the complete packed block. It must
             # not acquire the identity transform's selected-row contract.
@@ -136,7 +140,9 @@ end
             @test partition_footprint(coupled.kernel,fx.u,1).unconstrained == collect(2:n+1)
         elseif n > 0
             partition = prepare_partition(fx.built, fx.bound, :y; by=:key, locality=:error)
-            @test sum(partition(fx.u, k) for k in partition_labels(partition)) ≈ whole(fx.u)
+            # The partitions of `y` sum to its share of the likelihood.
+            @test sum(partition(fx.u, k) for k in partition_labels(partition)) ≈
+                whole(fx.u) - expected.seen
             for label in partition_labels(partition)
                 rows = findall(==(label), fx.data.key)
                 @test partition(fx.u, label) ≈ sum(expected.points[rows])

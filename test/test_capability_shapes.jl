@@ -72,8 +72,11 @@ end
     lik = prepare_query(fx.built, fx.bound, :likelihood)
     @test values.s + sum(values.Y) ≈ Base.invokelatest(lik, u)
 
+    # Nothing is observed, so `b` is a generated quantity and the model has no
+    # coordinates.
     fx = _cs_build(quote b ~ Normal(0, 1) end, NamedTuple())
-    @test Base.invokelatest(prepare_query(fx.built, fx.bound, :pointwise), u) == NamedTuple()
+    @test fx.built.layout.total == 0
+    @test Base.invokelatest(prepare_query(fx.built, fx.bound, :pointwise), Float64[]) == NamedTuple()
 end
 
 @testset "pointwise joint slice draws and stopping stages" begin
@@ -82,7 +85,10 @@ end
         b ~ Normal(0, 1)
         eachrow(Z[1:3, 1:2]) .~ Dirichlet([2.0, 3.0])
     end, data)
-    u = [0.3]
+    # No observation of these joint slices reads `b`: it is a generated
+    # quantity, so each of their models has no coordinates.
+    @test fx.built.layout.total == 0
+    u = Float64[]
     values = Base.invokelatest(prepare_query(fx.built, fx.bound, :pointwise), u)
     @test values.Z ≈ [logpdf(Dirichlet([2.0, 3.0]), row) for row in eachrow(data.Z)]
     @test sum(values.Z) ≈ Base.invokelatest(prepare_query(fx.built, fx.bound, :likelihood), u)

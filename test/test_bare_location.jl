@@ -60,13 +60,16 @@ _bare_posterior(kern, lay, q::NamedTuple) =
     @test br.family === BernoulliLogitFam && br.link === LogitLink
     @test br.predictor === :theta
 
-    # Prior-only params lower (no likelihood term reads thetaprior).
+    # A sampled site no likelihood term reads lowers beside a bare location
+    # as a generated quantity: `thetaprior` is drawn, and only `theta` is a
+    # parameter.
     prior = lower_rkppl(Meta.parse("""begin
         theta ~ Beta(1.0, 1.0)
         thetaprior ~ Beta(1.0, 1.0)
         k .~ Binomial.(n, theta)
     end"""), (:k, :n); conditioned = (:k, :n))
-    @test Set(p.name for p in prior.parameters) == Set([:theta, :thetaprior])
+    @test Set(p.name for p in prior.parameters) == Set([:theta])
+    @test authored_roles(prior).generated == [:thetaprior]
 
     # A fixed probability contributes likelihood without a sampled coordinate.
     # capability: literal probability Binomial.(n, 0.3) (fixed-p likelihood) (todo `1qlbn5b`)
@@ -154,16 +157,19 @@ end
     end
 
     @testset "rate_4 prior-only param" begin
-        _, _, kern, lay = _bare_query(Meta.parse("""begin
+        bound, _, kern, lay = _bare_query(Meta.parse("""begin
             theta ~ Beta(1.0, 1.0)
             thetaprior ~ Beta(1.0, 1.0)
             k .~ Binomial.(n, theta)
         end"""), Dict{Symbol,AbstractVector}(:k => [3], :n => [10]))
-        q = (; theta = 0.3, thetaprior = 0.7)
+        # No likelihood term reads thetaprior, so it is a generated quantity:
+        # it has no coordinate and adds no prior or Jacobian term.
+        @test coordinate_names(lay) == [:theta]
+        @test authored_roles(bound).generated == [:thetaprior]
+        q = (; theta = 0.3)
         got = _bare_posterior(kern, lay, q)
-        # thetaprior contributes its prior + Jacobian, no likelihood term.
         want = logpdf(Binomial(10, 0.3), 3) +
-               log(0.3) + log(0.7) + log(0.7) + log(0.3)
+               log(0.3) + log(0.7)
         @test got ≈ want atol = 1e-12
     end
 
@@ -850,6 +856,8 @@ end
     x = [0.5, -0.2, 1.0, 0.1, 0.8]
     g = [1, 3, 2, 3, 1]
     h = ["u", "v", "u", "w", "v"]
+    # The observation `seen` reads `A`, so `A` is a parameter whose gathers
+    # have axes.
     prog = Meta.parse("""begin
         beta[1:2] .~ Normal.(0, 1)
         a[1:K] .~ Normal.(0, 1)
@@ -858,8 +866,10 @@ end
         s ~ Exponential(1)
         eta = beta[1] .+ beta[2] .* x .+ a[g] .+ c[h]
         y .~ Normal.(eta, s)
+        seen ~ Normal(sum(A), 1.0)
     end""")
-    cols = Dict{Symbol,Any}(:y => y, :x => x, :g => g, :h => h, :K => 3)
+    cols = Dict{Symbol,Any}(:y => y, :x => x, :g => g, :h => h, :K => 3,
+        :seen => 0.5)
     unbound = lower_rkppl(prog, keys(cols); conditioned = keys(cols))
     @test PPL._value_axes(unbound, :(a[g]); data_axes = true) === nothing
     bound, built, _, u = _rows_sampler(prog, cols; native_forward_batch = false)
@@ -891,7 +901,8 @@ end
     eta = B[1] .+ B[2] .* x .+ av[g] .+ cv[getindex.(Ref(code), h)]
     want = sum(D.logpdf.(D.Normal(0, 1), [B; av; cv; vec(Av)])) +
         D.logpdf(D.Exponential(1), 1.3) + log(1.3) +
-        sum(D.logpdf.(D.Normal.(eta, 1.3), y))
+        sum(D.logpdf.(D.Normal.(eta, 1.3), y)) +
+        D.logpdf(D.Normal(sum(Av), 1.0), 0.5)
     q = (; beta = B, a = av, c = cv, A = Av, s = 1.3)
     @test _value_posterior(prog, cols, q) ≈ want rtol = 1e-12
     _check_gradient(built.spec, bound, u)
@@ -902,7 +913,7 @@ end
     n = 1000
     big = Dict{Symbol,Any}(:y => collect(range(-1, 1; length = n)),
         :x => collect(range(0, 2; length = n)), :g => mod1.(1:n, 3),
-        :h => ["u", "v", "w"][mod1.(1:n, 3)], :K => 3)
+        :h => ["u", "v", "w"][mod1.(1:n, 3)], :K => 3, :seen => 0.5)
     _, _, qb, ub = _rows_sampler(prog, big; native_forward_batch = false)
     @test _rows_primal_bytes(qb, ub) < 4 * 8n
     # No row vector per evaluation.

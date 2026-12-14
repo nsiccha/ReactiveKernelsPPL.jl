@@ -163,10 +163,14 @@ function _pca_fixture(kind, n)
     plates, location, oracle_loc = _pca_case(kind)
     q0 = (; a = 0.2, b = -0.3, s = 0.9)
     y = _pca_flat(oracle_loc(d, q0)) .+ 0.1 .* sin.(1:length(_pca_flat(oracle_loc(d, q0))))
+    # The factor on `ab_s` reads `a`, `b` and `s`, so each is a parameter
+    # with its prior whichever of them the cells read.
     ast = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         s ~ Exponential(1.0)
+        ab_s = a + b + s
+        ab_s ~ Normal(0, 1)
         la = a .+ x
         lb = b .* x
         $plates
@@ -185,6 +189,7 @@ function _pca_fixture(kind, n)
         q = constrain(built.layout, v)
         loc = _pca_flat(oracle_loc(d, q))
         logpdf(Normal(), q.a) + logpdf(Normal(), q.b) + logpdf(Exponential(1.0), q.s) +
+            logpdf(Normal(0, 1), q.a + q.b + q.s) +
             logjac(built.layout, v) + sum(logpdf.(Normal.(loc, q.s), y))
     end
     return (; data, bound, built, u, oracle)
@@ -255,9 +260,13 @@ end
     )
     for (cell, loc) in cases
         body = Meta.isexpr(cell, :block) ? cell.args : Any[cell]
+        # The factor on `as_sum` reads `a` and `s`, so both are parameters
+        # whether or not the cell reads `a`.
         ast = quote
             a ~ Normal(0, 1)
             s ~ Exponential(1.0)
+            as_sum = a + s
+            as_sum ~ Normal(0, 1)
             @plate for i in eachindex(t)
                 $(body...)
             end
@@ -270,7 +279,8 @@ end
         built = build_kernel(bound)
         function oracle(v)
             q = constrain(built.layout, v)
-            logpdf(Normal(), q.a) + logpdf(Exponential(1.0), q.s) + logjac(built.layout, v) +
+            logpdf(Normal(), q.a) + logpdf(Exponential(1.0), q.s) +
+                logpdf(Normal(0, 1), q.a + q.s) + logjac(built.layout, v) +
                 sum(sum(logpdf.(Normal.(loc(q.a, ti), q.s), yi); init = 0.0) for (ti, yi) in zip(t, y))
         end
         sampler = prepare_sampler(built, bound, zeros(2); backend = AutoEnzyme(; mode = Enzyme.Reverse))

@@ -412,8 +412,11 @@ end
         sa ~ Exponential(1.0)
         base = a .+ b .* x
     end
-    head_lp(nt) = logpdf(Normal(0, 1), nt.a) + logpdf(Normal(0, 1), nt.b) +
-        logpdf(Exponential(1.0), nt.sa)
+    head_lp(nt) = logpdf(Normal(0, 1), nt.a) + logpdf(Normal(0, 1), nt.b)
+    # `sa` is a parameter where a response reads it, and its prior is then a
+    # term of the density. Where no response reads it, it is a generated
+    # quantity: it has no coordinate and no prior term.
+    sa_lp(nt) = logpdf(Exponential(1.0), nt.sa)
     base(nt) = nt.a .+ nt.b .* x
     yc = [1, 0, 2, 1]
     for (body, wants, oracle) in (
@@ -422,7 +425,7 @@ end
                 mu = base .* ComposedFns.rise(base) .* exp.(ComposedFns.fall(base, 0.5))
                 y .~ Normal.(mu, sa)
             end, [_slot_statement("var\"mu\\.rise\\.xi\""), _slot_statement("mu")],
-                nt -> sum(logpdf.(Normal.(base(nt) .* rise(base(nt)) .*
+                nt -> sa_lp(nt) + sum(logpdf.(Normal.(base(nt) .* rise(base(nt)) .*
                     exp.(fall(base(nt))), nt.sa), y))),
             # Its named twin.
             (quote
@@ -431,7 +434,7 @@ end
                 mu = base .* r .* exp.(f)
                 y .~ Normal.(mu, sa)
             end, [_slot_statement("r"), _slot_statement("f"), _slot_statement("mu")],
-                nt -> sum(logpdf.(Normal.(base(nt) .* rise(base(nt)) .*
+                nt -> sa_lp(nt) + sum(logpdf.(Normal.(base(nt) .* rise(base(nt)) .*
                     exp.(fall(base(nt))), nt.sa), y))),
             # A scale, a log-link location and a location two responses read.
             # The law reads the scale in link space, so the density binds the
@@ -457,7 +460,8 @@ end
                 y .~ Normal.(mu, sa)
                 yc .~ Normal.(mu, 1.0)
             end, [_slot_statement("mu")],
-                nt -> sum(logpdf.(Normal.(base(nt) .* rise(base(nt)), nt.sa), y)) +
+                nt -> sa_lp(nt) +
+                    sum(logpdf.(Normal.(base(nt) .* rise(base(nt)), nt.sa), y)) +
                     sum(logpdf.(Normal.(base(nt) .* rise(base(nt)), 1.0), yc))))
         model = Expr(:block, head.args..., body.args...)
         data = (; x, y, yc)

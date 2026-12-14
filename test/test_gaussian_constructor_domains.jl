@@ -28,6 +28,10 @@ _gcd_law(kind, m, s, a) = kind === :scalar ? Normal(0, s) :
 # Keep RHS construction separate from the observation broadcast, matching
 # the census oracle's dottilde(lhs,rhs) boundary.
 _gcd_score(y, law) = sum(logpdf.(law, y); init = 0.0)
+# `a` is a parameter only where the law reads it (`:live_empty`). Elsewhere it
+# reaches no likelihood term: it is a generated quantity, the layout is empty
+# and the density takes the empty point.
+_gcd_point(kind, u) = kind === :live_empty ? u : Float64[]
 
 @testset "bound Gaussian constructors have their own broadcast domain" begin
     u = [0.2]
@@ -45,8 +49,10 @@ _gcd_score(y, law) = sum(logpdf.(law, y); init = 0.0)
             native = _gcd_score(Float64[], law)
             bound = bind_data(plan, data)
             built = build_kernel(bound)
+            point = _gcd_point(kind, u)
+            @test built.layout.total == length(point)
             @test native == 0.0
-            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) == native
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood), point) == native
         end
         @test isequal(data, saved)
     end
@@ -69,7 +75,8 @@ end
             bound = bind_data(plan, data)
             law = _gcd_law(kind, data.m, data.s, only(u))
             native = _gcd_score(scope === :cell ? only(data.y) : data.y, law)
-            @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈ native
+            @test Base.invokelatest(prepare_query(built, bound, :likelihood),
+                _gcd_point(kind, u)) ≈ native
             @test isequal(data, saved)
             push!(programs, Base.remove_linenums!(kernel_expr(bound, built.layout)))
         end

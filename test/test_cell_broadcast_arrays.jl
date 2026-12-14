@@ -144,10 +144,14 @@ function _cba_fixture(kind, sizes; unbound = nothing)
     kind === :censored && (d = merge(d, (; y = [clamp.(v, -0.1, 0.7) for v in d.y])))
     definition, cell, entry = _cba_case(kind)
     response = _cba_response(kind)
+    # The factor on `ab_sigma` reads `a`, `b` and `sigma`, so each is a
+    # parameter with its prior whichever of them the cell reads.
     ast = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         sigma ~ Exponential(1.0)
+        ab_sigma = a + b + sigma
+        ab_sigma ~ Normal(0, 1)
     end
     definition === nothing || push!(ast.args, definition)
     push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
@@ -167,6 +171,7 @@ function _cba_fixture(kind, sizes; unbound = nothing)
     function oracle(v)
         q = constrain(built.layout, v)
         logpdf(Normal(), q.a) + logpdf(Normal(), q.b) + logpdf(Exponential(1.0), q.sigma) +
+            logpdf(Normal(0, 1), q.a + q.b + q.sigma) +
             logjac(built.layout, v) + sum(sum(pw; init = 0.0) for pw in pointwise(v); init = 0.0)
     end
     return (; kind, response, data, unbound, bound, built, u, oracle, pointwise)
@@ -243,12 +248,16 @@ _cba_strip_index(ex) = ex isa Expr ? (Meta.isexpr(ex, :ref, 2) && ex.args[2] ===
     nested = Dict{Symbol,Any}(:x => d.x, :y => d.y, :cat3 => cat3,
         :counts => d.counts, :trials => trials)
     flat = Dict{Symbol,Any}(k => reduce(vcat, v; init = eltype(eltype(v))[]) for (k, v) in nested)
+    # The factor on `all_sites` reads every declared site, so each is a
+    # parameter whichever of them the observation reads.
     declarations = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         sigma ~ Exponential(1.0)
         c ~ Ordered(Normal(0, 1), 2)
         nu ~ Exponential(0.2)
+        all_sites = a + b + sigma + sum(c) + nu
+        all_sites ~ Normal(0, 1)
     end
     function sampler(ast, data, response, u)
         data = Dict(k => v for (k, v) in data if k === response || k ∉ (:y, :cat3, :counts))
@@ -374,10 +383,14 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
         (:(y[i] .~ Normal.(a .+ b .* x[i], sigma)),
             (q, i) -> logpdf.(Normal.(q.a .+ q.b .* d.x[i], q.sigma), d.y[i])),
         (:(y[i] .~ Normal.(a, sigma)), (q, i) -> logpdf.(Normal(q.a, q.sigma), d.y[i])))
+    # The factor on `ab_sigma` reads `a`, `b` and `sigma`, so each is a
+    # parameter with its prior whichever of them the cell reads.
     declarations = quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         sigma ~ Exponential(1.0)
+        ab_sigma = a + b + sigma
+        ab_sigma ~ Normal(0, 1)
     end
     program(iterator, cell) = Expr(:block, declarations.args...,
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(1), Expr(:for, :(i = $iterator),
@@ -390,7 +403,7 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
         function oracle(v)
             q = constrain(built.layout, v)
             logpdf(Normal(), q.a) + logpdf(Normal(), q.b) + logpdf(Exponential(1.0), q.sigma) +
-                logjac(built.layout, v) +
+                logpdf(Normal(0, 1), q.a + q.b + q.sigma) + logjac(built.layout, v) +
                 sum(sum(entry(q, i); init = 0.0) for i in eachindex(sizes); init = 0.0)
         end
         u = unconstrain(built.layout, (; a = 0.25, b = -0.3, sigma = 0.8))
@@ -420,7 +433,8 @@ _cba_pick(t, picks, rate) = t[picks] .* exp(rate)
     selected_entry = last(first(cells))
     selected_oracle(v) = let q = constrain(built.layout, v)
         logpdf(Normal(), q.a) + logpdf(Normal(), q.b) +
-            logpdf(Exponential(1), q.sigma) + logjac(built.layout, v) +
+            logpdf(Exponential(1), q.sigma) + logpdf(Normal(0, 1), q.a + q.b + q.sigma) +
+            logjac(built.layout, v) +
             sum(sum(selected_entry(q, i); init = 0.0) for i in 1:3; init = 0.0)
     end
     u = unconstrain(built.layout, (; a = 0.25, b = -0.3, sigma = 0.8))

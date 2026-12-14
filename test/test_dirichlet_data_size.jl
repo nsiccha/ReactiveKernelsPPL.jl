@@ -4,19 +4,28 @@ import Enzyme
 import Distributions as D
 
 @testset "Dirichlet concentration constructed from a bound dimension" begin
-    direct = @rkppl begin theta ~ Dirichlet(ones(K)) end
+    # In every model `seen` observes the simplex, so `theta` is a parameter and
+    # binding checks its concentration.
+    direct = @rkppl begin
+        theta ~ Dirichlet(ones(K))
+        seen ~ Normal(sum(theta), 1.0)
+    end
     defined = @rkppl begin
         alpha = ones(K)
         theta ~ Dirichlet(alpha)
+        seen ~ Normal(sum(theta), 1.0)
     end
-    named = @rkppl begin theta ~ Dirichlet(alpha) end
+    named = @rkppl begin
+        theta ~ Dirichlet(alpha)
+        seen ~ Normal(sum(theta), 1.0)
+    end
 
     for K in (2, 5)
         point = collect(1:K) ./ sum(1:K)
         samplers = Any[]
         for (model, data) in ((direct, (; K)), (defined, (; K)),
                 (named, (; alpha = ones(K))))
-            bound = bind_data(model(; data...))
+            bound = model(; data...) | (; seen = 0.5)
             built = build_kernel(bound)
             @test coordinate_names(built.layout) ==
                 [Symbol("theta.$i") for i in 1:(K - 1)]
@@ -26,7 +35,7 @@ import Distributions as D
             gradient = similar(u)
             value, _ = sampler_value_and_gradient!(sampler, gradient, u)
             @test value ≈ D.logpdf(D.Dirichlet(ones(K)), point) +
-                logjac(built.layout, u) rtol = 1e-12 atol = 1e-12
+                logjac(built.layout, u) + D.logpdf(D.Normal(sum(point), 1.0), 0.5) rtol = 1e-12 atol = 1e-12
             @test all(isfinite, gradient)
             push!(samplers, (sampler, u, value, copy(gradient)))
         end
@@ -37,7 +46,10 @@ import Distributions as D
         end
     end
 
-    @test_throws ContractValidationError bind_data(direct(; K = 0))
-    invalid = @rkppl begin theta ~ Dirichlet(zeros(K)) end
-    @test_throws ContractValidationError bind_data(invalid(; K = 3))
+    @test_throws ContractValidationError direct(; K = 0) | (; seen = 0.5)
+    invalid = @rkppl begin
+        theta ~ Dirichlet(zeros(K))
+        seen ~ Normal(sum(theta), 1.0)
+    end
+    @test_throws ContractValidationError invalid(; K = 3) | (; seen = 0.5)
 end
