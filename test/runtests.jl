@@ -322,6 +322,7 @@ const _PPL_TEST_FILES = (
     "test_sweep_appends.jl",
     "test_scan.jl",
     "test_scan_capabilities.jl",
+    "test_scan_bound_expressions.jl",
     "test_scan_linked_families.jl",
     "test_scan_recurrence_capabilities.jl",
     "test_scan_history.jl",

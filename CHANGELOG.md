@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.6
+## 0.2.13
 
 `marginalize` of integer arrays whose elements are shared by several observations or latent-array entries.
 
@@ -28,7 +28,62 @@ are recorded in the git history only.
   Cost stays linear in cells and support size at runtime, with ordinary Enzyme reverse gradients, sequential `:pointwise` predictive factors, element posteriors in `prepare_discrete_latents`, element-sharing draws in `prepare_predictive`, and emitted JAX (`jax_source`) parity wherever `jax_source` translates the plate's ranks. Models with one observation per element keep the existing fused per-element fast path, and terms that couple several elements of `z` together (`sum(z)`, `z[g1] .+ z[g2]`, `z .+ z[g]`) remain refused.
 - Nested integer gathers (`mu[z[g]]`, `zg = z[g]; mu[zg]`, `centers[z[g]]`) are now accepted in explicit and marginalized models alike, validating the outer data index against `z`'s axis and keeping runtime bounds checks on `z`.
 
-## 0.2.5
+## 0.2.12
+
+A top-level `@scan` loop can end at a data expression, as a scan in a
+`@plate` cell already could:
+
+```julia
+@scan begin
+    h[1] ~ Normal(0, 1)
+    for t in 2:length(y)
+        h[t] ~ Normal(phi * h[t - 1], s)
+    end
+end
+```
+
+Julia evaluates the bound once, before the loop, so this model is the one
+that defines `T = length(y)` above the scan and loops `for t in 2:T`: it has
+the same coordinates, density and gradient, and binding checks the bound
+as it checks a named length (an integer at least the number of seeds), with
+the refusal naming the expression (todo `0sp3554`). Before, lowering refused
+the expression and named that spelling. The same holds for a scan in the
+body of a submodel called at top level, such as `ar1_errors(mu, sigma, phi,
+time)` looping `for t in 2:length(time)`, and for a call that passes an
+expression for the body's length argument.
+
+A bound that reads what the scan itself writes, such as `length(h)` for a
+latent trajectory `h`, is refused at lowering: before the loop `h` has no
+value, which Julia reports as `UndefVarError`. An observed carried array is
+data and has its length.
+
+## 0.2.11
+
+- A `@plate` cell may read an already-computed earlier entry of an output or
+  per-cell latent defined earlier in the same plate:
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+      loc[c] = x[1] + x[c]
+  end
+  ```
+
+  This covers constant, index-derived (`x[min(c, 1)]`, `x[max(c - 1, 1)]`),
+  data-indexed (`x[g[c]]`), slice (`x[1:c]`), generator, cell `@scan`,
+  density-factor, and observed-law (`w[c] ~ Normal(x[1], 1)`) reads, as well
+  as chained outputs, shared cell locals, ragged array-valued outputs, and
+  per-cell latents (`z[c] ~ Normal(b, 1); loc[c] = z[max(c - 1, 1)] + z[c]`).
+  Lowering splits the non-recurrent producer into an earlier plate stage and
+  enforces Julia's iteration order: reading a later entry errors instead of
+  returning a value (at `bind_data` when unconditional and data-only, and on
+  evaluation otherwise), while inactive lazy branches and empty plates do not
+  throw. True recurrences (`x[c] = … x[c - 1] …`, `z[c] ~ … z[c - 1] …`, or
+  a cell `@scan` feeding back into `x[c]`) remain refused and point to a
+  top-level `@scan`.
+
+## 0.2.10
+>>>>>>> 152a59a1f2075019ff69cfc0672e0a82b00e1ea7
 
 Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
@@ -174,6 +229,141 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
   `log.(x .+ 3)` over a column of text says that an argument is text, and
   `ifelse.(flag, x, 0.0)` over integers says that the condition must be `true`
   or `false`.
+
+## 0.2.9
+
+`to_wren` and `wren_source` pass a submodel's function the names its body
+reads from its callers. An `@rkppl` body resolves a name it neither binds nor
+takes in the calls around it, innermost first, then in the calling program
+(§12). Its Wren function was passed only the submodel's arguments, so a body
+such as `b ~ Normal(0, exp(w))` under a program that draws `w` translated, but
+evaluating the model failed with ``UndefVarError: `w` not defined``. Each call
+now passes each such name its caller binds as an argument after the
+submodel's own: `c ~ reads_draw(w)` and `@wren function reads_draw(w)`. This
+covers draws, definitions, data, call values, a plate's index and a cell's
+local, reads at any depth (a call that binds none of the names passes them on
+to the calls it makes), variants whose replacement reads them, and calls made
+per plate cell. A read of a local of a call, `z.b`, is passed as that local
+(`z_parts.b`), and `col[i].b` of the calls an earlier cell made as the column
+`col_b`. A free name no caller binds is still read from the program's module.
+The source of a model whose submodels read no caller's names is unchanged.
+
+## 0.2.8
+
+- Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
+  every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
+  `diagm(sd) * C`, `sd .* C`, `C .* sd`, `C * Diagonal(sd)`, `C .* sd'`,
+  `s * C` for a positive-support scalar `s`, bare `C`, `LowerTriangular(...)`,
+  and inline `Ref(...)` expressions), data-sized scales (`sd[1:K]` with `K`
+  bound as data alongside `LKJCholesky(K, η)`), and bound outcome matrices
+  (`eachrow(Y)`) paired with either `eachrow(hcat(mu1, ...))` or a matrix mean
+  (`eachrow(M)`).
+- Matrix-mean correlated outcomes (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M),
+  Ref(L))`) emit one data-independent program shared across bindings with
+  different `K` (no unrolling by `K`, zero per-row allocations under
+  `prepare_nonallocating`, and matching `jax_source` emission). Factors that
+  are not proven lower-triangular Cholesky factors, shadowed `Diagonal`/`diagm`
+  bindings, and width mismatches keep the general density or fail closed at
+  lowering/`bind_data`.
+- `LikelihoodSpec` adds trailing optional `joint_outcomes` and `factor_kind`
+  fields (defaulting to `nothing`, preserving corpus goldens for existing
+  models).
+- Translating a Wren model again reuses the preparation an earlier translation
+  made. The translations of one `@wren` definition with the same `loops` and the
+  same conditioned names share one owner, as the bindings of one `@rkppl` model
+  do without a `KernelBuildCache`: a fresh [`from_wren`](@ref) of a model, or of
+  another model of the definition with other data values or row counts, builds
+  on the last build and shares its sampler and workflow-query preparation. A
+  translation whose program or parameter count differs builds afresh. The owner
+  lives as long as the definition.
+- Preparing a query or sampler on a build no longer generates the build's
+  program again to check it: the build records that its own binding generated
+  it. The check for a possible `NumericalFailure` reads each compiled body, and
+  each function the build defined for the model, once per world instead of on
+  every preparation; an answer that read a mutable value is read again.
+
+## 0.2.7
+
+`jax_source` translates a plate cell's `y[i] ~ MvNormal(mu, Sigma)` or
+`MvNormalCholesky(mu, L)` whose matrix differs in size between cells, such as
+`exp(2log_sigma) .* A[i] .+ exp(2log_tau) .* J[i]` computed from per-cell data
+matrices of sizes 3, 2 and 4. The module was emitted, but its `log_density`
+raised `ValueError: Incompatible shapes for broadcasting` at every point
+(todo `06xoazm`): such a cell holds the matrix packed, its entries in one
+vector with its two sizes, and the density read that vector as a square
+matrix. The density now reads the matrix at its sizes and gives the native
+value, `-inf` where the matrix cannot be factored. A matrix whose sizes are
+not the length of the cell's vector raises
+`DimensionMismatch: MvNormal observes a vector whose length differs from the
+sizes of its covariance` when the module runs (`factor` for
+`MvNormalCholesky`), as native evaluation throws `DimensionMismatch`.
+Tested with ReactiveKernels 0.2.5; the 0.1 line runs the same translation,
+untested there.
+
+## 0.2.6
+
+`@generate` and prior draws read the values a fitted `@plate` defines. In
+
+```julia
+s ~ Exponential(1)
+@plate for i in eachindex(y)
+    mu[i] = s * x[i]
+    y[i] ~ Normal(mu[i], 1)
+end
+@generate begin
+    @plate for i in eachindex(y)
+        yrep[i] ~ Normal(mu[i], 1)
+    end
+end
+```
+
+`prepare_generated` stopped with ``generation needs a value for `mu` `` for
+every range, and so did `prepare_prior` for a model whose prior site reads
+such a value (`w[1:n] .~ Normal.(mu, 1)`). A draw that reads a column of a
+fitted plate now runs that plate's cell once for all the columns it reads,
+one entry per cell in the range's order: a generated draw computes the
+plate's definitions from the supplied parameters and reads its sampled
+columns (`z[i] ~ Normal(m[i], 1)`) from them, and a prior draw draws those in
+the cell too. Values chained through several cells, plates and definitions
+between them are each computed once. A fitted plate's sampled cell local
+(`t ~ …` without an index) has no value in a parameter draw, and a generated
+draw that needs one is refused, naming it.
+
+- A fitted plate's loop variable and its bare cell locals stay in its cell,
+  as in a Julia loop. `@generate i = …` beside a plate over `i`, or a
+  generated name equal to a cell local, was refused with "redefines a fitted
+  or input name".
+- A generated `@plate` cell that reads its own column other than as its own
+  entry, `x[1]` or the whole `x`, is refused with the reason, as a fitted
+  cell is; the refusal was "cyclic generation dependency".
+- A function argument with the name of the definition it computes,
+  `v = map(v -> v + theta, x)`, is no read of that definition; it was
+  refused as a cyclic generation dependency.
+
+## 0.2.5
+
+`Distributions.BetaBinomial(n, α, β)`, the three-argument shape form that BRM
+emits for its `BetaBinomial(trials, alpha, beta)`, now scores RK's own
+`beta_binomial` law, as `Binomial(n, p)` and the other mapped constructors
+already did. It applies wherever a model module binds the constructor:
+qualified, imported or aliased. Before, each observation called
+`Distributions.logpdf`, and native Enzyme differentiated Distributions' own
+implementation once per term (snag `rkppl-betabinomi-c242016d`). The density is
+the same: Distributions' argument checks (`n ≥ 0`, both shapes positive, each
+violation a `DomainError`) and its support (`-Inf` for a value that is not an
+integer in `0:n`, including a `Float64` count, `NaN` and `±Inf`). Generated
+draws (`prepare_generated`) still construct the Distributions law and call its
+`rand`. Other arities keep `sampling_logdensity`.
+
+**Breaking:** a model body that passes a `BetaBinomial(n, α, β)` value to a
+Distributions function other than `logpdf`, such as `cdf(BetaBinomial(n, α,
+β), k)` or `mean(BetaBinomial(n, α, β))` in a definition, now fails with a
+`MethodError`. A constructor written as a value is RK's own law (decision
+`1h2jmlk`), and this law has only a `logpdf` endpoint, as the law a
+`Binomial(n, p)` value already maps to has. Before, such a call evaluated
+Distributions' own function. `logpdf(BetaBinomial(n, α, β), k)` keeps working
+and now evaluates RK's law. Write any other quantity from the law's arguments
+(the mean is `n * α / (α + β)`).
 
 ## 0.2.4
 

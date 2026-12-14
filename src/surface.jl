@@ -88,6 +88,12 @@ RKPPLModel(ast, mod, fixed, rewrites, conditioned) =
     RKPPLModel(ast, mod, fixed, rewrites, conditioned, last(_documentation_source(ast)))
 RKPPLModel(ast, mod) = RKPPLModel(ast, mod, Dict{Symbol,ColumnData}(), Expr[], Dict{Symbol,ColumnData}())
 RKPPLModel(ast, mod, fixed) = RKPPLModel(ast, mod, fixed, Expr[])
+# `RKPPLModel(ast, mod)` with the owner `builds` (`_shared_owner`).
+function _model_with_owner(ast, mod, builds::_ModelBuilds)
+    m = RKPPLModel(ast, mod)
+    return RKPPLModel(m.ast, m.mod, m.fixed, m.rewrites, m.conditioned, m.documentation,
+        m.marginalized, m.chains, m.marginal_values, builds)
+end
 RKPPLModel(ast, mod, fixed, rewrites) = RKPPLModel(ast, mod, fixed, rewrites, Dict{Symbol,ColumnData}())
 
 """Inputs bound to a captured program, awaiting explicit observations.
@@ -1233,7 +1239,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
+    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
+    ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
     setdiff!(data, observed_parameters)
@@ -1672,7 +1680,9 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
+    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes)
+    ast = _named_scan_bounds(ast, union(data, observing))
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
     _check_observed_inputs(ast, data, observing)
@@ -2106,6 +2116,61 @@ function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
             "it, as $example")
     end
     return nothing
+end
+
+# The recurrence loop of a top-level `@scan` statement and its upper bound,
+# when that bound is neither a literal integer nor a name; else `nothing`.
+function _scan_bound_expression(st)
+    Meta.isexpr(st, :macrocall) && length(st.args) >= 3 &&
+        _symbol_in(st.args[1], (Symbol("@scan"),)) || return nothing
+    block = last(st.args)
+    Meta.isexpr(block, :block) || return nothing
+    k = findlast(a -> Meta.isexpr(a, :for), block.args)
+    k === nothing && return nothing
+    head = block.args[k].args[1]
+    Meta.isexpr(head, :(=), 2) && Meta.isexpr(head.args[2], :call, 3) &&
+        head.args[2].args[1] === :(:) || return nothing
+    hi = head.args[2].args[3]
+    hi isa Int || hi isa Symbol ? nothing : (k, hi)
+end
+
+# A top-level `@scan` loop `for t in 2:length(y)` evaluates its bound once,
+# before the loop, as Julia does: the value the named spelling `T = length(y)`
+# binds above the scan for `for t in 2:T`. The bound becomes that definition,
+# directly above its scan, under a generated name the loop then reads, so
+# every check and extent of a named bound applies to it (todo `0sp3554`). A
+# cell's scan keeps its expression (`_stochastic_cell_scan`).
+#
+# Before the loop the scan has written nothing: a bound that reads its
+# carried arrays, step locals or loop variable reads a name Julia has not
+# defined yet. An observed carried array is data, which has a value.
+function _named_scan_bounds(ast::Expr, data)
+    any(st -> _scan_bound_expression(st) !== nothing, ast.args) || return ast
+    out = Any[]
+    for st in ast.args
+        found = _scan_bound_expression(st)
+        found === nothing && (push!(out, st); continue)
+        k, hi = found
+        block = last(st.args)
+        forx = block.args[k]
+        own = _macro_definitions!(Symbol[], block)
+        append!(own, _for_variables(forx.args[1]))
+        for r in sort!(collect(_value_reads!(Set{Symbol}(), hi)))
+            r in own && !(r in data) || continue
+            range = sprint(Base.show_unquoted, forx.args[1].args[2])
+            _sfail("`@scan` runs `for $(forx.args[1].args[1]) in $range`, whose " *
+                "bound reads `$r` before the scan defines it: the bound is " *
+                "evaluated before the loop, where Julia would throw " *
+                "`UndefVarError`. Bound the loop by data or by a definition above the scan")
+        end
+        name = ReactiveKernels._kernel_gensym(:_rkppl_scan_bound)
+        push!(out, Expr(:(=), name, hi))
+        loop = Expr(:for, Expr(:(=), forx.args[1].args[1],
+            Expr(:call, :(:), forx.args[1].args[2].args[2], name)), forx.args[2:end]...)
+        push!(out, Expr(:macrocall, st.args[1:end-1]...,
+            Expr(:block, block.args[1:k-1]..., loop, block.args[k+1:end]...)))
+    end
+    return Expr(:block, out...)
 end
 
 # A data-indexed observation is an ordinary gather followed by an
@@ -2881,7 +2946,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         t.kind === ComposedTerm && union!(used_locs, t.options.subs)
     end
     for r in responses
-        push!(used_locs, r.predictor)
+        _joint_matrix_means(r) || push!(used_locs, r.predictor)
         union!(used_locs, r.extra_predictors)
         # A scale predictor's definition is absorbed like a location's —
         # never also a derived column. A predictor-fed nu or ZIP zi
@@ -2935,9 +3000,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     for p in predictors, t in p.terms
         union!(needed, t.columns)
     end
-    # Categorical logit slices read their matrix whole, by name.
+    # Categorical logit slices and matrix-mean joint responses read their
+    # matrix whole, by name.
     for r in responses
-        _categorical_logit_slices(r) && !haskey(ctx.matrices, r.predictor) &&
+        (_categorical_logit_slices(r) || _joint_matrix_means(r)) &&
+            !haskey(ctx.matrices, r.predictor) &&
             push!(needed, r.predictor)
     end
     for observation in external_observations
@@ -5307,15 +5374,37 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
     for st in ast.args
         # A structural joint-row statement keeps its spelling for
         # `_partition_statements`; a module call in a mean column is named.
-        rows = _joint_rows_parts(st, data, joint_declarations)
+        rows = _joint_rows_parts(st, data, joint_declarations, mod)
         if rows !== nothing
             stem = first(sort(rows.outcomes))
-            means = map(rows.means) do mean
-                _bind_module_calls(_base_number_literals(mean, mod, names)) do call
-                    name!(call, stem, nothing)
+            if rows.outcomes_kind === :matrix_means
+                mm = rows.mean_matrix
+                if !(mm isa Symbol)
+                    mm = _bind_module_calls(_base_number_literals(mm, mod, names)) do call
+                        name!(call, stem, :means)
+                    end
+                    if !(mm isa Symbol)
+                        base = Symbol(stem, :_means)
+                        nm, k = base, 1
+                        while nm in taken || nm in _synthesized_response_names(stem)
+                            k += 1
+                            nm = Symbol(base, :_, k)
+                        end
+                        push!(taken, nm)
+                        push!(out, Expr(:(=), nm, mm))
+                        mm = nm
+                    end
                 end
+                push!(out, _joint_matrix_means_expr(only(rows.outcomes), mm, rows.factor_expr))
+            else
+                means = map(rows.means) do mean
+                    _bind_module_calls(_base_number_literals(mean, mod, names)) do call
+                        name!(call, stem, nothing)
+                    end
+                end
+                push!(out, _joint_rows_expr(rows.outcomes, means, rows.factor_expr;
+                    matrix = rows.outcomes_kind === :matrix))
             end
-            push!(out, _joint_rows_expr(rows.outcomes, means, rows.factor))
             continue
         end
         st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
@@ -5933,9 +6022,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                     continue
                 end
             end
-            # Rows of outcome columns under a shared covariance factor are the
-            # joint correlated-outcomes response.
-            rows = _joint_rows_parts(st, data, joint_declarations)
+            # Rows of outcome columns or an outcome matrix under a proven
+            # lower-triangular Cholesky factor are the joint correlated-outcomes
+            # response.
+            rows = _joint_rows_parts(st, data, joint_declarations, mod)
             if rows !== nothing
                 j = _joint_rows_stmt(rows, st.args[3], line)
                 for o in j.outcomes
@@ -6527,6 +6617,696 @@ function _value_design_matrices(defs, data::Set{Symbol})
     return out
 end
 
+_is_earlier_index_head(fn) =
+    fn == GlobalRef(@__MODULE__, :_ppl_earlier_index) ||
+    fn == GlobalRef(@__MODULE__, :_ppl_earlier_level_index)
+
+_contains_earlier_index(ex) = false
+function _contains_earlier_index(ex::Expr)
+    ex.head === :call && !isempty(ex.args) && _is_earlier_index_head(ex.args[1]) && return true
+    return any(_contains_earlier_index, ex.args)
+end
+
+# Non-throwing range classifier for plate splitting: unsupported iterators stay
+# untouched so `_desugar_plate` reports its usual error.
+function _plate_split_range(R)
+    R isa Expr && R.head === :call && !isempty(R.args) || return nothing
+    if R.args[1] === :(:) && length(R.args) in (3, 4)
+        return (:coloncall, R)
+    elseif R.args[1] === :eachindex && length(R.args) == 2 && R.args[2] isa Symbol
+        return (:eachindex, R.args[2])
+    elseif R.args[1] === :axes && length(R.args) == 3 && R.args[2] isa Symbol &&
+            R.args[3] isa Integer && !(R.args[3] isa Bool) && R.args[3] >= 1
+        return (:axes, R.args[2], Int(R.args[3]))
+    elseif R.args[1] === :levels && length(R.args) == 2 && R.args[2] isa Symbol
+        return (:levels, R.args[2])
+    end
+    return nothing
+end
+
+function _plate_split_range_expr(rkind)
+    rkind[1] === :coloncall && return rkind[2]
+    rkind[1] === :eachindex && return Expr(:call, GlobalRef(Base, :eachindex), rkind[2])
+    rkind[1] === :axes && return Expr(:call, GlobalRef(Base, :axes), rkind[2], rkind[3])
+    rkind[1] === :levels && return Expr(:call, GlobalRef(DataAPI, :levels), rkind[2])
+    return nothing
+end
+
+# Names a `@scan` block inside a `@plate` cell exposes to later statements in
+# the same cell: carried arrays (`s[1] = …`, `s[t] = …`, `s[t] ~ …`) and
+# top-level bindings outside its `for` loop.
+function _cell_scan_defined_locals!(out::Set{Symbol}, ex, data::Set{Symbol})
+    ex isa Expr || return out
+    stmts = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+    for st in stmts
+        st isa Expr || continue
+        if Meta.isexpr(st, :(=), 2)
+            b = _definition_base(st.args[1])
+            b isa Symbol && !(b in data) && push!(out, b)
+        elseif _is_sample(st) || _is_broadcast_sample(st)
+            b = _definition_base(st.args[2])
+            b isa Symbol && !(b in data) && push!(out, b)
+        elseif Meta.isexpr(st, :for, 2)
+            body = Meta.isexpr(st.args[2], :block) ? st.args[2].args : Any[st.args[2]]
+            for inner in body
+                inner isa Expr || continue
+                lhs = Meta.isexpr(inner, :(=), 2) ? inner.args[1] :
+                    (_is_sample(inner) || _is_broadcast_sample(inner)) ? inner.args[2] : nothing
+                Meta.isexpr(lhs, :ref) || continue
+                b = _definition_base(lhs)
+                b isa Symbol && !(b in data) && push!(out, b)
+            end
+        end
+    end
+    return out
+end
+
+# Replace `:begin` / `:end` at the top level of an index expression (stopping at
+# nested `:ref`s, whose own endpoints belong to the inner container).
+function _plate_replace_endpoints(ex, first_ex, last_ex)
+    ex === :begin && return first_ex
+    ex === :end && return last_ex
+    ex isa Expr && !(ex.head in (:ref, :quote, :inert)) || return ex
+    changed = false
+    args = Any[]
+    for a in ex.args
+        b = _plate_replace_endpoints(a, first_ex, last_ex)
+        changed |= (b !== a)
+        push!(args, b)
+    end
+    return changed ? Expr(ex.head, args...) : ex
+end
+
+# Split any `@plate` whose cells read another already-computed entry of an
+# indexed output or per-cell latent defined earlier in the same `@plate` (such
+# as `x[c] = b * adm[c]; loc[c] = x[1] + x[c]` or `x[g[c]]`) into sequential
+# `@plate`s over the same range, guarding each cross-cell index with
+# `_ppl_earlier_index` so reading a later (not-yet-computed) entry is an error
+# as in Julia. True recurrences (`x` depending on another cell's `x`) and
+# plates with no cross-cell reads are left unchanged.
+function _split_plate_own_reads(ast::Expr, data::Set{Symbol})
+    taken = union(data, _expr_names(ast))
+    stmts = _split_plate_list(ast.args, data, taken)
+    stmts === ast.args && return ast
+    return Expr(ast.head, stmts...)
+end
+
+function _split_plate_list(args, data::Set{Symbol}, taken::Set{Symbol})
+    changed = false
+    out = Any[]
+    for st in args
+        if _is_generate(st) && length(st.args) == 3
+            body = st.args[3]
+            inner = Meta.isexpr(body, :block) ? body.args : Any[body]
+            split_inner = _split_plate_list(inner, data, taken)
+            if split_inner !== inner
+                changed = true
+                push!(out, Expr(st.head, st.args[1:2]..., Expr(:block, split_inner...)))
+            else
+                push!(out, st)
+            end
+            continue
+        end
+        parts = _split_one_plate(st, data, taken)
+        if length(parts) == 1 && parts[1] === st
+            push!(out, st)
+        else
+            changed = true
+            append!(out, parts)
+        end
+    end
+    return changed ? out : args
+end
+
+function _split_one_plate(st, data::Set{Symbol}, taken::Set{Symbol})
+    st isa Expr && st.head === :macrocall && length(st.args) == 3 &&
+        st.args[1] === Symbol("@plate") || return Any[st]
+    loop = st.args[3]
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol || return Any[st]
+    ivar = loop.args[1].args[1]::Symbol
+    R = loop.args[1].args[2]
+    rkind = _plate_split_range(R)
+    rkind === nothing && return Any[st]
+    raw_stmts = Meta.isexpr(loop.args[2], :block) ? loop.args[2].args : Any[loop.args[2]]
+    entries = Tuple{Union{Nothing,LineNumberNode},Any}[]
+    cur_line = nothing
+    for a in _statement_sequence!(Any[], raw_stmts)
+        if a isa LineNumberNode
+            cur_line = a
+        else
+            push!(entries, (cur_line, a))
+            cur_line = nothing
+        end
+    end
+    m = length(entries)
+    m <= 1 && return Any[st]
+
+    # Step 1: classify definitions of each statement in this plate.
+    def_of = Dict{Symbol,Int}()
+    indexed_names = Set{Symbol}()
+    local_names = Set{Symbol}()
+    is_param = falses(m)
+    function claim_def(nm::Symbol, k::Int, indexed::Bool)
+        if haskey(def_of, nm)
+            def_of[nm] == k && return true
+            return false
+        end
+        def_of[nm] = k
+        push!(indexed ? indexed_names : local_names, nm)
+        return true
+    end
+    for (k, (_, s)) in enumerate(entries)
+        s isa Expr || continue
+        if Meta.isexpr(s, :(=), 2)
+            lhs = s.args[1]
+            if lhs isa Symbol
+                claim_def(lhs, k, false) || return Any[st]
+            elseif Meta.isexpr(lhs, :tuple)
+                for nm in _collect_lhs_binders!(Set{Symbol}(), lhs)
+                    claim_def(nm, k, false) || return Any[st]
+                end
+            elseif Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 &&
+                    lhs.args[1] isa Symbol && lhs.args[2] === ivar
+                nm = lhs.args[1]::Symbol
+                nm in data && continue
+                claim_def(nm, k, true) || return Any[st]
+            end
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs = s.args[2]
+            if Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 &&
+                    lhs.args[1] isa Symbol && lhs.args[2] === ivar
+                nm = lhs.args[1]::Symbol
+                if !(nm in data) && !haskey(def_of, nm)
+                    claim_def(nm, k, true) || return Any[st]
+                    is_param[k] = true
+                end
+            elseif Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) &&
+                    lhs.args[1].args[1] isa Symbol && lhs.args[1].args[2] === ivar
+                nm = lhs.args[1].args[1]::Symbol
+                if !(nm in data) && !haskey(def_of, nm)
+                    claim_def(nm, k, true) || return Any[st]
+                    is_param[k] = true
+                end
+            else
+                sized = _cell_sized_declaration(s)
+                if sized !== nothing && sized.args[1] isa Symbol
+                    nm = sized.args[1]::Symbol
+                    if !(nm in data) && !haskey(def_of, nm)
+                        claim_def(nm, k, false) || return Any[st]
+                        is_param[k] = true
+                    end
+                end
+            end
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            scan_defs = _cell_scan_defined_locals!(Set{Symbol}(), s.args[end], data)
+            for nm in scan_defs
+                claim_def(nm, k, false) || return Any[st]
+            end
+            is_param[k] = _cell_scan_has_sample(s.args[end])
+        elseif _plate_loop(s) !== nothing
+            inner_loop = _plate_loop(s)
+            for c in (Meta.isexpr(inner_loop.args[2], :block) ? inner_loop.args[2].args : Any[inner_loop.args[2]])
+                Meta.isexpr(c, :(=), 2) || continue
+                lhs = c.args[1]
+                if Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) &&
+                        lhs.args[1].args[1] isa Symbol && lhs.args[1].args[2] === ivar
+                    nm = lhs.args[1].args[1]::Symbol
+                    nm in data && continue
+                    claim_def(nm, k, true) || return Any[st]
+                end
+            end
+        end
+    end
+    isempty(indexed_names) && return Any[st]
+
+    # Step 2: collect same-cell, cross-cell, and bare indexed reads per statement.
+    plate_names = keys(def_of)
+    same_reads = [Set{Symbol}() for _ in 1:m]
+    cross_reads = [Set{Symbol}() for _ in 1:m]
+    bare_indexed = [Set{Symbol}() for _ in 1:m]
+
+    function walk_expr!(sr, cr, br, ex, shadow::Set{Symbol})
+        if ex isa Symbol
+            if !(ex in shadow) && ex in plate_names
+                push!(sr, ex)
+                ex in indexed_names && push!(br, ex)
+            end
+            return
+        end
+        ex isa Expr || return
+        h = ex.head
+        h in (:quote, :inert, :meta, :line) && return
+        if h === :kw && length(ex.args) == 2
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        elseif h === :parameters
+            for a in ex.args
+                Meta.isexpr(a, :kw, 2) ? walk_expr!(sr, cr, br, a.args[2], shadow) :
+                    walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+            walk_expr!(sr, cr, br, ex.args[1], shadow)
+            return
+        elseif h === :tuple
+            for a in ex.args
+                Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol ?
+                    walk_expr!(sr, cr, br, a.args[2], shadow) :
+                    walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :generator
+            for it in ex.args[2:end], cl in _generator_clauses(it)
+                Meta.isexpr(cl, :(=), 2) && walk_expr!(sr, cr, br, cl.args[2], shadow)
+            end
+            inner = union(shadow, _generator_binders(ex))
+            for it in ex.args[2:end]
+                Meta.isexpr(it, :filter) && walk_expr!(sr, cr, br, it.args[1], inner)
+            end
+            walk_expr!(sr, cr, br, ex.args[1], inner)
+            return
+        elseif h === :let && length(ex.args) == 2
+            inner = copy(shadow)
+            head = ex.args[1]
+            for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+                b isa LineNumberNode && continue
+                if Meta.isexpr(b, :(=), 2)
+                    walk_expr!(sr, cr, br, b.args[2], inner)
+                    b = b.args[1]
+                end
+                Meta.isexpr(b, :(::)) && (b = b.args[1])
+                _binder_symbols!(inner, b)
+            end
+            _lambda_assigned!(inner, ex.args[2])
+            walk_expr!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif (h === :-> || h === :function) && length(ex.args) == 2
+            inner = union(shadow, _lambda_locals(ex))
+            walk_expr!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif h === :do && length(ex.args) == 2
+            walk_expr!(sr, cr, br, ex.args[1], shadow)
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        elseif h === :for && length(ex.args) == 2
+            for r in _for_ranges(ex.args[1])
+                walk_expr!(sr, cr, br, r, shadow)
+            end
+            inner = union(shadow, _for_variables(ex.args[1]))
+            walk_block!(sr, cr, br, ex.args[2], inner)
+            return
+        elseif h === :ref && !isempty(ex.args)
+            base = ex.args[1]
+            idxs = ex.args[2:end]
+            for idx in idxs
+                walk_expr!(sr, cr, br, idx, shadow)
+            end
+            if base isa Symbol && !(base in shadow) && base in indexed_names
+                if !isempty(idxs) && idxs[1] === ivar && !(ivar in shadow)
+                    push!(sr, base)
+                else
+                    push!(cr, base)
+                end
+            else
+                walk_expr!(sr, cr, br, base, shadow)
+            end
+            return
+        elseif h === :call && !isempty(ex.args)
+            head = ex.args[1]
+            if head isa Expr
+                walk_expr!(sr, cr, br, head, shadow)
+            end
+            for a in ex.args[2:end]
+                walk_expr!(sr, cr, br, a, shadow)
+            end
+            return
+        elseif h === :(=) && length(ex.args) == 2
+            # Local assignment inside a branch block (`if c; t = 2a; ... end`).
+            lhs = ex.args[1]
+            lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, shadow)
+            walk_expr!(sr, cr, br, ex.args[2], shadow)
+            return
+        end
+        for a in ex.args
+            walk_expr!(sr, cr, br, a, shadow)
+        end
+    end
+
+    function _walk_lhs_indices!(sr, cr, br, lhs, shadow)
+        Meta.isexpr(lhs, :ref) || return
+        for idx in lhs.args[2:end]
+            walk_expr!(sr, cr, br, idx, shadow)
+        end
+        lhs.args[1] isa Expr && _walk_lhs_indices!(sr, cr, br, lhs.args[1], shadow)
+    end
+
+    function walk_block!(sr, cr, br, ex, shadow::Set{Symbol})
+        inner = copy(shadow)
+        stmts = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+        for s in stmts
+            s isa Expr || continue
+            if Meta.isexpr(s, :(=), 2)
+                lhs = s.args[1]
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, inner)
+                walk_expr!(sr, cr, br, s.args[2], inner)
+                lhs isa Symbol && push!(inner, lhs)
+                Meta.isexpr(lhs, :tuple) && _collect_lhs_binders!(inner, lhs)
+            elseif _is_sample(s) || _is_broadcast_sample(s)
+                lhs = s.args[2]
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, inner)
+                walk_expr!(sr, cr, br, s.args[3], inner)
+            else
+                walk_expr!(sr, cr, br, s, inner)
+            end
+        end
+    end
+
+    for (k, (_, s)) in enumerate(entries)
+        sr, cr, br = same_reads[k], cross_reads[k], bare_indexed[k]
+        s isa Expr || continue
+        empty_shadow = Set{Symbol}()
+        if Meta.isexpr(s, :(=), 2)
+            lhs = s.args[1]
+            lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, empty_shadow)
+            walk_expr!(sr, cr, br, s.args[2], empty_shadow)
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs = s.args[2]
+            b = _definition_base(lhs)
+            if b isa Symbol && get(def_of, b, 0) == k
+                lhs isa Expr && _walk_lhs_indices!(sr, cr, br, lhs, empty_shadow)
+            else
+                walk_expr!(sr, cr, br, lhs, empty_shadow)
+            end
+            walk_expr!(sr, cr, br, s.args[3], empty_shadow)
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            walk_block!(sr, cr, br, s.args[end], empty_shadow)
+        elseif _plate_loop(s) !== nothing
+            walk_expr!(sr, cr, br, _plate_loop(s), empty_shadow)
+        else
+            walk_expr!(sr, cr, br, s, empty_shadow)
+        end
+    end
+
+    all(isempty, cross_reads) && return Any[st]
+
+    # Step 3: refuse to split a true recurrence or forward cross-cell read.
+    for k in 1:m, x in cross_reads[k]
+        def_of[x] >= k && return Any[st]
+    end
+
+    # Step 4: two-pass stage assignment (forward min_stage, backward compact).
+    # Keeps parameter declarations in authored order and delays independent
+    # setup statements to their consumer's stage so paired statements stay
+    # together without exporting locals needlessly.
+    min_stage = ones(Int, m)
+    last_param_stage = 0
+    for k in 1:m
+        st_k = 1
+        for nm in same_reads[k]
+            j = def_of[nm]
+            j < k && (st_k = max(st_k, min_stage[j]))
+        end
+        for x in cross_reads[k]
+            j = def_of[x]
+            st_k = max(st_k, min_stage[j] + 1)
+        end
+        if is_param[k] && last_param_stage > 0
+            st_k = max(st_k, last_param_stage)
+        end
+        min_stage[k] = st_k
+        is_param[k] && (last_param_stage = st_k)
+    end
+    n_stages = maximum(min_stage)
+    n_stages <= 1 && return Any[st]
+
+    stage = copy(min_stage)
+    max_allowed = fill(typemax(Int), m)
+    next_param_stage = typemax(Int)
+    for k in m:-1:1
+        bound = max_allowed[k]
+        is_param[k] && (bound = min(bound, next_param_stage))
+        if bound < typemax(Int)
+            stage[k] = max(min_stage[k], bound)
+        end
+        for nm in same_reads[k]
+            j = def_of[nm]
+            j < k && (max_allowed[j] = min(max_allowed[j], stage[k]))
+        end
+        for x in cross_reads[k]
+            j = def_of[x]
+            max_allowed[j] = min(max_allowed[j], stage[k] - 1)
+        end
+        is_param[k] && (next_param_stage = min(next_param_stage, stage[k]))
+    end
+
+    # Do not let splitting silently expose an unindexed whole-vector read of a
+    # plate output defined in an earlier stage (which would read later entries).
+    for k in 1:m, x in bare_indexed[k]
+        stage[def_of[x]] < stage[k] && return Any[st]
+    end
+
+    # Step 5: export cell locals defined in an earlier stage and read in a later one.
+    stage_exports = [Pair{Symbol,Symbol}[] for _ in 1:n_stages]
+    stage_imports = [Pair{Symbol,Symbol}[] for _ in 1:n_stages]
+    for nm in sort!(collect(local_names))
+        s_def = stage[def_of[nm]]
+        readers = Int[]
+        for k in 1:m
+            stage[k] > s_def && nm in same_reads[k] && !(stage[k] in readers) &&
+                push!(readers, stage[k])
+        end
+        isempty(readers) && continue
+        col = _cell_scan_fresh!(taken, Symbol(:_rkppl_split_, nm))
+        push!(stage_exports[s_def], col => nm)
+        for s_use in sort!(readers)
+            push!(stage_imports[s_use], nm => col)
+        end
+    end
+
+    # Step 6: build each stage plate, wrapping cross-cell reads with the
+    # iteration-order check `_ppl_earlier_index` (or `_ppl_earlier_level_index`).
+    range_expr = _plate_split_range_expr(rkind)
+    checker = GlobalRef(@__MODULE__,
+        rkind[1] === :levels ? :_ppl_earlier_level_index : :_ppl_earlier_index)
+    first_ex = rkind[1] === :levels ? 1 : Expr(:call, GlobalRef(Base, :first), range_expr)
+    last_ex = rkind[1] === :levels ? Expr(:call, GlobalRef(Base, :length), range_expr) :
+        Expr(:call, GlobalRef(Base, :last), range_expr)
+    plate_lnn = st.args[2]
+
+    function rewrite_stage_stmt(s, earlier::Set{Symbol}, outer_idx::Ref{Symbol},
+            need_outer::Ref{Bool})
+        isempty(earlier) && return s
+        function rw(ex, shadow::Set{Symbol})
+            ex isa Expr || return ex
+            h = ex.head
+            h in (:quote, :inert, :meta, :line) && return ex
+            if h === :kw && length(ex.args) == 2
+                v = rw(ex.args[2], shadow)
+                return v === ex.args[2] ? ex : Expr(:kw, ex.args[1], v)
+            elseif h === :parameters
+                return _map_expr_args(a -> Meta.isexpr(a, :kw, 2) ?
+                    (v = rw(a.args[2], shadow); v === a.args[2] ? a : Expr(:kw, a.args[1], v)) :
+                    rw(a, shadow), ex)
+            elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+                v = rw(ex.args[1], shadow)
+                return v === ex.args[1] ? ex : Expr(:., v, ex.args[2])
+            elseif h === :tuple
+                return _map_expr_args(a -> Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol ?
+                    (v = rw(a.args[2], shadow); v === a.args[2] ? a : Expr(:(=), a.args[1], v)) :
+                    rw(a, shadow), ex)
+            elseif h === :generator
+                inner = union(shadow, _generator_binders(ex))
+                iters = Any[]
+                changed = false
+                for it in ex.args[2:end]
+                    if Meta.isexpr(it, :filter)
+                        cond = rw(it.args[1], inner)
+                        clauses = Any[Meta.isexpr(cl, :(=), 2) ?
+                            Expr(:(=), cl.args[1], rw(cl.args[2], shadow)) : cl
+                            for cl in it.args[2:end]]
+                        new_it = Expr(:filter, cond, clauses...)
+                        changed |= (new_it != it)
+                        push!(iters, new_it)
+                    elseif Meta.isexpr(it, :(=), 2)
+                        r = rw(it.args[2], shadow)
+                        changed |= (r !== it.args[2])
+                        push!(iters, r === it.args[2] ? it : Expr(:(=), it.args[1], r))
+                    else
+                        push!(iters, it)
+                    end
+                end
+                body_w = rw(ex.args[1], inner)
+                changed |= (body_w !== ex.args[1])
+                return changed ? Expr(:generator, body_w, iters...) : ex
+            elseif h === :let && length(ex.args) == 2
+                inner = copy(shadow)
+                head = ex.args[1]
+                bindings = Meta.isexpr(head, :block) ? head.args : Any[head]
+                new_bindings = Any[]
+                changed = false
+                for b in bindings
+                    if b isa LineNumberNode
+                        push!(new_bindings, b)
+                        continue
+                    end
+                    if Meta.isexpr(b, :(=), 2)
+                        v = rw(b.args[2], inner)
+                        changed |= (v !== b.args[2])
+                        push!(new_bindings, v === b.args[2] ? b : Expr(:(=), b.args[1], v))
+                        lhs_b = Meta.isexpr(b.args[1], :(::)) ? b.args[1].args[1] : b.args[1]
+                        _binder_symbols!(inner, lhs_b)
+                    else
+                        push!(new_bindings, b)
+                        lhs_b = Meta.isexpr(b, :(::)) ? b.args[1] : b
+                        _binder_symbols!(inner, lhs_b)
+                    end
+                end
+                _lambda_assigned!(inner, ex.args[2])
+                body_w = rw(ex.args[2], inner)
+                changed |= (body_w !== ex.args[2])
+                changed || return ex
+                new_head = Meta.isexpr(head, :block) ? Expr(:block, new_bindings...) : only(new_bindings)
+                return Expr(:let, new_head, body_w)
+            elseif (h === :-> || h === :function) && length(ex.args) == 2
+                inner = union(shadow, _lambda_locals(ex))
+                body_w = rw(ex.args[2], inner)
+                return body_w === ex.args[2] ? ex : Expr(h, ex.args[1], body_w)
+            elseif h === :do && length(ex.args) == 2
+                c1 = rw(ex.args[1], shadow)
+                c2 = rw(ex.args[2], shadow)
+                return (c1 === ex.args[1] && c2 === ex.args[2]) ? ex : Expr(:do, c1, c2)
+            elseif h === :for && length(ex.args) == 2
+                head_w = rw_for_head(ex.args[1], shadow)
+                inner = union(shadow, _for_variables(ex.args[1]))
+                body_w = rw_block(ex.args[2], inner)
+                return (head_w === ex.args[1] && body_w === ex.args[2]) ? ex :
+                    Expr(:for, head_w, body_w)
+            elseif h === :ref && length(ex.args) >= 2
+                base = ex.args[1]
+                idxs = Any[rw(a, shadow) for a in ex.args[2:end]]
+                if base isa Symbol && !(base in shadow) && base in earlier
+                    if !(idxs[1] === ivar && !(ivar in shadow))
+                        cur = ivar
+                        if ivar in shadow
+                            if !need_outer[]
+                                need_outer[] = true
+                                outer_idx[] = _cell_scan_fresh!(taken, Symbol(:_rkppl_plate_idx_, ivar))
+                            end
+                            cur = outer_idx[]
+                        end
+                        idx1 = _plate_replace_endpoints(idxs[1], first_ex, last_ex)
+                        idxs[1] = Expr(:call, checker, idx1, cur, range_expr, QuoteNode(base))
+                    end
+                    return Expr(:ref, base, idxs...)
+                end
+                base_w = rw(base, shadow)
+                if base_w === base && all(a === b for (a, b) in zip(idxs, ex.args[2:end]))
+                    return ex
+                end
+                return Expr(:ref, base_w, idxs...)
+            elseif h === :call && !isempty(ex.args)
+                head_w = ex.args[1] isa Expr ? rw(ex.args[1], shadow) : ex.args[1]
+                args_w = Any[rw(a, shadow) for a in ex.args[2:end]]
+                if head_w === ex.args[1] && all(a === b for (a, b) in zip(args_w, ex.args[2:end]))
+                    return ex
+                end
+                return Expr(:call, head_w, args_w...)
+            elseif h === :(=) && length(ex.args) == 2
+                lhs_w = rw_lhs(ex.args[1], shadow)
+                rhs_w = rw(ex.args[2], shadow)
+                return (lhs_w === ex.args[1] && rhs_w === ex.args[2]) ? ex : Expr(:(=), lhs_w, rhs_w)
+            end
+            return _map_expr_args(a -> rw(a, shadow), ex)
+        end
+        function rw_for_head(head, shadow)
+            Meta.isexpr(head, :(=), 2) &&
+                (r = rw(head.args[2], shadow); return r === head.args[2] ? head : Expr(:(=), head.args[1], r))
+            Meta.isexpr(head, :block) && return _map_expr_args(a -> rw_for_head(a, shadow), head)
+            return head
+        end
+        function rw_lhs(lhs, shadow)
+            Meta.isexpr(lhs, :ref) || return lhs
+            b = lhs.args[1] isa Expr ? rw_lhs(lhs.args[1], shadow) : lhs.args[1]
+            idxs = Any[rw(a, shadow) for a in lhs.args[2:end]]
+            b === lhs.args[1] && all(x === y for (x, y) in zip(idxs, lhs.args[2:end])) && return lhs
+            return Expr(:ref, b, idxs...)
+        end
+        function rw_block(ex, shadow::Set{Symbol})
+            inner = copy(shadow)
+            stmts_in = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
+            stmts_out = Any[]
+            changed = false
+            for a in stmts_in
+                if !(a isa Expr)
+                    push!(stmts_out, a)
+                    continue
+                end
+                if Meta.isexpr(a, :(=), 2)
+                    lhs_w = rw_lhs(a.args[1], inner)
+                    rhs_w = rw(a.args[2], inner)
+                    b = (lhs_w === a.args[1] && rhs_w === a.args[2]) ? a : Expr(:(=), lhs_w, rhs_w)
+                    a.args[1] isa Symbol && push!(inner, a.args[1])
+                    Meta.isexpr(a.args[1], :tuple) && _collect_lhs_binders!(inner, a.args[1])
+                elseif _is_sample(a) || _is_broadcast_sample(a)
+                    lhs_w = rw_lhs(a.args[2], inner)
+                    rhs_w = rw(a.args[3], inner)
+                    b = (lhs_w === a.args[2] && rhs_w === a.args[3]) ? a : Expr(:call, a.args[1], lhs_w, rhs_w)
+                else
+                    b = rw(a, inner)
+                end
+                changed |= (b !== a)
+                push!(stmts_out, b)
+            end
+            changed || return ex
+            return Meta.isexpr(ex, :block) ? Expr(:block, stmts_out...) : only(stmts_out)
+        end
+        empty_shadow = Set{Symbol}()
+        if Meta.isexpr(s, :(=), 2)
+            lhs_w = rw_lhs(s.args[1], empty_shadow)
+            rhs_w = rw(s.args[2], empty_shadow)
+            return (lhs_w === s.args[1] && rhs_w === s.args[2]) ? s : Expr(:(=), lhs_w, rhs_w)
+        elseif _is_sample(s) || _is_broadcast_sample(s)
+            lhs_w = rw_lhs(s.args[2], empty_shadow)
+            rhs_w = rw(s.args[3], empty_shadow)
+            return (lhs_w === s.args[2] && rhs_w === s.args[3]) ? s : Expr(:call, s.args[1], lhs_w, rhs_w)
+        elseif _is_cell_scan_block(s) && s.args[end] isa Expr
+            blk = rw_block(s.args[end], empty_shadow)
+            return blk === s.args[end] ? s : Expr(s.head, s.args[1:end-1]..., blk)
+        elseif _plate_loop(s) !== nothing
+            lp = rw(_plate_loop(s), empty_shadow)
+            return lp === _plate_loop(s) ? s : Expr(s.head, s.args[1:end-1]..., lp)
+        end
+        return rw(s, empty_shadow)
+    end
+
+    plates = Any[]
+    for s_idx in 1:n_stages
+        earlier = Set{Symbol}(x for x in indexed_names if stage[def_of[x]] < s_idx)
+        outer_idx = Ref{Symbol}(ivar)
+        need_outer = Ref(false)
+        body_stmts = Any[]
+        for (nm, col) in stage_imports[s_idx]
+            push!(body_stmts, Expr(:(=), nm, Expr(:ref, col, ivar)))
+        end
+        for k in 1:m
+            stage[k] == s_idx || continue
+            lnn, stmt = entries[k]
+            lnn === nothing || push!(body_stmts, lnn)
+            push!(body_stmts, rewrite_stage_stmt(stmt, earlier, outer_idx, need_outer))
+        end
+        for (col, nm) in stage_exports[s_idx]
+            push!(body_stmts, Expr(:(=), Expr(:ref, col, ivar), nm))
+        end
+        if need_outer[]
+            pushfirst!(body_stmts, Expr(:(=), outer_idx[], ivar))
+        end
+        push!(plates, Expr(:macrocall, Symbol("@plate"), plate_lnn,
+            Expr(:for, Expr(:(=), ivar, R), Expr(:block, body_stmts...))))
+    end
+    return plates
+end
+
 # Pre-pass: expand top-level `@plate for i in R ... end` blocks into
 # spliced top-level statements (desugar slice: observations +
 # deterministic cells; per-cell sampled arrays deferred). Spliced
@@ -6540,6 +7320,7 @@ function _expand_plates(args, data::Set{Symbol};
         cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}} = Dict{Symbol,Tuple{Symbol,Symbol}}(),
         cell_geometries::Dict{Symbol,CellGeometry} = Dict{Symbol,CellGeometry}(),
         mod::Module = Main)
+    args = _split_plate_list(args, data, union(data, _expr_names(Expr(:block, args...))))
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
             arg.args[1] isa Symbol)
@@ -6557,6 +7338,7 @@ function _expand_plates(args, data::Set{Symbol};
     # The names a joint cell latent's RHS resolves module bindings around.
     value_names = _program_value_names!(copy(data), Expr(:block, args...))
     plate_locals = Set{Symbol}()
+    prior_defs = Set{Symbol}()
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
     line = 0
     for arg in args
@@ -6578,7 +7360,7 @@ function _expand_plates(args, data::Set{Symbol};
             # value to compute and check in every cell. The program's value
             # names shadow them.
             arg = _base_number_literals(arg, mod, value_names)
-            arg = _hoist_cell_composed_reads(arg, taken, value_names, data)
+            arg = _hoist_cell_composed_reads(arg, taken, value_names, data; prior_defs)
             _check_cell_reads(arg, value_names, data, mod, pl)
             arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
@@ -6609,13 +7391,19 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
-                names = value_names, scalars = _scalar_parameter_names(args))
+                names = value_names, scalars = _scalar_parameter_names(args),
+                prior_defs)
             _array_entry_values!(arrays, definitions)
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
                 push!(expanded, st)
-                Meta.isexpr(st, :(=), 2) && _symbol_haskey(locals, st.args[1]) &&
-                    (spliced[st.args[1]] = (locals[st.args[1]::Symbol], pl))
+                if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+                    if _symbol_haskey(locals, st.args[1])
+                        spliced[st.args[1]] = (locals[st.args[1]::Symbol], pl)
+                    else
+                        push!(prior_defs, st.args[1])
+                    end
+                end
             end
             append!(ctx, stx)
             append!(params, prm)
@@ -6711,7 +7499,7 @@ end
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
-        scalars::Set{Symbol} = Set{Symbol}())
+        scalars::Set{Symbol} = Set{Symbol}(), prior_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -6771,13 +7559,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names)
+            broadcasts, arrays, mod, names, prior_defs)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
-            plate_defs; scalars)
+            plate_defs; scalars, prior_defs)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names)
+            broadcasts, arrays, mod, names, prior_defs)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -6790,10 +7578,10 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         push!(pidx, indexname)
         cells = Any[_cell_index_values(c, ivar, indexname) for c in cells]
     end
-    own = _cell_indexed_names(cells, ivar, data)
+    own = setdiff!(_cell_indexed_names(cells, ivar, data), prior_defs)
     for c in cells
         push!(out, _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx,
-            params, pidx; own)...)
+            params, pidx; own, prior_defs)...)
     end
     return out, ctx, params
 end
@@ -6994,7 +7782,8 @@ end
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
-        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data)
+        arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
+        prior_defs::Set{Symbol} = Set{Symbol}())
     indices = _plate_index_values(rkind)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
@@ -7015,13 +7804,46 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     cell_latents = Set{Symbol}(c.args[2].args[1] for c in cells
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
             c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], data) &&
+            !_symbol_in(c.args[2].args[1], prior_defs) &&
             c.args[2].args[2] === ivar)
-    own = _cell_indexed_names(cells, ivar, data)
+    own = setdiff!(_cell_indexed_names(cells, ivar, data), prior_defs)
     scanned = any(_is_cell_scan_fold, cells)
-    function checkrefs(ex)
+    function checkrefs(ex, shadowed::Bool = false)
         ex isa Expr || return
+        if _is_scope_expr(ex)
+            if ex.head === :generator
+                for it in ex.args[2:end], cl in _generator_clauses(it)
+                    Meta.isexpr(cl, :(=), 2) && checkrefs(cl.args[2], shadowed)
+                end
+                inner = shadowed || (ivar in _generator_binders(ex))
+                for it in ex.args[2:end]
+                    Meta.isexpr(it, :filter) && checkrefs(it.args[1], inner)
+                end
+                checkrefs(ex.args[1], inner)
+                return
+            elseif ex.head === :let
+                inner = shadowed
+                head = ex.args[1]
+                for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+                    b isa LineNumberNode && continue
+                    if Meta.isexpr(b, :(=), 2)
+                        checkrefs(b.args[2], inner)
+                        b = b.args[1]
+                    end
+                    Meta.isexpr(b, :(::)) && (b = b.args[1])
+                    inner |= ivar in _binder_symbols!(Set{Symbol}(), b)
+                end
+                inner |= ivar in _lambda_assigned!(Set{Symbol}(), ex.args[2])
+                checkrefs(ex.args[2], inner)
+                return
+            else
+                inner = shadowed || (ivar in _lambda_locals(ex))
+                checkrefs(ex.args[2], inner)
+                return
+            end
+        end
         base = ex.head === :ref ? ex.args[1] : nothing
-        if ex.head === :ref && _expr_has_sym(ex, ivar) && !(base isa Expr) &&
+        if !shadowed && ex.head === :ref && _expr_has_sym(ex, ivar) && !(base isa Expr) &&
                 !any(l -> first(l) === base, locals)
             for index in ex.args[2:end]
                 index === ivar && continue
@@ -7033,7 +7855,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 end
             end
         end
-        foreach(checkrefs, ex.args)
+        foreach(a -> checkrefs(a, shadowed), ex.args)
     end
     values = _CellValues(ivar, nothing, indices, data)
     for c in cells
@@ -7071,7 +7893,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1],)) : data
-        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data
+        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data &&
+            lhs.args[1] ∉ prior_defs
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         function arg(ex; object=false, link_family=nothing, mixture_component=false)
@@ -7187,7 +8010,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         end
         response_range = observed_local ? (:eachindex, lhs.args[1]) : rkind
         append!(out, _desugar_cell_sample(Expr(:call, c.args[1], c.args[2], obj),
-            ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx))
+            ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx;
+            prior_defs))
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
@@ -7502,7 +8326,8 @@ _has_crossed_cell_index(ex) = ex isa Expr &&
 # `_plate_column_expr`). Observations in the same plate read those
 # columns (`y[i] ~ Normal(r1[i], s)`) and lower as in a scalar plate.
 function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
-        plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}())
+        plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}(),
+        prior_defs::Set{Symbol} = Set{Symbol}())
     axis = rkind[1] === :levels ? rkind[2] : nothing
     indices = axis === nothing ? _plate_index_values(rkind) : nothing
     locals = Pair{Symbol,Any}[]
@@ -7612,7 +8437,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             "`$(repr(c))` reads a cell local of an array plate; define a " *
             "per-index column (`eta[$ivar] = ...`) and observe it")
         append!(out, _desugar_cell_sample(c, ivar, rkind, line, data,
-            plate_defs, ctx, params, pidx))
+            plate_defs, ctx, params, pidx; prior_defs))
     end
     _emit_cell_values!(out, values, plate_defs)
     return out, ctx, params
@@ -7951,7 +8776,7 @@ end
 # (visible model-wide — documented looseness: desugared locals leak like
 # any top-level det).
 function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
-        pidx::Set{Symbol}; own = ())
+        pidx::Set{Symbol}; own = (), prior_defs::Set{Symbol} = Set{Symbol}())
     c isa Expr || _sfail("cells hold `~` observations and `=` " *
                          "assignments only")
     if c.head === :macrocall && !isempty(c.args) &&
@@ -7964,7 +8789,7 @@ function _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx, params,
         data)
     if _is_sample(c) || _is_broadcast_sample(c)
         return _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs,
-            ctx, params, pidx; own)
+            ctx, params, pidx; own, prior_defs)
     end
     if c.head === :(=) && length(c.args) == 2
         # A deterministic cell binds a bare local (`t = expr`) or an i-indexed
@@ -8340,7 +9165,7 @@ _expr_has_sym(ex, s::Symbol) = ex === s ||
 # Returns the spliced top-level statement(s); a per-cell parameter records its
 # spec in `params` and emits no top-level statement.
 function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
-        params, pidx::Set{Symbol}; own = ())
+        params, pidx::Set{Symbol}; own = (), prior_defs::Set{Symbol} = Set{Symbol}())
     lhs = c.args[2]
     lhs isa Symbol && _sfail("bare per-cell sample `$lhs ~ ...` does not " *
                              "lower — index the latent (`$lhs[$ivar] ~ ...`) " *
@@ -8356,7 +9181,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
         _cell_lhs_error(lhs, ivar)
     col = lhs.args[1]
     obj = c.args[3]
-    if !_symbol_in(col, data) && !_symbol_in(col, plate_defs)
+    if !_symbol_in(col, data) && !_symbol_in(col, plate_defs) && !_symbol_in(col, prior_defs)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         # Per-cell latent PARAMETER: a scalar (undotted) distribution. Its args
         # are shared across cells (a captured scalar) or per-cell (`eta[$ivar]`,
@@ -8405,7 +9230,7 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
     # The column is packed in this plate's order, so its factor has no
     # further indexed selection. Model-level classification then keeps
     # parameter-derived factors separate from data-derived observations.
-    if _symbol_in(col, plate_defs) && !_symbol_in(col, data)
+    if (_symbol_in(col, plate_defs) || _symbol_in(col, prior_defs)) && !_symbol_in(col, data)
         length(lhs.args) == 2 || _cell_lhs_error(lhs, ivar)
         return Expr[Expr(:call, :.~, col, obj)]
     end
@@ -8616,7 +9441,7 @@ end
 # `taken` and the program's value names (`names`), as an authored cell local
 # would.
 function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Symbol},
-        data::Set{Symbol})
+        data::Set{Symbol}; prior_defs::Set{Symbol} = Set{Symbol}())
     length(st.args) == 3 || return st
     loop = st.args[3]
     (Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
@@ -8634,7 +9459,7 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
             _cell_inner_binders!(locals, c)
         elseif _is_sample(c) || _is_broadcast_sample(c)
             latent = _collect_lhs_binders!(Set{Symbol}(), c.args[2])
-            union!(locals, setdiff!(latent, data))
+            union!(locals, setdiff!(latent, data, prior_defs))
         end
     end
     hoisted = Dict{Any,Symbol}()
@@ -8645,23 +9470,107 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
             # A position inside the part is bound before it: `h[g[i - 1]]`
             # binds `k = i - 1`, then `w = g[k]`, and reads `h[w]`, as the
             # cell lowers that spelling.
-            value = walk(part)
+            value = walk(part, false, false, false)
             name = _cell_scan_fresh!(taken, :_rkppl_cell_read)
             push!(names, name)
             push!(cells, Expr(:(=), name, value))
             return hoisted[part] = name
         end
-        part(e) = e === ivar ? hoist(e) : !(e isa Expr) ? e :
-            _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound) ? hoist(e) :
-            _map_expr_args(part, e)
-        function walk(e)
+        function part(e, conditional::Bool, deferred::Bool, shadowed::Bool)
+            e === ivar && !shadowed && return hoist(e)
             e isa Expr || return e
-            if e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
+            if !conditional && !(deferred && _contains_earlier_index(e)) && !shadowed &&
+                    _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound)
+                return hoist(e)
+            end
+            return _map_expr_args(a -> part(a, conditional, deferred, shadowed), e)
+        end
+        function walk(e, conditional::Bool = false, deferred::Bool = false, shadowed::Bool = false)
+            e isa Expr || return e
+            e.head in (:quote, :inert) && return e
+            if e.head === :if || e.head === :elseif
+                cond = walk(e.args[1], conditional, deferred, shadowed)
+                arms = Any[walk(a, true, deferred, shadowed) for a in e.args[2:end]]
+                cond === e.args[1] && all(a === b for (a, b) in zip(arms, e.args[2:end])) && return e
+                return Expr(e.head, cond, arms...)
+            elseif e.head === :&& || e.head === :||
+                lhs = walk(e.args[1], conditional, deferred, shadowed)
+                rhs = walk(e.args[2], true, deferred, shadowed)
+                lhs === e.args[1] && rhs === e.args[2] && return e
+                return Expr(e.head, lhs, rhs)
+            elseif e.head === :for && length(e.args) == 2
+                head = walk(e.args[1], conditional, deferred, shadowed)
+                inner = shadowed || (ivar in _for_variables(e.args[1]))
+                body_w = walk(e.args[2], conditional, true, inner)
+                head === e.args[1] && body_w === e.args[2] && return e
+                return Expr(:for, head, body_w)
+            elseif _is_scope_expr(e)
+                if e.head === :generator
+                    inner = shadowed || (ivar in _generator_binders(e))
+                    iters = Any[]
+                    changed = false
+                    for it in e.args[2:end]
+                        if Meta.isexpr(it, :filter)
+                            cond = walk(it.args[1], conditional, true, inner)
+                            clauses = Any[Meta.isexpr(cl, :(=), 2) ?
+                                Expr(:(=), cl.args[1], walk(cl.args[2], conditional, deferred, shadowed)) : cl
+                                for cl in it.args[2:end]]
+                            new_it = Expr(:filter, cond, clauses...)
+                            changed |= (new_it != it)
+                            push!(iters, new_it)
+                        elseif Meta.isexpr(it, :(=), 2)
+                            r = walk(it.args[2], conditional, deferred, shadowed)
+                            changed |= (r !== it.args[2])
+                            push!(iters, r === it.args[2] ? it : Expr(:(=), it.args[1], r))
+                        else
+                            push!(iters, it)
+                        end
+                    end
+                    body_w = walk(e.args[1], conditional, true, inner)
+                    changed |= (body_w !== e.args[1])
+                    return changed ? Expr(:generator, body_w, iters...) : e
+                elseif e.head === :let
+                    inner = shadowed
+                    head = e.args[1]
+                    bindings = Meta.isexpr(head, :block) ? head.args : Any[head]
+                    new_bindings = Any[]
+                    changed = false
+                    for b in bindings
+                        if b isa LineNumberNode
+                            push!(new_bindings, b)
+                            continue
+                        end
+                        if Meta.isexpr(b, :(=), 2)
+                            rhs_w = walk(b.args[2], conditional, deferred, inner)
+                            changed |= (rhs_w !== b.args[2])
+                            push!(new_bindings, rhs_w === b.args[2] ? b : Expr(:(=), b.args[1], rhs_w))
+                            lhs_b = Meta.isexpr(b.args[1], :(::)) ? b.args[1].args[1] : b.args[1]
+                            inner |= ivar in _binder_symbols!(Set{Symbol}(), lhs_b)
+                        else
+                            push!(new_bindings, b)
+                            lhs_b = Meta.isexpr(b, :(::)) ? b.args[1] : b
+                            inner |= ivar in _binder_symbols!(Set{Symbol}(), lhs_b)
+                        end
+                    end
+                    inner |= ivar in _lambda_assigned!(Set{Symbol}(), e.args[2])
+                    body_w = walk(e.args[2], conditional, deferred, inner)
+                    changed |= (body_w !== e.args[2])
+                    changed || return e
+                    new_head = Meta.isexpr(head, :block) ? Expr(:block, new_bindings...) : only(new_bindings)
+                    return Expr(:let, new_head, body_w)
+                else
+                    inner = shadowed || (ivar in _lambda_locals(e))
+                    body_w = walk(e.args[2], conditional, true, inner)
+                    return body_w === e.args[2] ? e : Expr(e.head, e.args[1], body_w)
+                end
+            elseif e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
                     !(e.args[1] in locals)
                 args = nothing
                 for k in 2:length(e.args)
                     a = e.args[k]
-                    b = _cell_composed_position(a, ivar) ? part(a) : walk(a)
+                    b = (!shadowed && _cell_composed_position(a, ivar)) ?
+                        part(a, conditional, deferred, shadowed) :
+                        walk(a, conditional, deferred, shadowed)
                     if b !== a
                         args === nothing && (args = copy(e.args))
                         args[k] = b
@@ -8669,9 +9578,9 @@ function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Sym
                 end
                 return args === nothing ? e : Expr(:ref, args...)
             end
-            return _map_expr_args(walk, e)
+            return _map_expr_args(a -> walk(a, conditional, deferred, shadowed), e)
         end
-        return walk(ex)
+        return walk(ex, false, false, false)
     end
     binders(ex) = union!(_cell_inner_binders!(Set{Symbol}(), ex), (:begin, :end))
     for c in body
@@ -9384,12 +10293,31 @@ end
 struct _JointFactorDeclarations
     definitions::Dict{Symbol,Any}
     scales::Set{Symbol}
+    scalar_scales::Set{Symbol}
     correlations::Set{Symbol}
+    data::Set{Symbol}
+end
+
+# Positive-support scalar prior heads recognized for scalar-scaled Cholesky
+# factors (`s * C` / `s .* C`). Unconstrained scalars keep the general density.
+const _JOINT_POSITIVE_SCALAR_HEADS = (:Exponential, :HalfNormal, :HalfCauchy,
+    :HalfStudentT, :Gamma, :InverseGamma, :LogNormal, :Weibull, :Chi, :Chisq,
+    :InverseGaussian, :Rayleigh, :Beta)
+
+function _is_joint_positive_scalar_rhs(rhs)
+    Meta.isexpr(rhs, :call) && !isempty(rhs.args) || return false
+    h = rhs.args[1]
+    h isa Symbol && _symbol_in(h, _JOINT_POSITIVE_SCALAR_HEADS) && return true
+    if h === :truncated && length(rhs.args) >= 3
+        lo = rhs.args[3]
+        return lo isa Real && !(lo isa Bool) && lo >= 0
+    end
+    return false
 end
 
 function _joint_factor_declarations(statements, data::Set{Symbol})
     declared = _JointFactorDeclarations(Dict{Symbol,Any}(), Set{Symbol}(),
-        Set{Symbol}())
+        Set{Symbol}(), Set{Symbol}(), data)
     for st in statements
         st = _documented_statement(st)
         st isa Expr || continue
@@ -9397,11 +10325,14 @@ function _joint_factor_declarations(statements, data::Set{Symbol})
             declared.definitions[st.args[1]] = st.args[2]
         elseif _is_sample(st) || _is_broadcast_sample(st)
             lhs = st.args[2]
-            if lhs isa Symbol
-                lhs ∉ data && _is_sample(st) && _is_lkj_cholesky_call(st.args[3]) &&
+            if lhs isa Symbol && lhs ∉ data
+                if _is_sample(st) && _is_lkj_cholesky_call(st.args[3])
                     push!(declared.correlations, lhs)
+                elseif _is_sample(st) && _is_joint_positive_scalar_rhs(st.args[3])
+                    push!(declared.scalar_scales, lhs)
+                end
             elseif Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
-                    !_symbol_in(lhs.args[1], data) && _literal_row_range(lhs.args[2])
+                    !_symbol_in(lhs.args[1], data) && _is_broadcast_sample(st)
                 push!(declared.scales, lhs.args[1])
             end
         end
@@ -9409,50 +10340,283 @@ function _joint_factor_declarations(statements, data::Set{Symbol})
     return declared
 end
 
+# Resolve a callable expression in `mod` against a known standard binding
+# (`LinearAlgebra.Diagonal`, `Base.Ref`, etc.), refusing shadowed local names.
+function _joint_resolves_to(fn, target, mod::Module,
+        declared::_JointFactorDeclarations)
+    if fn isa GlobalRef
+        return isdefined(fn.mod, fn.name) && getfield(fn.mod, fn.name) === target
+    elseif fn isa Symbol
+        (fn in declared.data || haskey(declared.definitions, fn)) && return false
+        return isdefined(mod, fn) && getfield(mod, fn) === target
+    elseif Meta.isexpr(fn, :., 2) && fn.args[2] isa QuoteNode
+        field = fn.args[2].value
+        field isa Symbol || return false
+        parent = _joint_resolve_module(fn.args[1], mod, declared)
+        parent isa Module || return false
+        return isdefined(parent, field) && getfield(parent, field) === target
+    end
+    return false
+end
+
+function _joint_resolve_module(ex, mod::Module, declared::_JointFactorDeclarations)
+    if ex isa Module
+        return ex
+    elseif ex isa GlobalRef
+        return isdefined(ex.mod, ex.name) ? getfield(ex.mod, ex.name) : nothing
+    elseif ex isa Symbol
+        (ex in declared.data || haskey(declared.definitions, ex)) && return nothing
+        return isdefined(mod, ex) ? getfield(mod, ex) : nothing
+    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
+        field = ex.args[2].value
+        field isa Symbol || return nothing
+        parent = _joint_resolve_module(ex.args[1], mod, declared)
+        return parent isa Module && isdefined(parent, field) ?
+            getfield(parent, field) : nothing
+    end
+    return nothing
+end
+
+_is_joint_ref(a, mod::Module, declared::_JointFactorDeclarations) =
+    Meta.isexpr(a, :call, 2) &&
+    (a.args[1] === :Ref || _joint_resolves_to(a.args[1], Base.Ref, mod, declared))
+
+function _joint_unwrap_lower(ex, declared::_JointFactorDeclarations, mod::Module)
+    while Meta.isexpr(ex, :call, 2) &&
+            _joint_resolves_to(ex.args[1], LinearAlgebra.LowerTriangular, mod, declared)
+        ex = ex.args[2]
+    end
+    return ex
+end
+
+function _joint_resolve_corr(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    ex = _joint_unwrap_lower(ex, declared, mod)
+    ex isa Symbol || return nothing
+    ex in declared.correlations && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_corr(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+function _joint_resolve_scale_vec(ex, declared::_JointFactorDeclarations,
+        seen::Set{Symbol})
+    ex isa Symbol || return nothing
+    ex in declared.scales && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_scale_vec(declared.definitions[ex], declared, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+function _joint_resolve_diag_scale(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    if ex isa Symbol && haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_diag_scale(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    if Meta.isexpr(ex, :call, 2) &&
+            (_joint_resolves_to(ex.args[1], LinearAlgebra.Diagonal, mod, declared) ||
+             _joint_resolves_to(ex.args[1], LinearAlgebra.diagm, mod, declared))
+        return _joint_resolve_scale_vec(ex.args[2], declared, seen)
+    end
+    return nothing
+end
+
+function _joint_resolve_transposed_scale(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    if ex isa Symbol && haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_transposed_scale(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    if Meta.isexpr(ex, Symbol("'"), 1)
+        return _joint_resolve_scale_vec(ex.args[1], declared, seen)
+    end
+    if Meta.isexpr(ex, :call, 2) &&
+            (_joint_resolves_to(ex.args[1], Base.transpose, mod, declared) ||
+             _joint_resolves_to(ex.args[1], Base.adjoint, mod, declared))
+        return _joint_resolve_scale_vec(ex.args[2], declared, seen)
+    end
+    return nothing
+end
+
+function _joint_resolve_scalar_scale(ex, declared::_JointFactorDeclarations,
+        seen::Set{Symbol})
+    ex isa Symbol || return nothing
+    ex in declared.scalar_scales && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_scalar_scale(declared.definitions[ex], declared, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+# Prove whether `ex` constructs a K×K lower-triangular Cholesky factor from an
+# `LKJCholesky` declaration and optional positive scales (diagonal product,
+# elementwise product in either order, column scaling, scalar scaling, bare
+# correlation factor, or alias chains / `LowerTriangular` wrappers over any of
+# those). Returns `(scales, corr, kind)` or `nothing` when not proven.
+function _analyze_joint_cholesky_factor(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol} = Set{Symbol}())
+    ex = _joint_unwrap_lower(ex, declared, mod)
+    if ex isa Symbol
+        ex in declared.correlations &&
+            return (scales = nothing, corr = ex, kind = :unit)
+        if haskey(declared.definitions, ex) && ex ∉ seen
+            push!(seen, ex)
+            res = _analyze_joint_cholesky_factor(declared.definitions[ex],
+                declared, mod, seen)
+            delete!(seen, ex)
+            return res
+        end
+        return nothing
+    end
+    ex isa Expr && ex.head === :call || return nothing
+    op, a, b = if length(ex.args) == 3 &&
+            (ex.args[1] === :* || ex.args[1] === :.*)
+        ex.args[1], ex.args[2], ex.args[3]
+    elseif length(ex.args) == 4 &&
+            _joint_resolves_to(ex.args[1], Base.broadcast, mod, declared) &&
+            (ex.args[2] === :* || _joint_resolves_to(ex.args[2], Base.:*, mod, declared))
+        :.*, ex.args[3], ex.args[4]
+    else
+        return nothing
+    end
+    if op === :*
+        sd = _joint_resolve_diag_scale(a, declared, mod, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_diag_scale(b, declared, mod, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        s = _joint_resolve_scalar_scale(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        s !== nothing && c !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        s = _joint_resolve_scalar_scale(b, declared, seen)
+        c !== nothing && s !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        return nothing
+    else
+        sd = _joint_resolve_scale_vec(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_scale_vec(b, declared, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        sd = _joint_resolve_transposed_scale(a, declared, mod, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_transposed_scale(b, declared, mod, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        s = _joint_resolve_scalar_scale(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        s !== nothing && c !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        s = _joint_resolve_scalar_scale(b, declared, seen)
+        c !== nothing && s !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        return nothing
+    end
+end
+
 # A statement under its docstring, when it has one.
 _documented_statement(st) = st isa Expr && st.head === :macrocall &&
     !isempty(st.args) && _is_doc_macro(st.args[1]) && st.args[end] isa Expr ?
     st.args[end] : st
 
-# The outcome columns, mean columns and factor of a structural joint-row
-# statement, or `nothing` for any other statement.
+# The outcome columns (or matrix), mean columns (or matrix) and proven Cholesky
+# factor of a structural joint-row statement, or `nothing` for any other
+# statement.
 function _joint_rows_parts(st, data::Set{Symbol},
-        declared::_JointFactorDeclarations)
+        declared::_JointFactorDeclarations, mod::Module = Main)
     st isa Expr && _is_broadcast_sample(st) || return nothing
     lhs, rhs = st.args[2], st.args[3]
-    _is_row_columns(lhs) || return nothing
-    outcomes = lhs.args[2].args[2:end]
-    all(o -> o isa Symbol && o in data, outcomes) || return nothing
+    outcomes, matrix_outcome = if _is_row_columns(lhs)
+        cols = lhs.args[2].args[2:end]
+        all(o -> o isa Symbol && o in data, cols) || return nothing
+        Vector{Symbol}(cols), false
+    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow &&
+            lhs.args[2] isa Symbol && lhs.args[2] in data &&
+            !haskey(declared.definitions, lhs.args[2])
+        Symbol[lhs.args[2]], true
+    else
+        return nothing
+    end
     _is_dotted_call(rhs) && rhs.args[1] === :MvNormalCholesky || return nothing
     args = rhs.args[2].args
-    length(args) == 2 && _is_row_columns(args[1]) && _is_ref_call(args[2]) ||
-        return nothing
-    factor = args[2].args[2]
-    factor isa Symbol || return nothing
-    product = get(declared.definitions, factor, nothing)
-    Meta.isexpr(product, :call, 3) && product.args[1] === :.* &&
-        _symbol_in(product.args[2], declared.scales) &&
-        _symbol_in(product.args[3], declared.correlations) || return nothing
-    return (outcomes = Vector{Symbol}(outcomes),
-        means = Vector{Any}(args[1].args[2].args[2:end]), factor = factor)
+    length(args) == 2 && _is_joint_ref(args[2], mod, declared) || return nothing
+    factor_expr = args[2].args[2]
+    factor = _analyze_joint_cholesky_factor(factor_expr, declared, mod)
+    factor === nothing && return nothing
+    mean_arg = args[1]
+    if _is_row_columns(mean_arg)
+        return (outcomes = outcomes,
+            outcomes_kind = matrix_outcome ? :matrix : nothing,
+            means = Vector{Any}(mean_arg.args[2].args[2:end]),
+            mean_matrix = nothing,
+            factor_expr = factor_expr, factor = factor)
+    elseif matrix_outcome && Meta.isexpr(mean_arg, :call, 2) &&
+            mean_arg.args[1] === :eachrow && !_is_hcat_def(mean_arg.args[2])
+        return (outcomes = outcomes,
+            outcomes_kind = :matrix_means,
+            means = Any[],
+            mean_matrix = mean_arg.args[2],
+            factor_expr = factor_expr, factor = factor)
+    end
+    return nothing
 end
 
-_joint_rows_expr(outcomes, means, factor) = Expr(:call, :.~,
-    :(eachrow(hcat($(outcomes...)))),
+_joint_rows_expr(outcomes, means, factor; matrix::Bool = false) = Expr(:call, :.~,
+    matrix ? :(eachrow($(only(outcomes)))) : :(eachrow(hcat($(outcomes...)))),
     Expr(:., :MvNormalCholesky, Expr(:tuple, :(eachrow(hcat($(means...)))),
         :(Ref($factor)))))
 
+_joint_matrix_means_expr(outcome::Symbol, mean_matrix::Symbol, factor) =
+    Expr(:call, :.~, :(eachrow($outcome)),
+        Expr(:., :MvNormalCholesky, Expr(:tuple, :(eachrow($mean_matrix)),
+            :(Ref($factor)))))
+
 function _joint_rows_stmt(parts, rhs, line::Int)
-    outcomes, means = parts.outcomes, parts.means
-    tag = "eachrow(hcat($(join(outcomes, ", "))))"
-    length(unique(outcomes)) == length(outcomes) ||
-        _sfail("joint rows $tag repeat an outcome column")
-    length(means) == length(outcomes) ||
-        _sfail("joint rows $tag have $(length(outcomes)) outcome columns " *
-               "but $(length(means)) mean columns (one mean column per " *
-               "outcome: `eachrow(hcat(mu1, mu2))`)")
+    outcomes, means, kind = parts.outcomes, parts.means, parts.outcomes_kind
+    tag = kind === nothing ? "eachrow(hcat($(join(outcomes, ", "))))" :
+        "eachrow($(only(outcomes)))"
+    if kind === nothing
+        length(unique(outcomes)) == length(outcomes) ||
+            _sfail("joint rows $tag repeat an outcome column")
+        length(means) == length(outcomes) ||
+            _sfail("joint rows $tag have $(length(outcomes)) outcome columns " *
+                   "but $(length(means)) mean columns (one mean column per " *
+                   "outcome: `eachrow(hcat(mu1, mu2))`)")
+    elseif kind === :matrix
+        isempty(means) && _sfail("joint rows $tag must supply at least one mean column")
+    end
     _reject_target(rhs, Symbol(join(outcomes, "_")))
-    return JointSampleStmt(outcomes, means, parts.factor, line)
+    mm = kind === :matrix_means ? (parts.mean_matrix::Symbol) : nothing
+    return JointSampleStmt(outcomes, kind, means, mm,
+        parts.factor.scales, parts.factor.corr, parts.factor.kind, line)
 end
 
 # Rows of outcome columns under `MvNormalCholesky` that use `~`, or name an
@@ -9478,12 +10642,16 @@ end
 # value per row each, or one number each: a single mean row, which
 # broadcasts over the outcome rows. Julia refuses a number beside a column.
 function _check_joint_mean_columns(j, ctx)
+    j.outcomes_kind === :matrix_means && return nothing
     column(m) = _obs_axis(m, ctx.data, ctx.detmap, ctx.detshape,
         Set{Symbol}(), ctx.shape_env)
     i = findfirst(m -> _certain_number(m, ctx), j.means)
     k = findfirst(column, j.means)
+    tag = j.outcomes_kind === nothing ?
+        "eachrow(hcat($(join(j.outcomes, ", "))))" :
+        "eachrow($(only(j.outcomes)))"
     i === nothing || k === nothing || _sfail(
-        "joint rows eachrow(hcat($(join(j.outcomes, ", ")))): `hcat` joins " *
+        "joint rows $tag: `hcat` joins " *
         "columns of one length, but mean `$(j.means[i])` is one number " *
         "and mean `$(j.means[k])` has one value per row. Write the " *
         "number as a column, for example `fill($(j.means[i]), n)` with " *
@@ -9681,14 +10849,17 @@ SampleStmt(lhs::Symbol, rhs, broadcast::Bool, range, levels, matrix) =
 SampleStmt(lhs::Symbol, rhs, broadcast::Bool) =
     SampleStmt(lhs, rhs, broadcast, nothing, nothing, nothing)
 
-"""One joint response: K outcome columns, K mean expressions, and an
-explicitly defined factor value. It is written
-`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
-The likelihood groups rows."""
+"""One joint response: K outcome columns (or a bound outcome matrix), K mean
+expressions (or a mean matrix), and a proven lower-triangular Cholesky factor
+(`eachrow(hcat(y1, y2))` or `eachrow(Y)` under `MvNormalCholesky`)."""
 struct JointSampleStmt
     outcomes::Vector{Symbol}
+    outcomes_kind::Union{Nothing,Symbol}
     means::Vector{Any}
-    factor::Symbol
+    mean_matrix::Union{Nothing,Symbol}
+    factor_scales::Union{Nothing,Symbol}
+    factor_corr::Symbol
+    factor_kind::Union{Nothing,Symbol}
     line::Int
 end
 
@@ -12338,24 +13509,44 @@ end
 # outcome); the factor value reads its declared scales and Cholesky factor.
 function _lower_joint_response(j::JointSampleStmt, ctx, predictors, pred_idx,
         coefuse)
-    tag = "eachrow(hcat($(join(j.outcomes, ", "))))"
-    rhs = get(ctx.detmap, j.factor, nothing)
-    rhs isa Expr && rhs.head === :call && length(rhs.args) == 3 &&
-        rhs.args[1] === :.* && all(a -> a isa Symbol &&
-            a in ctx.array_decls, rhs.args[2:end]) || _sfail(
-        "joint rows $tag factor $(j.factor) must name an explicit " *
-        "`$(j.factor) = sd .* C` over a declared scale vector " *
-        "and LKJCholesky factor")
-    scales, corr = rhs.args[2], rhs.args[3]
-    pnames = Symbol[_lower_location(o, m, IdentityLink, ctx, predictors,
-        pred_idx, coefuse; synth = Symbol(o, "_joint_", k), value = true)
-        for (k, (o, m)) in enumerate(zip(j.outcomes, j.means))]
+    tag = j.outcomes_kind === nothing ?
+        "eachrow(hcat($(join(j.outcomes, ", "))))" :
+        "eachrow($(only(j.outcomes)))"
+    corr = j.factor_corr
+    corr in ctx.array_decls || _sfail(
+        "joint rows $tag correlation factor $corr must name a declared LKJCholesky parameter")
+    scales = j.factor_scales
+    if j.factor_kind === :scalar_scale
+        scales !== nothing && scales in ctx.prior_names || _sfail(
+            "joint rows $tag scalar scale $scales must name a declared positive scalar parameter")
+    elseif j.factor_kind !== :unit
+        scales !== nothing && scales in ctx.array_decls || _sfail(
+            "joint rows $tag scale vector $scales must name a declared scale vector parameter")
+    end
     label = Symbol(join(j.outcomes, "_") * "_resp")
+    if j.outcomes_kind === :matrix_means
+        mm = j.mean_matrix::Symbol
+        mm in ctx.taken || _sfail(
+            "joint rows $tag mean matrix $mm references undeclared name $mm — " *
+            "bind it as data or define it")
+        haskey(ctx.matrices, mm) && push!(ctx.matrices_used, mm)
+        return LikelihoodSpec(MvNormalCholeskyFam, IdentityLink, only(j.outcomes),
+            mm, nothing, nothing, ResponseEvidence(:none, nothing, nothing),
+            label, nothing, nothing; factor_scales = scales,
+            factor_corr = corr, joint_outcomes = :matrix_means,
+            factor_kind = j.factor_kind)
+    end
+    outcome_for(k) = j.outcomes_kind === :matrix ? only(j.outcomes) : j.outcomes[k]
+    pnames = Symbol[_lower_location(outcome_for(k), m, IdentityLink, ctx, predictors,
+        pred_idx, coefuse; synth = Symbol(outcome_for(k), "_joint_", k), value = true)
+        for (k, m) in enumerate(j.means)]
     return LikelihoodSpec(MvNormalCholeskyFam, IdentityLink, j.outcomes[1],
         pnames[1], nothing, nothing, ResponseEvidence(:none, nothing, nothing),
-        label, nothing, nothing; extra_responses = j.outcomes[2:end],
+        label, nothing, nothing;
+        extra_responses = j.outcomes_kind === :matrix ? Symbol[] : j.outcomes[2:end],
         extra_predictors = pnames[2:end], factor_scales = scales,
-        factor_corr = corr)
+        factor_corr = corr, joint_outcomes = j.outcomes_kind,
+        factor_kind = j.factor_kind)
 end
 
 # `.~` takes a dotted distribution object (`Normal.(mu, sigma)`); convert

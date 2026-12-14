@@ -455,6 +455,22 @@ end
 
 _marginal_fail(x, msg) = _sfail("marginalize(`$x`): " * msg)
 
+# A scan length as its author wrote it. A bound written as an expression
+# (`for t in 2:length(y)`) is a generated definition above the scan
+# (`_named_scan_bounds`), which the author can neither see nor supply.
+function _scan_length_spelling(stmts, hi)
+    hi isa Symbol && _generated_value_name(hi) || return "`$hi`"
+    for st in stmts
+        Meta.isexpr(st, :(=), 2) && st.args[1] === hi &&
+            return "`$(sprint(Base.show_unquoted, st.args[2]))`"
+    end
+    return "`$hi`"
+end
+_scan_length_supply(stmts, hi, t) =
+    hi isa Symbol && _generated_value_name(hi) ?
+        "as data under a name, `model(; T = …)`, and loop `for $t in …:T`" :
+        "(`model(; $hi = …)`)"
+
 # The carried arrays a `@scan` block seeds, read syntactically (without
 # validating an unrelated block).
 function _scan_seed_names(block)
@@ -884,9 +900,10 @@ function _marginalize_gathered(stmts, k, j, x, law, y, form, scale, idx, ast, va
     (rows isa AbstractVector{<:Integer} && length(rows) == length(values[y])) ||
         _marginal_fail(x, "its observation reads `$x[$idx]`; `$idx` must be bound " *
             "integer data, one step per entry of `$y`")
-    haskey(values, E) || _marginal_fail(x, "the length `$(law.hi)` of its `@scan` is " *
-        "not supplied; rows observing their steps (`$x[$idx]`) do not say how many " *
-        "steps there are, so supply it (`model(; $(law.hi) = …)`)")
+    haskey(values, E) || _marginal_fail(x, "the length $(_scan_length_spelling(stmts, law.hi)) " *
+        "of its `@scan` is not supplied; rows observing their steps (`$x[$idx]`) do not " *
+        "say how many steps there are, so supply it " *
+        "$(_scan_length_supply(stmts, law.hi, law.loopvar))")
     T = law.hi
     leaf = _toplevel_shape_leaf(_marginal_names(ast), values)
     name(role) = _marginal_name(x, role)
@@ -1050,9 +1067,9 @@ function _marginalize_latent(ast, k, x, law, values, observing, req)
             "definition; marginalize a recurrence observed through bound data " *
             "(`| (; $y)`) or through a vector the model defines (`$y = …`)")
     bound || !(law.hi isa Symbol) || _symbol_haskey(values, law.hi) ||
-        _marginal_fail(x, "the length `$(law.hi)` of its `@scan` is not supplied; " *
-            "when the observed vector `$y` is a definition, supply it " *
-            "(`model(; $(law.hi) = …)`)")
+        _marginal_fail(x, "the length $(_scan_length_spelling(stmts, law.hi)) of its " *
+            "`@scan` is not supplied; when the observed vector `$y` is a definition, " *
+            "supply it $(_scan_length_supply(stmts, law.hi, law.loopvar))")
     leaf = _toplevel_shape_leaf(_marginal_names(ast), values)
     t = law.loopvar
     defs = Any[]

@@ -103,6 +103,16 @@ const FACTOR = @rkppl begin
     log_tau ~ Normal(0, 1)
     y ~ MvNormalCholesky(zeros(3), exp(log_sigma) .* L3 .+ exp(log_tau) .* L3)
 end
+# A plate cell's matrix computed from per-cell matrices of different sizes is
+# held packed in a JAX module (todo 06xoazm): a covariance (CELL_COVARIANCE)
+# and a factor.
+const CELL_FACTOR = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ MvNormalCholesky(zeros(length(y[i])), exp(log_sigma) .* L[i] .+ exp(log_tau) .* L[i])
+    end
+end
 
 const CELL_DATA = (; A = [Matrix(1.0I, n, n) for n in (3, 2, 4)],
                    J = [ones(n, n) for n in (3, 2, 4)],
@@ -123,7 +133,9 @@ const FAILURE_CASES = (
     (SHARED_COVARIANCE, (; I3, J3, M = [0.1 0.0 -0.1; 0.2 0.1 0.0]),
         (; Y = [0.3 -0.2 0.5; 0.1 0.4 0.0]), COVARIANCE_POINTS),
     (FACTOR, (; L3 = [1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0]), (; y = [0.2, -0.4, 0.1]),
-        FACTOR_POINTS))
+        FACTOR_POINTS),
+    (CELL_FACTOR, (; L = [[1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0], [1.0 0.0; -0.4 1.0]]),
+        (; y = [[0.2, -0.4, 0.1], [0.3, 0.5]]), FACTOR_POINTS))
 
 # The origin of the unconstrained coordinates, and each failing point beside it.
 function _failure_points(built, points)
@@ -187,13 +199,6 @@ end
             jax_density(u) = rk_jax_evaluate(source, "log_density", (u, raw...);
                                              prepare = :arguments).value
             native = Base.invokelatest(prepare_query(built, plan, :sampler), good)
-            if model === CELL_COVARIANCE
-                # JAX export of a plate cell's covariance computed from
-                # per-cell matrices of different sizes fails at every point,
-                # before this change too (todo `06xoazm`).
-                @test_broken jax_density(good) ≈ native
-                continue
-            end
             @test jax_density(good) ≈ native rtol = 1e-10
             for u in failing
                 @test jax_density(u) == -Inf
@@ -220,6 +225,42 @@ end
         @test PPL._numerical_failure_possible([Any[f]])
         @test PPL._numerical_failure_possible(Any[cells, Any[f]])
     end
+end
+
+# Every preparation of a shared build holds the same compiled bodies and model
+# functions, so the check keeps each one's answer for the world it read it in.
+# A method added to what one calls moves the world, and it is read again. What
+# reads a mutable value (a constant container of functions) is read on every
+# check: its contents can change in the same world.
+@testset "the program check reads a compiled body again in a new world" begin
+    PPL = ReactiveKernelsPPL
+    caller = Core.eval(@__MODULE__, :(module SamplerWorldCaller
+        _world_caller_helper(x) = x + 1
+        const _world_table = Any[exp]
+    end))
+    RGFs = ReactiveKernels.RuntimeGeneratedFunctions
+    RGFs.init(caller)
+    name = gensym(:world_helper)
+    Core.eval(PPL.PPLGeneratedModels, :($name(x) = 2x))
+    helper = getglobal(PPL.PPLGeneratedModels, name)
+    body = RGFs.RuntimeGeneratedFunction(caller, caller,
+        :(x -> $(GlobalRef(PPL.PPLGeneratedModels, name))(x)))
+    @test PPL._numerical_failure_witness(body) === nothing
+    # Kept for this world: the body and the model function it calls.
+    @test haskey(PPL._BODY_ANSWERS, typeof(body))
+    @test haskey(PPL._METHOD_ANSWERS, typeof(helper))
+    @test PPL._numerical_failure_witness(body) === nothing
+    Core.eval(PPL.PPLGeneratedModels,
+        :($name(x::Int) = $(GlobalRef(caller, :_world_caller_helper))(x)))
+    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(body)))
+    @test PPL._numerical_failure_possible(body)
+    @test PPL._numerical_failure_possible((helper,))
+    # A body that reads a constant container is not kept.
+    reader = RGFs.RuntimeGeneratedFunction(caller, caller, :(x -> _world_table[1](x)))
+    @test PPL._numerical_failure_witness(reader) === nothing
+    @test !haskey(PPL._BODY_ANSWERS, typeof(reader))
+    caller._world_table[1] = caller._world_caller_helper
+    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(reader)))
 end
 
 end
