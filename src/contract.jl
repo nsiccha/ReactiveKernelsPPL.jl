@@ -9161,6 +9161,14 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
         g = _level_pool_source(dim)
         g === nothing || push!(axes, g)
     end
+    # Data-only plate-cell order checks (`_ppl_earlier_index`) bind at
+    # `bind_data`, so reading a later entry at a data index fails on binding
+    # and valid validated indices fold to a constant column before preparation.
+    for (nm, ex) in nodes
+        _contains_earlier_index(ex) || continue
+        push!(required, nm)
+        push!(axes, nm)
+    end
     union!(required, axes)
     # A data-only plate column binds only for a bind-time slot (weights, a
     # scale, nu or zi, a dimension or index); otherwise preparation folds it.
@@ -9953,6 +9961,10 @@ function _materialize_module_data!(plan::StructuralPlan,
         catch e
             e isa ContractValidationError && rethrow()
             _selected_column_bounds(exprs, nm, e)
+            if e isa ArgumentError && _generated_value_name(nm) &&
+                    haskey(exprs, nm) && _contains_earlier_index(exprs[nm])
+                throw(ContractValidationError("[bind] " * e.msg))
+            end
             throw(ContractValidationError(
                 "[bind] data definition $nm failed to evaluate: " *
                 sprint(showerror, e)))
