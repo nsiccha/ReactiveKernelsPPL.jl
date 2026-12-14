@@ -3935,11 +3935,15 @@ _is_noncentered_scan(s::ScanSpec) =
 # consuming response's rows for the historical unsupplied length-name form.
 _scan_length(plan::StructuralPlan, s::ScanSpec) =
     s.hi isa Int ? s.hi : haskey(plan.columns, s.hi) ?
-        _scan_bound_length(plan.columns[s.hi], s) : _value_rows(plan, first(s.states))
+        _scan_bound_length(plan, s) : _value_rows(plan, first(s.states))
 
-function _scan_bound_length(value, s)
+# A bound written as an expression (`2:length(y)`) is a generated definition
+# (`_named_scan_bounds`); the refusal names the expression.
+function _scan_bound_length(plan::StructuralPlan, s::ScanSpec)
+    value = plan.columns[s.hi]
     (value isa Integer && !(value isa Bool) && value >= s.lo - 1) ||
-        _fail(s.label, "scan bound $(s.hi) must bind an integer at least $(s.lo - 1), got $(repr(value))")
+        _fail(s.label, "scan bound $(_slot_value_label(plan, s.hi)) must bind an " *
+            "integer at least $(s.lo - 1), got $(repr(value))")
     return Int(value)
 end
 

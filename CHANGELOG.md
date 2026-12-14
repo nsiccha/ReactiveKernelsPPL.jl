@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.12
+## 0.2.13
 
 A dotted call of a submodel is Julia's broadcast of the call (todo
 `0c906cu`): `y .~ sm.(x, s)` is `y[i] ~ sm(x[i], s)` for each `i`. It
@@ -52,6 +52,35 @@ Before, `y[i] ~ sm(x[i], s)` on data `y` required the dotted
 A submodel called inside an expression (`m = sm(1.0, s)`) now says that a
 submodel call is a statement of its own, instead of describing it as a
 binding with `=`.
+
+## 0.2.12
+
+A top-level `@scan` loop can end at a data expression, as a scan in a
+`@plate` cell already could:
+
+```julia
+@scan begin
+    h[1] ~ Normal(0, 1)
+    for t in 2:length(y)
+        h[t] ~ Normal(phi * h[t - 1], s)
+    end
+end
+```
+
+Julia evaluates the bound once, before the loop, so this model is the one
+that defines `T = length(y)` above the scan and loops `for t in 2:T`: it has
+the same coordinates, density and gradient, and binding checks the bound
+as it checks a named length (an integer at least the number of seeds), with
+the refusal naming the expression (todo `0sp3554`). Before, lowering refused
+the expression and named that spelling. The same holds for a scan in the
+body of a submodel called at top level, such as `ar1_errors(mu, sigma, phi,
+time)` looping `for t in 2:length(time)`, and for a call that passes an
+expression for the body's length argument.
+
+A bound that reads what the scan itself writes, such as `length(h)` for a
+latent trajectory `h`, is refused at lowering: before the loop `h` has no
+value, which Julia reports as `UndefVarError`. An observed carried array is
+data and has its length.
 
 ## 0.2.11
 
