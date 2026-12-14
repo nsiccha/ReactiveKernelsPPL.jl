@@ -69,8 +69,11 @@ end
             y[i] ~ Normal(t, s)
         end
         t ~ Normal(a, 2)
+        seen ~ Normal(t, s)
     end
-    @test density(parameter, [0.1, 0.2, 0.3]) ≈ base(a, s) + cell + logpdf(Normal(a, 2), 0.3)
+    # The observation `seen` reads the sampled `t`, which makes it a parameter.
+    @test density(parameter, [0.1, 0.2, 0.3]; observed = (; y = Y, seen = 0.4)) ≈
+        base(a, s) + cell + logpdf(Normal(a, 2), 0.3) + logpdf(Normal(0.3, s), 0.4)
     output = @rkppl begin
         a ~ Normal(0, 1)
         s ~ Exponential(1)
