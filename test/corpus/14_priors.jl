@@ -10,6 +10,6 @@ begin
     half_n = length(x) / 2
     s2 = s
     k = 2
-    mu = a .+ b .* x
+    mu = a .+ b .* x .+ t .+ h .+ h2
     y .~ Normal.(mu, s2)
 end

@@ -70,8 +70,11 @@ end
     model = @rkppl begin
         z[1:nb] .~ Flat()
         w[1:nb] .~ Normal.(0, 2)
+        seen ~ Normal(sum(z) + sum(w), 1.0)
     end
-    plan = bind_data(model(; nb = 3))
+    # The observation reads `z` and `w`, so both are coordinates. The catalogue
+    # holds no event of an observation.
+    plan = model(; nb = 3) | (; seen = 0.5)
     built = build_kernel(plan)
     c = density_factors(built, plan)
     selected = select_factors(c, [DensityFactor(:prior, :z, 2),

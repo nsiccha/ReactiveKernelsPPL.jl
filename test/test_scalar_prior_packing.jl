@@ -8,12 +8,16 @@ function scalar_prior_fixture(family, separated, width=2)
     extras = [:( $(Symbol(:extra_,i)) ~ $prior ) for i in 1:width-2]
     middle = separated ? [:(scale ~ Exponential(1)), :(slope ~ $prior)] :
         [:(slope ~ $prior), :(scale ~ Exponential(1))]
+    # The response reads every extra scalar, so each is a parameter and its
+    # prior is part of the packed group.
+    location = foldl((sum, i) -> :($sum .+ $(Symbol(:extra_,i))), 1:width-2;
+        init = :(levels[group] .+ slope .* x))
     ast = quote
         center ~ $prior
         $(middle...)
         $(extras...)
         levels[1:J] .~ Normal.(center, scale)
-        location = levels[group] .+ slope .* x
+        location = $location
         y .~ Normal.(location, 0.9)
     end
     RKPPLModel(ast, @__MODULE__)
@@ -27,9 +31,9 @@ function scalar_prior_reference(family, values, group, x, y)
         family === :logistic ? -v-2log1p(exp(-v)) :
         log(2)-log(pi)-0.5log(3)-2log1p(v^2/3)
     (;center,scale,slope,levels) = values
-    mu = levels[group] .+ slope .* x
-    extra_prior = sum(scalar(getproperty(values,k)) for k in keys(values)
-        if startswith(string(k),"extra_"); init=0.0)
+    extras = [getproperty(values,k) for k in keys(values) if startswith(string(k),"extra_")]
+    mu = levels[group] .+ slope .* x .+ sum(extras; init=0.0)
+    extra_prior = sum(scalar, extras; init=0.0)
     scalar(center)+scalar(slope)+extra_prior-scale+log(scale)+
         sum(z -> _scalar_prior_normal(z,center,scale),levels;init=0.0)+
         sum(i -> _scalar_prior_normal(y[i],mu[i],0.9),eachindex(y);init=0.0)

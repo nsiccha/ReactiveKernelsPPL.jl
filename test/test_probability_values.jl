@@ -16,12 +16,17 @@ function _probability_value_fixture(family,n; named=false, scalar=false)
     response=family===:Bernoulli ? :(y .~ Bernoulli.($arg)) :
         :(y .~ Binomial.(trials,$arg))
     push!(ast.args,response)
-    model=_distributional_model(ast,data)
+    # A scalar probability reads `a` alone. There a second observation reads
+    # `b`, so both sites are parameters.
+    scalar && push!(ast.args,:(seen ~ Normal(b,1.0)))
+    model=scalar ? _distributional_model(ast,merge(data,(; seen=0.5)); conditioned=(:y,:seen)) :
+        _distributional_model(ast,data)
     oracle=u->begin
         etas=scalar ? fill(u[1],n) : u[1] .+ u[2].*x
         probabilities=1 .- exp.(-exp.(etas))
         ds=family===:Bernoulli ? Bernoulli.(probabilities) : Binomial.(data.trials,probabilities)
-        sum(logpdf.(ds,y))+sum(logpdf.(Normal(),u))
+        observed=scalar ? logpdf(Normal(u[2],1.0),0.5) : 0.0
+        sum(logpdf.(ds,y))+sum(logpdf.(Normal(),u))+observed
     end
     (; model...,oracle,u=[0.2,-0.3])
 end
