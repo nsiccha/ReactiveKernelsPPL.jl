@@ -1233,6 +1233,11 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
     return indices
 end
 
+# A name of the compiler's own: lowering's (`_generated_value_name`) or this
+# generator's (`_ppl_…`).
+_compiler_value_name(name::Symbol) =
+    _generated_value_name(name) || startswith(String(name), "_ppl_")
+
 function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
     stmts = def.args[2].args
     values = Dict{Symbol,_PointwiseValue}()
@@ -1244,8 +1249,19 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
         name isa Symbol && push!(bound_names, name)
     end
     indices = _pointwise_index_infos(plan, stmts, bound_names)
+    # Every gather statement, and those an arithmetic reader writes in place of
+    # the name. A gather the author named (`zg = z[g]`) is one value that its
+    # readers share (user decision `0fbe312`): they read `zg`, so a query that
+    # supplies `zg` reaches each of them.
+    gather_exprs = Dict{Symbol,Expr}()
     gathers = Dict{Symbol,Expr}()
     gather_stmts = Dict{Symbol,Expr}()
+    function gather!(name, rhs, st, state)
+        gather_exprs[name] = rhs
+        _compiler_value_name(name) && (gathers[name] = rhs)
+        gather_stmts[name] = st
+        values[name] = state
+    end
     columns = Dict{Tuple{Symbol,Int},Symbol}()
     for (name, value) in plan.columns
         values[name] = _PointwiseValue(_OS.value_info(value), false)
@@ -1292,17 +1308,13 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             if _pointwise_vector(state) && _pointwise_known(state)
                 # Recognition is transactional: substitute inside arithmetic
                 # only when the entire consumer lowers to a typed plate.
-                gathers[name] = rhs
-                gather_stmts[name] = st
-                values[name] = state
+                gather!(name, rhs, st, state)
                 continue
             end
         end
         column = _pointwise_column_gather(rhs, values, indices, bound_names)
         if column !== nothing
-            gathers[name] = rhs
-            gather_stmts[name] = st
-            values[name] = column
+            gather!(name, rhs, st, column)
             continue
         end
         concat = _pointwise_concat_state(rhs, values, bound_names)
@@ -1327,7 +1339,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             values[name] = _pointwise_definition_state(rhs, values, bound_names)
         end
     end
-    for (name, rhs) in gathers
+    for (name, rhs) in gather_exprs
         # Read-only queries and any number of value consumers may share a view.
         # A representation-sensitive consumer retains the ordinary copied node;
         # recognized arithmetic still borrows directly from its parent.
