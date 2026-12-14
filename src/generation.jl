@@ -486,6 +486,9 @@ function _activity_statements!(out, st, scope, ctx)
         end
         id = (ctx.plates[] += 1)
         inner = _ActivityScope(id, _activity_cell_locals(index, loop.args[2], ctx.model), reads, scope)
+        for name in inner.locals
+            push!(get!(() -> Any[], ctx.cell_locals, name), (id, name))
+        end
         foreach(s -> _activity_statements!(out, s, inner, ctx), loop.args[2].args)
         return out
     end
@@ -587,13 +590,23 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
     model = union!(Set{Symbol}(inputs), observed)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
     ctx = (; inputs, observed, model, mod, writers = Dict{Any,Int}(), plates = Ref(0),
-        normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[], live = Set{Any}())
+        normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[], live = Set{Any}(),
+        cell_locals = Dict{Symbol,Vector{Any}}())
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
     _activity_live!(ctx.live, statements, ctx)
     for (k, decide) in ctx.deferred
         kind, reads = decide()
         statements[k] = _ActivityStatement(statements[k].raw, kind, statements[k].outputs, reads)
+    end
+    # A name the model does not hold, read outside the cell that binds it, is
+    # that cell's local: lowering refuses the read by name. Reading the local
+    # keeps its cell in the fitted program, where that refusal is made.
+    for s in statements
+        for r in copy(s.reads)
+            r isa Symbol && !(r in model) && haskey(ctx.cell_locals, r) &&
+                append!(s.reads, ctx.cell_locals[r])
+        end
     end
     writers = Dict{Any,Vector{Int}}()
     readers = Dict{Any,Vector{Int}}()

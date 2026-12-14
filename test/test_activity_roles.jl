@@ -285,7 +285,7 @@ end
     # `Decay`'s mass, `1 / r`, moves with `r`: `x` is evidence about `r` though
     # nothing reads `x`. The law has a geometry and no draw, so it is a
     # density only and `x` stays fitted with what its law reads, as before
-    # 0.2.14. `b`, under a built-in law, is drawn.
+    # 0.2.20. `b`, under a built-in law, is drawn.
     density = @rkppl begin
         r ~ Exponential(1)
         x ~ Fixtures.Decay(0.0, r)
@@ -401,6 +401,23 @@ end
     end
     p = bind_data(lower_rkppl(plain, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,)), (; y = 0.5))
     @test assign_layout(p).total == 0
+end
+
+@testset "a cell local read outside its plate is refused by name" begin
+    # Nothing but the misplaced read reaches the plate. Cut, the read would
+    # be of a name nothing defines; kept, lowering names the cell local.
+    outside = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        @plate for i in eachindex(x)
+            m = a + x[i]
+            c[i] = 2 * m
+        end
+        y .~ Normal.(m, s)
+    end
+    data = (; x = [0.1, 0.2], y = [0.3, 0.4])
+    @test_throws "`m` is a cell local of the `@plate`" lower_rkppl(outside, data;
+        conditioned = (:y,), mod = @__MODULE__)
 end
 
 @testset "the analysis is one pass, linear in the program" begin
