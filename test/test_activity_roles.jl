@@ -597,4 +597,116 @@ end
     @test issorted(value.walk)
 end
 
+@testset "a recurrence in a @plate cell follows the same rule" begin
+    lengths = [3, 2]
+    ydata = [[0.1, 0.2, 0.3], [0.5, -0.5]]
+    m = @rkppl begin
+        phi ~ Normal(0, 0.7)
+        sigma ~ Exponential(1)
+        @plate for g in eachindex(n)
+            @scan begin
+                h[1] ~ Normal(0, 1)
+                for t in 2:n[g]
+                    innovation ~ Normal(0, 1)
+                    h[t] = phi * h[t - 1] + sigma * innovation
+                end
+            end
+            loc[g] = h
+            y[g] .~ Normal.(loc[g], 1)
+            yrep[g] .~ Normal.(loc[g], 0.3)
+        end
+    end
+    # One trajectory per cell, from a parameter draw's seeds and innovations.
+    function trajectories(phi, sigma, seeds, innovations)
+        offset = 0
+        return map(eachindex(lengths)) do g
+            h = [seeds[g]]
+            for t in 2:lengths[g]
+                push!(h, phi * h[end] + sigma * innovations[offset + t - 1])
+            end
+            offset += lengths[g] - 1
+            h
+        end
+    end
+    seed_site, step_site = :_rkppl_scan_h_seed_h_1, :_rkppl_scan_h_draw_innovation
+
+    # Observed, the cells' seeds and innovations are parameters, and the
+    # generated quantity reads the trajectories the density computes.
+    p = plan_of(m(; n = lengths) | (; y = ydata))
+    @test coordinates(p) == [:phi, :sigma, seed_site, step_site]
+    @test generated(p) == [:yrep]
+    @test authored_roles(p) == (; observed = [:y], fitted = [:phi, :sigma, :loc],
+        generated = [:yrep], unreached = Symbol[])
+    layout = assign_layout(p)
+    u = collect(range(-0.4, 0.6; length = layout.total))
+    draw = constrain(layout, u)
+    loc = trajectories(draw.phi, draw.sigma, draw[seed_site], draw[step_site])
+    @test Base.invokelatest(prepare_query(build_kernel(p), p, (:loc,)), u) ≈ loc
+    oracle = Xoshiro(1)
+    @test prepare_generated(p)(u, Xoshiro(1)).yrep ==
+        [[rand(oracle, Normal(mean, 0.3)) for mean in h] for h in loc]
+
+    # With nothing observed each cell draws its recurrence, and the draw
+    # holds the sampled values as the fitted layout names them.
+    drawn = plan_of(m(; n = lengths))
+    @test isempty(coordinates(drawn))
+    @test generated(drawn) == [:phi, :sigma, seed_site, step_site, :loc, :y, :yrep]
+    @test authored_roles(drawn).generated == [:phi, :sigma, :loc, :y, :yrep]
+    q = prepare_generated(drawn)
+    value = q(Float64[], Xoshiro(2))
+    oracle = Xoshiro(2)
+    phi, sigma = rand(oracle, Normal(0, 0.7)), rand(oracle, Exponential(1))
+    seeds, innovations, expected_y, expected_yrep = Float64[], Float64[], Vector{Float64}[], Vector{Float64}[]
+    for g in eachindex(lengths)
+        push!(seeds, rand(oracle, Normal(0, 1)))
+        h = [seeds[end]]
+        for t in 2:lengths[g]
+            push!(innovations, rand(oracle, Normal(0, 1)))
+            push!(h, phi * h[end] + sigma * innovations[end])
+        end
+        push!(expected_y, [rand(oracle, Normal(mean, 1)) for mean in h])
+        push!(expected_yrep, [rand(oracle, Normal(mean, 0.3)) for mean in h])
+    end
+    @test (value.phi, value.sigma) == (phi, sigma)
+    @test value[seed_site] == seeds
+    @test value[step_site] == innovations
+    @test value.loc == trajectories(phi, sigma, seeds, innovations)
+    @test value.y == expected_y
+    @test value.yrep == expected_yrep
+    @test unconstrain(layout, value) ≈ [phi, log(sigma), seeds..., innovations...]
+    # The draw's sampled values supply the recurrences again.
+    again = q((; phi, sigma, seed_site => seeds, step_site => innovations), Xoshiro(7))
+    @test again.loc == value.loc
+    @test again.y != value.y
+    @test_throws SurfaceLoweringError q((; phi, sigma, seed_site => seeds), Xoshiro(7))
+    # A prior draw of the fitted model draws them too.
+    prior = prepare_prior(p)(Xoshiro(2))
+    @test (prior.phi, prior.sigma) == (phi, sigma)
+    @test length(prior[seed_site]) == 2 && length(prior[step_site]) == 3
+
+    # A cell recurrence that samples nothing is recomputed for a generated
+    # quantity.
+    decay = @rkppl begin
+        rate ~ Exponential(1)
+        @plate for g in eachindex(n)
+            @scan begin
+                level[1] = start[g]
+                for t in 2:n[g]
+                    level[t] = level[t - 1] * exp(-rate)
+                end
+            end
+            mean[g] = level
+            y[g] .~ Normal.(mean[g], 1)
+            yrep[g] .~ Normal.(mean[g], 0.3)
+        end
+    end
+    d = plan_of(decay(; n = lengths, start = [1.0, 4.0]) | (; y = ydata))
+    @test coordinates(d) == [:rate]
+    @test generated(d) == [:yrep]
+    levels = [[1.0, exp(-0.5), exp(-0.5)^2], [4.0, 4.0 * exp(-0.5)]]
+    oracle = Xoshiro(3)
+    @test prepare_generated(d)((; rate = 0.5), Xoshiro(3)).yrep ≈
+        [[rand(oracle, Normal(mean, 0.3)) for mean in level] for level in levels]
+end
+
 end

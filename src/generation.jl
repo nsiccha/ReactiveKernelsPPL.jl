@@ -47,6 +47,9 @@ end
 function _activity_cell_locals(index::Symbol, cell::Expr)
     locals = Set{Symbol}((index,))
     for st in cell.args
+        # The arrays a cell's recurrence carries are the cell's.
+        scan = _scan_statement(st)
+        scan === nothing || union!(locals, scan.states)
         st isa Expr && !_is_block_macro(st) || continue
         st = _unwrap_trivia(st)
         st isa Expr || continue
@@ -164,18 +167,27 @@ end
 
 _scan_sampled(scan) = Any[s for s in (scan.seeds..., scan.steps...) if _is_sample(s)]
 
-# The layout holds a recurrence that samples its one carried array at every
-# seed and step as that array (`_is_noncentered_scan`). It holds any other
-# recurrence's sampled seeds and step values as one vector under this name.
+# How the layout names a recurrence's sampled values. At model level, a
+# recurrence that samples its one carried array at every seed and step is
+# held as that array (`_is_noncentered_scan`), and any other as one vector of
+# its sampled seeds and step values. In a `@plate` cell each sampled seed and
+# each sampled step has its own array over the cells: one seed value per
+# cell, and the cells' step values end to end (`_stochastic_cell_scan`).
 _scan_centered(scan) = length(scan.states) == 1 && all(_is_sample, scan.seeds) &&
     length(scan.steps) == 1 && _is_sample(only(scan.steps)) &&
     Meta.isexpr(_stmt_lhs(only(scan.steps)), :ref)
 _scan_values_name(scan) = Symbol(:_ppl_scan_z_, first(scan.states))
-
-# The names a draw holds the recurrence's sampled values under, as the
-# layout names them.
 _scan_sites(scan) = isempty(_scan_sampled(scan)) ? Symbol[] :
     _scan_centered(scan) ? Symbol[only(scan.states)] : Symbol[_scan_values_name(scan)]
+_cell_scan_prefix(scan) = Symbol(:_rkppl_scan_, first(scan.states))
+_cell_scan_seed_sites(scan) = Symbol[
+    Symbol(_cell_scan_prefix(scan), :_seed_, _stmt_lhs(s).args[1], :_, _stmt_lhs(s).args[2])
+    for s in scan.seeds if _is_sample(s)]
+_cell_scan_step_sites(scan) = Symbol[
+    Symbol(_cell_scan_prefix(scan), :_draw_, _merge_stem(_stmt_lhs(s)))
+    for s in scan.steps if _is_sample(s)]
+_cell_scan_sites(scan) = vcat(_cell_scan_seed_sites(scan), _cell_scan_step_sites(scan))
+_cell_scan_offsets_name(scan) = Symbol(_cell_scan_prefix(scan), :_offsets)
 
 # `st` with the law of each sampled seed and step passed through `f`.
 function _with_scan_laws(f, st)
@@ -187,6 +199,49 @@ function _with_scan_laws(f, st)
     return Expr(:macrocall, st.args[1:end-1]..., Expr(:block, stmts...))
 end
 
+# `st` with each sampled seed and step replaced by the definition of its
+# value: `value(:seed, k)` for the `k`-th sampled seed and `value(:step, j)`
+# for the `j`-th sampled step. The recurrence then reads its sampled values
+# where a draw holds them.
+function _scan_reading(value, st)
+    seeds = steps = 0
+    seed(s) = s isa Expr && _is_sample(s) ? Expr(:(=), s.args[2], value(:seed, seeds += 1)) : s
+    step(s) = s isa Expr && _is_sample(s) ? Expr(:(=), s.args[2], value(:step, steps += 1)) : s
+    block = st.args[end]
+    stmts = Any[Meta.isexpr(s, :for, 2) ?
+        Expr(:for, s.args[1], Expr(:block, Any[step(x) for x in s.args[2].args]...)) : seed(s)
+        for s in block.args]
+    return Expr(:macrocall, st.args[1:end-1]..., Expr(:block, stmts...))
+end
+
+# Where the layout vector holds step statement `j`'s value at loop index `t`:
+# after the `seeds` seed values, one block of `hi - lo + 1` values per step.
+_scan_position(seeds, j, lo, hi, t) = seeds + (j - 1) * (hi - lo + 1) + (t - lo + 1)
+function _scan_read(st, scan)
+    held, seeds = _scan_values_name(scan), count(_is_sample, scan.seeds)
+    return _scan_reading(st) do kind, k
+        Expr(:ref, held, kind === :seed ? k : Expr(:call,
+            GlobalRef(@__MODULE__, :_scan_position), seeds, k, scan.lo, scan.hi, scan.index))
+    end
+end
+
+# A cell's seed value stands at the cell's place in the plate. Its step
+# values follow those of the cells before it.
+_cell_scan_step(offsets, cell, t, lo) = offsets[cell] + t - lo + 1
+function _cell_scan_read(st, scan, index, domain)
+    seeds, steps = _cell_scan_seed_sites(scan), _cell_scan_step_sites(scan)
+    cell = Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_scan_position),
+        _draw_axis_expr(domain), index)
+    offsets = _cell_scan_offsets_name(scan)
+    return _scan_reading(st) do kind, k
+        kind === :seed ? Expr(:ref, seeds[k], cell) : Expr(:ref, steps[k], Expr(:call,
+            GlobalRef(@__MODULE__, :_cell_scan_step), offsets, cell, scan.index, scan.lo))
+    end
+end
+_cell_scan_offsets() = Int[0]
+_cell_scan_offset!(offsets, hi, lo) =
+    push!(offsets, last(offsets) + _ppl_cell_scan_nsteps(hi, lo - 1))
+
 # A carried array grows by one entry per seed and step. Its element type is
 # the entries' own.
 _scan_first(x) = [x]
@@ -196,42 +251,34 @@ function _scan_push(v::Vector, x)
 end
 _scan_empty() = Union{}[]
 _scan_values(seeds::Tuple, steps::Tuple) = vcat(Union{}[], seeds..., steps...)
-# Where the layout vector holds step statement `j`'s value at loop index `t`:
-# after the `seeds` seed values, one block of `hi - lo + 1` values per step.
-_scan_position(seeds, j, lo, hi, t) = seeds + (j - 1) * (hi - lo + 1) + (t - lo + 1)
+_scan_flatten(columns) = isempty(columns) ? Union{}[] : reduce(vcat, columns)
 
-# The recurrence as the Julia loop it states, returning its carried arrays
-# and the vector of its sampled values in layout order. Each sampled seed and
-# step is drawn, or read from `values` when the caller has that vector. A
-# statement on an observed name is the observation's term and computes
-# nothing. The recurrence's own names are renamed, so the expression reads
-# only the names outside it.
-function _draw_scan(st, scan, mod, names, rng, observed, values)
+# The recurrence as the Julia loop it states. The expression returns its
+# carried arrays, then the tuple of its drawn seeds and the tuple of each
+# sampled step's drawn values, both in statement order. A statement on an
+# observed name is the observation's term and computes nothing. The
+# recurrence's own names are renamed, so the expression reads only the names
+# outside it. Returns the carried arrays' names with it.
+function _draw_scan(scan, mod, names, rng, observed)
     locals = Symbol[_stmt_lhs(s) for s in scan.steps if _stmt_lhs(s) isa Symbol]
     rename = Dict{Symbol,Symbol}(n => gensym(n)
         for n in union(scan.states, (scan.index,), locals) if !(n in observed))
     inner = union(names, Base.values(rename))
     where = first(scan.states)
-    resolve(ex) = _resolve_module_calls(_hsubst(ex, rename), mod, inner, where)
-    lo, hi, given = gensym(:lo), gensym(:hi), gensym(:values)
-    lines = Any[Expr(:(=), lo, _resolve_module_calls(scan.lo, mod, names, where)),
-        Expr(:(=), hi, _resolve_module_calls(scan.hi, mod, names, where))]
-    values === nothing || push!(lines, Expr(:(=), given, values))
-    nseeds = count(_is_sample, scan.seeds)
-    seed_values, step_values = Symbol[], Symbol[]
-    # The value of one statement: a definition's, a draw of its law, or the
-    # caller's value at the statement's place in the layout vector.
-    function valueof(s, position)
-        _is_sample(s) || return resolve(s.args[2])
-        values === nothing || return Expr(:ref, given, position)
+    function valueof(s)
+        _is_sample(s) || return _resolve_module_calls(_hsubst(s.args[2], rename), mod, inner, where)
         law = _generation_law(_hsubst(s.args[3], rename), mod, inner, where)
         return Expr(:call, GlobalRef(@__MODULE__, :_draw_event), rng, law, ())
     end
+    lo, hi = gensym(:lo), gensym(:hi)
+    lines = Any[Expr(:(=), lo, _resolve_module_calls(scan.lo, mod, names, where)),
+        Expr(:(=), hi, _resolve_module_calls(scan.hi, mod, names, where))]
+    seed_values, step_values = Symbol[], Symbol[]
     seeded = Set{Symbol}()
     for s in scan.seeds
         base = _stmt_lhs(s).args[1]
         base in observed && continue
-        value = valueof(s, length(seed_values) + 1)
+        value = valueof(s)
         if _is_sample(s)
             push!(seed_values, gensym(:seed))
             push!(lines, Expr(:(=), last(seed_values), value))
@@ -243,33 +290,28 @@ function _draw_scan(st, scan, mod, names, rng, observed, values)
         push!(seeded, base)
     end
     body = Any[]
-    index = rename[scan.index]
     for s in scan.steps
         lhs = _stmt_lhs(s)
         base = lhs isa Symbol ? lhs : lhs.args[1]
         base in observed && continue
-        position = Expr(:call, GlobalRef(@__MODULE__, :_scan_position), nseeds,
-            length(step_values) + 1, lo, hi, index)
-        value = valueof(s, position)
+        value = valueof(s)
         if _is_sample(s)
             push!(step_values, gensym(:steps))
             drawn = gensym(:step)
-            push!(body, Expr(:(=), drawn, value))
-            values === nothing && push!(body, Expr(:(=), last(step_values),
+            push!(body, Expr(:(=), drawn, value), Expr(:(=), last(step_values),
                 Expr(:call, GlobalRef(@__MODULE__, :_scan_push), last(step_values), drawn)))
             value = drawn
         end
         push!(body, Expr(:(=), rename[base], lhs isa Symbol ? value :
             Expr(:call, GlobalRef(@__MODULE__, :_scan_push), rename[base], value)))
     end
-    values === nothing && append!(lines, (Expr(:(=), v,
-        Expr(:call, GlobalRef(@__MODULE__, :_scan_empty))) for v in step_values))
-    push!(lines, Expr(:for, Expr(:(=), index, Expr(:call, GlobalRef(Base, :(:)), lo, hi)),
-        Expr(:block, body...)))
+    append!(lines, (Expr(:(=), v, Expr(:call, GlobalRef(@__MODULE__, :_scan_empty)))
+        for v in step_values))
+    push!(lines, Expr(:for, Expr(:(=), rename[scan.index],
+        Expr(:call, GlobalRef(Base, :(:)), lo, hi)), Expr(:block, body...)))
     carried = Symbol[n for n in scan.states if !(n in observed)]
-    sampled = values === nothing ? Expr(:call, GlobalRef(@__MODULE__, :_scan_values),
-        Expr(:tuple, seed_values...), Expr(:tuple, step_values...)) : given
-    push!(lines, Expr(:tuple, (rename[n] for n in carried)..., sampled))
+    push!(lines, Expr(:tuple, (rename[n] for n in carried)...,
+        Expr(:tuple, seed_values...), Expr(:tuple, step_values...)))
     return carried, Expr(:let, Expr(:block), Expr(:block, lines...))
 end
 
@@ -290,7 +332,7 @@ function _activity_statements!(out, st, scope, ctx)
     body = _is_block_macro(st) ? st : _unwrap_trivia(st)
     key = n -> _activity_key(scope, n)
     domain = scope === nothing ? () : scope.domain
-    scan = scope === nothing ? _scan_statement(st) : nothing
+    scan = _scan_statement(st)
     if scan !== nothing
         # A recurrence writes the arrays it carries and reads the names
         # outside it. It is a term when it scores a value it does not draw
@@ -298,14 +340,17 @@ function _activity_statements!(out, st, scope, ctx)
         # definition otherwise.
         own = _collect_binders!(Set{Symbol}(), st)
         sampled = _scan_sampled(scan)
-        outputs = Any[n for n in scan.states]
-        reads = Any[r for r in _statement_value_reads!(Set{Symbol}(), st.args[end]) if !(r in own)]
-        given = n -> n in ctx.observed || n in ctx.inputs || n in ctx.written
-        moves = n -> n in own || (n in ctx.written && !(n in ctx.observed) && !(n in ctx.inputs))
+        outputs = Any[key(n) for n in scan.states]
+        reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), st.args[end])
+            if !(r in own)]
+        given = n -> (k = key(n); k in ctx.observed || k in ctx.inputs || k in ctx.written)
+        moves = n -> n in own ||
+            (k = key(n); k in ctx.written && !(k in ctx.observed) && !(k in ctx.inputs))
         moving = any(s -> _moving_restriction(s.args[3], moves), sampled)
         term = moving || any(s -> given(_merge_stem(_stmt_lhs(s))), sampled) ||
             any(given, scan.states)
         term && append!(reads, outputs)
+        append!(reads, domain)
         moving || !any(s -> _has_restriction(s.args[3]), sampled) ||
             (ctx.normalized[st] = _with_scan_laws(_normalized_restriction, st))
         union!(ctx.written, outputs)
@@ -351,8 +396,8 @@ function _activity_statements!(out, st, scope, ctx)
             return out
         end
     end
-    # A statement this analysis does not read (a recurrence in a `@plate`
-    # cell, a marginalized latent, another macro) keeps everything it writes
+    # A statement this analysis does not read (a marginalized latent, a
+    # recurrence of another shape, another macro) keeps everything it writes
     # and reads.
     outputs = Any[key(n) for n in _collect_binders!(Set{Symbol}(), body)]
     reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
@@ -448,7 +493,8 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         kind = roles.generated[k] ? :generated : roles.fitted[k] ? :fitted : :unreached
         kind === :generated && push!(removed, s.raw)
         scan = kind === :generated && s.kind === :sample ? _scan_statement(s.raw) : nothing
-        held = scan === nothing ? () : _scan_sites(scan)
+        held = scan === nothing ? () :
+            all(out -> out isa Symbol, s.outputs) ? _scan_sites(scan) : _cell_scan_sites(scan)
         append!(sites, held)
         for out in (s.outputs..., held...)
             out isa Symbol || continue
@@ -645,8 +691,11 @@ function _draw_declarations(stmts, observed; cell = false, factors = Set{Symbol}
     for st in stmts
         st isa LineNumberNode && continue
         loop = _plate_loop(st)
-        scan = cell ? nothing : _scan_statement(st)
-        if scan !== nothing
+        scan = _scan_statement(st)
+        if scan !== nothing && cell
+            foreach(n -> declare(n, st), scan.states)
+            continue
+        elseif scan !== nothing
             # Its carried arrays, and the vector of its sampled values.
             for n in (scan.states..., _scan_values_name(scan))
                 n in observed && continue
@@ -706,6 +755,12 @@ function _draw_plate_columns(loop; strict = true)
     for st in loop.args[2].args
         st isa LineNumberNode && continue
         inner = _plate_loop(st)
+        scan = _scan_statement(st)
+        if scan !== nothing
+            # The arrays the layout holds its sampled values in.
+            append!(columns, _cell_scan_sites(scan))
+            continue
+        end
         targets = if inner !== nothing
             _draw_plate_columns(inner; strict)
         elseif _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
@@ -736,13 +791,30 @@ end
 # value the draw takes from the parameters or the data is left out, so the
 # cell's reads of it at its index read that value. `keep(name)` keeps the
 # law of a sampled column, which a prior draw draws in the cell. Returns
-# `nothing` when no statement remains.
-function _draw_fitted_plate(st, keep)
+# `nothing` when no statement remains. A cell's recurrence draws its sampled
+# values when `keep` keeps their arrays. Otherwise it reads them, and
+# `offsets` receives what locates each cell's step values.
+function _draw_fitted_plate(st, keep, offsets)
     loop = _plate_loop(st)
+    index, domain = loop.args[1].args
     body = Any[]
     for s in loop.args[2].args
-        if _plate_loop(s) !== nothing
-            inner = _draw_fitted_plate(s, keep)
+        scan = _scan_statement(s)
+        if scan !== nothing
+            sites = _cell_scan_sites(scan)
+            if all(keep, sites)
+                push!(body, s)
+                continue
+            end
+            any(keep, sites) && _sfail("a draw supplies every sampled value of the " *
+                "recurrence of `$(first(scan.states))` in a `@plate` cell, or none")
+            name = _cell_scan_offsets_name(scan)
+            haskey(offsets, name) && _sfail("generation cannot tell apart two `@plate` " *
+                "recurrences that both carry `$(first(scan.states))` first")
+            offsets[name] = (; index, domain, scan, cell = loop.args[2])
+            push!(body, _cell_scan_read(s, scan, index, domain))
+        elseif _plate_loop(s) !== nothing
+            inner = _draw_fitted_plate(s, keep, offsets)
             inner === nothing || push!(body, inner)
         elseif s isa Expr && (_is_sample(s) || _is_broadcast_sample(s)) && !(_stmt_lhs(s) isa Symbol)
             keep(_merge_stem(_stmt_lhs(s))) && push!(body, s)
@@ -854,15 +926,42 @@ function _draw_plate_cell(plate, exports, mod, names, rng, cells)
     projected = [locals[n] for n in exports]
     cell_names = union(names, keys(cell_defs), (index,))
     nested = _draw_plate_values(cell_defs, order, projected, mod, cell_names, rng, cells)
-    lines = _draw_lines(projected, union(keys(cell_defs), keys(nested)); order) do n
+    # Each recurrence of the cell runs once, in the cell. The seeds and step
+    # values it draws leave the cell as the columns the layout holds them in.
+    scans = Dict{Symbol,Expr}()
+    flatten = Set{Symbol}()
+    order = copy(order)
+    seen = Base.IdSet{Any}()
+    for st in [cell_defs[n] for n in order]
+        scan = st isa Expr && !(st in seen) ? _scan_statement(st) : nothing
+        scan === nothing && continue
+        push!(seen, st)
+        carried, value = _draw_scan(scan, mod, cell_names, rng, ())
+        handle = gensym(:scan)
+        scans[handle] = value
+        push!(order, handle)
+        entry(k) = Expr(:call, GlobalRef(Base, :getindex), handle, k)
+        for (k, n) in enumerate(carried)
+            cell_defs[n] === st && (scans[n] = entry(k))
+        end
+        for (part, sites) in enumerate((_cell_scan_seed_sites(scan), _cell_scan_step_sites(scan))),
+                (j, site) in enumerate(sites)
+            scans[locals[site]] = Expr(:call, GlobalRef(Base, :getindex),
+                entry(length(carried) + part), j)
+            push!(order, locals[site])
+            part == 2 && push!(flatten, site)
+        end
+    end
+    lines = _draw_lines(projected, union(keys(cell_defs), keys(nested), keys(scans)); order) do n
         haskey(nested, n) && return nested[n]
+        haskey(scans, n) && return scans[n]
         _draw_rhs(cell_defs[n], n, mod, cell_names, rng)
     end
     body = Expr(:block, lines..., Expr(:tuple, projected...))
     reads = _closure_reads(Expr(:->, index, body))
     captures = sort!(collect(intersect(reads, union(names, (rng,), first.(cells)))); by=string)
     indices = _resolve_module_calls(_draw_axis_expr(domain), mod, names, :plate)
-    return (; index, body, captures, indices)
+    return (; index, body, captures, indices, flatten)
 end
 
 # The expression drawing a cell's records, and each exported column of it.
@@ -880,7 +979,10 @@ function _draw_plate_records!(expressions, cell, exports, cells)
         handle, Expr(:tuple, cell.captures...), cell.indices)
     for (k, n) in enumerate(exports)
         field = Expr(:call, Expr(:curly, GlobalRef(ReactiveKernels, :_PackIndex), k))
-        expressions[n] = Expr(:call, GlobalRef(Base, :map), field, rows)
+        column = Expr(:call, GlobalRef(Base, :map), field, rows)
+        # The cells' step values stand end to end.
+        expressions[n] = n in cell.flatten ?
+            Expr(:call, GlobalRef(@__MODULE__, :_scan_flatten), column) : column
     end
     return expressions
 end
@@ -911,15 +1013,16 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     # not supply. The others are read from the parameter draw.
     keep = prior ? (n -> n ∉ observed) : (n -> n in drawn && !(n in supplied))
     fitted_plates = Dict{Symbol,Any}()
+    offsets = Dict{Symbol,Any}()
     for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
-        kept = _draw_fitted_plate(st, keep)
+        kept = _draw_fitted_plate(st, keep, offsets)
         kept === nothing && continue
         for n in _draw_plate_columns(_plate_loop(kept); strict = false)
             fitted[n] === st && (fitted_plates[n] = kept)
         end
     end
     sites = union(parameters, drawn)
-    names = _collect_binders!(union(keys(fitted), src.inputs, sites), src.model)
+    names = _collect_binders!(union(keys(fitted), src.inputs, sites, keys(offsets)), src.model)
     # A submodel's private locals are reached through the binding of its
     # call; a repeated submodel returning a local directly can use the same
     # identifier for its return and for that local.
@@ -943,35 +1046,56 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     cells = Pair{Symbol,Any}[]
     plates = Dict{Symbol,Expr}()
     # Each recurrence runs once, as the loop it states, and gives its carried
-    # arrays and the vector of its sampled values. A prior draw draws them.
-    # At a parameter draw a fitted recurrence reads them from the draw, and a
-    # generated one draws them unless the caller supplies them.
+    # arrays and its sampled values. A prior draw draws them. At a parameter
+    # draw a generated recurrence draws them unless the caller supplies them,
+    # and a fitted one reads them from the draw.
     scans = Dict{Symbol,Expr}()
-    for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _scan_statement(st) !== nothing])
-        scan = _scan_statement(st)
+    seen = Base.IdSet{Any}()
+    for st in [fitted[n] for n in order]
+        scan = st isa Expr && !(st in seen) ? _scan_statement(st) : nothing
+        scan === nothing && continue
+        push!(seen, st)
         held = _scan_values_name(scan)
-        stored = Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(held))
         sampled = any(s -> !(_merge_stem(_stmt_lhs(s)) in observed), _scan_sampled(scan))
         centered = _scan_centered(scan)
         # The layout holds a centered recurrence's carried array itself:
         # nothing runs when the draw has it.
         !prior && sampled && centered &&
             (only(scan.states) in parameters || only(scan.states) in supplied) && continue
-        values = if prior || !sampled || centered || (held in drawn && !(held in supplied))
-            nothing
-        elseif held in parameters || held in supplied
-            stored
-        else
+        reading = !(prior || !sampled || centered || (held in drawn && !(held in supplied)))
+        reading && !(held in parameters || held in supplied) &&
             _sfail("generation reads the recurrence of `$(first(scan.states))`, whose sampled " *
                 "values the parameter draw does not hold")
-        end
-        carried, value = _draw_scan(st, scan, src.mod, names, rng, observed, values)
+        carried, value = _draw_scan(reading ? _scan_statement(_scan_read(st, scan)) : scan,
+            src.mod, names, rng, observed)
         handle = gensym(:scan)
         scans[handle] = value
-        for (k, n) in enumerate((carried..., held))
-            get(fitted, n, nothing) === st &&
-                (scans[n] = Expr(:call, GlobalRef(Base, :getindex), handle, k))
+        entry(k) = Expr(:call, GlobalRef(Base, :getindex), handle, k)
+        for (k, n) in enumerate(carried)
+            get(fitted, n, nothing) === st && (scans[n] = entry(k))
         end
+        reading || get(fitted, held, nothing) !== st || (scans[held] = Expr(:call,
+            GlobalRef(@__MODULE__, :_scan_values), entry(length(carried) + 1),
+            entry(length(carried) + 2)))
+    end
+    # Where each cell's step values start in the array a fitted `@plate`
+    # recurrence's layout holds them in: the cells' step counts, summed.
+    for (name, at) in offsets
+        isdisjoint(_statement_value_reads!(Set{Symbol}(), at.scan.hi),
+            setdiff(_activity_cell_locals(at.index, at.cell), (at.index,))) ||
+            _sfail("generation cannot count the steps of the recurrence of " *
+                "`$(first(at.scan.states))`: its bound reads a value its `@plate` cell computes")
+        cell, total = gensym(at.index), gensym(:offsets)
+        bound = _resolve_module_calls(_hsubst(at.scan.hi, Dict{Symbol,Symbol}(at.index => cell)),
+            src.mod, union(names, (cell,)), name)
+        first_step = _resolve_module_calls(at.scan.lo, src.mod, names, name)
+        scans[name] = Expr(:let, Expr(:block), Expr(:block,
+            Expr(:(=), total, Expr(:call, GlobalRef(@__MODULE__, :_cell_scan_offsets))),
+            Expr(:for, Expr(:(=), cell,
+                _resolve_module_calls(_draw_axis_expr(at.domain), src.mod, names, name)),
+                Expr(:block, Expr(:call, GlobalRef(@__MODULE__, :_cell_scan_offset!),
+                    total, bound, first_step))),
+            total))
     end
     function valueof(n, inputs, fitted_column)
         if haskey(plates, n)
