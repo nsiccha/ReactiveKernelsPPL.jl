@@ -38,7 +38,7 @@ dpmm = @rkppl begin
     y .~ Normal.(mu[z], s)
 end
 
-K = 15
+K = 50
 bound = marginalize(dpmm(; K, s0=5.0, s=1.0), :z) | (; y)
 built = build_kernel(bound)
 coordinate_names(built.layout)
@@ -97,17 +97,18 @@ invariant = [q == 1 ? fit.results[c].posterior_position[1, d] :
     divergent_percent=100 * divergent / size(positions, 2))
 ```
 
-The figure shows the posterior distribution of the number of occupied clusters. A posterior that puts most of its mass on three clusters recovers the generating structure; mass on four or more usually comes from a small cluster holding one or two observations from the tails of the larger ones.
+The figure shows the posterior distribution of the number of occupied clusters. It spreads over four to eight clusters rather than concentrating at the three that generated the data. That is the posterior of the Dirichlet process mixture itself, not of the truncation or the sampler. Its prior keeps opening clusters as observations accumulate, and a small cluster holding one or two observations from the tails of the larger ones costs the likelihood little, so the number of occupied clusters does not settle on the generating number as the data grow (Miller and Harrison, 2013, *A simple example of Dirichlet process mixture inconsistency for the number of components*).
 
 ```@example dpmm
-plot = data((; clusters=collect(1:K), probability)) *
+shown = 1:maximum(occupied)
+plot = data((; clusters=collect(shown), probability=probability[shown])) *
     mapping(:clusters => "Occupied clusters", :probability => "Posterior probability") *
     visual(BarPlot; color="#2a78d6")
 Tutorials.figure(plot, "dpmm-occupied-clusters",
-    "Posterior distribution of the number of occupied clusters among the 60 observations, truncation K = 15.")
+    "Posterior distribution of the number of occupied clusters among the 60 observations, truncation K = 50.")
 ```
 
-Whether two observations belong together is also label invariant. The first pair below comes from one generating cluster, the second from two clusters four units apart.
+Whether two observations belong together is also label invariant, and better determined than the number of clusters: a split of a generating cluster into a large and a small part leaves most pairs of its observations together. The first pair below comes from one generating cluster, the second from two clusters four units apart.
 
 ```@example dpmm
 same(i, j) = sum(z -> z[i] == z[j], assignments) / length(assignments)
@@ -123,19 +124,20 @@ The truncated model is the Dirichlet process mixture only if the last stick carr
 ```@example dpmm
 weights = prepare_query(built, bound, (:w,))
 last_weight = [weights(positions[:, j])[K] for j in axes(positions, 2)]
-(; median=quantile(last_weight, 0.5), largest=maximum(last_weight))
+(; median=quantile(last_weight, 0.5), largest=maximum(last_weight), most_occupied=maximum(occupied))
 ```
 
-If the largest last weight is not small, increase `K`: the fit costs time linear in `K`, and nothing else changes. With a concentration around one and 60 observations, `K = 15` leaves a last weight many orders of magnitude below any summary's precision.
+A bound near the number of occupied clusters is not enough. The concentration's posterior has a long right tail, and draws there occupy many more clusters than a typical draw (`most_occupied`) and leave mass on the sticks beyond them. With `K = 15`, in a run like this one, such draws use every cluster and leave the last stick a weight of up to about a quarter. `K = 50` keeps the last weight below `1e-3` in every draw, which the checks below assert. If the largest last weight is not small, increase `K`: the fit costs time linear in `K`, and nothing else changes.
 
 ## Checks
 
-The build fails unless every chain was admitted, the labels lie in range and the occupied-cluster probabilities form a distribution.
+The build fails unless every chain was admitted, the labels lie in range, the occupied-cluster probabilities form a distribution and the last stick's weight is below `1e-3` in every draw.
 
 ```@example dpmm
 @assert length(fit.results) == chains
 @assert all(z -> all(in(1:K), z), assignments)
 @assert sum(probability) ≈ 1
+@assert maximum(last_weight) < 1e-3
 Tutorials.receipt("dirichlet-process-mixture"; checks=(
     admitted=length(fit.results), divergent,
     mode=argmax(counts), largest_last_weight=maximum(last_weight),
