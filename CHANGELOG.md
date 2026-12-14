@@ -35,6 +35,15 @@ diagonal scale, as the SMC pilot does. Before, it ran Pathfinder from `u0` on
 the continuous conditional of the initial integer state, which the first
 sweep replaces, and started from a Pathfinder draw.
 
+The new example page "Dirichlet process mixture" fits a truncated
+stick-breaking mixture with its labels summed out (`@scan` weights,
+`marginalize(model, :z)`, WarmupHMC's quorum completion sampler) and recovers
+the number of occupied clusters, co-clustering probabilities and the mass in
+the last stick; `test/test_dirichlet_process_mixture.jl` checks its density
+against plain Julia and against every assignment of a short series, its
+Enzyme gradient against central differences, and that `K` and the number of
+observations change no generated code.
+
 ## 0.2.19
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source

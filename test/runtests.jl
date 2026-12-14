@@ -65,6 +65,7 @@ const _PPL_TEST_FILES = (
     "test_gibbs_slice.jl",
     "test_integer_array_marginal.jl",
     "test_integer_shared_marginal.jl",
+    "test_dirichlet_process_mixture.jl",
     "test_parameter_metadata.jl",
     "test_host_transform_numbers.jl",
     "test_preprocessing.jl",
