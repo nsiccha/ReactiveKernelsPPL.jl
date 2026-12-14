@@ -17,14 +17,23 @@ const TWO = @rkppl begin
     y .~ Bernoulli.(logistic.(X * a .+ Z * b))
 end
 const HIERARCHICAL = @rkppl begin
-    beta[axes(X, 2)] .~ Normal.(0, tau)
     tau ~ Exponential(1.0)
+    beta[axes(X, 2)] .~ Normal.(0, tau)
     y .~ Bernoulli.(logistic.(X * beta))
 end
 const POSITIVE = @rkppl begin
-    beta[axes(X, 2)] .~ Exponential.(tau)
     tau ~ Exponential(1.0)
+    beta[axes(X, 2)] .~ Exponential.(tau)
     y .~ Bernoulli.(logistic.(X * beta))
+end
+# One cell per group in part of the groups: the last group has no data.
+const GROUPED_PART = @rkppl begin
+    mu ~ Normal(0, 5)
+    tau ~ Exponential(5)
+    theta[1:J] .~ Normal.(mu, tau)
+    @plate for j in 2:K
+        y[j] .~ Normal.(theta[j], 1)
+    end
 end
 const PLAIN = @rkppl begin
     m ~ Normal(0, 3)
@@ -301,6 +310,26 @@ unchecked_state(problem, u) = PPL.CoordinateState(problem, copy(u), ())
         @test isnan(PPL.coordinate_logdensity(state, 3, 0.5))
         @test all(j -> isfinite(PPL.coordinate_logdensity(state, j + 2, 0.5)), 2:d.J)
     end
+end
+
+@testset "a loop over part of the groups moves only its own groups" begin
+    rng = Xoshiro(22)
+    y = [randn(rng, n) for n in (2, 4, 1, 3)]
+    J, K = 4, 3
+    plan = GROUPED_PART(; J, K) | (; y)
+    u0 = [0.2, log(1.5), (0.3 .* randn(rng, J))...]
+    problem = PPL.prepare_coordinate_conditional(build_kernel(plan), plan, u0)
+    # The loop's positions 2:3 are not the vector's: they are its gather key.
+    @test [(b.range, length(b.cells), length(b.parts)) for b in problem.blocks] ==
+        [(3:(J + 2), 1, 1)]
+    state = PPL.coordinate_state(problem, u0)
+    mu, tau = u0[1], exp(u0[2])
+    for j in 1:J, z in (-0.4, 1.3)
+        rows = j in 2:K ? y[j] : Float64[]
+        @test PPL.coordinate_logdensity(state, j + 2, z) ≈ normal_logpdf(z, mu, tau) +
+            sum(normal_logpdf(x, z, 1.0) for x in rows; init=0.0)
+    end
+    @test exercise!(rng, state; sweeps=10, trials=3).worst < 1e-9
 end
 
 @testset "group rows from a gather index" begin
