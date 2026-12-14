@@ -1,8 +1,230 @@
 # Native forward sampling runs at a query boundary. Its program retains ordinary
 # Julia broadcasts and calls the same author bindings that the density resolved.
-# The authored program a prior draw reads, as lowering expanded it.
-_draw_source(ast, mod, inputs, observed, scopes) =
-    (ast, _DrawSource(ast, mod, copy(inputs), copy(observed), scopes), scopes)
+# ── Roles by activity analysis ──────────────────────────────────────────
+# Which unobserved sampled sites the sampler fits follows from the program, as
+# in StanBlocks, never from an annotation. An observation is a sampled site the
+# caller conditioned on. A likelihood term is an observation's law, a density
+# factor, or a statement this analysis does not read. A site whose value
+# reaches a likelihood term is a parameter. A site that reaches none is a
+# generated quantity: it has no coordinate and no density, and a query draws
+# it from the values it reads. A definition that reads a generated quantity is
+# generated with it. With no likelihood term nothing is sampled.
+#
+# The analysis runs once per lowering, on the expanded authored program and
+# before any other lowering step, in time linear in the program: one traversal
+# lists what each statement writes and reads, one reachability from the
+# likelihood terms marks the fitted statements, and one closure from the
+# unreached sites marks the generated ones. The fitted program is the authored
+# one without its generated statements, so the density and its gradient
+# compute nothing of them.
+
+# One top-level statement or one statement of a `@plate` cell.
+struct _ActivityStatement
+    raw::Any               # the statement, compared by identity
+    kind::Symbol           # :sample, :term or :define
+    outputs::Vector{Any}   # model names (Symbol) or cell locals ((plate, Symbol))
+    reads::Vector{Any}     # the same keys, with the enclosing plates' domains
+end
+
+# A cell's loop variable and bare names belong to its plate. The arrays it
+# writes by index are the model's.
+struct _ActivityScope
+    id::Int
+    locals::Set{Symbol}
+    domain::Vector{Any}
+    parent::Union{Nothing,_ActivityScope}
+end
+
+_activity_key(::Nothing, name::Symbol) = name
+function _activity_key(scope::_ActivityScope, name::Symbol)
+    while scope !== nothing
+        name in scope.locals && return (scope.id, name)
+        scope = scope.parent
+    end
+    return name
+end
+
+function _activity_cell_locals(index::Symbol, cell::Expr)
+    locals = Set{Symbol}((index,))
+    for st in cell.args
+        st isa Expr && !_is_block_macro(st) || continue
+        st = _unwrap_trivia(st)
+        st isa Expr || continue
+        if _is_sample(st) || _is_broadcast_sample(st)
+            st.args[2] isa Symbol && push!(locals, st.args[2])
+        elseif Meta.isexpr(st, :(=), 2)
+            lhs = st.args[1]
+            Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+            lhs isa Symbol && push!(locals, lhs)
+            Meta.isexpr(lhs, :tuple) && union!(locals, (a for a in lhs.args if a isa Symbol))
+        end
+    end
+    return locals
+end
+
+# An unnormalized restriction's mass is a density factor on whatever its law
+# and bounds read. Over the model's inputs alone that mass is a constant.
+function _moving_restriction(rhs, written, key)
+    restricted(e) = e isa Expr && (((Meta.isexpr(e, :call) || _is_dotted_call(e)) &&
+        first(e.args) === :restricted) || any(restricted, e.args))
+    restricted(rhs) || return false
+    return any(r -> key(r) in written, _statement_value_reads!(Set{Symbol}(), rhs))
+end
+
+function _activity_statements!(out, st, scope, ctx)
+    loop = _plate_loop(st)
+    if loop !== nothing
+        index, domain = loop.args[1].args
+        reads = scope === nothing ? Any[] : copy(scope.domain)
+        for r in _statement_value_reads!(Set{Symbol}(), domain)
+            push!(reads, _activity_key(scope, r))
+        end
+        id = (ctx.plates[] += 1)
+        inner = _ActivityScope(id, _activity_cell_locals(index, loop.args[2]), reads, scope)
+        foreach(s -> _activity_statements!(out, s, inner, ctx), loop.args[2].args)
+        return out
+    end
+    st isa Expr || return out
+    body = _is_block_macro(st) ? st : _unwrap_trivia(st)
+    key = n -> _activity_key(scope, n)
+    domain = scope === nothing ? () : scope.domain
+    if body isa Expr && (_is_sample(body) || _is_broadcast_sample(body))
+        lhs = body.args[2]
+        names = _sampled_lhs_names!(Set{Symbol}(), lhs)
+        if !isempty(names)
+            outputs = Any[key(n) for n in names]
+            reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
+            # A law on an observation, on a value another statement already
+            # gives, or on an input is a term of the density, and so is a
+            # restriction whose mass moves. A term reads the value it scores.
+            term = any(k -> k in ctx.observed || k in ctx.inputs || k in ctx.written, outputs) ||
+                _moving_restriction(body.args[3], ctx.written, key)
+            term || filter!(r -> !(r in outputs), reads)
+            append!(reads, domain)
+            union!(ctx.written, outputs)
+            push!(out, _ActivityStatement(st, term ? :term : :sample, outputs, reads))
+            return out
+        end
+    elseif Meta.isexpr(body, :(=), 2)
+        lhs = body.args[1]
+        Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+        names = _collect_lhs_binders!(Set{Symbol}(), lhs)
+        if !isempty(names)
+            outputs = Any[key(n) for n in names]
+            reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body.args[2])]
+            # An indexed write reads its index expressions.
+            for r in _statement_value_reads!(Set{Symbol}(), lhs)
+                k = key(r)
+                k in outputs || push!(reads, k)
+            end
+            append!(reads, domain)
+            union!(ctx.written, outputs)
+            push!(out, _ActivityStatement(st, :define, outputs, reads))
+            return out
+        end
+    end
+    # A statement this analysis does not read (a recurrence, a marginalized
+    # latent, another macro) keeps everything it writes and reads.
+    outputs = Any[key(n) for n in _collect_binders!(Set{Symbol}(), body)]
+    reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
+    append!(reads, outputs)
+    append!(reads, domain)
+    union!(ctx.written, outputs)
+    push!(out, _ActivityStatement(st, :term, outputs, reads))
+    return out
+end
+
+# The statements of `ast` and, for each, whether it is generated. `inputs` are
+# the names the caller supplies and `observed` those it conditions on.
+function _activity_roles(ast::Expr, inputs, observed)
+    ctx = (; inputs, observed, written = Set{Any}(), plates = Ref(0))
+    statements = _ActivityStatement[]
+    foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
+    writers = Dict{Any,Vector{Int}}()
+    readers = Dict{Any,Vector{Int}}()
+    for (k, s) in enumerate(statements)
+        foreach(o -> push!(get!(() -> Int[], writers, o), k), s.outputs)
+        foreach(r -> push!(get!(() -> Int[], readers, r), k), s.reads)
+    end
+    # Every statement a likelihood term reads, through any chain of values.
+    fitted = falses(length(statements))
+    queue = Int[k for (k, s) in enumerate(statements) if s.kind === :term]
+    while !isempty(queue)
+        k = pop!(queue)
+        fitted[k] && continue
+        fitted[k] = true
+        for r in statements[k].reads, w in get(writers, r, ())
+            fitted[w] || push!(queue, w)
+        end
+    end
+    # The unreached sites are drawn. A definition that reads a draw, or that
+    # writes a name a generated statement writes, is generated with it.
+    generated = falses(length(statements))
+    queue = Int[k for (k, s) in enumerate(statements) if s.kind === :sample && !fitted[k]]
+    while !isempty(queue)
+        k = pop!(queue)
+        generated[k] && continue
+        generated[k] = true
+        for o in statements[k].outputs, users in (get(readers, o, ()), get(writers, o, ())), j in users
+            fitted[j] || generated[j] || statements[j].kind !== :define || push!(queue, j)
+        end
+    end
+    return statements, generated
+end
+
+# The program without the statements in `removed`. A plate whose cell keeps
+# no statement is removed with them.
+function _without_statements(st, removed::Base.IdSet)
+    st in removed && return nothing
+    loop = _plate_loop(st)
+    loop === nothing && return st
+    body = Any[]
+    changed = false
+    for s in loop.args[2].args
+        kept = _without_statements(s, removed)
+        kept === nothing ? (changed = true) : push!(body, kept)
+        kept === s || (changed = true)
+    end
+    changed || return st
+    all(s -> s isa LineNumberNode, body) && return nothing
+    return Expr(:macrocall, st.args[1], st.args[2],
+        Expr(:for, loop.args[1], Expr(:block, body...)))
+end
+
+# The authored program a draw reads, as lowering expanded it, and the program
+# the sampler fits: the authored one without its generated quantities.
+# `omitted` are the responses a model call leaves without a value. Such a
+# response is no observation. One that is generated is neither an input nor
+# an observation afterwards, and is removed from both sets.
+function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}())
+    statements, generated = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted))
+    removed = Base.IdSet{Any}()
+    names = Symbol[]
+    sites = Symbol[]
+    for (k, s) in enumerate(statements)
+        generated[k] || continue
+        push!(removed, s.raw)
+        for out in s.outputs
+            out isa Symbol || continue
+            out in names || push!(names, out)
+            s.kind === :sample && !(out in sites) && push!(sites, out)
+        end
+    end
+    fitted = ast
+    fitted_scopes = scopes
+    if !isempty(removed)
+        fitted = Expr(:block)
+        for st in ast.args
+            kept = _without_statements(st, removed)
+            kept === nothing || push!(fitted.args, kept)
+        end
+        fitted_scopes = filter(s -> s.binding ∉ names, scopes)
+        setdiff!(inputs, intersect(omitted, sites))
+        setdiff!(observed, intersect(omitted, sites))
+    end
+    source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes, names, sites)
+    return fitted, source, fitted_scopes
+end
 
 """
     sampling_draw(rng, rhs)
@@ -113,10 +335,11 @@ function _draw_site(st, name, mod, names, rng)
     return Expr(:call, GlobalRef(@__MODULE__, draw), rng, law, shape)
 end
 
-struct _NativeDrawQuery{F,D,L}
+struct _NativeDrawQuery{Role,F,D,L}
     program::F
     inputs::D
     layout::L
+    paths::Dict{Symbol,Tuple{Vararg{Symbol}}}
 end
 
 # Read one physical site or an axis from the current binding, including the
@@ -376,21 +599,29 @@ function _draw_plate_records!(expressions, cell, exports, cells)
     return expressions
 end
 
-function _prepare_prior(plan::StructuralPlan)
+# A native draw of the authored program. `:prior` draws every unobserved
+# sampled site jointly: the sampler's parameters and the sampled generated
+# quantities. `:generated` draws the generated quantities that activity
+# analysis found (`_draw_source`) at a supplied parameter draw.
+function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
     layout = assign_layout(plan)
+    prior = R === :prior
     observed = union(src.observed, plan.conditioned, (r.response for r in plan.responses))
     # A factor on a computed value changes the joint law, even when every
     # individual declaration can be sampled.
-    any(p -> p.name ∉ observed, plan.factors) &&
+    prior && any(p -> p.name ∉ observed, plan.factors) &&
         _sfail("the prior has a density factor on a computed value; supply a normalized joint generation law")
     fitted, order = _draw_declarations(src.model.args, observed;
         factors = Set(p.name for p in plan.factors))
-    # The columns of each plate that its cell gives a draw: its definitions
-    # and its unobserved sampled columns.
-    keep = n -> n ∉ observed
+    parameters = Set(e.name for e in layout.entries)
+    drawn = Set(src.generated_sites)
+    # The sampled columns each plate's cell draws: in a prior draw every
+    # unobserved one, at a parameter draw the generated ones. The others are
+    # read from the parameters.
+    keep = prior ? (n -> n ∉ observed) : (n -> n in drawn)
     fitted_plates = Dict{Symbol,Any}()
     for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
         kept = _draw_fitted_plate(st, keep)
@@ -399,20 +630,29 @@ function _prepare_prior(plan::StructuralPlan)
             fitted[n] === st && (fitted_plates[n] = kept)
         end
     end
-    sites = Set(e.name for e in layout.entries)
+    sites = union(parameters, drawn)
     names = _collect_binders!(union(keys(fitted), src.inputs, sites), src.model)
-    outputs = [n for n in order if n in sites]
-    for n in sites
+    # A submodel's private locals are reached through the binding of its
+    # call; a repeated submodel returning a local directly can use the same
+    # identifier for its return and for that local.
+    paths = _scope_name_paths(src.scopes)
+    roots = Set(s.binding for s in src.scopes if length(s.path) == 1)
+    outputs = prior ? [n for n in order if n in sites] :
+        [n for n in src.generated if !haskey(paths, n) || n in roots]
+    for n in (prior ? sites : drawn)
         haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
     end
     rng = gensym(:rng)
     data = gensym(:inputs)
+    params = gensym(:parameters)
     inputs = Symbol[]
     cells = Pair{Symbol,Any}[]
     plates = Dict{Symbol,Expr}()
     function valueof(n, inputs, fitted_column)
         if haskey(plates, n)
             plates[n]
+        elseif !prior && n in parameters
+            Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
         elseif n in observed || !haskey(fitted, n)
             push!(inputs, n)
             Expr(:call, GlobalRef(Base, :getproperty), data, QuoteNode(n))
@@ -458,34 +698,61 @@ function _prepare_prior(plan::StructuralPlan)
             (Expr(:(=), first(cell), Expr(:ref, Expr(:., bundle, QuoteNode(:cells)), k))
              for (k, cell) in enumerate(cells))...)
     end
-    expr = Expr(:->, Expr(:tuple, rng, bundle), Expr(:block, lines..., result))
+    arguments = prior ? Expr(:tuple, rng, bundle) : Expr(:tuple, rng, bundle, params)
+    expr = Expr(:->, arguments, Expr(:block, lines..., result))
     compiled = ReactiveKernels.compile(expr)
     program = isempty(cells) ? compiled : ReactiveKernels._ArrayFunction(compiled)
-    return _NativeDrawQuery{typeof(program),typeof(values),typeof(layout)}(program, values, layout)
+    merge!(paths, layout.name_paths)
+    return _NativeDrawQuery{R,typeof(program),typeof(values),typeof(layout)}(
+        program, values, layout, paths)
 end
 
 """
     prepare_prior(bound)
 
 Prepare native joint prior generation from a bound authored model. Calling
-`q(rng)` returns one constrained parameter NamedTuple. `q(rng, count)` returns
-a vector of independent joint realizations. Both use a private copy of the
-explicit stream. Pass a draw to `unconstrain(target_layout, draw)` for replay
-on a compatible design. Each stochastic dependency is evaluated once.
+`q(rng)` returns one constrained NamedTuple of every unobserved sampled site:
+the sampler's parameters and the sampled generated quantities. `q(rng, count)`
+returns a vector of independent joint realizations. Both use a private copy of
+the explicit stream. Pass a draw to `unconstrain(target_layout, draw)` for
+replay on a compatible design. Each stochastic dependency is evaluated once.
 """
-prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_prior, plan)
+prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:prior))
 prepare_prior(bound::RKPPLBoundModel) = prepare_prior(bind_data(bound))
 
-function _prior_draw(q, rng)
-    flat = q.program(rng, q.inputs)
-    return _scoped_draw_values(q.layout, collect(pairs(flat)))
-end
-(q::_NativeDrawQuery)(rng) = Base.invokelatest(_prior_draw, q, copy(rng))
-function (q::_NativeDrawQuery)(rng, count::Integer)
+"""
+    prepare_generated(bound)
+
+Prepare the model's generated quantities as a native query. A generated
+quantity is an unobserved sampled site whose value reaches no observation and
+no density factor, or a definition that reads such a site. The model's
+activity analysis finds them when it lowers: no annotation marks them. They
+add no sampler coordinate and no density, and the density and its gradient
+compute nothing of them.
+
+Call `q(u, rng)` with packed sampler coordinates, or `q(draw, rng)` with
+their constrained NamedTuple. It returns every generated quantity under its
+authored name, drawn in dependency order and once per `@plate` cell, using a
+copy of the RNG. A model with nothing observed has no coordinates: call
+`q(Float64[], rng)`, or use [`prepare_prior`](@ref).
+"""
+prepare_generated(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:generated))
+prepare_generated(bound::RKPPLBoundModel) = prepare_generated(bind_data(bound))
+
+_draw_values(q, flat) = isempty(q.paths) ? flat :
+    _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])
+
+_prior_draw(q, rng) = _draw_values(q, q.program(rng, q.inputs))
+(q::_NativeDrawQuery{:prior})(rng) = Base.invokelatest(_prior_draw, q, copy(rng))
+function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
     count >= 0 || throw(ArgumentError("draw count must be nonnegative"))
     stream = copy(rng)
     return Base.invokelatest(map, _ -> _prior_draw(q, stream), 1:count)
 end
+(q::_NativeDrawQuery{:generated})(u::AbstractVector, rng) = q(constrain(q.layout, u), rng)
+(q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng) = _draw_values(q,
+    Base.invokelatest(q.program, copy(rng), q.inputs, _flat_draw_values(q.layout, draw)))
+
 function ReactiveKernels.code_expr(q::_NativeDrawQuery)
     f = q.program
     return ReactiveKernels._program_expression(f isa ReactiveKernels._ArrayFunction ? f.native : f)

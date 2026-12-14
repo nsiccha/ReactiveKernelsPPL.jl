@@ -1220,7 +1220,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
-    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
+    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes; omitted = unsupplied)
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
     setdiff!(data, observed_parameters)

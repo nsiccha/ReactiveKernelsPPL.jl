@@ -1183,6 +1183,10 @@ struct _DrawSource
     inputs::Set{Symbol}
     observed::Set{Symbol}
     scopes::Vector{SubmodelScope}
+    # The model names activity analysis found to be generated quantities,
+    # in statement order, and those of them a `~` draws (`_draw_source`).
+    generated::Vector{Symbol}
+    generated_sites::Vector{Symbol}
 end
 
 """
