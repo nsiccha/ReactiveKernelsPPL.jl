@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.54
+
+When a sampled parameter falls outside its law’s domain, a truncated
+density now returns `-Inf` and contributes zero to the gradient. For
+example, `truncated(Chi(nu), lo, hi)` at `nu <= 0` and a truncated
+`Weibull` with nonpositive shape or scale could throw a `DomainError`
+or return `NaN`. Scalar and array priors, scan steps and observations
+now skip the interval probability when the base density rejects the point.
+Exporting guarded truncations with `jax_source(...; float_type = Float32)`
+requires ReactiveKernels 0.2.52 or later.
+
 ## 0.2.53
 
 `restore_draws(f, names)` documents its result for a definition that returns

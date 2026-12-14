@@ -6600,7 +6600,7 @@ function _vector_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
     pre = Expr[]
     corr = _support_correction(family, threaded_support, argvals; pre, stem = name,
         open_bounds)
-    corr === nothing || (cell = :($cell + $corr))
+    cell = _normalized_density(cell, corr)
     if conditioned || get(SAMPLED_SUPPORT, family, nothing) === :integer
         cell = _conditioned_support_guard(tv, threaded_support,
             isempty(pre) ? cell : Expr(:block, pre..., cell))
@@ -6774,6 +6774,23 @@ function _support_correction(family::Symbol, ov::SupportOverride, argvals;
     return :(log(2))  # :positive half
 end
 
+# A law's log density `base` plus its support correction `corr` (from
+# `_support_correction`, or minus an observation's truncation mass). Where the
+# law already rejects the point, `base == -Inf`, the sum is `-Inf` and the
+# correction is not evaluated: a lazy branch, so neither the value nor the
+# derivative reads it. That is the case at a parameter outside the law's
+# domain, which DistributionKernels answers with `-Inf` and a zero slope while
+# its tails, and so the mass, keep their standalone behaviour there: a
+# `DomainError`, or a zero mass whose `-Inf + Inf` is `NaN` (decision
+# `0ltkp6f`). A constant correction (a half prior's `log(2)`) reads no tail.
+function _normalized_density(base, corr)
+    corr === nothing && return base
+    (corr isa Real || corr == :(log(2))) && return :($base + $corr)
+    density = ReactiveKernels._kernel_gensym(:_ppl_law_logdensity)
+    return Expr(:block, :($density = $base),
+        :($density == -Inf ? -Inf : $density + $corr))
+end
+
 # One normalized scalar prior body, shared by parameter and hyper-prior slots.
 function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], conditioned = false,
         float64_args = ())
@@ -6797,7 +6814,7 @@ function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], co
     guarded = conditioned || _integer_parameter(p)
     local_pre = guarded ? Expr[] : pre
     corr = _support_correction(p.family, p.support_override, argvals; pre = local_pre, stem = p.name)
-    rhs = corr === nothing ? base : :($base + $corr)
+    rhs = _normalized_density(base, corr)
     return guarded ? _conditioned_support_guard(p.name, p.support_override,
         isempty(local_pre) ? rhs : Expr(:block, local_pre..., rhs)) : rhs
 end
@@ -7011,7 +7028,7 @@ function _scan_density!(pre::Vector{Expr}, st, translate, x, stem::Symbol)
         (st.support[1], map(translate, Base.tail(st.support))...) : st.support
     base = _family_logpdf_expr(st.family, args, x)
     corr = _support_correction(st.family, support, args; pre, stem)
-    return corr === nothing ? base : :($base + $corr)
+    return _normalized_density(base, corr)
 end
 
 # The model values a scan's seeds and steps may read by name: parameters,

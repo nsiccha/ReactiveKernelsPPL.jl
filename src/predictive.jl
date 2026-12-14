@@ -18,17 +18,35 @@ _has_logpdf_call(ex) = ex isa Expr && ex.head !== :(->) &&
     (_is_logpdf_call(ex) || any(_has_logpdf_call, ex.args))
 _is_minus_infinity(ex) = ex == -Inf || ex == :(-Inf)
 
+# Matches `_normalized_density`'s lazy `-Inf` guard (`d == -Inf ? -Inf : d + corr`)
+# when `corr` adds a truncation mass without another `logpdf` call.
+function _is_normalized_density_guard(ex, name::Symbol)
+    Meta.isexpr(ex, :if, 3) || return false
+    cond, a, b = ex.args
+    Meta.isexpr(cond, :call, 3) && cond.args[1] === :(==) &&
+        cond.args[2] === name && _is_minus_infinity(cond.args[3]) || return false
+    _is_minus_infinity(a) || return false
+    Meta.isexpr(b, :call, 3) && b.args[1] in (:+, :-) &&
+        b.args[2] === name && !_has_logpdf_call(b.args[3])
+end
+
 # The RK distribution object whose `logpdf` IS the cell's density at the
 # response `y`, or `nothing`. The density may sit inside support guards
 # (`cond ? density : -Inf`), the clamp law's tail arms (`y <= lo ?
 # log(cdf(lo)) : density`) and, for truncation, minus the log mass inside the
-# bounds: the evidence algebra of `evidence.jl`. A density that computes
-# anything else with the object's `logpdf` (a hurdle, a mixture, a weight)
-# has no such object, so it is not drawn from one.
+# bounds (directly or behind `_normalized_density`'s lazy `-Inf` guard): the
+# evidence algebra of `evidence.jl`. A density that computes anything else with
+# the object's `logpdf` (a hurdle, a mixture, a weight) has no such object, so
+# it is not drawn from one.
 function _endpoint_density(ex, y::Symbol, kind::Symbol)
     ex isa Expr || return nothing
     if Meta.isexpr(ex, :block)
         body = filter(a -> !(a isa LineNumberNode), ex.args)
+        if kind === :truncated && length(body) == 2 &&
+                Meta.isexpr(body[1], :(=), 2) && body[1].args[1] isa Symbol &&
+                _is_normalized_density_guard(body[2], body[1].args[1])
+            return _endpoint_density(body[1].args[2], y, kind)
+        end
         length(body) == 1 || return nothing
         return _endpoint_density(only(body), y, kind)
     elseif _is_logpdf_call(ex)
