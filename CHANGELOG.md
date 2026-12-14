@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.2.6
 
-Two reads of data at a position the program decides at run time now give
+Three reads of data at a position the program decides at run time now give
 Julia's value; each was refused before, never computed wrongly.
 
 - An observed integer indexes as a sampled one does. With `k ~
@@ -31,6 +31,16 @@ Julia's value; each was refused before, never computed wrongly.
 - A law may read data at an integer parameter again: `y .~
   Normal.(centers[z], s)` with `centers` as data. From 0.2.0 it was refused
   unless the model named the value first.
+- An entry of data at a bound number's position, `v[n]` or `v[n - 1]` with
+  `n` bound as an integer, reads as written in a law argument, as it already
+  did in a definition. Before, lowering refused it ("does not read in a law
+  argument yet"), and so it refused the definition `r = v[n - 1]` that its
+  message suggested when `r` was read beside a sampled value (`r .+ m`).
+  An endpoint beside the number, `v[end - n + 2]` or `v[begin + n - 2]`,
+  reads its entry too, in a law or a definition; before, binding refused
+  even the definition with "references unknown name end". Like the
+  definition, an `n` that is no valid position raises Julia's own
+  `BoundsError` or `ArgumentError` when the density runs.
 
 ## 0.2.5
 

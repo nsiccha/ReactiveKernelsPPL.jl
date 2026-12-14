@@ -4318,9 +4318,22 @@ function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
     end
     for i in ex.args[2:end]
         (i === :(:) || _is_endpoint_position(i) || _is_range_position(i)) && continue
-        _collect_assignment_refs!(refs, i, plan, label, bound)
+        _collect_position_refs!(refs, i, plan, label, bound)
     end
     return nothing
+end
+
+# The names a position reads. `end` and `begin` are the indexed array's
+# endpoints, never names, also beside a bound number (`v[end - n + 2]`).
+function _collect_position_refs!(refs, i, plan, label, bound::Bool)
+    _is_endpoint(i) && return nothing
+    if Meta.isexpr(i, :call) && _symbol_in(i.args[1], _ENDPOINT_OPS)
+        for a in i.args[2:end]
+            _collect_position_refs!(refs, a, plan, label, bound)
+        end
+        return nothing
+    end
+    return _collect_assignment_refs!(refs, i, plan, label, bound)
 end
 
 # A lazy branch (`c ? a : b`, `if`/`elseif`, `&&`, `||`) in a definition is
