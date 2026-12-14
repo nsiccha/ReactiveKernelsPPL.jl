@@ -33,6 +33,16 @@ ordinary numerical RHS values retain [`sampling_logdensity`](@ref).
 """
 sampling_distribution_graph(constructor, arguments::Tuple) = nothing
 
+# The object the Distributions extension maps `BetaBinomial(n, alpha, beta)` to.
+# RK's `beta_binomial` reads its count at an Int port; this scores any Real
+# value as Distributions' logpdf does, -Inf off the integer support 0:n, like
+# DistributionKernelSources' `_binomial_distribution` for `Binomial(n, p)`.
+@kernel _beta_binomial_distribution(n::Int, alpha::Float64, beta::Float64) = begin
+    logpdf(observed)::Float64 =
+        DistributionKernelSources._integer_observation(observed) && (0 <= observed) && (observed <= n) ?
+            DistributionKernelSources.beta_binomial(n, alpha, beta).logpdf(Int(observed)) : -Inf
+end
+
 """
     LogDensity(f, args...)
 
