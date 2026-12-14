@@ -134,6 +134,9 @@ function _coordinate_scalars(statements, selected, readers, spans, layout)
     return scalars
 end
 
+# Base's `*`, bare or as the surface qualifies an authored product.
+_is_matrix_product(f) = f === :* || f == GlobalRef(Base, :*)
+
 # Statements `name = A * w` where `w` is a packed view and `A` is constant in
 # the coordinates. Any other product stays as emitted and is recomputed.
 function _coordinate_products(statements, views)
@@ -143,7 +146,7 @@ function _coordinate_products(statements, views)
         name = _assigned_name(st)
         name === nothing && continue
         rhs = st.args[2]
-        Meta.isexpr(rhs, :call, 3) && rhs.args[1] === :* || continue
+        Meta.isexpr(rhs, :call, 3) && _is_matrix_product(rhs.args[1]) || continue
         A, w = rhs.args[2], rhs.args[3]
         A isa Symbol && w isa Symbol && haskey(views, w) && A ∉ dependent || continue
         lo, hi = views[w::Symbol]
@@ -171,30 +174,38 @@ _is_named_callee(f, name::Symbol) = f === name ||
 # the plate has one row per element), `key` when its element `i` is the
 # vector's element `key[i]` (a gather by `key`, a port or statement in `named`
 # that no coordinate moves, outside `moving`), and `nothing` for any other
-# read. `seen` stops a cycle of names.
-function _coordinate_operand(statements, x, roots, moving, named, seen = Set{Symbol}())
+# read. The positions a response's loop selects, `_ppl_range_values(v, key)`,
+# are a gather by `key`, or `v` itself when `key` is in `positions`, the names
+# that hold every position in order. `seen` stops a cycle of names.
+function _coordinate_operand(statements, x, roots, moving, named, positions,
+        seen = Set{Symbol}())
     if x isa Symbol
         x in roots && return _CoordinateCell()
         x in seen && return nothing
         push!(seen, x)
         st = _named_statement(statements, x)
         return st === nothing ? nothing :
-            _coordinate_operand(statements, st.args[2], roots, moving, named, seen)
+            _coordinate_operand(statements, st.args[2], roots, moving, named, positions, seen)
     end
     if Meta.isexpr(x, :call, 3) && _is_named_callee(x.args[1], :_ppl_rows) &&
             !_gibbs_reads(x.args[3], moving)
         # `_ppl_rows(v, n)` is `v` when `v` holds one Float64 per row, and
         # broadcasts `v` otherwise. Preparation checks the plate's length, so
         # a broadcast single element is no aligned operand.
-        return _coordinate_operand(statements, x.args[2], roots, moving, named, seen)
+        return _coordinate_operand(statements, x.args[2], roots, moving, named, positions, seen)
+    end
+    if Meta.isexpr(x, :call, 3) && _is_named_callee(x.args[1], :_ppl_range_values) &&
+            x.args[3] in positions
+        return _coordinate_operand(statements, x.args[2], roots, moving, named, positions, seen)
     end
     gather = Meta.isexpr(x, :ref, 2) ? (x.args[1], x.args[2]) :
-        Meta.isexpr(x, :call, 3) && _is_named_callee(x.args[1], :_readonly_gather) ?
+        Meta.isexpr(x, :call, 3) && (_is_named_callee(x.args[1], :_readonly_gather) ||
+            _is_named_callee(x.args[1], :_ppl_range_values)) ?
         (x.args[2], x.args[3]) : nothing
     if gather !== nothing
         source, key = gather
         key isa Symbol && key in named && key ∉ moving || return nothing
-        return _coordinate_operand(statements, source, roots, moving, named, seen) isa
+        return _coordinate_operand(statements, source, roots, moving, named, positions, seen) isa
             _CoordinateCell ? key : nothing
     end
     return nothing
@@ -210,7 +221,7 @@ end
 # holds its index, and `nothing` otherwise. `direct` says every operand reading
 # the block is one of its vector values itself, which a cell reads as a number
 # at its row; any other read keeps row bookkeeping per call.
-function _coordinate_term_plate(statements, term, roots, plates, reached, moving, named)
+function _coordinate_term_plate(statements, term, roots, plates, reached, moving, named, positions)
     term isa Symbol || return nothing
     total = _named_statement(statements, term)
     total === nothing && return nothing
@@ -225,7 +236,7 @@ function _coordinate_term_plate(statements, term, roots, plates, reached, moving
     read, direct = nothing, true
     for argument in source.args[1].args[2:end]
         _gibbs_reads(argument, reached) || continue
-        how = _coordinate_operand(statements, argument, roots, moving, named)
+        how = _coordinate_operand(statements, argument, roots, moving, named, positions)
         how === nothing && return nothing
         read === nothing || read === how || return nothing
         read = how
@@ -365,6 +376,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         Meta.isexpr(argument, :(::)) && (argument = argument.args[1])
         argument isa Symbol && push!(named, argument)
     end
+    positions = _gibbs_position_names(statements, plan)
     # Vector blocks: packed ranges no other read can reach. Each term that
     # reads a block's vector is classified from the program; one preparation
     # of the emitted program then measures, on this binding, the ranges, the
@@ -374,7 +386,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         roots = Set{Symbol}(entry.second)
         reached = _gibbs_dependents(statements, roots)
         [(term, _coordinate_term_plate(statements, term, roots, readers.plates, reached,
-            dependent, named)) for term in terms if _gibbs_reads(term, reached)]
+            dependent, named, positions)) for term in terms if _gibbs_reads(term, reached)]
     end for entry in readers.ranges]
     candidates = unique!([how for entries in found for (_, how) in entries if how !== nothing])
     gather_keys = unique!(Symbol[how[2] for how in candidates if how[2] isa Symbol])

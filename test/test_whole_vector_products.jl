@@ -150,7 +150,8 @@ end
         e
     end
     @test err isa Union{ContractValidationError,ReactiveKernelsPPL.SurfaceLoweringError}
-    @test occursin("not elementwise", sprint(showerror, err))
+    @test occursin("`f = r * c` calls `*(::Vector{Float64}, ::Vector{Float64})`, which Julia does not define",
+        sprint(showerror, err))
 end
 
 end # module

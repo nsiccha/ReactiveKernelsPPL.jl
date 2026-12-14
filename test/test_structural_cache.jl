@@ -174,14 +174,14 @@ const _SCACHE_LEAVES = [
         lx = log.(x .+ 3)
         y .~ Normal.(a .+ lx, 1.0)
     end), (; x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]),
-        [(; x = ["p", "q", "r"], y = [0.1, 0.2, 0.3]) => "not numeric"]),
+        [(; x = ["p", "q", "r"], y = [0.1, 0.2, 0.3]) => "an argument is text, not a number"]),
     # An `ifelse` condition column: Bool.
     (@rkppl(begin
         a ~ Normal(0, 1)
         m = ifelse.(flag, x, 0.0)
         y .~ Normal.(a .+ m, 1.0)
     end), (; flag = [true, false, true], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]),
-        [(; flag = [1, 0, 1], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]) => "must be Bool"]),
+        [(; flag = [1, 0, 1], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]) => "the condition must be `true` or `false`"]),
     # A literal position of a declared array: inside its data-sized axis.
     (@rkppl(begin
         z[1:K] .~ Normal.(0, 1)

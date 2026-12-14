@@ -55,8 +55,8 @@ _int_pcols() = Dict{Symbol,AbstractVector}(:y => copy(_INT_YP),
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), 5.0)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), 5.0)
             end, (:y, :x); conditioned = (:y, :x))
         r = only(plan.responses)
         @test r.family === GaussianFam
@@ -75,8 +75,8 @@ _int_pcols() = Dict{Symbol,AbstractVector}(:y => copy(_INT_YP),
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), hi)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), hi)
             end, (:y, :x, :hi); conditioned = (:y, :x, :hi))
         r = only(plan.responses)
         @test r.family === GaussianFam
@@ -130,8 +130,8 @@ _int_pcols() = Dict{Symbol,AbstractVector}(:y => copy(_INT_YP),
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ weighted.(interval_censored.(Normal.(mu, s), hi), w)
                 s ~ Exponential(1)
+                y .~ weighted.(interval_censored.(Normal.(mu, s), hi), w)
             end, (:y, :x, :hi, :w); conditioned = (:y, :x, :hi, :w))
         r = only(plan.responses)
         @test r.weights === :w
@@ -141,10 +141,12 @@ _int_pcols() = Dict{Symbol,AbstractVector}(:y => copy(_INT_YP),
     @testset "rejections" begin
         # Missing upper.
         # refused: interval_censored without an upper endpoint (malformed call)
-        @test_throws SurfaceLoweringError lower_rkppl(quote
+        @test_throws "takes `interval_censored.(Normal.(mu, sigma), hi)`" lower_rkppl(quote
+                a ~ Normal(0, 1)
+                b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s))
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s))
             end, (:y, :x); conditioned = (:y, :x))
         # Evidence is Gaussian/Poisson-only (slice 1 family gate).
         # admitted: interval-censored evidence over Bernoulli (non-Gaussian/Poisson families; 'slice 1 family gate') (todo `0ze68k8`)
@@ -160,8 +162,8 @@ _int_pcols() = Dict{Symbol,AbstractVector}(:y => copy(_INT_YP),
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), hi)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), hi)
             end, (:y, :x, :hi); conditioned = (:y, :x, :hi))
         bad = _int_gcols()
         bad[:y] = copy(_INT_HI)
@@ -194,8 +196,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), 5.0)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), 5.0)
             end, _int_gcols())
         q = (a = 0.5, b = -0.25, s = 1.3)
         want = _int_gauss_oracle(_INT_YG, _INT_X, fill(5.0, 6), q.a,
@@ -207,8 +209,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), hi)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), hi)
             end, _int_gcols())
         q = (a = 0.5, b = -0.25, s = 1.3)
         want = _int_gauss_oracle(_INT_YG, _INT_X, _INT_HI, q.a,
@@ -222,8 +224,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ weighted.(interval_censored.(Normal.(mu, s), hi), w)
                 s ~ Exponential(1)
+                y .~ weighted.(interval_censored.(Normal.(mu, s), hi), w)
             end, cols)
         q = (a = 0.5, b = -0.25, s = 1.3)
         mu = q.a .+ q.b .* _INT_X
@@ -281,8 +283,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), 5.0)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), 5.0)
             end, _int_gcols(), (a = 0.5, b = -0.25, s = 1.3))
     end
     @testset "gaussian column upper" begin
@@ -290,8 +292,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), hi)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), hi)
             end, _int_gcols(), (a = 0.5, b = -0.25, s = 1.3))
     end
     @testset "poisson literal upper" begin
@@ -424,8 +426,8 @@ end
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 mu = a .+ b .* x
-                y .~ interval_censored.(Normal.(mu, s), hi)
                 s ~ Exponential(1)
+                y .~ interval_censored.(Normal.(mu, s), hi)
             end, _int_i1_cols())
         @test coordinate_names(lay) ==
             [:a, :b, :s]

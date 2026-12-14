@@ -263,25 +263,23 @@ end
         e
     end
     @test err isa ContractValidationError
-    @test occursin("has size (3, 2) but its prior arg1 has size (2, 2)",
+    @test occursin("its laws, of size (2, 2), do not broadcast with its left side, of size (3, 2)",
         sprint(showerror, err))
     # Refused: a 2×3 value cannot broadcast over the 3×2 array either
-    # (principle 3). A data-only definition is checked at binding; a value
-    # the graph computes is checked where it is computed.
+    # (principle 3), whether it is data or reads a sampled value (decision
+    # `0qvzfus`).
     data = merge(_apd_data(), Dict(:LOC => _APD_LOC))
     @test_throws ContractValidationError _apd_build(:(begin
         M = permutedims(LOC)
         B[1:3, 1:2] .~ Normal.(M, 1)
         y .~ Normal.(B[k, 1], 0.7)
     end), data)
-    fx = _apd_build(:(begin
+    @test_throws ContractValidationError _apd_build(:(begin
         a ~ Normal(0, 1)
         M = permutedims(LOC) .+ a
         B[1:3, 1:2] .~ Normal.(M, 1)
         y .~ Normal.(B[k, 1], 0.7)
     end), data)
-    q = prepare_query(fx.built, fx.bound, :prior)
-    @test_throws DimensionMismatch Base.invokelatest(q, zeros(fx.built.layout.total))
     # Julia broadcasts a 3-vector over the rows of a 3×2 array.
     @test bind_data(plan, merge(_apd_data(), Dict(:M => [0.1, 0.2, 0.3]))) isa StructuralPlan
 end
