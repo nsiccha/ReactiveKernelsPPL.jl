@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.6
+
+Two reads of data at a position the program decides at run time now give
+Julia's value; each was refused before, never computed wrongly.
+
+- An observed integer indexes as a sampled one does. With `k ~
+  Categorical(w)` conditioned on `k = 2`, `y .~ Normal.(centers[k], s)`,
+  `centers[k] .+ m`, `r = centers[k]` and a declared array's `mu[k]` read
+  entry 2, whatever law observes `k`. Before, binding refused them with
+  "indexes by k, which reads a real-valued parameter". An observed `2.0` or
+  `true` is no index in Julia, and binding refuses it with "is observed as a
+  Float64, not an integer".
+- A law may read data at an integer parameter again: `y .~
+  Normal.(centers[z], s)` with `centers` as data. From 0.2.0 it was refused
+  unless the model named the value first.
+
 ## 0.2.5
 
 `Distributions.BetaBinomial(n, α, β)`, the three-argument shape form that BRM
