@@ -281,7 +281,7 @@ end
 
 # Broadcasting repeats an axis of length one, so several cells read one element
 # of `z`: one class per row of a matrix, or one entry beside every row. Those
-# cells share their class. Until 0.2.5 each cell summed over a class of its own.
+# cells share their class. Before 0.2.6 each cell summed over a class of its own.
 @testset "cells that share an element are not summed apart" begin
     Y = reshape(collect(1.0:12), 4, 3) ./ 6
     y = Y[:, 1]

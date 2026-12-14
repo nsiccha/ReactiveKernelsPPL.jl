@@ -528,30 +528,22 @@ end
         mu = a .+ w
         y .~ Normal.(mu, 1.0)
     end), (:y, :x); conditioned = (:y, :x)); true)
-    # A data matrix whose columns do not match the array.
-    # The active product keeps Base's dimension error at execution.
-    mismatch = bindm(:(begin
+    # A data matrix whose columns do not match the array: Julia's
+    # DimensionMismatch, reported when the data is bound.
+    @test_throws "incompatible dimensions for matrix multiplication" bindm(:(begin
         w[1:2] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         mu = a .+ B * w
         y .~ Normal.(mu, 1.0)
     end), (; y, B = _av_B()))
-    mismatch_built = build_kernel(mismatch)
-    @test_throws DimensionMismatch Base.invokelatest(
-        prepare_query(mismatch_built, mismatch, :sampler),
-        zeros(mismatch_built.layout.total))
-    # A vector where `B * w` needs a matrix.
-    # refused: vector * vector for B * w is a Julia MethodError (wrong data,
-    # P3), raised by Julia when the model is first evaluated (RKPPL 0.1.291).
-    vector_b = bindm(:(begin
+    # A vector where `B * w` needs a matrix: vector * vector is a Julia
+    # MethodError, reported when the data is bound (decision `0qvzfus`).
+    @test_throws "calls `*(::Vector{Float64}, ::Vector{Float64})`" bindm(:(begin
         w[1:3] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         mu = a .+ B * w
         y .~ Normal.(mu, 1.0)
     end), (; y, B = x))
-    vector_b_built = build_kernel(vector_b)
-    @test_throws MethodError Base.invokelatest(
-        prepare_query(vector_b_built, vector_b, :sampler), fill(0.1, vector_b_built.layout.total))
     # Out-of-bounds literal position.
     # refused: out-of-bounds literal index z[4] (BoundsError)
     @test_throws ContractValidationError bindm(:(begin

@@ -228,19 +228,18 @@ end
     for K in 1:6
         P = K * (K - 1) ÷ 2
         u = [-1.2 + 0.35k for k in 1:P]
-        z = tanh.(u)
         L = PPL.lkj_chol_constrain(u, K)
-        diagonal = [L[j, j] for j in 1:K]
-        @test PPL._ppl_lkj_lower(z, diagonal, K, P) == L
-        @test PPL._ppl_lkj_upper(z, diagonal, K, P) == permutedims(L)
+        logdiagonal = PPL._ppl_lkj_logdiagonal(u, K, P)
+        @test PPL._ppl_lkj_lower(u, logdiagonal, K, P) == L
+        @test PPL._ppl_lkj_upper(u, logdiagonal, K, P) == permutedims(L)
         for (rows_of, whole) in ((PPL._ppl_lkj_lower_rows, L),
                                  (PPL._ppl_lkj_upper_rows, permutedims(L)))
             for r in 1:K
-                @test rows_of(r, z, diagonal, K, P) == whole[r:r, :]
+                @test rows_of(r, u, logdiagonal, K, P) == whole[r:r, :]
             end
             rows = [K, 1, K, max(1, K - 1)]
-            @test rows_of(rows, z, diagonal, K, P) == whole[rows, :]
-            @test rows_of(Int[], z, diagonal, K, P) == whole[Int[], :]
+            @test rows_of(rows, u, logdiagonal, K, P) == whole[rows, :]
+            @test rows_of(Int[], u, logdiagonal, K, P) == whole[Int[], :]
         end
     end
 
