@@ -946,28 +946,45 @@ _is_dotted_operator_call(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
     ex.args[1] isa Symbol && ex.args[1] !== :. && startswith(String(ex.args[1]), ".")
 
 function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol};
-        data_axes::Bool, symbolic_data::Bool = false, throw_conflicts::Bool = false)
+        data_axes::Bool, symbolic_data::Bool = false, throw_conflicts::Bool = false,
+        walked = _walked_definitions())
     # As with _canonical_expr, infer recursive expression analysis on its own.
     return Base.inferencebarrier(_value_metadata)(
-        plan, ex, seen, data_axes, symbolic_data, throw_conflicts)::_OS.ValueInfo
+        plan, ex, seen, data_axes, symbolic_data, throw_conflicts, walked)::_OS.ValueInfo
 end
 
-# The definitions one recorded walk has walked: by name and the walk's
-# settings, the names the walk was inside (they decide where it stops) with
-# the definition's metadata. A location that reads one definition through
-# each of its terms (`b[g, 1] .+ b[g, 2] .* x1 .+ …`) walks it once.
-const _WalkedDefinitions =
-    Dict{Tuple{Symbol,Bool,Bool,Bool},Vector{Tuple{Set{Symbol},_OS.ValueInfo}}}
+# The definitions one walk has walked: the metadata of each, by name and the
+# walk's settings. A location that reads one definition through each of its
+# terms (`b[g, 1] .+ b[g, 2] .* x1 .+ …`) walks it once, and so does a chain
+# whose every step reads the one before twice, which has `2^n` read paths.
+#
+# A walk stops at a name it is already inside (`stops` counts how often), so
+# metadata that met such a stop holds only from inside the same names, which
+# it is kept with. Any other definition leads back to none of them, and its
+# metadata holds wherever it is read (`nothing`). A declared size is data
+# alone, so reading one leads back to no definition of the walk either.
+mutable struct _WalkedDefinitions
+    const definitions::Dict{Tuple{Symbol,Bool,Bool,Bool},
+        Vector{Tuple{Union{Nothing,Set{Symbol}},_OS.ValueInfo}}}
+    stops::Int
+end
+_WalkedDefinitions() = _WalkedDefinitions(
+    Dict{Tuple{Symbol,Bool,Bool,Bool},
+        Vector{Tuple{Union{Nothing,Set{Symbol}},_OS.ValueInfo}}}(), 0)
 
+# One table for everything a recorded analysis walks, else one per walk.
 function _walked_definitions()
     scratch = _data_facts_scratch()
-    return scratch === nothing ? nothing :
+    return scratch === nothing ? _WalkedDefinitions() :
         get!(_WalkedDefinitions, scratch, _untyped(:walked_definitions))::_WalkedDefinitions
 end
 
 function _walked_definition(walked::_WalkedDefinitions, key, seen::Set{Symbol})
-    for (inside, info) in get(walked, key, ())
-        inside == seen && return info
+    for (inside, info) in get(walked.definitions, key, ())
+        inside === nothing && return info
+        inside == seen || continue
+        walked.stops += 1
+        return info
     end
     return nothing
 end
@@ -976,7 +993,8 @@ end
 # decide) is a `_data_fact`, so `_value_axes` keeps a name's axes with the
 # facts they follow from.
 function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
-        data_axes::Bool, symbolic_data::Bool, throw_conflicts::Bool)
+        data_axes::Bool, symbolic_data::Bool, throw_conflicts::Bool,
+        walked::_WalkedDefinitions)
     ex isa Number && return _OS.known_info(ex)
     if _is_bound_value_call(ex)
         # A caller's value: bound data supplies its type and shape.
@@ -989,7 +1007,10 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
             _OS.ValueInfo(; axes = ())
     end
     if ex isa Symbol
-        ex in seen && return _OS.ValueInfo()
+        if ex in seen
+            walked.stops += 1
+            return _OS.ValueInfo()
+        end
         symbolic_data && haskey(plan.columns, ex) &&
             return _symbolic_data_metadata(plan.columns[ex], ex)
         data_axes && haskey(plan.columns, ex) &&
@@ -1025,19 +1046,17 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         i === nothing || return _parameter_metadata(plan.parameters[i], Any[])
         d = _find_definition(plan, ex; derived = data_axes || symbolic_data)
         d === nothing && return _OS.ValueInfo()
-        walked = _walked_definitions()
         key = (ex, data_axes, symbolic_data, throw_conflicts)
-        if walked !== nothing
-            known = _walked_definition(walked, key, seen)
-            known === nothing || return known
-        end
-        inside = walked === nothing ? seen : copy(seen)
+        known = _walked_definition(walked, key, seen)
+        known === nothing || return known
+        stops = walked.stops
         push!(seen, ex)
         r = _value_metadata(plan, d.expr, seen; data_axes, symbolic_data,
-            throw_conflicts)
+            throw_conflicts, walked)
         delete!(seen, ex)
-        walked === nothing ||
-            push!(get!(() -> Tuple{Set{Symbol},_OS.ValueInfo}[], walked, key), (inside, r))
+        inside = walked.stops == stops ? nothing : copy(seen)
+        push!(get!(() -> Tuple{Union{Nothing,Set{Symbol}},_OS.ValueInfo}[],
+            walked.definitions, key), (inside, r))
         return r
     end
     ex isa Expr || return _OS.ValueInfo()
@@ -1059,7 +1078,7 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
                 axes = (Base.OneTo(n),))
         end
     end
-    meta(a) = _value_metadata(plan, a, seen; data_axes, symbolic_data, throw_conflicts)
+    meta(a) = _value_metadata(plan, a, seen; data_axes, symbolic_data, throw_conflicts, walked)
     # A row declaration keeps the plate's authored label axis. Its assembly
     # receives the declared width explicitly; no cell is run to discover it.
     # These are model declaration axes, just like `_level_plate_axis` above.
@@ -1371,27 +1390,24 @@ _model_level_gather(plan::StructuralPlan, g) = g isa Symbol &&
 _is_value_position(plan::StructuralPlan, i) =
     !_is_scalar_position(i) && (i isa Symbol || Meta.isexpr(i, :call)) &&
     _structural(plan, (:is_value_position, i); columns = :none) do
-        _is_position_term(plan, i, Set{Symbol}())
+        _is_position_term(plan, i, Dict{Symbol,Bool}())
     end
 
-function _is_position_term(plan::StructuralPlan, i, seen::Set{Symbol})
+function _is_position_term(plan::StructuralPlan, i, known::Dict{Symbol,Bool})
     (i isa Int || _is_endpoint(i)) && return true
     if i isa Symbol
-        i in seen && return false
-        defs = filter(a -> a.name === i, plan.assignments)
-        isempty(defs) && return false
-        push!(seen, i)
-        r = all(defs) do a
-            _is_bound_value_call(a.expr) ? !_is_bound_array_value_call(a.expr) :
-                (a.expr isa Int || Meta.isexpr(a.expr, :call)) &&
-                    _is_position_term(plan, a.expr, seen)
+        return _definition_answer!(known, i) do
+            defs = filter(a -> a.name === i, plan.assignments)
+            !isempty(defs) && all(defs) do a
+                _is_bound_value_call(a.expr) ? !_is_bound_array_value_call(a.expr) :
+                    (a.expr isa Int || Meta.isexpr(a.expr, :call)) &&
+                        _is_position_term(plan, a.expr, known)
+            end
         end
-        delete!(seen, i)
-        return r
     end
     return Meta.isexpr(i, :call) && length(i.args) >= 2 &&
         _symbol_in(i.args[1], _ENDPOINT_OPS) &&
-        all(a -> _is_position_term(plan, a, seen), i.args[2:end])
+        all(a -> _is_position_term(plan, a, known), i.args[2:end])
 end
 
 # An index of one element: a literal position or a bound number's.
@@ -1890,29 +1906,28 @@ end
 
 # Can `ex` hold a matrix once data are bound? False only when every value it
 # reads elementwise is a number, a scalar parameter or a bound vector.
-function _may_hold_matrix(ex, plan::StructuralPlan, active = Set{Symbol}())
+function _may_hold_matrix(ex, plan::StructuralPlan,
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return false
     if ex isa Symbol
         haskey(plan.columns, ex) && return !(plan.columns[ex] isa Union{Number,AbstractVector})
-        ex in active && return false
-        i = findfirst(d -> d.name === ex, plan.derived)
-        j = findfirst(a -> a.name === ex, plan.assignments)
-        rhs = i !== nothing ? plan.derived[i].expr :
-            j !== nothing ? plan.assignments[j].expr : nothing
-        # A parameter is a number; a plate latent or scan state a vector.
-        rhs === nothing && return _is_array_param(plan, ex)
-        push!(active, ex)
-        r = _may_hold_matrix(rhs, plan, active)
-        delete!(active, ex)
-        return r
+        return _definition_answer!(known, ex) do
+            i = findfirst(d -> d.name === ex, plan.derived)
+            j = findfirst(a -> a.name === ex, plan.assignments)
+            rhs = i !== nothing ? plan.derived[i].expr :
+                j !== nothing ? plan.assignments[j].expr : nothing
+            # A parameter is a number; a plate latent or scan state a vector.
+            rhs === nothing ? _is_array_param(plan, ex) :
+                _may_hold_matrix(rhs, plan, known)
+        end
     end
     ex isa Expr || return true
     if _is_dotted_call(ex)
         ex.args[1] isa GlobalRef && return true
-        return any(a -> _may_hold_matrix(a, plan, active), ex.args[2].args)
+        return any(a -> _may_hold_matrix(a, plan, known), ex.args[2].args)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             (_symbol_in(ex.args[1], ELEMENTWISE_OPS) || _symbol_in(ex.args[1], (:+, :-)))
-        return any(a -> _may_hold_matrix(a, plan, active), ex.args[2:end])
+        return any(a -> _may_hold_matrix(a, plan, known), ex.args[2:end])
     end
     return true
 end

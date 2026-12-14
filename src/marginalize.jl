@@ -687,18 +687,18 @@ _entry_shape(v) = !(v isa AbstractVector) ? :unknown :
 
 # Shapes of the whole program's names: declarations, definitions, bound data.
 function _toplevel_shape_leaf(names::_MarginalNames, values)
-    active = Set{Symbol}()
+    # Each definition's shape, worked out at its first read; one read inside
+    # its own definition is unknown.
+    shapes = Dict{Symbol,Symbol}()
     function leaf(ex)
         if ex isa Symbol
             haskey(values, ex) && return _value_shape(values[ex])
             ex in names.scalars && return :scalar
             ex in names.arrays && return :vector
             if haskey(names.defs, ex)
-                ex in active && return :unknown
-                push!(active, ex)
-                sh = _shape_of(names.defs[ex], leaf)
-                delete!(active, ex)
-                return sh
+                haskey(shapes, ex) && return shapes[ex]
+                shapes[ex] = :unknown
+                return shapes[ex] = _shape_of(names.defs[ex], leaf)
             end
             ex in (:pi, :π, :ℯ, :Inf, :NaN) && return :scalar
             return :unknown
@@ -721,19 +721,19 @@ end
 # the whole program counts only as one value.
 function _cell_shape_leaf(names::_MarginalNames, values, ivar, defs, outputs, drawn, observations)
     top = _toplevel_shape_leaf(names, values)
-    active = Set{Symbol}()
-    through(f, name, value) = begin
-        name in active && return :unknown
-        push!(active, name)
-        sh = f(value)
-        delete!(active, name)
-        sh
+    # As for the whole program's definitions: each value's shape, and whether
+    # it aligns as an index, worked out at its first read.
+    known = Dict{Tuple{Symbol,Symbol},Symbol}()
+    through(f, role::Symbol, name::Symbol, value) = begin
+        haskey(known, (role, name)) && return known[(role, name)]
+        known[(role, name)] = :unknown
+        known[(role, name)] = f(value)
     end
     shape(ex) = _shape_of(ex, leaf)
     # A vector index supplies the filter's time axis only when it selects one
     # entry per observation. Follow cell aliases without evaluating a predictor.
     function gather_index(ex)
-        ex isa Symbol && haskey(defs, ex) && return through(gather_index, ex, defs[ex])
+        ex isa Symbol && haskey(defs, ex) && return through(gather_index, :index, ex, defs[ex])
         Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar || return :unknown
         column = ex.args[1]
         column isa Symbol && !haskey(defs, column) && !haskey(outputs, column) ||
@@ -751,11 +751,11 @@ function _cell_shape_leaf(names::_MarginalNames, values, ivar, defs, outputs, dr
     function leaf(ex)
         if ex isa Symbol
             (ex === ivar || ex in drawn) && return :scalar
-            haskey(defs, ex) && return through(shape, ex, defs[ex])
+            haskey(defs, ex) && return through(shape, :definition, ex, defs[ex])
             return top(ex) === :scalar ? :scalar : :unknown
         elseif Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar && ex.args[1] isa Symbol
             a = ex.args[1]
-            haskey(outputs, a) && return through(shape, a, outputs[a])
+            haskey(outputs, a) && return through(shape, :output, a, outputs[a])
             haskey(values, a) && return _entry_shape(values[a])
             a in names.plate_arrays && return :unknown
             return top(a) === :vector ? :scalar : :unknown

@@ -93,15 +93,12 @@ function _cell_numbers(ivar::Symbol, body, scalars::Set{Symbol}, data::Set{Symbo
     return numbers
 end
 
-function _cell_proven_number(ex, numbers::_CellNumbers, active = Set{Symbol}())
+function _cell_proven_number(ex, numbers::_CellNumbers,
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return true
     if ex isa Symbol
-        if haskey(numbers.definitions, ex)
-            ex in active && return false
-            push!(active, ex)
-            result = _cell_proven_number(numbers.definitions[ex], numbers, active)
-            delete!(active, ex)
-            return result
+        haskey(numbers.definitions, ex) && return _definition_answer!(known, ex) do
+            _cell_proven_number(numbers.definitions[ex], numbers, known)
         end
         return ex in numbers.scalars
     end
@@ -121,7 +118,7 @@ function _cell_proven_number(ex, numbers::_CellNumbers, active = Set{Symbol}())
         Symbol(chopprefix(String(head), ".")) : head
     (op in ELEMENTWISE_FNS || op in (:+, :-, :*, :/, :^, :tanh) ||
         haskey(_AUXILIARY_LINKS, op)) || return false
-    return all(a -> _cell_proven_number(a, numbers, active), args)
+    return all(a -> _cell_proven_number(a, numbers, known), args)
 end
 
 _cell_number(value, numbers::_CellNumbers) = _cell_proven_number(value, numbers)
@@ -536,7 +533,21 @@ const _CELL_SCALAR_CALLS = (:+, :-, :*, :/, :^, :exp, :log, :log1p, :expm1,
     :sqrt, :abs, :abs2, :tanh, :logistic, :logit, :log10, :sin, :cos,
     :min, :max, :inv)
 
-function _cell_latent_shape(ex, cx::_CellShapes, active::Set{Symbol} = Set{Symbol}())
+# The shapes one walk has worked out, of the names it has read: a cell's locals,
+# the model's definitions and the plate's defined entries. A name read twice is
+# walked once; one read inside its own definition has no shape.
+struct _CellShapeWalk
+    shapes::Dict{Tuple{Symbol,Symbol},Any}
+end
+_CellShapeWalk() = _CellShapeWalk(Dict{Tuple{Symbol,Symbol},Any}())
+
+function _cell_named_shape(key::Tuple{Symbol,Symbol}, value, cx, walk::_CellShapeWalk)
+    haskey(walk.shapes, key) && return walk.shapes[key]
+    walk.shapes[key] = (nothing, "`$(last(key))` is read inside its own definition")
+    return walk.shapes[key] = _cell_latent_shape(value, cx, walk)
+end
+
+function _cell_latent_shape(ex, cx::_CellShapes, walk::_CellShapeWalk = _CellShapeWalk())
     ex isa Number && return :scalar
     Meta.isexpr(ex, :call) &&
         ex.args[1] === GlobalRef(@__MODULE__, :_one_distribution_argument) && return :scalar
@@ -545,17 +556,13 @@ function _cell_latent_shape(ex, cx::_CellShapes, active::Set{Symbol} = Set{Symbo
         return Expr(:call, GlobalRef(Base, :axes), ex)
     if ex isa Symbol
         k = findlast(l -> first(l) === ex, cx.locals)
-        k === nothing || return _cell_latent_shape(last(cx.locals[k]), cx, active)
+        k === nothing || return _cell_named_shape((:local, ex), last(cx.locals[k]), cx, walk)
         ex in cx.scope.scalars && return :scalar
         # A free name reads its module constant, as `Inf` does.
         !haskey(cx.scope.definitions, ex) && isdefined(Base, ex) &&
             getfield(Base, ex) isa Number && return :scalar
-        if haskey(cx.scope.definitions, ex) && !(ex in active)
-            push!(active, ex)
-            shape = _cell_latent_shape(cx.scope.definitions[ex], cx, active)
-            delete!(active, ex)
-            return shape
-        end
+        haskey(cx.scope.definitions, ex) && return _cell_named_shape((:definition, ex),
+            cx.scope.definitions[ex], cx, walk)
         return (nothing, "`$ex` is not data, a scalar parameter or a cell value")
     end
     if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol && ex.args[2] === cx.ivar
@@ -565,12 +572,8 @@ function _cell_latent_shape(ex, cx::_CellShapes, active::Set{Symbol} = Set{Symbo
             return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_axes), dims, pos)
         end
         name = ex.args[1]
-        if haskey(cx.defined, name) && !(name in active)
-            push!(active, name)
-            shape = _cell_latent_shape(cx.defined[name], cx, active)
-            delete!(active, name)
-            return shape
-        end
+        haskey(cx.defined, name) && return _cell_named_shape((:entry, name),
+            cx.defined[name], cx, walk)
     end
     if ex.head === :ref && all(i -> i isa Integer, ex.args[2:end])
         return :scalar
@@ -579,20 +582,20 @@ function _cell_latent_shape(ex, cx::_CellShapes, active::Set{Symbol} = Set{Symbo
     if ex.head === :ref && ex.args[1] isa Symbol &&
             !any(l -> first(l) === ex.args[1], cx.locals) &&
             !(ex.args[1] in cx.scalars) && !haskey(cx.arrays, ex.args[1])
-        return _cell_read_shape(ex.args[1], ex.args[2:end], cx, active)
+        return _cell_read_shape(ex.args[1], ex.args[2:end], cx, walk)
     end
     dotted = _is_dotted_call(ex) ? ex.args[2].args :
         Meta.isexpr(ex, :call) && ex.args[1] isa Symbol &&
             startswith(string(ex.args[1]), ".") ? ex.args[2:end] : nothing
     if dotted !== nothing
         return _cell_broadcast_shape(Any[Meta.isexpr(a, :call, 2) && a.args[1] === :Ref ?
-            :scalar : _cell_latent_shape(a, cx, active) for a in dotted])
+            :scalar : _cell_latent_shape(a, cx, walk) for a in dotted])
     end
     if Meta.isexpr(ex, :call) && ex.args[1] isa Symbol
         f = ex.args[1]
         f in REDUCTION_FNS && length(ex.args) == 2 && return :scalar
         f in _CELL_SCALAR_CALLS && return _cell_call_shape(f,
-            Any[_cell_latent_shape(a, cx, active) for a in ex.args[2:end]])
+            Any[_cell_latent_shape(a, cx, walk) for a in ex.args[2:end]])
     end
     return (nothing, "`$ex` computes from sampled values, and its shape is " *
         "not known before sampling")
@@ -605,6 +608,10 @@ function _cell_call_shape(f::Symbol, shapes)
     end
     all(s -> s === :scalar, shapes) && return :scalar
     f in (:+, :-, :*, :/) || return (nothing, "`$f` of an array is not elementwise")
+    # `+` and `-` of arrays keep their broadcast shape, and one array scaled by
+    # numbers keeps its own (`_ppl_cell_latent_call_axes`).
+    f in (:+, :-) && return _cell_broadcast_shape(shapes)
+    count(s -> s !== :scalar, shapes) == 1 && return only(filter(s -> s !== :scalar, shapes))
     return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_call_axes),
         QuoteNode(f), (s === :scalar ? :(()) : s for s in shapes)...)
 end
@@ -613,11 +620,11 @@ end
 # Julia indexes an array of numbers to a number at scalar indices, and to
 # the indices' shapes otherwise. Data a definition computes from must hold
 # numbers too, which binding checks.
-function _cell_read_shape(name::Symbol, idx, cx::_CellShapes, active::Set{Symbol})
+function _cell_read_shape(name::Symbol, idx, cx::_CellShapes, walk::_CellShapeWalk)
     name in cx.scope.data && return (nothing, "`$name` is indexed by a sampled value")
-    checks = _cell_number_checks!(Any[], name, cx, active)
+    checks = _cell_number_checks!(Any[], name, cx, walk, Dict{Symbol,Bool}())
     checks isa Tuple && return checks
-    index = _cell_index_shape(idx, cx, active)
+    index = _cell_index_shape(idx, cx, walk)
     (index isa Tuple || isempty(checks)) && return index
     return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_number_entries),
         Expr(:tuple, (QuoteNode(c) for c in checks)...), Expr(:tuple, checks...),
@@ -627,7 +634,11 @@ end
 # Does a model-level expression hold numbers? The data it reads are checked
 # at binding (`checks`); sampled values hold numbers; arithmetic, scalar
 # functions, concatenations and reads of numbers hold numbers.
-function _cell_number_checks!(checks, ex, cx::_CellShapes, active::Set{Symbol})
+#
+# `known` says of each definition met whether its checks are listed already; one
+# read inside its own definition is not data.
+function _cell_number_checks!(checks, ex, cx::_CellShapes, walk::_CellShapeWalk,
+        known::Dict{Symbol,Bool})
     ex isa Number && return checks
     if _cell_reads_only_data(ex, cx)
         push!(checks, ex)
@@ -635,10 +646,11 @@ function _cell_number_checks!(checks, ex, cx::_CellShapes, active::Set{Symbol})
     end
     if ex isa Symbol
         (ex in cx.scope.numbers || ex in cx.scope.scalars) && return checks
-        if haskey(cx.scope.definitions, ex) && !(ex in active)
-            push!(active, ex)
-            out = _cell_number_checks!(checks, cx.scope.definitions[ex], cx, active)
-            delete!(active, ex)
+        get(known, ex, false) && return checks
+        if haskey(cx.scope.definitions, ex) && !haskey(known, ex)
+            known[ex] = false
+            out = _cell_number_checks!(checks, cx.scope.definitions[ex], cx, walk, known)
+            known[ex] = !(out isa Tuple)
             return out
         end
         return (nothing, "`$ex` is not data, a declared parameter or a model definition")
@@ -646,12 +658,12 @@ function _cell_number_checks!(checks, ex, cx::_CellShapes, active::Set{Symbol})
     unknown = (nothing, "`$ex` computes from sampled values, and its shape is " *
         "not known before sampling")
     ex isa Expr || return unknown
-    Meta.isexpr(ex, :ref) && return _cell_number_checks!(checks, ex.args[1], cx, active)
-    Meta.isexpr(ex, Symbol("'"), 1) && return _cell_number_checks!(checks, ex.args[1], cx, active)
+    Meta.isexpr(ex, :ref) && return _cell_number_checks!(checks, ex.args[1], cx, walk, known)
+    Meta.isexpr(ex, Symbol("'"), 1) && return _cell_number_checks!(checks, ex.args[1], cx, walk, known)
     # `[a, b]` holds its elements, so they must be numbers; `[a; b]` and
     # `[a b]` concatenate theirs.
     if Meta.isexpr(ex, :vect)
-        all(a -> _cell_latent_shape(a, cx, active) === :scalar, ex.args) || return unknown
+        all(a -> _cell_latent_shape(a, cx, walk) === :scalar, ex.args) || return unknown
         return checks
     end
     operands = ex.head in (:vcat, :hcat, :row) ? ex.args :
@@ -665,7 +677,7 @@ function _cell_number_checks!(checks, ex, cx::_CellShapes, active::Set{Symbol})
             filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]) : nothing
     operands === nothing && return unknown
     for a in operands
-        checks = _cell_number_checks!(checks, a, cx, active)
+        checks = _cell_number_checks!(checks, a, cx, walk, known)
         checks isa Tuple && return checks
     end
     return checks
@@ -674,13 +686,13 @@ end
 # The shape of indexing an array of numbers: a number at scalar indices
 # (the loop index, positions, `end`, integers read per index), otherwise
 # the indices' shapes in order, as Julia's indexing gives.
-function _cell_index_shape(idx, cx::_CellShapes, active::Set{Symbol})
+function _cell_index_shape(idx, cx::_CellShapes, walk::_CellShapeWalk)
     shapes = Any[]
     for j in idx
         j === :(:) && return (nothing, "a `:` read of a model value is not built yet; " *
             "read its entries by position")
         s = j === cx.ivar || j isa Integer || _is_endpoint_position(j) ? :scalar :
-            _cell_latent_shape(j, cx, active)
+            _cell_latent_shape(j, cx, walk)
         s isa Tuple && return s
         push!(shapes, s)
     end
@@ -693,9 +705,18 @@ function _cell_broadcast_shape(shapes)
     for s in shapes
         s isa Tuple && return s
     end
-    all(s -> s === :scalar, shapes) && return :scalar
-    return Expr(:call, GlobalRef(Base.Broadcast, :broadcast_shape),
-        (s === :scalar ? :(()) : s for s in shapes)...)
+    broadcast = GlobalRef(Base.Broadcast, :broadcast_shape)
+    # Broadcasting a shape with a number's or with itself gives that shape, so
+    # each shape is listed once, whichever operands of the broadcast hold it.
+    # A local that reads the one before twice then has a shape of one term,
+    # not of one term per read path.
+    operands = Any[]
+    for s in shapes, axes in (Meta.isexpr(s, :call) && s.args[1] === broadcast ?
+            s.args[2:end] : (s,))
+        axes === :scalar || axes in operands || push!(operands, axes)
+    end
+    isempty(operands) && return :scalar
+    return length(operands) == 1 ? only(operands) : Expr(:call, broadcast, operands...)
 end
 
 # Rewrite one plate's dotted array latents. Each becomes a model-level packed

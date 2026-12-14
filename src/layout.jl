@@ -83,18 +83,19 @@ function _layout_bound(plan::StructuralPlan, x; elementwise::Bool = false)
     # inputs, never its cell's arguments and locals (`_plate_column_reads`).
     reads(ex) = _is_plate_column_expr(ex) ? _plate_column_reads(ex) : _value_symbols(ex)
     refs = reads(x)
-    function isdata(nm, seen = Set{Symbol}())
+    data_known, supplied_known = Dict{Symbol,Bool}(), Dict{Symbol,Bool}()
+    function isdata(nm)
         _holds_bound_value(plan, plan.columns, nm) && return true
-        nm in seen && return false
         haskey(exprs, nm) || return false
-        all(r -> isdata(r, union(seen, Set([nm]))), reads(exprs[nm]))
+        return _definition_answer!(() -> all(isdata, reads(exprs[nm])), data_known, nm)
     end
     all(isdata, refs) || return x
     # Whether a name reads data the binding supplies, through definitions.
-    function supplied(nm, seen = Set{Symbol}())
+    function supplied(nm)
         haskey(plan.columns, nm) && return true
-        (nm in seen || !haskey(exprs, nm)) && return false
-        return any(r -> supplied(r, union(seen, Set([nm]))), reads(exprs[nm]))
+        haskey(exprs, nm) || return false
+        return _definition_answer!(() -> any(supplied, reads(exprs[nm])),
+            supplied_known, nm)
     end
     # A cell's checked bound that reads no supplied data (a model value
     # `c = 2.0`, or a model's own `Inf = 2.0`) is the same number in every
@@ -1359,8 +1360,12 @@ _dynamic_bounds(e::LayoutEntry) = e.sampling !== nothing ||
     !(_static_bound(e.lo) && _static_bound(e.hi)) || any(_dynamic_bounds, e.scan_blocks)
 function _layout_lookup(layout::LayoutTable, values)
     active = Set{Symbol}()
+    # A definition's value, computed once however many bounds and definitions
+    # read it.
+    computed = Dict{Symbol,Any}()
     function lookup(name)
         haskey(values, name) && return values[name]
+        haskey(computed, name) && return computed[name]
         haskey(layout.bound_values, name) && return layout.bound_values[name]
         haskey(layout.bound_exprs, name) || throw(ContractValidationError(
             "[layout] bound references unavailable value $name"))
@@ -1368,7 +1373,7 @@ function _layout_lookup(layout::LayoutTable, values)
         push!(active, name)
         result = _eval_value_expr(layout.bound_exprs[name], lookup, name)
         delete!(active, name)
-        return result
+        return computed[name] = result
     end
     return lookup
 end
