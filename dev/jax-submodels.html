@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/style.C555FxYd.css" as="style">
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.80081e7b.js"></script>
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.BGtVRQcZ.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.b107de7f.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.PiTwf2Y3.js"></script>
     <link rel="preload" href="/ReactiveKernelsPPL.jl/dev/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
     <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/framework.B6JBQPQm.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.J1ODDVEv.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.ZPKZaYWg.lean.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.BmO9Ac2O.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.D-xywH_J.lean.js">
     <script src="/ReactiveKernelsPPL.jl/versions.js"></script>
     <script src="/ReactiveKernelsPPL.jl/dev/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
@@ -113,6 +113,30 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    _rk_shared.__dict__.update(StaticInt=StaticInt)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    _rk_shared = _rk_sys.modules.setdefault(&quot;_reactivekernels_StaticInt_5af94b6b5f9ec279&quot;, _rk_shared)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">StaticInt = _rk_shared.StaticInt</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_check(valid: ArrayLike, message: str) -&gt; None:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # ReactiveKernels._runtime_check: raises when the program runs on values</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # that fail the check.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def check(v):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        import numpy as np</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not np.all(v):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(message)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # A plate checks all active lanes together. Re-entering checked</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # batches outer vmap axes too; an empty axis executes no checks.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    @jax.custom_batching.custom_vmap</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def checked(v):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # Keep a successful check on the device, including inside scans.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        jax.lax.cond(jnp.all(v), lambda: None, lambda: jax.debug.callback(check, v))</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return ()</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    @checked.def_vmap</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def checked_batch(axis_size, in_batched, v):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if axis_size:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            checked(jnp.all(v))</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return (), ()</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # Indexed reads may batch this call: every lane shares its failure guard.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    checked_batch._rk_checks_all_lanes = True</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    checked(valid)</span></span>
 <span class="line"></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def effect(</span></span>
@@ -360,13 +384,21 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    ppl_last_b_z = ppl_first_b_z + (n - 1)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    location_binding = 1.0 * a_loc</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    scale_binding = 1.0 * a_scale</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not np.all(np.all(np.logical_not(scale_binding &lt; 0))):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    ppl_prior_a_mean_log_scale = np.log(scale_binding)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    scale_binding_2 = 1.0 * a_rate</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not np.all(np.all(np.logical_not(scale_binding_2 &lt; 0))):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    ppl_prior_a_spread_log_scale = np.log(scale_binding_2)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    location_binding_2 = 1.0 * b_loc</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    scale_binding_3 = 1.0 * b_scale</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not np.all(np.all(np.logical_not(scale_binding_3 &lt; 0))):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    ppl_prior_b_mean_log_scale = np.log(scale_binding_3)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    scale_binding_4 = 1.0 * b_rate</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not np.all(np.all(np.logical_not(scale_binding_4 &lt; 0))):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    ppl_prior_b_spread_log_scale = np.log(scale_binding_4)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def lane_conditions(lane_input_1, lane_input_2):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return (bool(lane_input_2 &gt; 0),)</span></span>
@@ -424,21 +456,27 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not (jnp.asarray(ppl_prior_b_spread_log_scale).ndim == 0 and (jnp.asarray(ppl_prior_b_spread_log_scale).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((1) &gt;= 1 and (1) &lt;= unconstrained.shape[0]): _rk_check(((1 &gt;= 1) &amp; (1 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_mean = unconstrained[0]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((2) &gt;= 1 and (2) &lt;= unconstrained.shape[0]): _rk_check(((2 &gt;= 1) &amp; (2 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument = unconstrained[1]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument).ndim == 0 and (jnp.asarray(u_argument).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_constrain = jnp.exp(u_argument)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_checked_call = a_spread_constrain</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread = a_spread_checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((3) &gt;= 1 and (3) &lt;= unconstrained.shape[0]): _rk_check(((3 &gt;= 1) &amp; (3 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_mean = unconstrained[2]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((4) &gt;= 1 and (4) &lt;= unconstrained.shape[0]): _rk_check(((4 &gt;= 1) &amp; (4 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_2 = unconstrained[3]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_2).ndim == 0 and (jnp.asarray(u_argument_2).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_constrain = jnp.exp(u_argument_2)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_checked_call = b_spread_constrain</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread = b_spread_checked_call</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_z = unconstrained[4:ppl_last_a_z]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((ppl_last_a_z &lt; 5) or (1 &lt;= 5 and ppl_last_a_z &lt;= unconstrained.shape[0])):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;BoundsError: range exceeds array bounds&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_z = unconstrained[(4 if 5 &lt;= ppl_last_a_z else 0):(ppl_last_a_z if 5 &lt;= ppl_last_a_z else 0)]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a = effect(</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            mean=(a_mean if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;) else None),</span></span>
@@ -463,7 +501,9 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            ),</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        )</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_z = unconstrained[ppl_first_b_z - 1:ppl_last_b_z]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((ppl_last_b_z &lt; ppl_first_b_z) or (1 &lt;= ppl_first_b_z and ppl_last_b_z &lt;= unconstrained.shape[0])):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;BoundsError: range exceeds array bounds&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_z = unconstrained[(ppl_first_b_z - 1 if ppl_first_b_z &lt;= ppl_last_b_z else 0):(ppl_last_b_z if ppl_first_b_z &lt;= ppl_last_b_z else 0)]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b = effect(</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            mean=(b_mean if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;) else None),</span></span>
@@ -505,6 +545,7 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(x).ndim == 0 and (jnp.asarray(x).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            _rk_check(jnp.all(jnp.logical_not(scale &lt; 0)), &quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = jnp.log(scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized_z = (x - location) / jnp.where(jnp.logical_and(scale == 0, x == location), 1.0, scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_z = standardized_z</span></span>
