@@ -531,18 +531,48 @@ function _predictive_entries(value, targets; rng = nothing)
         name, record = only(pairs(entry._integer_element))
         p = record.probabilities
         nstates = size(p, ndims(p))
-        weights = reshape(p, prod(size(p)[1:end-1]), nstates)
+        z_dims = size(p)[1:end-1]
+        weights = reshape(p, prod(z_dims), nstates)
         dims = targets[k].dims
-        prod(dims) == size(weights, 1) || throw(DimensionMismatch(
-            "[query] response `$k` and integer array `$name` have different element counts"))
         0 in dims && return PredictiveLaws((; law = NamedTuple()), dims)
         laws = [_response_laws(_at_position(record.conditional, j), targets[k])
             for j in axes(weights, 2)]
-        rng === nothing && return _integer_response_laws(laws, weights)
+        first_law = first(laws)
+        cell_owners = if hasproperty(record, :owners)
+            if first_law isa PredictiveLaws && first_law.positions !== nothing
+                n_plate = length(first_law.source.indices)
+                plate_owners = _integer_cell_owner_vector(record.owners, (n_plate,))
+                mapped = Vector{Int}(undef, prod(dims))
+                for (c, I) in enumerate(CartesianIndices(dims))
+                    pos = first_law.positions[I]
+                    mapped[c] = pos == 0 ? 0 : plate_owners[pos]
+                end
+                mapped
+            else
+                _integer_cell_owner_vector(record.owners, dims)
+            end
+        elseif z_dims == dims
+            nothing
+        else
+            _integer_cell_owner_vector(z_dims, dims)
+        end
+        if cell_owners !== nothing
+            n_elem = size(weights, 1)
+            for e in cell_owners
+                e == 0 || 1 <= e <= n_elem || throw(BoundsError(1:n_elem, e))
+            end
+        end
+        rng === nothing && return _integer_response_laws(laws, weights, cell_owners)
         indices = get!(choices, name) do
             _membership_draws(rng, weights)
         end
-        return map(I -> laws[indices[LinearIndices(dims)[I]]][I], CartesianIndices(dims))
+        return map(CartesianIndices(dims)) do I
+            c = LinearIndices(dims)[I]
+            e = cell_owners === nothing ? c : cell_owners[c]
+            e == 0 && throw(ArgumentError("[query] entry $(Tuple(I)) of the response is " *
+                "not one its observation loop covers"))
+            laws[indices[e]][I]
+        end
     end)
 end
 
@@ -550,31 +580,38 @@ _integer_predictive(value::NamedTuple) = keys(value) == (:_integer_mixture,) &&
     hasproperty(value._integer_mixture, :conditional) &&
     hasproperty(value._integer_mixture, :probabilities)
 
-struct IntegerPredictiveLaws{N,C,W} <: AbstractArray{Any,N}
+struct IntegerPredictiveLaws{N,C,W,O} <: AbstractArray{Any,N}
     components::C
     weights::W
+    owners::O
 end
-function _integer_response_laws(components::AbstractVector{<:AbstractArray}, weights)
+function _integer_response_laws(components::AbstractVector{<:AbstractArray}, weights,
+        owners = nothing)
     first_law = first(components)
     all(c -> size(c) == size(first_law), components) || throw(DimensionMismatch(
         "[query] integer states give different predictive response shapes"))
-    return IntegerPredictiveLaws{ndims(first_law),typeof(components),typeof(weights)}(
-        components, weights)
+    return IntegerPredictiveLaws{ndims(first_law),typeof(components),typeof(weights),typeof(owners)}(
+        components, weights, owners)
 end
-function _integer_response_laws(components::AbstractVector{<:AbstractVector{<:PredictiveLaws}}, weights)
-    return [_integer_response_laws([c[i] for c in components], weights)
+function _integer_response_laws(components::AbstractVector{<:AbstractVector{<:PredictiveLaws}},
+        weights, owners = nothing)
+    return [_integer_response_laws([c[i] for c in components], weights, owners)
         for i in eachindex(first(components))]
 end
 Base.size(L::IntegerPredictiveLaws) = size(first(L.components))
 Base.IndexStyle(::Type{<:IntegerPredictiveLaws}) = IndexCartesian()
 function Base.getindex(L::IntegerPredictiveLaws{N}, I::Vararg{Int,N}) where {N}
     @boundscheck checkbounds(L, I...)
-    return _integer_entry_mixture(L.components, L.weights, CartesianIndex(I))
+    return _integer_entry_mixture(L.components, L.weights, L.owners, CartesianIndex(I))
 end
-_integer_entry_mixture(components, weights::AbstractVector, I) =
+_integer_entry_mixture(components, weights::AbstractVector, ::Nothing, I) =
     _predictive_mixture([component[I] for component in components], weights)
-function _integer_entry_mixture(components, weights::AbstractMatrix, I)
-    row = view(weights, LinearIndices(first(components))[I], :)
+function _integer_entry_mixture(components, weights::AbstractMatrix, owners, I)
+    c = LinearIndices(first(components))[I]
+    e = owners === nothing ? c : owners[c]
+    e == 0 && throw(ArgumentError("[query] entry $(Tuple(I)) of the response is " *
+        "not one its observation loop covers"))
+    row = view(weights, e, :)
     _check_integer_probabilities(row)
     active = findall(>(0), row)
     return _predictive_mixture([components[j][I] for j in active], row[active])

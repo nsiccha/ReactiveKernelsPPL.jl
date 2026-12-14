@@ -281,8 +281,9 @@ end
 
 # Broadcasting repeats an axis of length one, so several cells read one element
 # of `z`: one class per row of a matrix, or one entry beside every row. Those
-# cells share their class. Before 0.2.10 each cell summed over a class of its own.
-@testset "cells that share an element are not summed apart" begin
+# cells share their class and sum out jointly per element (full shared-element
+# coverage lives in `test_integer_shared_marginal.jl`).
+@testset "cells that share an element sum out jointly per element" begin
     Y = reshape(collect(1.0:12), 4, 3) ./ 6
     y = Y[:, 1]
     rows = @rkppl begin
@@ -298,20 +299,31 @@ end
         t[1:4] .~ Normal.(z, 1.0)
         y .~ Normal.(t, 1.0)
     end
-    shared = r"cells for the [0-9]+ element\(s\) of `z`, so several cells read one element"
-    # refused: a joint sum over the cells of one element is not supported yet;
-    # `prepare_gibbs` updates such an array (below).
-    for model in (() -> rows() => Y, () -> sized(; J = 1) => y, () -> prior(; J = 1) => y)
-        declared, response = model()
-        @test_throws shared build_kernel(marginalize(declared, :z) | (; y = response))
-    end
-    # One element per cell still sums out, and that build refuses a later
-    # binding whose cells share one.
+    p_rows = marginalize(rows(), :z) | (; y = Y)
+    @test prepare_query(build_kernel(p_rows), p_rows, :likelihood)(Float64[]) ≈ sum(
+        logsumexp([log(0.7) + sum(logpdf(Normal(0, 1), Y[r, c]) for c in 1:3),
+                   log(0.3) + sum(logpdf(Normal(1, 1), Y[r, c]) for c in 1:3)]) for r in 1:4) rtol = 1e-12
+    p_j1 = marginalize(sized(; J = 1), :z) | (; y)
+    @test prepare_query(build_kernel(p_j1), p_j1, :likelihood)(Float64[]) ≈
+        logsumexp([log(0.7) + sum(logpdf.(Normal(0, 1), y)),
+                   log(0.3) + sum(logpdf.(Normal(1, 1), y))]) rtol = 1e-12
+    p_pr = marginalize(prior(; J = 1), :z) | (; y)
+    u_pr = [0.2, -0.3, 0.5, 0.8]
+    @test prepare_query(build_kernel(p_pr), p_pr, :prior)(u_pr) ≈
+        logsumexp([log(0.7) + sum(logpdf.(Normal(0, 1), u_pr)),
+                   log(0.3) + sum(logpdf.(Normal(1, 1), u_pr))]) rtol = 1e-12
+    # One element per cell stays on the fused per-element fast path, while a
+    # matrix response sharing each row's `z[r]` routes to the shared path.
     plan = marginalize(sized(; J = 4), :z) | (; y)
     built = build_kernel(plan)
     @test prepare_query(built, plan, :likelihood)(Float64[]) ≈ sum(
         log(0.7pdf(Normal(0, 1), v) + 0.3pdf(Normal(1, 1), v)) for v in y) rtol = 1e-12
-    @test_throws shared prepare_query(built, marginalize(sized(; J = 1), :z) | (; y), :likelihood)
+    @test !occursin("_integer_shared_logmass",
+        string(build_kernel(marginalize(MIXTURE(; K = 3), :z) | (; y)).program))
+    @test !occursin("_integer_shared_logmass",
+        string(build_kernel(marginalize(LOOP_MIXTURE(; K = 3), :z) | (; y)).program))
+    @test occursin("_integer_shared_logmass",
+        string(build_kernel(marginalize(MIXTURE(; K = 3), :z) | (; y = Y)).program))
 
     # Gibbs draws such elements one after another, each from all its cells.
     for (declared, response, n, cells) in ((rows(), Y, 4, i -> Y[i, :]), (sized(; J = 1), y, 1, _ -> y))

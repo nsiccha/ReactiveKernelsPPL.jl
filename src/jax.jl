@@ -479,6 +479,553 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     return ReactiveKernels._PyVal(code, Vector{Int}, true)
 end
 
+# ── Shared-element integer array marginalization helpers ─────────────────
+
+for (f, pick, fallback) in ((_integer_support_lo, "0", "1"),
+                            (_integer_support_hi, "-1", "0"))
+    @eval function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+            ::typeof($f), args::Vector{ReactiveKernels._PyVal})
+        supports, dims = args
+        R = fieldcount(dims.T)
+        if supports.T <: AbstractRange
+            api = ctx.host === nothing ? "jnp" : "np"
+            s = ReactiveKernels._jax_bind!(ctx, :support, supports).code
+            val = if ctx.host === nothing
+                "(" * s * "[" * $pick * "] if " * s * ".shape[0] > 0 else jnp.asarray(" *
+                    $fallback * ", dtype=jnp.int64))"
+            else
+                "(int(" * s * "[" * $pick * "]) if len(" * s * ") > 0 else " * $fallback * ")"
+            end
+            code = api * ".full(" * dims.code * ", " * val * ", dtype=" * api * ".int64)"
+            return ReactiveKernels._PyVal(code, Array{Int,R}, ctx.host !== nothing)
+        end
+        ctx.host === nothing && ReactiveKernels._jax_error(
+            "per-element integer supports require host data preparation")
+        rows = ReactiveKernels._jax_bind!(ctx, :supports, supports).code
+        code = "np.array([int(r[" * $pick * "]) if len(r) > 0 else " * $fallback *
+            " for r in " * rows * "], dtype=np.int64).reshape(" * dims.code * ", order='F')"
+        return ReactiveKernels._PyVal(code, Array{Int,R}, true)
+    end
+end
+
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_bounds_mask), args::Vector{ReactiveKernels._PyVal})
+    values, lo, hi = args
+    api = ctx.host === nothing ? "jnp" : "np"
+    v = ReactiveKernels._jax_bind!(ctx, :values, values).code
+    l = ReactiveKernels._jax_bind!(ctx, :lo, lo).code
+    h = ReactiveKernels._jax_bind!(ctx, :hi, hi).code
+    code = "((" * api * ".ravel(" * l * ", order='F')[None, :] <= " * api * ".asarray(" * v *
+        ")[:, None]) & (" * api * ".asarray(" * v * ")[:, None] <= " * api * ".ravel(" * h *
+        ", order='F')[None, :]))"
+    return ReactiveKernels._PyVal(code, Matrix{Bool}, ctx.host !== nothing)
+end
+
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_candidate_from_bounds), args::Vector{ReactiveKernels._PyVal})
+    value, lo, hi = args
+    api = ctx.host === nothing ? "jnp" : "np"
+    s = ReactiveKernels._jax_bind!(ctx, :cand, value).code
+    l = ReactiveKernels._jax_bind!(ctx, :lo, lo).code
+    h = ReactiveKernels._jax_bind!(ctx, :hi, hi).code
+    code = api * ".where((" * l * " <= " * s * ") & (" * s * " <= " * h * "), " *
+        api * ".asarray(" * s * ", dtype=" * api * ".int64), " * l * ")"
+    return ReactiveKernels._PyVal(code, lo.T, ctx.host !== nothing)
+end
+
+const _JAX_INTEGER_LINEAR_INDEX = """
+def _rkppl_linear_index(dims, *idxs):
+    dims = tuple(int(d) for d in dims)
+    arrs = [jnp.asarray(i, dtype=jnp.int64) for i in idxs]
+    total_rank = sum(a.ndim for a in arrs)
+    stride = 1
+    out = jnp.asarray(1, dtype=jnp.int64)
+    before = 0
+    for d, a in enumerate(arrs):
+        r = a.ndim
+        after = total_rank - before - r
+        if r > 0:
+            a = jnp.reshape(a, (1,) * before + a.shape + (1,) * after)
+        out = out + (a - 1) * stride
+        stride *= dims[d]
+        before += r
+    return out
+"""
+const _JAX_INTEGER_LINEAR_INDEX_NP = """
+def _rkppl_linear_index_np(dims, *idxs):
+    dims = tuple(int(d) for d in dims)
+    arrs = [np.asarray(i, dtype=np.int64) for i in idxs]
+    for d, a in enumerate(arrs):
+        if a.size > 0 and np.any((a < 1) | (a > dims[d])):
+            raise IndexError("integer array index out of bounds")
+    total_rank = sum(a.ndim for a in arrs)
+    stride = 1
+    out = np.asarray(1, dtype=np.int64)
+    before = 0
+    for d, a in enumerate(arrs):
+        r = a.ndim
+        after = total_rank - before - r
+        if r > 0:
+            a = np.reshape(a, (1,) * before + a.shape + (1,) * after)
+        out = out + (a - 1) * stride
+        stride *= dims[d]
+        before += r
+    return int(out) if total_rank == 0 else np.asarray(out, dtype=np.int64)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_linear_index), args::Vector{ReactiveKernels._PyVal})
+    dims = args[1]
+    idxs = args[2:end]
+    total_rank = sum(a -> ReactiveKernels._jax_is_array(a.T) ? ndims(a.T) : 0, idxs; init = 0)
+    T = total_rank == 0 ? Int : Array{Int,total_rank}
+    if ctx.host === nothing
+        for (d, a) in enumerate(idxs)
+            b = ReactiveKernels._jax_bind!(ctx, :idx, a).code
+            ok = ReactiveKernels._PyVal("jnp.all((jnp.asarray(" * b * ") >= 1) & (jnp.asarray(" *
+                b * ") <= " * dims.code * "[" * string(d - 1) * "]))", Bool)
+            msg = ReactiveKernels._PyVal(repr("integer array index out of bounds"), BoundsError)
+            ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [ok, msg])
+        end
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_linear_index", _JAX_INTEGER_LINEAR_INDEX)
+        return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")", T, false)
+    end
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_linear_index_np", _JAX_INTEGER_LINEAR_INDEX_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")", T, true)
+end
+
+const _JAX_INTEGER_REDUCE_BROADCAST = """
+def _rkppl_reduce_broadcast(cells, dims):
+    dims = tuple(int(d) for d in dims)
+    n = 1
+    for d in dims:
+        n *= d
+    if n == 0:
+        return jnp.zeros((0,), dtype=cells.dtype)
+    if cells.size == 0:
+        return jnp.zeros((n,), dtype=cells.dtype)
+    if cells.shape == dims:
+        return jnp.ravel(cells, order="F")
+    r = len(dims)
+    m = cells.ndim
+    for d in range(r):
+        cd = cells.shape[d] if d < m else 1
+        if dims[d] != 1 and cd != dims[d]:
+            raise ValueError("marginalize: cells shape does not broadcast from element shape")
+    axes = tuple(d for d in range(m) if d >= r or (dims[d] == 1 and cells.shape[d] != 1))
+    reduced = jnp.sum(cells, axis=axes) if axes else cells
+    return jnp.ravel(reduced, order="F")
+"""
+const _JAX_INTEGER_REDUCE_BROADCAST_NP = """
+def _rkppl_reduce_broadcast_np(cells, dims):
+    dims = tuple(int(d) for d in dims)
+    cells = np.asarray(cells)
+    n = 1
+    for d in dims:
+        n *= d
+    if n == 0:
+        return np.zeros((0,), dtype=cells.dtype)
+    if cells.size == 0:
+        return np.zeros((n,), dtype=cells.dtype)
+    if cells.shape == dims:
+        return np.ravel(cells, order="F")
+    r = len(dims)
+    m = cells.ndim
+    for d in range(r):
+        cd = cells.shape[d] if d < m else 1
+        if dims[d] != 1 and cd != dims[d]:
+            raise ValueError("marginalize: cells shape does not broadcast from element shape")
+    axes = tuple(d for d in range(m) if d >= r or (dims[d] == 1 and cells.shape[d] != 1))
+    reduced = np.sum(cells, axis=axes) if axes else cells
+    return np.ravel(reduced, order="F")
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_reduce_broadcast), args::Vector{ReactiveKernels._PyVal})
+    if ctx.host === nothing
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_broadcast",
+            _JAX_INTEGER_REDUCE_BROADCAST)
+        return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+            Vector{Float64}, false)
+    end
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_broadcast_np",
+        _JAX_INTEGER_REDUCE_BROADCAST_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        Vector{Float64}, true)
+end
+
+const _JAX_INTEGER_REDUCE_INDEXED = """
+def _rkppl_reduce_indexed(cells, owner, n):
+    n = int(n)
+    if n == 0 and cells.size == 0:
+        return jnp.zeros((0,), dtype=cells.dtype)
+    if cells.size == 0:
+        return jnp.zeros((n,), dtype=cells.dtype)
+    idx = jnp.asarray(owner, dtype=jnp.int64)
+    out = jnp.zeros((n,), dtype=cells.dtype)
+    if idx.ndim == 0:
+        return out.at[idx - 1].add(jnp.sum(cells))
+    reduced = jnp.ravel(cells, order="F") if cells.shape == idx.shape else _rkppl_reduce_broadcast(cells, idx.shape)
+    return out.at[jnp.ravel(idx, order="F") - 1].add(reduced)
+"""
+const _JAX_INTEGER_REDUCE_INDEXED_NP = """
+def _rkppl_reduce_indexed_np(cells, owner, n):
+    n = int(n)
+    cells = np.asarray(cells)
+    if n == 0 and cells.size == 0:
+        return np.zeros((0,), dtype=cells.dtype)
+    idx = np.asarray(owner, dtype=np.int64)
+    if idx.ndim == 0:
+        iv = int(idx)
+        if not (1 <= iv <= n):
+            raise IndexError("integer array index out of bounds")
+        out = np.zeros((n,), dtype=cells.dtype)
+        if cells.size > 0:
+            out[iv - 1] = np.sum(cells)
+        return out
+    if cells.size == 0:
+        return np.zeros((n,), dtype=cells.dtype)
+    reduced = np.ravel(cells, order="F") if cells.shape == idx.shape else _rkppl_reduce_broadcast_np(cells, idx.shape)
+    flat_owner = np.ravel(idx, order="F")
+    if np.any((flat_owner < 1) | (flat_owner > n)):
+        raise IndexError("integer array index out of bounds")
+    out = np.zeros((n,), dtype=cells.dtype)
+    np.add.at(out, flat_owner - 1, reduced)
+    return out
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_reduce_indexed), args::Vector{ReactiveKernels._PyVal})
+    cells, owner, n = args
+    if ctx.host === nothing
+        c = ReactiveKernels._jax_bind!(ctx, :cells, cells)
+        o = ReactiveKernels._jax_bind!(ctx, :owner, owner)
+        ok_code = if ReactiveKernels._jax_is_array(owner.T)
+            "(True if " * c.code * ".size == 0 else jnp.all((jnp.asarray(" * o.code *
+                ") >= 1) & (jnp.asarray(" * o.code * ") <= " * n.code * ")))"
+        else
+            "((jnp.asarray(" * o.code * ") >= 1) & (jnp.asarray(" * o.code *
+                ") <= " * n.code * "))"
+        end
+        ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+            [ReactiveKernels._PyVal(ok_code, Bool),
+             ReactiveKernels._PyVal(repr("integer array index out of bounds"), BoundsError)])
+        ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_broadcast",
+            _JAX_INTEGER_REDUCE_BROADCAST)
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_indexed",
+            _JAX_INTEGER_REDUCE_INDEXED)
+        return ReactiveKernels._PyVal(name * "(" * c.code * ", " * o.code * ", " * n.code * ")",
+            Vector{Float64}, false)
+    end
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_broadcast_np",
+        _JAX_INTEGER_REDUCE_BROADCAST_NP)
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_indexed_np",
+        _JAX_INTEGER_REDUCE_INDEXED_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        Vector{Float64}, true)
+end
+
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_score_matrix), args::Vector{ReactiveKernels._PyVal})
+    scores, n = args
+    if ctx.host === nothing
+        s = ReactiveKernels._jax_bind!(ctx, :scores, scores)
+        return ReactiveKernels._PyVal(s.code, Matrix{Float64}, false)
+    end
+    dtype = ReactiveKernels._host_dtype(Float64)
+    s = ReactiveKernels._jax_bind!(ctx, :scores, scores).code
+    code = "(np.stack(" * s * ", axis=0) if len(" * s * ") > 0 else np.zeros((0, int(" *
+        n.code * ")), dtype=" * dtype * "))"
+    return ReactiveKernels._PyVal(code, Matrix{Float64}, true)
+end
+
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_pw_stack), args::Vector{ReactiveKernels._PyVal})
+    pw_cells, shapes = args
+    E = eltype(pw_cells.T)
+    T = Tuple{(Array{Float64,ndims(fieldtype(E, r)) + 1} for r in 1:fieldcount(E))...}
+    if ctx.host === nothing
+        rows = ReactiveKernels._jax_bind!(ctx, :pw_cells, pw_cells).code
+        sh = ReactiveKernels._jax_bind!(ctx, :pw_shapes, shapes).code
+        elems = ["(jnp.zeros((0,) + tuple(int(d) for d in " * sh * "[" * string(r - 1) *
+            "]), dtype=" * rows * "[" * string(r - 1) * "].dtype) if " * rows * "[" *
+            string(r - 1) * "].shape[0] == 0 else " * rows * "[" * string(r - 1) * "])"
+            for r in 1:fieldcount(E)]
+        code = "(" * join(elems, ", ") * (length(elems) == 1 ? "," : "") * ")"
+        return ReactiveKernels._PyVal(code, T, false)
+    end
+    dtype = ReactiveKernels._host_dtype(Float64)
+    rows = ReactiveKernels._jax_bind!(ctx, :pw_cells, pw_cells).code
+    sh = ReactiveKernels._jax_bind!(ctx, :pw_shapes, shapes).code
+    elems = ["(np.stack([row[" * string(r - 1) * "] for row in " * rows *
+        "], axis=0) if len(" * rows * ") > 0 else np.zeros((0,) + tuple(int(d) for d in " *
+        sh * "[" * string(r - 1) * "]), dtype=" * dtype * "))" for r in 1:fieldcount(E)]
+    code = "(" * join(elems, ", ") * (length(elems) == 1 ? "," : "") * ")"
+    return ReactiveKernels._PyVal(code, T, true)
+end
+
+const _JAX_INTEGER_SHARED_LOGMASS = """
+def _rkppl_integer_shared_logmass(scores, mask, n):
+    n = int(n)
+    if n == 0:
+        return jnp.zeros((0,), dtype=scores.dtype)
+    if scores.shape[0] == 0:
+        return jnp.full((n,), -jnp.inf, dtype=scores.dtype)
+    w = scores if mask is None else jnp.where(mask, scores, -jnp.inf)
+    return _rk_logsumexp(w, axis=0)[0]
+"""
+const _JAX_INTEGER_SHARED_LOGMASS_NP = """
+def _rkppl_integer_shared_logmass_np(scores, mask, n):
+    n = int(n)
+    scores = np.asarray(scores)
+    if n == 0:
+        return np.zeros((0,), dtype=scores.dtype)
+    if scores.shape[0] == 0:
+        return np.full((n,), -np.inf, dtype=scores.dtype)
+    w = scores if mask is None else np.where(mask, scores, -np.inf)
+    top = np.max(w, axis=0)
+    finite = np.isfinite(top)
+    shift = np.where(finite, top, 0.0)
+    with np.errstate(invalid="ignore"):
+        mass = shift + np.log(np.sum(np.exp(np.where(finite[None, :], w - shift[None, :], -np.inf)), axis=0))
+    return np.where(finite, mass, top)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_shared_logmass), args::Vector{ReactiveKernels._PyVal})
+    if ctx.host === nothing
+        ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp",
+            ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_logmass",
+            _JAX_INTEGER_SHARED_LOGMASS)
+        return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+            Vector{Float64}, false)
+    end
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_logmass_np",
+        _JAX_INTEGER_SHARED_LOGMASS_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        Vector{Float64}, true)
+end
+
+const _JAX_INTEGER_SHARED_PROBABILITIES = """
+def _rkppl_integer_shared_probabilities(scores, mask, mass, dims):
+    dims = tuple(int(d) for d in dims)
+    v = scores.shape[0]
+    if scores.size == 0:
+        return jnp.zeros(dims + (v,), dtype=scores.dtype)
+    ok = jnp.isfinite(mass)[None, :]
+    if mask is not None:
+        ok = ok & mask
+    safe_mass = jnp.where(jnp.isfinite(mass), mass, 0.0)[None, :]
+    probs = jnp.where(ok, jnp.exp(jnp.where(ok, scores - safe_mass, -jnp.inf)), 0.0)
+    return jnp.reshape(jnp.transpose(probs), dims + (v,), order="F")
+"""
+const _JAX_INTEGER_SHARED_PROBABILITIES_NP = """
+def _rkppl_integer_shared_probabilities_np(scores, mask, mass, dims):
+    dims = tuple(int(d) for d in dims)
+    scores = np.asarray(scores)
+    mass = np.asarray(mass)
+    v = scores.shape[0]
+    if scores.size == 0:
+        return np.zeros(dims + (v,), dtype=scores.dtype)
+    ok = np.isfinite(mass)[None, :]
+    if mask is not None:
+        ok = ok & mask
+    safe_mass = np.where(np.isfinite(mass), mass, 0.0)[None, :]
+    with np.errstate(invalid="ignore"):
+        probs = np.where(ok, np.exp(np.where(ok, scores - safe_mass, -np.inf)), 0.0)
+    return np.reshape(np.transpose(probs), dims + (v,), order="F")
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_shared_probabilities), args::Vector{ReactiveKernels._PyVal})
+    dims = args[4]
+    R = fieldcount(dims.T)
+    if ctx.host === nothing
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_probabilities",
+            _JAX_INTEGER_SHARED_PROBABILITIES)
+        return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+            Array{Float64,R + 1}, false)
+    end
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_probabilities_np",
+        _JAX_INTEGER_SHARED_PROBABILITIES_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        Array{Float64,R + 1}, true)
+end
+
+const _JAX_INTEGER_CELL_OWNERS = """
+def _rkppl_cell_owners(owner, cell_dims):
+    m = len(cell_dims)
+    n_cells = 1
+    for d in cell_dims:
+        n_cells *= d
+    if n_cells == 0:
+        return jnp.zeros((0,), dtype=jnp.int64)
+    if isinstance(owner, tuple):
+        odims = tuple(int(d) for d in owner)
+        n_elem = 1
+        for d in odims:
+            n_elem *= d
+        grid = jnp.reshape(jnp.arange(n_elem, dtype=jnp.int64), odims, order="F")
+    else:
+        arr = jnp.asarray(owner, dtype=jnp.int64) - 1
+        if arr.ndim == 0:
+            return jnp.full((n_cells,), arr, dtype=jnp.int64)
+        grid = arr
+        odims = grid.shape
+    r = len(odims)
+    if r < m:
+        grid = jnp.reshape(grid, odims + (1,) * (m - r))
+    elif r > m:
+        grid = jnp.reshape(grid, odims[:m])
+    return jnp.ravel(jnp.broadcast_to(grid, cell_dims), order="F")
+"""
+const _JAX_INTEGER_SHARED_POINTWISE = """
+def _rkppl_integer_shared_pointwise(prior_scores, mask, n, pw_stack, owners):
+    n = int(n)
+    v = prior_scores.shape[0]
+    if v == 0:
+        return tuple(
+            jnp.zeros(arr.shape[1:], dtype=prior_scores.dtype)
+            if 0 in arr.shape[1:]
+            else jnp.full(arr.shape[1:], -jnp.inf, dtype=prior_scores.dtype)
+            for arr in pw_stack
+        )
+    if n == 0:
+        return tuple(jnp.zeros(arr.shape[1:], dtype=arr.dtype) for arr in pw_stack)
+    W = prior_scores if mask is None else jnp.where(mask, prior_scores, -jnp.inf)
+    prev = _rk_logsumexp(W, axis=0)[0]
+    out = []
+    for arr, owner in zip(pw_stack, owners):
+        cell_dims = arr.shape[1:]
+        if 0 in cell_dims:
+            out.append(jnp.zeros(cell_dims, dtype=arr.dtype))
+            continue
+        n_cells = 1
+        for d in cell_dims:
+            n_cells *= d
+        flat_cells = jnp.transpose(jnp.reshape(arr, (v, n_cells), order="F"))
+        flat_owners = _rkppl_cell_owners(owner, cell_dims)
+        def step(carry, item):
+            W_c, prev_c = carry
+            cell_scores, e = item
+            col = W_c[:, e]
+            if mask is not None:
+                col = jnp.where(mask[:, e], col + cell_scores, -jnp.inf)
+            else:
+                col = col + cell_scores
+            mass = _rk_logsumexp(col)
+            p = prev_c[e]
+            safe_p = jnp.where(p == -jnp.inf, 0.0, p)
+            pw_val = jnp.where(p == -jnp.inf, -jnp.inf, mass - safe_p)
+            W_c = W_c.at[:, e].set(col)
+            prev_c = prev_c.at[e].set(mass)
+            return (W_c, prev_c), pw_val
+        (W, prev), pw_flat = jax.lax.scan(step, (W, prev), (flat_cells, flat_owners))
+        out.append(jnp.reshape(pw_flat, cell_dims, order="F"))
+    return tuple(out)
+"""
+const _JAX_INTEGER_SHARED_POINTWISE_NP = """
+def _rkppl_integer_shared_pointwise_np(prior_scores, mask, n, pw_stack, owners):
+    n = int(n)
+    prior_scores = np.asarray(prior_scores)
+    v = prior_scores.shape[0]
+    if v == 0:
+        return tuple(
+            np.zeros(arr.shape[1:], dtype=prior_scores.dtype)
+            if 0 in arr.shape[1:]
+            else np.full(arr.shape[1:], -np.inf, dtype=prior_scores.dtype)
+            for arr in pw_stack
+        )
+    if n == 0:
+        return tuple(np.zeros(arr.shape[1:], dtype=np.asarray(arr).dtype) for arr in pw_stack)
+    W = np.array(prior_scores if mask is None else np.where(mask, prior_scores, -np.inf), copy=True)
+    prev = _rkppl_integer_shared_logmass_np(W, None, n)
+    out = []
+    for arr, owner in zip(pw_stack, owners):
+        arr = np.asarray(arr)
+        cell_dims = arr.shape[1:]
+        if 0 in cell_dims:
+            out.append(np.zeros(cell_dims, dtype=arr.dtype))
+            continue
+        m = len(cell_dims)
+        n_cells = 1
+        for d in cell_dims:
+            n_cells *= d
+        if isinstance(owner, tuple):
+            odims = tuple(int(d) for d in owner)
+            n_elem = 1
+            for d in odims:
+                n_elem *= d
+            grid = np.reshape(np.arange(n_elem, dtype=np.int64), odims, order="F")
+        else:
+            oarr = np.asarray(owner, dtype=np.int64) - 1
+            if oarr.ndim == 0:
+                flat_owners = np.full((n_cells,), int(oarr), dtype=np.int64)
+                grid = None
+            else:
+                grid = oarr
+                odims = grid.shape
+        if grid is not None:
+            r = len(odims)
+            if r < m:
+                grid = np.reshape(grid, odims + (1,) * (m - r))
+            elif r > m:
+                grid = np.reshape(grid, odims[:m])
+            flat_owners = np.ravel(np.broadcast_to(grid, cell_dims), order="F")
+        if np.any((flat_owners < 0) | (flat_owners >= n)):
+            raise IndexError("integer array index out of bounds")
+        flat_cells = np.reshape(arr, (v, n_cells), order="F")
+        pw_flat = np.empty((n_cells,), dtype=arr.dtype)
+        for c in range(n_cells):
+            e = int(flat_owners[c])
+            if mask is None:
+                W[:, e] = W[:, e] + flat_cells[:, c]
+            else:
+                W[:, e] = np.where(mask[:, e], W[:, e] + flat_cells[:, c], -np.inf)
+            col = W[:, e]
+            top = np.max(col)
+            if not np.isfinite(top):
+                mass = top
+            else:
+                mass = top + np.log(np.sum(np.exp(col - top)))
+            p = prev[e]
+            pw_flat[c] = -np.inf if p == -np.inf else mass - p
+            prev[e] = mass
+        out.append(np.reshape(pw_flat, cell_dims, order="F"))
+    return tuple(out)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_integer_shared_pointwise), args::Vector{ReactiveKernels._PyVal})
+    prior_scores, mask, n, pw_stack, owners = args
+    E = pw_stack.T
+    T = Tuple{(Array{Float64,ndims(fieldtype(E, r)) - 1} for r in 1:fieldcount(E))...}
+    if ctx.host === nothing
+        ps = ReactiveKernels._jax_bind!(ctx, :pw_stack, pw_stack)
+        ow = ReactiveKernels._jax_bind!(ctx, :owners, owners)
+        for r in 1:fieldcount(owners.T)
+            OT = fieldtype(owners.T, r)
+            OT <: Tuple && continue
+            idx = ow.code * "[" * string(r - 1) * "]"
+            arr = ps.code * "[" * string(r - 1) * "]"
+            ok_code = "(True if (0 in " * arr * ".shape[1:]) else jnp.all((jnp.asarray(" *
+                idx * ") >= 1) & (jnp.asarray(" * idx * ") <= " * n.code * ")))"
+            ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+                [ReactiveKernels._PyVal(ok_code, Bool),
+                 ReactiveKernels._PyVal(repr("integer array index out of bounds"), BoundsError)])
+        end
+        ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp",
+            ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+        ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_owners",
+            _JAX_INTEGER_CELL_OWNERS)
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_pointwise",
+            _JAX_INTEGER_SHARED_POINTWISE)
+        return ReactiveKernels._PyVal(name * "(" * prior_scores.code * ", " * mask.code *
+            ", " * n.code * ", " * ps.code * ", " * ow.code * ")", T, false)
+    end
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_logmass_np",
+        _JAX_INTEGER_SHARED_LOGMASS_NP)
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_pointwise_np",
+        _JAX_INTEGER_SHARED_POINTWISE_NP)
+    return ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        T, true)
+end
+
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_integer_value), args::Vector{ReactiveKernels._PyVal})
     values, name, dims = args

@@ -298,19 +298,15 @@ integer reads one entry (`centers[k]`), sampled or observed: conditioned on
 `k = 2`, the model reads `centers[2]`, as Julia does. An observed `2.0` or
 `true` is no index in Julia, and binding refuses it.
 
-The assignments can instead be summed out, `marginalize(model, :z)`, when
-every term that reads `z` sums cells that read only their own element, as in
-both spellings above. The density then holds each observation's log-sum-exp
-over the components, at a cost linear in observations and components, and
-equals the components written out as `MixtureModel.(…)` in value and
-gradient. Each element's posterior is under `parameters.elements`. A coupling
-term such as `sum(z)` is refused: summing it out would enumerate every joint
-assignment.
-For each response entry, `predictive_laws` returns the mixture weighted by
-that element's posterior. A joint `predictive_draws` call draws the element's
-component once and uses it for every response that reads the element. In JAX,
-request `values = (:pointwise, :_ppl_latents)` to recover the per-entry log
-likelihoods and component probabilities alongside the density.
+`marginalize(model, :z)` sums `z` out by element when each cell reads one
+element: one-to-one (above), broadcast rows/columns or `z[1:1]`, group indices
+(`mu[z[g]]`, `zg = z[g]`, `@plate` `z[g[i]]`), or latent-array priors. Cost is
+linear in cells and support, matching `MixtureModel.(…)` in value and gradient;
+coupling terms (`sum(z)`, `z[g1] .+ z[g2]`) stay refused. Element posteriors
+live under `parameters.elements`, `predictive_laws` returns each owning
+element's mixture, `predictive_draws` reuses one draw per element across its
+cells, and JAX `values = (:pointwise, :_ppl_latents)` returns sequential
+pointwise factors and probabilities.
 
 ```@example integer
 summed_plan = marginalize(mixture(; K = 2), :z) | (; y = mixture_y)

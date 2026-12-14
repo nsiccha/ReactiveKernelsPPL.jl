@@ -1367,17 +1367,20 @@ end
 
 # A per-observation index: a column name (data or derived), including a
 # definition computed from data only (`i = positions(g)`), which binding
-# evaluates into a column. A bound number is a position instead.
+# evaluates into a column, or an integer-array column/gather (`z`, `z[g]`,
+# `zg = z[g]`). A bound number is a position instead.
 _is_row_index(plan::StructuralPlan, i) =
-    i isa Symbol && i !== :(:) && !_is_endpoint(i) &&
-    _structural(plan, (:is_row_index, i); columns = :none) do
-        _is_integer_column(plan, i) || !_is_array_param(plan, i) && !_is_value_position(plan, i) &&
-            (!(i in _union_name_set(plan)) || _is_data_only_assignment(plan, i))
-    end
+    _is_integer_column(plan, i) ||
+    (i isa Symbol && i !== :(:) && !_is_endpoint(i) &&
+     _structural(plan, (:is_row_index, i); columns = :none) do
+         !_is_array_param(plan, i) && !_is_value_position(plan, i) &&
+             (!(i in _union_name_set(plan)) || _is_data_only_assignment(plan, i))
+     end)
 # An integer parameter is a runtime position, as in Julia: a scalar one reads
-# one entry (`mu[k]`), an integer array one entry per observation (`mu[z]`).
-# Its values are state, not data, so Julia checks their bounds when the
-# program runs; binding checks only that the indexed axis is positional.
+# one entry (`mu[k]`), an integer array or a gather of one reads one entry per
+# observation (`mu[z]`, `mu[z[g]]`, `zg = z[g]; mu[zg]`). Its values are state,
+# not data, so Julia checks their bounds when the program runs; binding checks
+# only that the indexed axis is positional.
 _integer_index_parameter(plan::StructuralPlan, i) = i isa Symbol &&
     any(p -> p.name === i, _integer_parameters(plan))
 _is_integer_position(plan::StructuralPlan, i) =
@@ -1388,17 +1391,40 @@ _is_integer_position(plan::StructuralPlan, i) =
 # does; binding checks that it is an integer (`_observed_integer_index`).
 _is_observed_scalar(plan::StructuralPlan, i) = i isa Symbol &&
     _symbol_in(i, plan.conditioned) && any(p -> p.name === i, plan.parameters)
-_is_integer_column(plan::StructuralPlan, i) =
-    _integer_index_parameter(plan, i) && _is_array_param(plan, i)
+function _integer_column_definition(plan::StructuralPlan, i::Symbol)
+    for d in plan.derived
+        d.name === i && return d.expr
+    end
+    for a in plan.assignments
+        a.name === i && return a.expr
+    end
+    return nothing
+end
+function _is_integer_column(plan::StructuralPlan, i, seen::Set{Symbol} = Set{Symbol}())
+    if i isa Symbol
+        (_integer_index_parameter(plan, i) &&
+            (_is_array_param(plan, i) || any(p -> p.name === i, plan.plate_parameters))) &&
+            return true
+        i in seen && return false
+        defn = _integer_column_definition(plan, i)
+        defn === nothing && return false
+        return _is_integer_column(plan, defn, push!(copy(seen), i))
+    elseif Meta.isexpr(i, :ref) && length(i.args) >= 2 && i.args[1] isa Symbol
+        _is_integer_column(plan, i.args[1], seen) || return false
+        kind = _array_index_kind(plan, i)
+        return kind === :gather || kind === :slice
+    end
+    return false
+end
 _is_data_only_assignment(plan::StructuralPlan, i::Symbol) =
     any(a -> a.name === i, plan.assignments) &&
     _reads_data_only(plan, i, _all_name_set(plan), Set{Symbol}())
-# In a model-level definition, a gather by a data index is ordinary Julia
-# indexing with a model-level result, so naming the definition never
-# changes its legality.
-_model_level_gather(plan::StructuralPlan, g) = g isa Symbol &&
-    (_is_integer_column(plan, g) ||
-        _reads_data_only(plan, g, _all_name_set(plan), Set{Symbol}()))
+# In a model-level definition, a gather by a data or integer-column index is
+# ordinary Julia indexing with a model-level result, so naming the definition
+# never changes its legality.
+_model_level_gather(plan::StructuralPlan, g) =
+    _is_integer_column(plan, g) ||
+    (g isa Symbol && _reads_data_only(plan, g, _all_name_set(plan), Set{Symbol}()))
 
 # A number bound to a data name is one position, as in Julia: called with
 # `T = 3`, `h[T]` and `z[T]` read one element, never one per observation.
@@ -1529,11 +1555,14 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
             _reads_data_only(plan, g, _all_name_set(plan), Set{Symbol}()) ||
             _fail(label, "`$(repr(ex))` gather index $g must be data")
         push!(refs, base)
-        if bound && _is_integer_column(plan, g)
-            d = _gather_axis(plan, ex)
-            d !== nothing && _is_levels_dim(d) && _fail(label, "`$(repr(ex))` " *
-                "indexes the level axis of $base by the integer parameter $g; " *
-                "declare that axis by position (`1:K`) to index it by an integer")
+        if _is_integer_column(plan, g)
+            if bound
+                d = _gather_axis(plan, ex)
+                d !== nothing && _is_levels_dim(d) && _fail(label, "`$(repr(ex))` " *
+                    "indexes the level axis of $base by the integer parameter $g; " *
+                    "declare that axis by position (`1:K`) to index it by an integer")
+            end
+            _collect_integer_index_refs!(refs, g, plan, label, bound; allow_gather)
         elseif bound
             d = _gather_axis(plan, ex)
             _data_check(plan) do plan
@@ -1575,6 +1604,7 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
             bound && _is_levels_dim(p.dims[axis]) && _fail(label, "`$(repr(ex))` " *
                 "indexes the level axis of $base by the integer parameter $g; " *
                 "declare that axis by position (`1:K`) to index it by an integer")
+            _collect_integer_index_refs!(refs, g, plan, label, bound; allow_gather)
         else
             _reads_data_only(plan, g, _all_name_set(plan), Set{Symbol}()) ||
                 _fail(label, "`$(repr(ex))` gather index $g must be data")
@@ -2736,10 +2766,27 @@ function _array_gather_rewrite(ex, plan::StructuralPlan,
             end
             return Expr(:ref, name, idx...)
         end
-        return ex
+        return Expr(:ref, ex.args[1],
+            (_array_gather_rewrite(a, plan, needed) for a in ex.args[2:end])...)
     end
     return Expr(ex.head,
         (_array_gather_rewrite(a, plan, needed) for a in ex.args)...)
+end
+
+function _collect_integer_index_refs!(refs, g, plan::StructuralPlan, label,
+        bound::Bool; allow_gather::Bool)
+    if g isa Symbol
+        push!(refs, g)
+    elseif g isa Expr && g.head === :ref
+        if !_collect_array_ref!(refs, g, plan, label, bound; allow_gather)
+            _check_gather_index(g, plan, label, bound)
+            g.args[1] isa Symbol && push!(refs, g.args[1])
+            for a in g.args[2:end]
+                _collect_integer_index_refs!(refs, a, plan, label, bound; allow_gather)
+            end
+        end
+    end
+    return nothing
 end
 
 # The inputs of an array-cell plate column, `plate(inputs...) do lanes...`.
