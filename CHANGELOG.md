@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.6
+## 0.2.10
 
 Three reads of data at a position the program decides at run time now give
 Julia's value; each was refused before, never computed wrongly.
@@ -41,6 +41,116 @@ Julia's value; each was refused before, never computed wrongly.
   even the definition with "references unknown name end". Like the
   definition, an `n` that is no valid position raises Julia's own
   `BoundsError` or `ArgumentError` when the density runs.
+
+## 0.2.9
+
+`to_wren` and `wren_source` pass a submodel's function the names its body
+reads from its callers. An `@rkppl` body resolves a name it neither binds nor
+takes in the calls around it, innermost first, then in the calling program
+(§12). Its Wren function was passed only the submodel's arguments, so a body
+such as `b ~ Normal(0, exp(w))` under a program that draws `w` translated, but
+evaluating the model failed with ``UndefVarError: `w` not defined``. Each call
+now passes each such name its caller binds as an argument after the
+submodel's own: `c ~ reads_draw(w)` and `@wren function reads_draw(w)`. This
+covers draws, definitions, data, call values, a plate's index and a cell's
+local, reads at any depth (a call that binds none of the names passes them on
+to the calls it makes), variants whose replacement reads them, and calls made
+per plate cell. A read of a local of a call, `z.b`, is passed as that local
+(`z_parts.b`), and `col[i].b` of the calls an earlier cell made as the column
+`col_b`. A free name no caller binds is still read from the program's module.
+The source of a model whose submodels read no caller's names is unchanged.
+
+## 0.2.8
+
+- Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
+  every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
+  `diagm(sd) * C`, `sd .* C`, `C .* sd`, `C * Diagonal(sd)`, `C .* sd'`,
+  `s * C` for a positive-support scalar `s`, bare `C`, `LowerTriangular(...)`,
+  and inline `Ref(...)` expressions), data-sized scales (`sd[1:K]` with `K`
+  bound as data alongside `LKJCholesky(K, η)`), and bound outcome matrices
+  (`eachrow(Y)`) paired with either `eachrow(hcat(mu1, ...))` or a matrix mean
+  (`eachrow(M)`).
+- Matrix-mean correlated outcomes (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M),
+  Ref(L))`) emit one data-independent program shared across bindings with
+  different `K` (no unrolling by `K`, zero per-row allocations under
+  `prepare_nonallocating`, and matching `jax_source` emission). Factors that
+  are not proven lower-triangular Cholesky factors, shadowed `Diagonal`/`diagm`
+  bindings, and width mismatches keep the general density or fail closed at
+  lowering/`bind_data`.
+- `LikelihoodSpec` adds trailing optional `joint_outcomes` and `factor_kind`
+  fields (defaulting to `nothing`, preserving corpus goldens for existing
+  models).
+- Translating a Wren model again reuses the preparation an earlier translation
+  made. The translations of one `@wren` definition with the same `loops` and the
+  same conditioned names share one owner, as the bindings of one `@rkppl` model
+  do without a `KernelBuildCache`: a fresh [`from_wren`](@ref) of a model, or of
+  another model of the definition with other data values or row counts, builds
+  on the last build and shares its sampler and workflow-query preparation. A
+  translation whose program or parameter count differs builds afresh. The owner
+  lives as long as the definition.
+- Preparing a query or sampler on a build no longer generates the build's
+  program again to check it: the build records that its own binding generated
+  it. The check for a possible `NumericalFailure` reads each compiled body, and
+  each function the build defined for the model, once per world instead of on
+  every preparation; an answer that read a mutable value is read again.
+
+## 0.2.7
+
+`jax_source` translates a plate cell's `y[i] ~ MvNormal(mu, Sigma)` or
+`MvNormalCholesky(mu, L)` whose matrix differs in size between cells, such as
+`exp(2log_sigma) .* A[i] .+ exp(2log_tau) .* J[i]` computed from per-cell data
+matrices of sizes 3, 2 and 4. The module was emitted, but its `log_density`
+raised `ValueError: Incompatible shapes for broadcasting` at every point
+(todo `06xoazm`): such a cell holds the matrix packed, its entries in one
+vector with its two sizes, and the density read that vector as a square
+matrix. The density now reads the matrix at its sizes and gives the native
+value, `-inf` where the matrix cannot be factored. A matrix whose sizes are
+not the length of the cell's vector raises
+`DimensionMismatch: MvNormal observes a vector whose length differs from the
+sizes of its covariance` when the module runs (`factor` for
+`MvNormalCholesky`), as native evaluation throws `DimensionMismatch`.
+Tested with ReactiveKernels 0.2.5; the 0.1 line runs the same translation,
+untested there.
+
+## 0.2.6
+
+`@generate` and prior draws read the values a fitted `@plate` defines. In
+
+```julia
+s ~ Exponential(1)
+@plate for i in eachindex(y)
+    mu[i] = s * x[i]
+    y[i] ~ Normal(mu[i], 1)
+end
+@generate begin
+    @plate for i in eachindex(y)
+        yrep[i] ~ Normal(mu[i], 1)
+    end
+end
+```
+
+`prepare_generated` stopped with ``generation needs a value for `mu` `` for
+every range, and so did `prepare_prior` for a model whose prior site reads
+such a value (`w[1:n] .~ Normal.(mu, 1)`). A draw that reads a column of a
+fitted plate now runs that plate's cell once for all the columns it reads,
+one entry per cell in the range's order: a generated draw computes the
+plate's definitions from the supplied parameters and reads its sampled
+columns (`z[i] ~ Normal(m[i], 1)`) from them, and a prior draw draws those in
+the cell too. Values chained through several cells, plates and definitions
+between them are each computed once. A fitted plate's sampled cell local
+(`t ~ …` without an index) has no value in a parameter draw, and a generated
+draw that needs one is refused, naming it.
+
+- A fitted plate's loop variable and its bare cell locals stay in its cell,
+  as in a Julia loop. `@generate i = …` beside a plate over `i`, or a
+  generated name equal to a cell local, was refused with "redefines a fitted
+  or input name".
+- A generated `@plate` cell that reads its own column other than as its own
+  entry, `x[1]` or the whole `x`, is refused with the reason, as a fitted
+  cell is; the refusal was "cyclic generation dependency".
+- A function argument with the name of the definition it computes,
+  `v = map(v -> v + theta, x)`, is no read of that definition; it was
+  refused as a cyclic generation dependency.
 
 ## 0.2.5
 

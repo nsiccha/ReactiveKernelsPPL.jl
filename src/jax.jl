@@ -981,11 +981,20 @@ end
 # a validity flag the caller checks at run time, as native execution checks
 # the covariance. `n` is the count of entries a padded (ragged) vector holds,
 # or `None`: the padding then reads as an identity block with zero residual,
-# which adds nothing to the density.
+# which adds nothing to the density. A matrix that differs in size between
+# plate cells, such as one computed from per-cell data matrices, is packed:
+# `S` is its entries in column-major order and `shape` its two sizes, which
+# the caller checked. It is read as the leading block of a k-by-k matrix.
 const _JAX_MVNORMAL = """
-def _rkppl_mvnormal_logpdf(x, mu, S, n, factor):
+def _rkppl_mvnormal_logpdf(x, mu, S, n, factor, shape=None):
     d = x - mu
     k = d.shape[0]
+    if shape is not None:
+        i = jnp.arange(k)[:, None]
+        j = jnp.arange(k)[None, :]
+        valid = (i < shape[0]) & (j < shape[1])
+        S = (jnp.where(valid, S[jnp.where(valid, i + shape[0] * j, 0)], 0) if S.shape[0]
+             else jnp.zeros((k, k), dtype=S.dtype))
     if n is not None:
         m = jnp.arange(k) < n
         d = jnp.where(m, d, 0.0)
@@ -1001,6 +1010,13 @@ def _rkppl_mvnormal_logpdf(x, mu, S, n, factor):
              - 0.5 * n * jnp.log(2 * jnp.pi))
     return value, ok
 """
+# A padded row of a `:chains` cell can be lazy: ReactiveKernels 0.2.5 reads
+# it into an array and passes any other row through unchanged. The 0.1 line,
+# which this package still supports, has no such reader, so there the row is
+# passed as it is: the same for every other layout, untested for `:chains`.
+_jax_row_array(ctx, v) = isdefined(ReactiveKernels, :_jax_row_array) ?
+    ReactiveKernels._jax_row_array(ctx, v) : v
+
 # A matrix that does not factor fails the check as the native law throws:
 # a `FactorizationFailure`, which a density function `jax_source` emits as
 # rejecting answers with `-inf` (`_FactorizationFailure`, `mv_slices.jl`).
@@ -1014,11 +1030,26 @@ function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, wha
     ctx.host === nothing || ReactiveKernels._jax_error("`", what, "` in host code",
                                                         ReactiveKernels._jax_where(ctx))
     ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
+    shape = ""
+    if ReactiveKernels._jax_packed_matrix(S)
+        # Its sizes are checked here, as `_check_observed_mvnormal` checks them
+        # natively; the helper reads its entries.
+        k = ReactiveKernels._py_atom(ReactiveKernels._jax_call(ctx, length, [x]).code)
+        rows, cols = ReactiveKernels._jax_length_pair(S.extent)
+        ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+            [ReactiveKernels._PyVal("((" * rows * " == " * k * ") & (" * cols * " == " * k * "))", Bool),
+             ReactiveKernels._PyVal(repr("DimensionMismatch: " * what *
+                                         " observes a vector whose length differs from " *
+                                         "the sizes of its " * (factor ? "factor" : "covariance")),
+                                    DimensionMismatch)])
+        shape = ", " * ReactiveKernels._py_atom(S.extent)
+        S = ReactiveKernels._PyVal(_jax_row_array(ctx, ReactiveKernels._jax_packed_vector(S)).code, S.T)
+    end
     n = something(findfirst(!isempty, (x.extent, mu.extent, S.extent)), 0)
     count = n == 0 ? "None" : (x.extent, mu.extent, S.extent)[n]
     pair = ReactiveKernels._jax_bind!(ctx, :mvnormal, ReactiveKernels._PyVal(
         "_rkppl_mvnormal_logpdf(" * x.code * ", " * mu.code * ", " * S.code * ", " * count *
-        ", " * (factor ? "True" : "False") * ")", Tuple{Float64,Bool}))
+        ", " * (factor ? "True" : "False") * shape * ")", Tuple{Float64,Bool}))
     ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
         [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
          ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
@@ -1105,6 +1136,63 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     v = _jax_mvnormal_broadcast_sum(ctx, args, true, "MvNormalCholesky")
     v === nothing ?
         ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_broadcast_sum, args) : v
+end
+
+const _JAX_MVN_CHOLESKY_INV = """
+def _rkppl_mvn_cholesky_inv(L):
+    L = jnp.asarray(L)
+    return jax.scipy.linalg.solve_triangular(L, jnp.eye(L.shape[0], dtype=L.dtype), lower=True)
+"""
+const _JAX_MVN_MATRIX_POINTWISE = """
+def _rkppl_mvn_matrix_pointwise(Y, M, G, logdet):
+    Y = jnp.asarray(Y)
+    M = jnp.asarray(M)
+    G = jnp.asarray(G)
+    Z = (Y - M) @ G.T
+    return (-0.5 * Y.shape[1] * jnp.log(2.0 * jnp.pi) - logdet) - 0.5 * jnp.sum(Z * Z, axis=1)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_cholesky_inv_row),typeof(_ppl_mvn_cholesky_inv_col),
+                 typeof(_ppl_mvn_cholesky_inv_scalar),typeof(_ppl_mvn_cholesky_inv_unit)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_cholesky_inv", _JAX_MVN_CHOLESKY_INV)
+    L_code = if f === _ppl_mvn_cholesky_inv_unit
+        "jnp.asarray(" * args[1].code * ")"
+    elseif f === _ppl_mvn_cholesky_inv_scalar
+        "jnp.asarray(" * args[1].code * ") * jnp.asarray(" * args[2].code * ")"
+    elseif f === _ppl_mvn_cholesky_inv_col
+        "jnp.asarray(" * args[2].code * ") * jnp.asarray(" * args[1].code * ")[None, :]"
+    else
+        "jnp.asarray(" * args[1].code * ")[:, None] * jnp.asarray(" * args[2].code * ")"
+    end
+    return ReactiveKernels._PyVal("_rkppl_mvn_cholesky_inv(" * L_code * ")", Matrix{Float64})
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_cholesky_logdet_vec),typeof(_ppl_mvn_cholesky_logdet_scalar),
+                 typeof(_ppl_mvn_cholesky_logdet_unit)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    code = if f === _ppl_mvn_cholesky_logdet_unit
+        "jnp.sum(jnp.log(jnp.diag(jnp.asarray(" * args[1].code * "))))"
+    else
+        "jnp.sum(jnp.log(jnp.asarray(" * args[1].code * ") * jnp.diag(jnp.asarray(" * args[2].code * "))))"
+    end
+    return ReactiveKernels._PyVal(code, Float64)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_matrix_pointwise),typeof(_ppl_mvn_matrix_sum)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_matrix_pointwise", _JAX_MVN_MATRIX_POINTWISE)
+    pw = "_rkppl_mvn_matrix_pointwise(" * args[1].code * ", " * args[2].code * ", " *
+         args[3].code * ", " * args[4].code * ")"
+    return f === _ppl_mvn_matrix_sum ?
+        ReactiveKernels._PyVal("jnp.sum(" * pw * ")", Float64) :
+        ReactiveKernels._PyVal(pw, Vector{Float64})
 end
 
 ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
