@@ -16,6 +16,44 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.3
+
+Two fixes to what `bind_data` and lowering accept.
+
+- A data input may have any name. `bind_data` took some words RKPPL uses for
+  itself as reads of an input of that name: laws and evidence kinds (`none`,
+  `normal`, `gamma`, `beta`, `censored`), keywords (`dims`) and the labels of
+  a model's statements (`Intercept`, `x_term`, `y_resp`). An unused input or a
+  whole-value input with such a name was then checked as a column with one
+  value per response row, and refused with, for example, `[none] column length
+  2 ≠ the 5 rows of y`. The same input under another name bound.
+- **Breaking:** for models whose density was wrong. A `@plate` cell that
+  reads an entry of its own output other than its own is refused wherever the
+  read stands. In
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+      loc[c] = x[1] + x[c]
+  end
+  ```
+
+  the read `x[1]` gave the cell's own `x[c]`: the density was finite and
+  wrong, and any position but 1 threw a `BoundsError` at evaluation. The same
+  held for `x[min(c, 1)]` (refused before 0.1.421), for such a read inside
+  the cell's `@scan` or an observed law's argument, and for a gather `x[g[c]]`
+  in a cell that also calls a function on `c`. The refusal names the read.
+  When computing `x` reads no other cell, read it in a later plate:
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+  end
+  @plate for c in eachindex(adm)
+      loc[c] = x[1] + x[c]
+  end
+  ```
+
 ## 0.2.2
 
 A plate cell can bound its draw by a value it computes from data on
