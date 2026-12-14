@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.2.3
 
-Two fixes to what `bind_data` and lowering accept.
+Three fixes to what `bind_data`, lowering and `merge` accept.
 
 - A data input may have any name. `bind_data` took some words RKPPL uses for
   itself as reads of an input of that name: laws and evidence kinds (`none`,
@@ -53,6 +53,21 @@ Two fixes to what `bind_data` and lowering accept.
       loc[c] = x[1] + x[c]
   end
   ```
+- A `merge` edit can add a plate and then replace an output of one of the
+  model's plates by a statement that reads it:
+
+  ```julia
+  merge(model, quote
+      @plate for j in levels(g)
+          factors[j] = tau[sg[j], :] .* L[sg[j]]
+      end
+      eachrow(c[levels(g), 1:K]) .~ MvNormalCholesky.(Ref(zeros(K)), factors)
+  end)
+  ```
+
+  The added plate goes above its first read, as `merge` documents. It stayed
+  at the end of the program, so from 0.2.0 the merged model was refused with
+  "reads `factors` before".
 
 ## 0.2.2
 
