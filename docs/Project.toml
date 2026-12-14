@@ -40,9 +40,9 @@ WrenDists = "0.1"
 # (ReactiveKernels, ReactiveKernelsDistributionKernels, WarmupHMC,
 # Distributions) are repeated; test/test_sources.jl checks they agree.
 # SpecialFunctions and StatsFuns are named only to take the test pins: the
-# Distributions fork pins both at its `dogfood` branch, so without them the
-# site would compute with a StatsFuns other than the one the tests pin, and
-# SpecialFunctions would have two declared sources.
+# Distributions fork pins both at their `dogfood` branch, and this package
+# declares SpecialFunctions there too, so without them the site would compute
+# with other commits of both than the tests pin.
 [sources]
 ReactiveKernelsPPL = {path = ".."}
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
