@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.3
+## 0.2.4
 
 Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
@@ -95,6 +95,36 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 - `marginalize` of a scalar integer together with an integer array builds
   again: `marginalize(model, :a, :z)`. From 0.2.0 it was refused with "reads
   `_ppl_integer_elements`, which a later statement defines".
+- A query that supplies a gathered value reaches every reader of it. With
+
+  ```julia
+  zg = z[g]
+  mu1 = a .+ zg
+  mu2 = b .* zg
+  ```
+
+  a query given `zg` used it in `mu1`, while `mu2` gathered the model's own
+  `z[g]` again: a density that needs both was wrong, without an error. It
+  happened to arithmetic that reads a gather which is also read elsewhere.
+  Queries that do not supply `zg` give the same values as before.
+- The refusal of a call that Julia does not define no longer says "takes an
+  array here, and its argument is a number" where that is not the reason:
+  `log.(x .+ 3)` over a column of text says that an argument is text, and
+  `ifelse.(flag, x, 0.0)` over integers says that the condition must be `true`
+  or `false`.
+
+## 0.2.3
+
+`Project.toml` declares SpecialFunctions at the `dogfood` branch of our fork
+instead of at commit `34ca7f6c`, as BayesianRegressionModels and
+ReactiveKernelMethods do. A package or app that depends on
+ReactiveKernelsPPL and one of those no longer has to name a SpecialFunctions
+source itself to avoid `[sources] conflict for 'SpecialFunctions'`.
+
+A fresh resolve takes the branch's current commit. That is now `51941d72`,
+which adds one repair to `34ca7f6c`: `gamma_inc(a, x)` keeps its accuracy for
+`x` close to a large `a`, and no longer raises `DomainError` there. The CDFs
+of Gamma and Poisson laws use it.
 
 ## 0.2.2
 
