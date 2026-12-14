@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.11
+
+- A `@plate` cell may read an already-computed earlier entry of an output or
+  per-cell latent defined earlier in the same plate:
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+      loc[c] = x[1] + x[c]
+  end
+  ```
+
+  This covers constant, index-derived (`x[min(c, 1)]`, `x[max(c - 1, 1)]`),
+  data-indexed (`x[g[c]]`), slice (`x[1:c]`), generator, cell `@scan`,
+  density-factor, and observed-law (`w[c] ~ Normal(x[1], 1)`) reads, as well
+  as chained outputs, shared cell locals, ragged array-valued outputs, and
+  per-cell latents (`z[c] ~ Normal(b, 1); loc[c] = z[max(c - 1, 1)] + z[c]`).
+  Lowering splits the non-recurrent producer into an earlier plate stage and
+  enforces Julia's iteration order: reading a later entry errors instead of
+  returning a value (at `bind_data` when unconditional and data-only, and on
+  evaluation otherwise), while inactive lazy branches and empty plates do not
+  throw. True recurrences (`x[c] = … x[c - 1] …`, `z[c] ~ … z[c - 1] …`, or
+  a cell `@scan` feeding back into `x[c]`) remain refused and point to a
+  top-level `@scan`.
+
 ## 0.2.10
 
 Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
