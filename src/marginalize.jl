@@ -39,17 +39,21 @@ be eliminated together, including submodel locals named by their author paths.
 An integer array, declared (`z[axes(y, 1)] .~ Categorical(w)`) or written
 as the integers of a `@plate` loop (`z[i] ~ Categorical(w)`), is summed out
 element by element when every density term that reads it sums cells that
-each read it only at their own element (`y .~ Normal.(mu[z], s)`): the
-elements are then conditionally independent, and the density holds
-`Σ_i logsumexp_s (log p(z_i = s) + log p(y_i | z_i = s))`, in time linear in
-the number of elements and in the support size. Elements may each have their
-own support (`Binomial.(n, p)` with a vector `n`). A term coupling elements
-(one reading `sum(z)`, a recurrence over `z`) is refused: summing it out
-would enumerate every joint state. `:pointwise` then holds each element's
-predictive density given everything else (sequential in field order when
-several responses read the element), and `prepare_discrete_latents` returns
-each element's posterior under `parameters.elements`, drawn independently by
-`discrete_latent_draws`.
+each read a single element of it: one cell per element (`y .~ Normal.(mu[z], s)`),
+or several observations or latent-array entries sharing an element through
+broadcasting (`z[axes(y, 1)]` or `z[1:1, axes(y, 2)]` against a matrix `y`,
+single-entry `z[1:1]`) or through a data index (`y .~ Normal.(mu[z[g]], s)`,
+or `@plate` reading `z[g[i]]`). The elements are then conditionally
+independent, and the density sums each element's
+`logsumexp_s (log p(z_e = s) + Σ_{c → e} log p(cell_c | z_e = s))`, in time
+linear in the number of cells and in the support size. Elements may each have
+their own support (`Binomial.(n, p)` with a vector `n`). A term coupling
+several elements together (one reading `sum(z)`, `z[g1] .+ z[g2]`, or a
+recurrence over `z`) is refused: summing it out would enumerate every joint
+state. `:pointwise` holds each observation's sequential predictive density
+given the earlier cells (in field and column-major order), and
+`prepare_discrete_latents` returns each element's posterior under
+`parameters.elements`, drawn independently by `discrete_latent_draws`.
 
 A linear-Gaussian recurrence is lowered as a Kalman filter.
 A marginalized array `x` qualifies when

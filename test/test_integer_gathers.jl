@@ -106,4 +106,28 @@ end
     @test q(u, (; k=2)) ≈ sum(logpdf.(Normal(0.0, 1.0), Y))
     @test_throws BoundsError q(u, (; k=3))
 end
+
+@testset "nested integer gathers mu[z[g]] and named zg = z[g]" begin
+    g = [1, 1, 2, 2, 3]
+    z3 = [1, 2, 2]
+    inline = @rkppl begin
+        w ~ Dirichlet(ones(K))
+        mu[1:K] .~ Normal.(0, 5)
+        z[1:G] .~ Categorical(w)
+        y .~ Normal.(mu[z[g]], 1.0)
+    end
+    named = @rkppl begin
+        w ~ Dirichlet(ones(K))
+        mu[1:K] .~ Normal.(0, 5)
+        z[1:G] .~ Categorical(w)
+        zg = z[g]
+        y .~ Normal.(mu[zg], 1.0)
+    end
+    ref = sum(logpdf(Normal(MU[z3[g[i]]], 1.0), Y[i]) for i in eachindex(Y))
+    for model in (inline, named)
+        check_model(model, (; K=2, G=3, g), (; z=z3), (; mu=MU, w=W), ref)
+    end
+    # Out-of-bounds group index `g` is refused at binding.
+    @test_throws Exception build_kernel(inline(; K=2, G=2, g=[1, 3, 1, 2, 1]) | (; y=Y))
+end
 end

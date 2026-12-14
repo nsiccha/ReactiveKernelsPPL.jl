@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.6
+
+`marginalize` of integer arrays whose elements are shared by several observations or latent-array entries.
+
+- `marginalize(model, :z)` now sums out an integer array element by element whenever every density term reading `z` sums cells that each read one element of `z`, including elements shared across cells:
+  - one element per row or column of a matrix response through broadcasting (`z[axes(y, 1)]`, `z[axes(y, 1), 1:1]`, `z[1:1, axes(y, 2)]`);
+  - one element for all observations (`z[1:1]`, or `z[1:J]` with `J = 1`);
+  - one element per group through a data index (`y .~ Normal.(mu[z[g]], s)`, `zg = z[g]; y .~ Normal.(mu[zg], s)`, `y .~ Normal.(z[g], 1.0)`, `z[levels(grp)]`, or `@plate for i in eachindex(y); y[i] ~ Normal(mu[z[g[i]]], s); end`);
+  - a latent array whose prior reads `z` in any of these forms (`t[1:4] .~ Normal.(z, 1.0)`, `t[1:6] .~ Normal.(mu[z[g]], 1.0)`).
+  Cost stays linear in cells and support size at runtime, with ordinary Enzyme reverse gradients, sequential `:pointwise` predictive factors, element posteriors in `prepare_discrete_latents`, element-sharing draws in `prepare_predictive`, and emitted JAX (`jax_source`) parity wherever `jax_source` translates the plate's ranks. Models with one observation per element keep the existing fused per-element fast path, and terms that couple several elements of `z` together (`sum(z)`, `z[g1] .+ z[g2]`, `z .+ z[g]`) remain refused.
+- Nested integer gathers (`mu[z[g]]`, `zg = z[g]; mu[zg]`, `centers[z[g]]`) are now accepted in explicit and marginalized models alike, validating the outer data index against `z`'s axis and keeping runtime bounds checks on `z`.
+
 ## 0.2.5
 
 Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
