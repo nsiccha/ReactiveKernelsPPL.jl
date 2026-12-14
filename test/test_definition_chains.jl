@@ -106,7 +106,8 @@ evaluate(statements, location; values...) = Core.eval(Module(:ChainValues), Expr
         (steps(:(b + 1.0), scalar_twice, n), :($(name(n)) .+ x)),
         (steps(2.0, scalar_twice, n), :(b .* x .* $(name(n)))),
         (steps(:(n + 0), scalar_ratio, n), :(b .* x .* $(name(n)))),
-        (steps(:(n - 1), position, n), :(b .* x .+ x[$(name(n))])),
+        (steps(:(n - 1), position, n), :(b .* x .+ x[$(name(n))] .* b)),
+        (steps(2, position, n), :(b .* x .+ x[$(name(n))])),
     ]
     for (statements, location) in cases
         model = Expr(:block, :(b ~ Normal(0.0, 1.0)), statements...,
