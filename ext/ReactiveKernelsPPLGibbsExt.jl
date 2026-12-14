@@ -59,10 +59,14 @@ function PPL.initialize_gibbs(rng::AbstractRNG, problem::PPL.GibbsProblem,
         # Warm-up sweeps: exact integer draws, then a transition of WarmupHMC's
         # continuously adapting kernel, which follows the continuous target as
         # the integers change. Its final diagonal scale and step size become the
-        # fixed kernel of every later sweep.
+        # fixed kernel of every later sweep. The kernel starts at `u0` with a
+        # unit scale, as the SMC pilot does: a vector `init` would run
+        # Pathfinder on the conditional of the initial integers, which the
+        # first sweep replaces, and move the start away from `u0`.
         target = problem.continuous
         target.discrete = values
-        adapting = WH.ContinuousNUTSState(Xoshiro(rand(owned_rng, UInt64)), target; init=position)
+        adapting = WH.ContinuousNUTSState(Xoshiro(rand(owned_rng, UInt64)), target;
+            init=(; position=copy(position), squared_scale=ones(length(position))))
         divergent = 0
         for _ in 1:warmup
             values = _draw_integers(problem, owned_rng, adapting.position, values)

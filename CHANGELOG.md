@@ -30,6 +30,11 @@ as do the `predictive` and `filtered` keywords; on a bound plan they are
 refused with that instruction, as is a name that is not a free integer
 parameter of the plan.
 
+`initialize_gibbs` starts its warm-up kernel at the supplied `u0` with a unit
+diagonal scale, as the SMC pilot does. Before, it ran Pathfinder from `u0` on
+the continuous conditional of the initial integer state, which the first
+sweep replaces, and started from a Pathfinder draw.
+
 ## 0.2.19
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
