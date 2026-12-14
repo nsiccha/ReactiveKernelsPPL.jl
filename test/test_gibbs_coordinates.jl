@@ -217,21 +217,25 @@ end
 end
 
 @testset "a scalar conditional follows destructured values into the likelihood" begin
+    # The observation `seen` reads `b`, so `b` is a parameter with a coordinate
+    # that `y` does not read.
     model = @rkppl begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         (left, right) = location_parts(a)
         y .~ Normal.(left + right, 1)
+        seen ~ Normal(b, 1)
     end
     y = [0.7, -0.2, 0.1]
-    plan = model(;) | (; y)
+    plan = model(;) | (; y, seen=0.5)
     u = [0.3, -0.1]
     problem = PPL.prepare_coordinate_conditional(build_kernel(plan), plan, u)
     state = PPL.coordinate_state(problem, u)
     for z in (-0.5, 1.1)
         @test PPL.coordinate_logdensity(state, 1, z) ≈ normal_logpdf(z, 0, 1) +
             sum(t -> normal_logpdf(t, 3z, 1), y)
-        @test PPL.coordinate_logdensity(state, 2, z) ≈ normal_logpdf(z, 0, 1)
+        @test PPL.coordinate_logdensity(state, 2, z) ≈ normal_logpdf(z, 0, 1) +
+            normal_logpdf(0.5, z, 1)
     end
 end
 
@@ -368,11 +372,13 @@ end
 end
 
 @testset "free integer parameters are not combined yet" begin
+    # The observation `seen` reads `c`, so `c` is a free integer parameter.
     model = @rkppl begin
         p ~ Beta(2, 3)
         c ~ Binomial(n, p)
+        seen ~ Normal(c, 1)
     end
-    plan = model(; n=4) | (;)
+    plan = model(; n=4) | (; seen=0.5)
     @test_throws ArgumentError PPL.prepare_coordinate_conditional(
         build_kernel(plan), plan, zeros(1))
 end
