@@ -272,5 +272,5 @@ end
         a ~ Normal(0, 1)
         @generate b ~ Normal(a, 1)
     end
-    @test_throws Exception lower_rkppl(source, (;); mod = @__MODULE__)
+    @test_throws "`@generate` was removed" lower_rkppl(source, (;); mod = @__MODULE__)
 end

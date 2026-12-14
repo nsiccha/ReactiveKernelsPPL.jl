@@ -10888,6 +10888,9 @@ function _unwrap_trivia(st::Expr)
         m === Symbol("@.") && _sfail("explicit broadcast (`@.`) does not " *
                                      "lower — write the dots out " *
                                      "(`mu = a .+ b .* x`)")
+        m === Symbol("@generate") && _sfail("`@generate` was removed: nothing marks a " *
+            "generated quantity. A sampled site that reaches no likelihood term is " *
+            "one, and `prepare_generated` draws it. Remove the annotation")
         _symbol_in(m, (Symbol("@views"), Symbol("@inbounds"), Symbol("@simd"),
             Symbol("@fastmath"))) || _sfail("cannot expand macro $m at " *
                                             "lowering (user-macro transparency is a planned gap)")
