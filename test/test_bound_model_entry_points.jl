@@ -1,6 +1,7 @@
 using DifferentiationInterface: AutoEnzyme
 using Distributions: Exponential, Normal, logpdf
 using Enzyme
+using Random: Xoshiro
 using ReactiveKernels
 using ReactiveKernelsPPL
 using Test
@@ -114,10 +115,15 @@ end
     built = build_kernel(prior_only)
     plan = bind_data(prior_only())
     @test kernel_expr(prior_only, built.layout) == kernel_expr(plan, built.layout)
-    @test coordinate_names(assign_layout(prior_only)) == [:a, :s]
-    u = unconstrain(built.layout, (; a = -0.4, s = 1.7))
-    @test Base.invokelatest(prepare_query(built, prior_only, :prior), u) ≈
-        logpdf(Normal(0, 1), -0.4) + logpdf(Exponential(1), 1.7) rtol = 1e-12
+    # Nothing is observed, so `a` and `s` are generated quantities: they are
+    # no coordinates of the model and add nothing to its prior density.
+    @test authored_roles(prior_only()).generated == [:a, :s]
+    @test coordinate_names(assign_layout(prior_only)) == Symbol[]
+    @test Base.invokelatest(prepare_query(built, prior_only, :prior), Float64[]) == 0
+    # A prior draw of the plan is the two sites, drawn in statement order.
+    draw, oracle = prepare_prior(plan)(Xoshiro(3)), Xoshiro(3)
+    @test draw.a == rand(oracle, Normal(0, 1))
+    @test draw.s == rand(oracle, Exponential(1))
 
     # A captured model conditioned before any call lowers on its call too.
     observed = condition(@rkppl(begin

@@ -94,11 +94,13 @@ const _SC_NESTED = quote
     mu = a .+ a_b .+ z .+ z.q.b
     y .~ Normal.(mu, 1)
 end
+# The observation reads `q`, so `q` is a parameter and its law on the call's
+# returned value enters the density.
 const _SC_RECORD = quote
     z ~ _sc_record(x)
     q ~ Normal(_sc_scalar_only(getproperty(z, :b)), 1)
     sigma = exp(z.extra)
-    y .~ Normal.(z.b .* x .+ z.d, sigma)
+    y .~ Normal.(z.b .* x .+ z.d .+ q, sigma)
 end
 const _SC_CELL = quote
     @plate for i in eachindex(y)
@@ -109,10 +111,11 @@ const _SC_CELL = quote
         y2[i] ~ Normal(theta[i].w.b, 1)
     end
 end
+# As in `_SC_RECORD`, the observation reads `q`.
 const _SC_ARRAY_RECORD = quote
     z ~ _sc_vector_record(X)
     q ~ Normal(_sc_scalar_only(getproperty(z, :extra)), 1)
-    y .~ Normal.(X * z.b, 1)
+    y .~ Normal.(q .+ X * z.b, 1)
 end
 
 function _sc_build(ast, data)
@@ -137,7 +140,7 @@ function _sc_oracle(kind, nt, data)
     elseif kind === :record
         b = nt.z.b
         return logpdf(Normal(), b) + logpdf(Normal(2b + 0.3, 1), nt.q) +
-            _sc_ll(b .* x .+ x .+ 1, y; sigma = exp(b + 1))
+            _sc_ll(b .* x .+ x .+ 1 .+ nt.q, y; sigma = exp(b + 1))
     elseif kind === :cell
         b = nt.theta.w.b
         return _sc_prior(b) + _sc_ll(b, data.y2) +
@@ -145,7 +148,7 @@ function _sc_oracle(kind, nt, data)
     elseif kind === :array_record
         b = nt.z.b
         return _sc_prior(b) + logpdf(Normal(sum(b) + 0.3, 1), nt.q) +
-            _sc_ll(data.X * b, y)
+            _sc_ll(nt.q .+ data.X * b, y)
     end
     error("unknown scoped oracle $kind")
 end
@@ -225,11 +228,12 @@ end
     @test allunique(names)
     # Neither a dot in a literal author name nor a private-looking spelling
     # can capture a local or collide with its displayed coordinate path.
+    # The observation reads all three sites, so each is a coordinate.
     bound, built, u = _sc_build(quote
         var"z.b" ~ Normal(0, 1)
         var"##rkppl_scope#00000001" ~ Normal(0, 1)
         z ~ _sc_inner(x)
-        y .~ Normal.(z, 1)
+        y .~ Normal.(z .+ var"z.b" .+ var"##rkppl_scope#00000001", 1)
     end, (; x = [-0.5, 0.2, 1.0], y = [0.1, -0.2, 0.3]))
     @test Set(coordinate_names(built.layout)) == Set([
         Symbol("var\"z.b\""), Symbol("var\"##rkppl_scope#00000001\""), Symbol("z.b")])
@@ -343,10 +347,13 @@ end
 
 @testset "scoped submodels: generated draw aliases preserve author names" begin
     data = (; y = [0.1, -0.2, 0.3])
+    # The observation reads the author's two sites through the call's record,
+    # so they are coordinates beside the recurrence's innovations, whose alias
+    # takes the first spelling the author leaves free.
     bound, built, u = _sc_build(quote
         T = length(y)
         x ~ _sc_scan_drawnames(0.4, 0.2, T)
-        y .~ Normal.(x, 1)
+        y .~ Normal.(x .+ x._ppl_scan_z_level .+ x._ppl_scan_z_level_1, 1)
     end, data)
     nt = constrain(built.layout, u)
     @test allunique(coordinate_names(built.layout))
@@ -365,9 +372,10 @@ end
             increment = 0.4 * increment + 0.2 * innovations[t - 1]
             path[t] = path[t - 1] + increment
         end
+        shift = values._ppl_scan_z_level + values._ppl_scan_z_level_1
         return logpdf(Normal(), values._ppl_scan_z_level) +
             logpdf(Normal(), values._ppl_scan_z_level_1) +
-            _sc_prior(innovations) + _sc_ll(path, data.y)
+            _sc_prior(innovations) + _sc_ll(path .+ shift, data.y)
     end
     sampler = prepare_sampler(built, bound, u; backend = _SC_BACKEND)
     g = similar(u)

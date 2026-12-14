@@ -25,14 +25,18 @@ end
 end
 
 @testset "scoped host draws and selected graph values" begin
-    data = (; n = 23)
+    data = (; n = 23, seen = 0.5)
+    # The observation `seen` reads every sampled site, so each one is a
+    # coordinate of the layout. `selected` reads none of `probability`, `spare`
+    # and `seen`.
     source = quote
         block ~ _draw_query_block()
         probability ~ Beta(2, 3)
         spare[1:n] .~ Normal.(0, 1)
         selected = (scale = block.scale, factor = block.factor)
+        seen ~ Normal(probability + sum(spare) + sum(block.scale) + sum(block.factor), 1.0)
     end
-    plan = bind_data(lower_rkppl(source, data; mod = @__MODULE__), data)
+    plan = bind_data(lower_rkppl(source, data; mod = @__MODULE__, conditioned = (:seen,)), data)
     built = build_kernel(plan)
     layout = built.layout
     U = [0.3 * sin(i + j) for i in 1:layout.total, j in 1:32]
