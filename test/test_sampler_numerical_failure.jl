@@ -103,6 +103,16 @@ const FACTOR = @rkppl begin
     log_tau ~ Normal(0, 1)
     y ~ MvNormalCholesky(zeros(3), exp(log_sigma) .* L3 .+ exp(log_tau) .* L3)
 end
+# A plate cell's matrix computed from per-cell matrices of different sizes is
+# held packed in a JAX module (todo 06xoazm): a covariance (CELL_COVARIANCE)
+# and a factor.
+const CELL_FACTOR = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ MvNormalCholesky(zeros(length(y[i])), exp(log_sigma) .* L[i] .+ exp(log_tau) .* L[i])
+    end
+end
 
 const CELL_DATA = (; A = [Matrix(1.0I, n, n) for n in (3, 2, 4)],
                    J = [ones(n, n) for n in (3, 2, 4)],
@@ -123,7 +133,9 @@ const FAILURE_CASES = (
     (SHARED_COVARIANCE, (; I3, J3, M = [0.1 0.0 -0.1; 0.2 0.1 0.0]),
         (; Y = [0.3 -0.2 0.5; 0.1 0.4 0.0]), COVARIANCE_POINTS),
     (FACTOR, (; L3 = [1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0]), (; y = [0.2, -0.4, 0.1]),
-        FACTOR_POINTS))
+        FACTOR_POINTS),
+    (CELL_FACTOR, (; L = [[1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0], [1.0 0.0; -0.4 1.0]]),
+        (; y = [[0.2, -0.4, 0.1], [0.3, 0.5]]), FACTOR_POINTS))
 
 # The origin of the unconstrained coordinates, and each failing point beside it.
 function _failure_points(built, points)
@@ -187,13 +199,6 @@ end
             jax_density(u) = rk_jax_evaluate(source, "log_density", (u, raw...);
                                              prepare = :arguments).value
             native = Base.invokelatest(prepare_query(built, plan, :sampler), good)
-            if model === CELL_COVARIANCE
-                # JAX export of a plate cell's covariance computed from
-                # per-cell matrices of different sizes fails at every point,
-                # before this change too (todo `06xoazm`).
-                @test_broken jax_density(good) ≈ native
-                continue
-            end
             @test jax_density(good) ≈ native rtol = 1e-10
             for u in failing
                 @test jax_density(u) == -Inf

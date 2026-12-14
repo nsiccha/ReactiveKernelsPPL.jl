@@ -483,6 +483,23 @@ const _JAX_CASES = (
             y[g] ~ MvNormal(fill(mu, 2), [s^2 r*s^2; r*s^2 s^2])
         end
     end))() | (; y = [[0.1, 0.2], [0.3, -0.1], [0.0, 0.1]]),
+    # A covariance per ragged cell computed from per-cell data matrices of
+    # different sizes, which a cell holds packed (todo 06xoazm); and a lower
+    # Cholesky factor per cell from such matrices, an empty cell included.
+    mvnormal_data_cells = () -> (@rkppl(begin
+        mu ~ Normal(0, 1); log_sigma ~ Normal(0, 1); log_tau ~ Normal(0, 1)
+        @plate for g in eachindex(y)
+            y[g] ~ MvNormal(fill(mu, length(y[g])), exp(2log_sigma) .* A[g] .+ exp(2log_tau) .* J[g])
+        end
+    end))(; A = [Matrix(1.0I, n, n) for n in (3, 2, 4)], J = [ones(n, n) for n in (3, 2, 4)]) |
+        (; y = [[0.3, -0.2, 0.5], [0.1, 0.4], [-0.3, 0.2, 0.6, 0.1]]),
+    mvnormal_cholesky_data_cells = () -> (@rkppl(begin
+        mu ~ Normal(0, 1); log_sigma ~ Normal(0, 1)
+        @plate for g in eachindex(y)
+            y[g] ~ MvNormalCholesky(fill(mu, length(y[g])), exp(log_sigma) .* L[g])
+        end
+    end))(; L = [[1.0 0.0; 0.5 1.2], zeros(0, 0), [0.8 0.0 0.0; 0.1 1.0 0.0; -0.3 0.2 1.5]]) |
+        (; y = [[0.3, -0.2], Float64[], [-0.3, 0.2, 0.6]]),
     # Each group's distinct times and positions, computed per cell on the
     # host, then a decay per distinct time.
     cell_host_order = () -> (@rkppl(begin
@@ -742,6 +759,28 @@ end
                               prepare = :arguments).value ≈ query(u) rtol = 1e-10
         reference = rk_fd_gradient(query, u)
         @test maximum(abs.(r.grad .- reference) ./ max.(1, abs.(reference))) < 1e-5
+    end
+end
+
+# A cell's packed covariance whose sizes are not its vector's length raises
+# when the module runs, as the native density throws `DimensionMismatch`.
+@testset "jax_source(built, plan): a packed cell covariance of another size than its vector" begin
+    plan = (@rkppl(begin
+        mu ~ Normal(0, 1); log_sigma ~ Normal(0, 1)
+        @plate for g in eachindex(y)
+            y[g] ~ MvNormal(fill(mu, length(y[g])), exp(2log_sigma) .* A[g])
+        end
+    end))(; A = [Matrix(1.0I, n, n) for n in (3, 3, 4)]) |
+        (; y = [[0.3, -0.2, 0.5], [0.1, 0.4], [-0.3, 0.2, 0.6, 0.1]])
+    built = build_kernel(plan)
+    u = zeros(built.layout.total)
+    @test_throws DimensionMismatch prepare_query(built, plan, :sampler)(u)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        src = jax_source(built, plan)
+        @test_throws "DimensionMismatch: MvNormal observes a vector whose length differs" rk_jax_evaluate(
+            src, "log_density", (u, jax_raw_data(plan, src)...); prepare = :arguments)
     end
 end
 
