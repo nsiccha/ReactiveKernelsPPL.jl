@@ -230,8 +230,9 @@ end
     end
     # refused: a covariance must be symmetric positive definite (distribution domain, P3)
     @test_throws ArgumentError P._covariance_cholesky([1.0 0.5; 0.0 1.0], 2)
-    # refused: a covariance must be symmetric positive definite (distribution domain, P3)
-    @test_throws ArgumentError P._covariance_cholesky([1.0 2.0; 2.0 1.0], 2)
+    # refused: a covariance that cannot be factored is a numerical failure, which
+    # sampler targets reject (decision 1xy7nz7)
+    @test_throws ReactiveKernels.FactorizationFailure P._covariance_cholesky([1.0 2.0; 2.0 1.0], 2)
     # refused: the factor's size must match the slice length (Julia's DimensionMismatch)
     @test_throws DimensionMismatch P._lower_solve_rows_logpdf([0.3 -0.2], F, 0.0)
 end

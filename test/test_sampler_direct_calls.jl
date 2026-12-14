@@ -303,6 +303,13 @@ const REGRESSION = @rkppl begin
     s ~ Exponential(1)
     y .~ Normal.(a .+ b .* x, s)
 end
+const COVARIANCE = @rkppl begin
+    s ~ Normal(0, 1)
+    t ~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ MvNormal(zeros(2), exp(2s) .* [1.0 0.0; 0.0 1.0] .+ exp(2t) .* J)
+    end
+end
 const LAW = @rkppl begin
     a ~ Normal(0, 1)
     y .~ LogDensity.(_law_shift, a)
@@ -323,6 +330,10 @@ end
         @test q isa PPL._InfallibleSampler
         @test PPL._numerical_failure_witness(q.kernel) === nothing
     end
+    # A covariance computed from parameters may not factor at a proposed point.
+    q = _prepared(COVARIANCE(; J = ones(2, 2)) | (; y = [[0.3, -0.1], [0.5, 0.2]]))
+    @test q isa PPL._FallibleSampler
+    @test occursin("mvnormal", lowercase(repr(PPL._numerical_failure_witness(q.kernel))))
     y = [0.3, -0.1, 0.5]
     for (plan, helper) in ((REDEFINED() | (; y), "_redefined_location"),
                            (LAW() | (; y), "_law_shift"))
@@ -390,30 +401,41 @@ end
 end
 
 # The check's premise: in ReactiveKernels, ReactiveKernelsPPL and
-# ReactiveKernelsDistributionKernels only the ODE entries in
-# `_ODE_FUNCTIONS` throw a `NumericalFailure`, and `ODESolveFailure` is the only
-# one. A new failure type, a new place that throws one or a new ODE entry fails
-# here, until the check knows it.
+# ReactiveKernelsDistributionKernels two kinds of code throw a
+# `NumericalFailure`: the ODE entries in `_ODE_FUNCTIONS` (`ODESolveFailure`),
+# and this package's multivariate laws (`FactorizationFailure`, built in
+# `mv_slices.jl`), whose functions `_fallible_entries` reads from their code. A
+# new failure type, a new place that throws one or a new ODE entry fails here,
+# until the check knows it.
 _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir(dir)
                                 for f in files if endswith(f, ".jl")] : String[]
 
-@testset "only the ODE entries throw a numerical failure" begin
-    @test ReactiveKernels.InteractiveUtils.subtypes(ReactiveKernels.NumericalFailure) ==
-          [ReactiveKernels.ODESolveFailure]
+@testset "only the ODE entries and the multivariate laws throw a numerical failure" begin
+    @test Set(ReactiveKernels.InteractiveUtils.subtypes(ReactiveKernels.NumericalFailure)) ==
+          Set([ReactiveKernels.ODESolveFailure, ReactiveKernels.FactorizationFailure])
     rk = pkgdir(ReactiveKernels)
-    files = vcat(_jl_files(joinpath(rk, "src")), _jl_files(joinpath(rk, "ext")),
-                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "src")),
-                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
-                 _jl_files(joinpath(pkgdir(ReactiveKernelsPPL.DistributionKernelSources), "src")))
+    ppl_files = vcat(_jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "src")),
+                     _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
+                     _jl_files(joinpath(pkgdir(ReactiveKernelsPPL.DistributionKernelSources), "src")))
+    files = vcat(_jl_files(joinpath(rk, "src")), _jl_files(joinpath(rk, "ext")), ppl_files)
+    # This package builds a `FactorizationFailure` only in its multivariate laws.
+    @test basename.(filter(f -> occursin(r"FactorizationFailure\(", read(f, String)), ppl_files)) ==
+          ["mv_slices.jl"]
     throwing = filter(f -> occursin(r"throw\(\s*(ReactiveKernels\.)?ODESolveFailure\(", read(f, String)),
                       files)
     @test basename.(throwing) == ["ReactiveKernelsSciMLODEExt.jl"]
-    # The functions of ReactiveKernels that file implements are the ODE entries.
+    # The functions of ReactiveKernels that file implements (defines a method
+    # of at top level) are ODE entries. A function it imports only to call,
+    # such as `_require_loaded_enzyme_repairs`, it does not implement.
     source = read(only(throwing), String)
     imported = Symbol.(split(only(match(r"import ReactiveKernels:([^\n]*(?:\n\s+[^\n]*)*)",
                                         source).captures), r"[\s,]+"; keepempty = false))
-    @test all(name -> !(getglobal(ReactiveKernels, name) isa Function) ||
-                      name in PPL._ODE_NAMES, imported)
+    implements(name) = occursin(Regex("^(?:function\\s+" * String(name) * "\\(|" * String(name) *
+                                      "\\(.*\\)\\s*(?:where\\b.*)?=[^=])", "m"), source)
+    implemented = filter(name -> getglobal(ReactiveKernels, name) isa Function && implements(name),
+                         imported)
+    @test :_native_ode_tol in implemented
+    @test all(in(PPL._ODE_NAMES), implemented)
     stubs = Symbol.(m.captures[1] for m in eachmatch(r"^function (\w+) end$"m,
                                                      read(joinpath(rk, "src", "native_ode.jl"), String)))
     @test Set(stubs) == Set(PPL._ODE_NAMES)
@@ -424,6 +446,35 @@ _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir
     end
     @test Set(Symbol.(first.(splitext.(basename.(filter(f -> occursin("/ext/", f), ode_files)))))) ==
           Set(PPL._ODE_EXTENSIONS)
+end
+
+# What reaches a factorization check is read from this package's code: the
+# checks themselves, the laws that call them, and (to a fixed point) their
+# callers. The functions every program calls stay outside, so a program that
+# factors no covariance keeps no handler.
+@testset "the multivariate laws are fallible entries" begin
+    entries = PPL._fallible_entries()
+    @test entries === PPL._fallible_entries()
+    for f in (PPL._check_covariance, PPL._covariance_cholesky, PPL._covariance_cholesky!,
+              PPL._cholesky_factor_logdet, PPL._prepare_mvnormal_factor,
+              PPL._prepare_mvnormal_cholesky_factor, PPL._ppl_mvnormal_logdensity,
+              PPL._ppl_mvnormal_cholesky_logdensity, PPL._mvnormal_slices_logpdf,
+              PPL._mvt_slices_logpdf, PPL._mvnormal_cholesky_slices_logpdf,
+              PPL._mvt_cholesky_slices_logpdf, PPL._mvnormal_varying_slices_logpdf)
+        @test typeof(f) in entries.types
+        @test nameof(f) in entries.names
+        @test PPL._numerical_failure_possible((f,))
+        @test PPL._numerical_failure_possible(Tuple{typeof(f)})
+        @test PPL._numerical_failure_possible(GlobalRef(PPL, nameof(f)))
+        @test PPL._numerical_failure_possible(Expr(:call, nameof(f), :x))
+    end
+    for f in (sampling_logdensity, PPL._ppl_preconstructed_logdensity, PPL._numerical_failure_possible)
+        @test !(typeof(f) in entries.types)
+    end
+    # A program that holds or names a failure type may throw it.
+    @test PPL._numerical_failure_possible(ReactiveKernels.FactorizationFailure("x"))
+    @test PPL._numerical_failure_possible(Expr(:call, GlobalRef(ReactiveKernels, :FactorizationFailure), "x"))
+    @test !PPL._numerical_failure_possible(ArgumentError("x"))
 end
 
 # An immutable query: its kernel travels with it, and what it changes lives in

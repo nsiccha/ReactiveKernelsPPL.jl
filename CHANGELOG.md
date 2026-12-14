@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.3
+## 0.2.5
 
 - Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
   every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
@@ -49,6 +49,55 @@ are recorded in the git history only.
   it. The check for a possible `NumericalFailure` reads each compiled body, and
   each function the build defined for the model, once per world instead of on
   every preparation; an answer that read a mutable value is read again.
+
+## 0.2.4
+
+A sampler no longer stops when it proposes a point where an `MvNormal` or
+`MvTDist` covariance, or an `MvNormalCholesky` or `MvTDistCholesky` factor,
+computed from parameters cannot be factored in floating point: scales many
+orders of magnitude apart, a scale that overflows to `Inf` or underflows to
+zero, or a `NaN`. The density code now throws
+`ReactiveKernels.FactorizationFailure`, a `ReactiveKernels.NumericalFailure`,
+instead of `ArgumentError`, so `SamplerQuery`, slice and window problems
+answer `-Inf` with a `NaN` gradient there, as they do for a failed ODE solve
+and as Stan rejects the proposal (decision `1xy7nz7`, snag
+`mvnormal-paramet-e521c2fe`). Before, the first such proposal ended the fit
+with `ArgumentError: MvNormal covariance or MvTDist scale matrix is not
+positive definite` (or "not symmetric" for an overflow).
+
+The failure covers a covariance or scale matrix with a pivot that is not
+positive or a non-finite entry (an entry is checked before it is compared for
+symmetry), and a factor with a nonpositive diagonal entry or a non-finite
+entry. Every other caller, such as a `prepare_query` density, raises it with
+the same message as before. `prepare_sampler` keeps its exception handler for
+a program that uses one of these laws; it reads which of this package's
+functions can throw from their code. The density functions `jax_source`
+emits (`log_density`, `log_prior`, `log_likelihood`, `log_jacobian`) answer
+`-inf` at such a point too; its other functions raise `FactorizationFailure`
+where JAX export raised `DomainError`.
+
+**Breaking:** code that catches `ArgumentError` for a covariance that is not
+positive definite catches `ReactiveKernels.FactorizationFailure` instead. A
+finite covariance that is not symmetric (beyond `1e-8`), and a finite factor
+that is not lower triangular, still raise `ArgumentError`, and wrong
+dimensions still raise `DimensionMismatch`.
+
+ReactiveKernels 0.1.694 is still supported. It has no `FactorizationFailure`
+(0.2.4 adds it), so there these matrices raise `ArgumentError` as before, in
+sampler targets too.
+
+## 0.2.3
+
+`Project.toml` declares SpecialFunctions at the `dogfood` branch of our fork
+instead of at commit `34ca7f6c`, as BayesianRegressionModels and
+ReactiveKernelMethods do. A package or app that depends on
+ReactiveKernelsPPL and one of those no longer has to name a SpecialFunctions
+source itself to avoid `[sources] conflict for 'SpecialFunctions'`.
+
+A fresh resolve takes the branch's current commit. That is now `51941d72`,
+which adds one repair to `34ca7f6c`: `gamma_inc(a, x)` keeps its accuracy for
+`x` close to a large `a`, and no longer raises `DomainError` there. The CDFs
+of Gamma and Poisson laws use it.
 
 ## 0.2.2
 

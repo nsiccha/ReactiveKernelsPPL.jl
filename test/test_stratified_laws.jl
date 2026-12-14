@@ -199,29 +199,32 @@ end
     mus10 = [[0.1 * sin(g), -0.2 * cos(g)] for g in 1:G_small]
 
     # Direct read count confirms one factorization for shared Ref(S) / [S]
-    # and per-row factorization for row-varying Ss.
+    # and per-row factorization for row-varying Ss. For 2x2, one factorization
+    # reads 7 entries: the checks read each entry once (4), the Cholesky factor
+    # its lower triangle (3).
     C = _CountedSliceCov(S0, Ref(0))
     B10 = [0.2 * sin(g + 2j) for g in 1:G_small, j in 1:2]
     C.reads[] = 0
     v_shared = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10), C)
-    @test C.reads[] == 5
+    @test C.reads[] == 7
     @test v_shared ≈ sum(logpdf(MvNormal(mus10[g], S0), B10[g, :]) for g in 1:G_small)
     C.reads[] = 0
     v_c1 = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
         ReactiveKernelsPPL._SliceElements([C]))
-    @test C.reads[] == 5 && v_c1 ≈ v_shared
+    @test C.reads[] == 7 && v_c1 ≈ v_shared
     C.reads[] = 0
     v_vary = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
         ReactiveKernelsPPL._SliceElements(fill(C, G_small)))
-    @test C.reads[] == 5 * G_small && v_vary ≈ v_shared
+    @test C.reads[] == 7 * G_small && v_vary ≈ v_shared
 
-    # Non-PD covariance refused once (shared) and per-row (varying).
-    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+    # Non-PD covariance refused once (shared) and per-row (varying), as a
+    # numerical failure that sampler targets reject (decision 1xy7nz7).
+    @test_throws ReactiveKernels.FactorizationFailure ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10), badS)
-    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+    @test_throws ReactiveKernels.FactorizationFailure ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
         ReactiveKernelsPPL._SliceElements([S0, badS, fill(S0, G_small - 2)...]))
 

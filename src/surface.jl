@@ -2090,18 +2090,14 @@ function _scalar_constructor_call(rhs::Expr)
 end
 
 function _sampling_number(ex, scalars, arrays, definitions, data, mod,
-        active = Set{Symbol}())
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return true
     if ex isa Symbol
         ex in arrays && return false
         ex in scalars && return true
-        if haskey(definitions, ex)
-            ex in active && return false
-            push!(active, ex)
-            result = _sampling_number(definitions[ex], scalars, arrays,
-                definitions, data, mod, active)
-            delete!(active, ex)
-            return result
+        haskey(definitions, ex) && return _definition_answer!(known, ex) do
+            _sampling_number(definitions[ex], scalars, arrays, definitions, data,
+                mod, known)
         end
         ex in data && return false
         return _module_number(mod, ex)
@@ -2110,7 +2106,7 @@ function _sampling_number(ex, scalars, arrays, definitions, data, mod,
     ex isa Expr || return false
     _is_bound_value_call(ex) &&
         return ex.args[1] === GlobalRef(@__MODULE__, :_bound_value)
-    number(a) = _sampling_number(a, scalars, arrays, definitions, data, mod, active)
+    number(a) = _sampling_number(a, scalars, arrays, definitions, data, mod, known)
     ex.head === :if && length(ex.args) == 3 &&
         return number(ex.args[2]) && number(ex.args[3])
     if Meta.isexpr(ex, :call) && !isempty(ex.args)
@@ -2180,16 +2176,16 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
     # Names-only lowering has no implicit omitted-response convention. A
     # fresh bare target there declares one scalar; unknown argument values
     # are checked when bound. Known arrays retain their broadcast path.
-    reads_array(ex, active = Set{Symbol}()) = if ex isa Symbol
-        ex in arrays || (haskey(definitions, ex) && ex ∉ active &&
-            reads_array(definitions[ex], union(active, Set([ex]))))
+    reads_array(ex, known = Dict{Symbol,Bool}()) = if ex isa Symbol
+        ex in arrays || (haskey(definitions, ex) &&
+            _definition_answer!(() -> reads_array(definitions[ex], known), known, ex))
     elseif ex isa Expr
         _symbol_in(ex.head, (:vect, :vcat, :hcat)) ||
             (_is_bound_value_call(ex) &&
              ex.args[1] === GlobalRef(@__MODULE__, :_bound_array_value)) ||
             (Meta.isexpr(ex, :call) && !isempty(ex.args) &&
              _symbol_in(ex.args[1], (:zeros, :ones, :fill, :collect, :reshape, :hcat, :vcat))) ||
-            any(a -> reads_array(a, active), ex.args)
+            any(a -> reads_array(a, known), ex.args)
     else
         false
     end
@@ -2590,6 +2586,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         leaf_exprs = Dict{Any,Symbol}(),
         # Definitions a reader folded into itself (`_inlined_computed_defs`).
         inlined = Set{Symbol}(),
+        # Numbers a reader would have written out more than once, repeats and
+        # all (`_fold_repeats`); lowering replans them as named values.
+        repeated = Set{Symbol}(),
         # Definitions a law consumed through their inverse link while their
         # argument was still an expression (`_split_linked_definitions`).
         linked_defs = Set{Symbol}(),
@@ -2903,7 +2902,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # per-observation definition replans as a retained value (every reader
     # reads the named column), a model-level one as a shared computation.
     # Both sets only grow too.
-    shared = _inlined_computed_defs(ctx, canonmap, data)
+    shared = union!(_inlined_computed_defs(ctx, canonmap, data), ctx.repeated)
     if !isempty(shared)
         columns = Set{Symbol}(nm for nm in shared
             if get(ctx.detshape, nm, :scalar) === :vector)
@@ -3319,24 +3318,24 @@ function _column_reads!(aligned, ex, cands, detmap, visited, data,
     _symbol_in(fn, _ADDITIVE_OPS) && return foreach(a -> walk(a, true), args)
     # A product (or other elementwise call) carries them when any operand
     # does; then the others may be model-level and broadcast.
-    any(a -> _reads_obs(a, data, detmap, Set{Symbol}()), args) &&
+    known = Dict{Symbol,Bool}()
+    any(a -> _reads_obs(a, data, detmap, known), args) &&
         return foreach(a -> walk(a, false), args)
     foreach(walk, args)
     return nothing
 end
 
 # Does `ex` read data per observation (outside whole reads)?
-function _reads_obs(ex, data, detmap, active::Set{Symbol})
+function _reads_obs(ex, data, detmap, known::Dict{Symbol,Bool})
     if ex isa Symbol
         ex in data && return true
-        (haskey(detmap, ex) && !(ex in active)) || return false
-        push!(active, ex)
-        r = _reads_obs(detmap[ex], data, detmap, active)
-        delete!(active, ex)
-        return r
+        haskey(detmap, ex) || return false
+        return _definition_answer!(known, ex) do
+            _reads_obs(detmap[ex], data, detmap, known)
+        end
     end
     ex isa Expr || return false
-    ex.head === :ref && return any(a -> _reads_obs(a, data, detmap, active),
+    ex.head === :ref && return any(a -> _reads_obs(a, data, detmap, known),
         ex.args[2:end])
     dotted = _is_dotted_call(ex)
     if ex.head === :call || dotted
@@ -3345,9 +3344,9 @@ function _reads_obs(ex, data, detmap, active::Set{Symbol})
         fn isa Symbol && (fn in REDUCTION_FNS || fn in _WHOLE_READ_FNS) &&
             return false
         args = dotted ? (ex.args[2]::Expr).args : ex.args[2:end]
-        return any(a -> _reads_obs(a, data, detmap, active), args)
+        return any(a -> _reads_obs(a, data, detmap, known), args)
     end
-    return any(a -> _reads_obs(a, data, detmap, active), ex.args)
+    return any(a -> _reads_obs(a, data, detmap, known), ex.args)
 end
 
 # A per-cell latent declaration reuses the scalar-parameter distribution
@@ -3646,23 +3645,26 @@ end
 
 # Does `ex` compute with a model-level value beyond scalars — a module
 # call result or an array parameter, directly or through definitions?
-function _model_valued(ex, detmap, env, active::Set{Symbol})
+function _model_valued(ex, detmap, env, active::Set{Symbol},
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa GlobalRef && return true
     if ex isa Symbol
         ex in env.values && return true
         haskey(detmap, ex) || return false
         ex in active && _sfail("cyclic definition through $ex")
-        push!(active, ex)
-        r = _model_valued(detmap[ex], detmap, env, active)
-        delete!(active, ex)
-        return r
+        return _definition_answer!(known, ex) do
+            push!(active, ex)
+            r = _model_valued(detmap[ex], detmap, env, active, known)
+            delete!(active, ex)
+            r
+        end
     end
     ex isa Expr || return false
     # Walk every dependency even when the callable head already proves
     # this is a value, so retaining names still rejects cyclic definitions.
     valued = false
     for a in ex.args
-        valued |= _model_valued(a, detmap, env, active)::Bool
+        valued |= _model_valued(a, detmap, env, active, known)::Bool
     end
     return valued
 end
@@ -3851,7 +3853,7 @@ end
 # a module binds are numbers. `*` beside such an operand is Julia's product,
 # which equals the elementwise `.*` only for a number.
 function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
-        active::Set{Symbol} = Set{Symbol}())
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return false
     if ex isa GlobalRef
         isdefined(ex.mod, ex.name) || return true
@@ -3860,14 +3862,12 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
     if ex isa Symbol
         (ex in env.values || ex in env.matrices) && return true
         haskey(detmap, ex) || return false
-        ex in active && return false
-        push!(active, ex)
-        r = _maybe_array_operand(detmap[ex], detmap, env, active)
-        delete!(active, ex)
-        return r
+        return _definition_answer!(known, ex) do
+            _maybe_array_operand(detmap[ex], detmap, env, known)
+        end
     end
     ex isa Expr || return false
-    any_arg(args) = any(a -> _maybe_array_operand(a, detmap, env, active), args)
+    any_arg(args) = any(a -> _maybe_array_operand(a, detmap, env, known), args)
     if ex.head === :call && !isempty(ex.args)
         fn = ex.args[1]
         fn isa GlobalRef && return true
@@ -3882,7 +3882,7 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
         ex.args[1] isa GlobalRef && return true
         return any_arg(ex.args[2].args)
     elseif ex.head === Symbol("'")
-        return _maybe_array_operand(ex.args[1], detmap, env, active)
+        return _maybe_array_operand(ex.args[1], detmap, env, known)
     end
     return true
 end
@@ -9046,7 +9046,7 @@ function _check_definition_levels_axes(sample, det, data::Set{Symbol})
             # `levels(gg)` and its positional twin `length(levels(gg)) - k`
             gg = _level_pool_source(d)
             (gg === nothing || _symbol_in(gg, data)) && continue
-            _is_bind_data_definition(gg, detmap, data, Set{Symbol}()) ||
+            _is_bind_data_definition(gg, detmap, data) ||
                 _sfail("array $(s.lhs) axis `levels($gg)`: $gg must be " *
                     "data — a raw column, or a definition that calls a " *
                     "function on data only (`$gg = vcat(g1, g2)`), " *
@@ -9057,15 +9057,12 @@ function _check_definition_levels_axes(sample, det, data::Set{Symbol})
 end
 
 function _is_bind_data_definition(nm::Symbol, detmap, data::Set{Symbol},
-        active::Set{Symbol})
-    haskey(detmap, nm) && nm ∉ active || return false
-    rhs = detmap[nm]
-    push!(active, nm)
-    ok = all(v -> v in data ||
-            _is_bind_data_definition(v, detmap, data, active),
-        _expr_value_symbols(rhs))
-    delete!(active, nm)
-    return ok
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+    haskey(detmap, nm) || return false
+    return _definition_answer!(known, nm) do
+        all(v -> v in data || _is_bind_data_definition(v, detmap, data, known),
+            _expr_value_symbols(detmap[nm]))
+    end
 end
 
 # Names an expression reads as whole values: every Symbol except call
@@ -9635,17 +9632,15 @@ end
 # parameter, a whole-column reduction, or arithmetic and elementary functions
 # of those. `fill(a, n)`, a caller's function and a data value may hold an
 # array, so they are not.
-function _certain_number(m, ctx, active::Set{Symbol} = Set{Symbol}())
+function _certain_number(m, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     m isa Number && return true
     if m isa Symbol
         haskey(ctx.detmap, m) || return m in ctx.prior_names &&
             !_is_declared_array(m, ctx) && m ∉ ctx.plate_names &&
             m ∉ ctx.scan_states
-        m in active && return false
-        push!(active, m)
-        certain = _certain_number(ctx.detmap[m], ctx, active)
-        delete!(active, m)
-        return certain
+        return _definition_answer!(known, m) do
+            _certain_number(ctx.detmap[m], ctx, known)
+        end
     end
     m isa Expr || return false
     if _is_dotted_call(m)
@@ -9659,7 +9654,7 @@ function _certain_number(m, ctx, active::Set{Symbol} = Set{Symbol}())
     fn isa Symbol || return false
     fn in ELEMENTWISE_OPS && (fn = Symbol(String(fn)[2:end]))
     fn in ASSIGNMENT_FNS && !(fn in REDUCTION_FNS) || return false
-    return all(a -> _certain_number(a, ctx, active), args)
+    return all(a -> _certain_number(a, ctx, known), args)
 end
 
 # The `levels(g)[S]` index of a subset prior: returns `(g, subset)`.
@@ -12801,7 +12796,7 @@ function _peel_weighted(lhs, rhs::Expr, ctx)
         "`weighted` wraps a distribution object " *
         "(`weighted.(Normal.(mu, sigma), w)`), got $(repr(dist))")
     w isa Symbol && (w in ctx.data ||
-        _is_bind_data_definition(w, ctx.detmap, ctx.data, Set{Symbol}())) ||
+        _is_bind_data_definition(w, ctx.detmap, ctx.data)) ||
         _sfail("`weighted` weights must be data (a raw column or a " *
             "data-only definition), got $(repr(w))")
     return w, dist
@@ -13233,7 +13228,7 @@ function _lower_trials(lhs, t, ctx; state::Bool = true)
                          "Int data, got $(repr(t))")
     if t isa Symbol
         (t in ctx.data ||
-            _is_bind_data_definition(t, ctx.detmap, ctx.data, Set{Symbol}())) &&
+            _is_bind_data_definition(t, ctx.detmap, ctx.data)) &&
             return t
         state && _symbol_in(t, ctx.taken) && return TrialsValue(t)
         return _sfail("response $lhs trials $(repr(t)) must be " *
@@ -14123,21 +14118,20 @@ _scalar_location_value(loc, ctx) =
 # Require declared values: an implicit coefficient, factor reference or
 # basis/trajectory constructor belongs to the established predictor path.
 function _scalar_location_reads(loc, ctx,
-        seen::Set{Symbol} = Set{Symbol}(); allow_data::Bool = false)
+        known::Dict{Tuple{Symbol,Bool},Bool} = Dict{Tuple{Symbol,Bool},Bool}();
+        allow_data::Bool = false)
     if loc isa Symbol
         haskey(ctx.detmap, loc) || return (allow_data &&
             (loc in ctx.data || loc in ctx.plate_names)) ||
             (loc in ctx.prior_names && loc ∉ ctx.sized_decls &&
                 loc ∉ ctx.vector_params)
-        loc in seen && return false
-        push!(seen, loc)
-        value = _scalar_location_reads(ctx.detmap[loc], ctx, seen; allow_data)
-        delete!(seen, loc)
-        return value
+        return _definition_answer!(known, (loc, allow_data)) do
+            _scalar_location_reads(ctx.detmap[loc], ctx, known; allow_data)
+        end
     end
     loc isa Expr || return true
     loc.head === :kw && return _scalar_location_reads(loc.args[2], ctx,
-        seen; allow_data)
+        known; allow_data)
     _is_bound_value_call(loc) && return true
     loc.head === :ref && return false
     loc.head === :call && !isempty(loc.args) &&
@@ -14148,7 +14142,7 @@ function _scalar_location_reads(loc, ctx,
     # function's actual scalar/vector result is checked when evaluated.
     whole = allow_data || (loc.head === :call && !isempty(loc.args) &&
         (loc.args[1] isa GlobalRef || _symbol_in(loc.args[1], REDUCTION_FNS)))
-    return all(a -> _scalar_location_reads(a, ctx, seen; allow_data = whole), args)
+    return all(a -> _scalar_location_reads(a, ctx, known; allow_data = whole), args)
 end
 
 function _scalar_sum_location(loc::Symbol, ctx,
@@ -14416,23 +14410,34 @@ end
 # (terms, uses) with uses :: Vector{(coef name, addressee, sign)}.
 # Anonymous non-affine vector substructure auto-extracts to synthetic
 # derived locals, so naming a subexpression never changes legality.
+
+# What one reading of a composition has settled about each definition it
+# reaches: whether it composes, whether it reaches an interned predictor
+# (`_definition_answer!`), whether it is a sub-predictor, whether it reads data
+# alone, and its extracted tree. The lowering state these answers depend on
+# (`pred_idx`, `detshape`) does not change during the reading, and changes
+# between readings, so each starts with none.
+struct _ComposedReading
+    composes::Dict{Symbol,Bool}
+    lp_subs::Dict{Symbol,Bool}
+    subs::Dict{Tuple{Symbol,Bool},Bool}
+    data_only::Dict{Symbol,Bool}
+    trees::Dict{Symbol,Any}
+end
+_ComposedReading() = _ComposedReading(Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
+    Dict{Tuple{Symbol,Bool},Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Any}())
+
 """Names a definition may not hide behind in a composition (data-only
 leaves keep today's affine/synth paths; anything else routes composed)."""
-function _composed_data_only(s::Symbol, ctx, seen::Set{Symbol})
-    s in seen && return true
+function _composed_data_only(s::Symbol, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+    haskey(known, s) && return known[s]
     haskey(ctx.detmap, s) || return s in ctx.data
-    push!(seen, s)
-    for leaf in _value_symbols(ctx.detmap[s])
-        leaf === s && continue
-        if leaf in ctx.data
-            continue
-        elseif haskey(ctx.detmap, leaf) && _composed_data_only(leaf, ctx, seen)
-            continue
-        else
-            return false
-        end
+    # A read inside the definition's own answer says nothing against it.
+    known[s] = true
+    return known[s] = all(_value_symbols(ctx.detmap[s])) do leaf
+        leaf === s || leaf in ctx.data ||
+            (haskey(ctx.detmap, leaf) && _composed_data_only(leaf, ctx, known))
     end
-    return true
 end
 
 """A sub-predictor candidate: vector-shaped definition that is not data,
@@ -14443,7 +14448,8 @@ qualifies too — vector-shaped as a value but an affine FactorTerm under
 analysis. Under `.+` it never qualifies, so `mu = a .+ th` keeps the
 affine merge (its coefficients declared like any other — strict
 declarations)."""
-function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false)
+function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
+        data_only::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     haskey(ctx.detmap, s) || return false
     s in ctx.value_defs && return false
     factor_alias = _is_factor_coefficient_alias(s, ctx)
@@ -14461,7 +14467,7 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false)
     # A definition reading a scan state is a value of the trajectory
     # (`sv = lev .+ x`), read by name like the state itself.
     _derived_reads_scan(s, ctx) && return false
-    _composed_data_only(s, ctx, Set{Symbol}()) && return false
+    _composed_data_only(s, ctx, data_only) && return false
     # An interned location already has an LP node, including an offset
     # whose definition reads array values. Consumers must use that node
     # rather than reclassifying and emitting the definition a second time.
@@ -14477,9 +14483,13 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false)
     # It has no coefficient to compose, so it stays an offset local. Under
     # strict declarations the intercept beside it (`mu = a .+ w`) is a
     # declared scalar, which must not turn the sum into a composition.
-    _composed_param_value(s, ctx) && return false
+    _composed_param_value(s, ctx, data_only) && return false
     return true
 end
+_is_composed_sub(s::Symbol, ctx, allow_factor::Bool, reading::_ComposedReading) =
+    get!(reading.subs, (s, allow_factor)) do
+        _is_composed_sub(s, ctx, allow_factor, reading.data_only)
+    end
 
 # A plain scalar parameter: sampled, not coefficient-priored, and none of
 # the array / varying / latent / scan objects that carry their own arms.
@@ -14493,35 +14503,35 @@ of any shape) plus plain scalar parameters (`_composed_scalar_param`),
 combined by sums and differences only, reading at least one parameter
 (`w = s .+ x`). A product or call over a parameter (`x .* b`,
 `f.(x, c)`) is not one: the composed path owns those."""
-function _composed_param_value(s::Symbol, ctx)
-    ok, reads = _param_offset_expr(ctx.detmap[s], ctx, Set{Symbol}([s]))
+function _composed_param_value(s::Symbol, ctx, data_only::Dict{Symbol,Bool})
+    ok, reads = _param_offset_expr(ctx.detmap[s], ctx, Set{Symbol}([s]), data_only)
     return ok && reads
 end
 
 const _PARAM_OFFSET_OPS = (:+, :-, :.+, :.-)
 
 # `(admissible, reads_param)` for one node of a parameter offset.
-function _param_offset_expr(ex, ctx, seen::Set{Symbol})
+function _param_offset_expr(ex, ctx, seen::Set{Symbol}, data_only::Dict{Symbol,Bool})
     if ex isa Symbol
         ex in ctx.data && return (true, false)
         if haskey(ctx.detmap, ex)
-            _composed_data_only(ex, ctx, Set{Symbol}()) && return (true, false)
+            _composed_data_only(ex, ctx, data_only) && return (true, false)
             ex in seen && return (false, false)
             push!(seen, ex)
-            return _param_offset_expr(ctx.detmap[ex], ctx, seen)
+            return _param_offset_expr(ctx.detmap[ex], ctx, seen, data_only)
         end
         return _composed_scalar_param(ex, ctx) ? (true, true) : (false, false)
     end
     ex isa Expr || return (true, false)
     # A subexpression that reads no parameter is one data part.
     all(l -> l in ctx.data || (haskey(ctx.detmap, l) &&
-        _composed_data_only(l, ctx, Set{Symbol}())), _value_symbols(ex)) &&
+        _composed_data_only(l, ctx, data_only)), _value_symbols(ex)) &&
         return (true, false)
     ex.head === :call && !isempty(ex.args) &&
         _symbol_in(ex.args[1], _PARAM_OFFSET_OPS) || return (false, false)
     reads = false
     for a in ex.args[2:end]
-        ok, r = _param_offset_expr(a, ctx, seen)
+        ok, r = _param_offset_expr(a, ctx, seen, data_only)
         ok || return (false, false)
         reads |= r
     end
@@ -14602,13 +14612,14 @@ function _is_composed_scalar(s::Symbol, ctx)
     return get(ctx.detshape, s, :scalar) === :scalar
 end
 
-function _composed_has_sub(node, ctx, allow_factor::Bool = false)
-    node isa Symbol && return _is_composed_sub(node, ctx, allow_factor)
+function _composed_has_sub(node, ctx, allow_factor::Bool = false,
+        reading::_ComposedReading = _ComposedReading())
+    node isa Symbol && return _is_composed_sub(node, ctx, allow_factor, reading)
     node isa Expr || return false
     node.head === :call || return any(
-        a -> _composed_has_sub(a, ctx, allow_factor), node.args)
+        a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args)
     isempty(node.args) && return false
-    return any(a -> _composed_has_sub(a, ctx, allow_factor), node.args[2:end])
+    return any(a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args[2:end])
 end
 
 # A sub-predictor whose value exists only as an LP node: one already
@@ -14618,15 +14629,18 @@ end
 # which inlines it. A name bound to a composition reads what its tree
 # reads, since extraction inlines it (`prop = mu .* s2;
 # sd = hypot.(s1, prop)`).
-function _composed_has_lp_sub(node, ctx)
+function _composed_has_lp_sub(node, ctx, reading::_ComposedReading)
     if node isa Symbol
-        haskey(ctx.pred_idx, node) && return _is_composed_sub(node, ctx, true)
-        return haskey(ctx.detmap, node) && ctx.detmap[node] !== node &&
-            _composed_trigger(node, ctx) &&
-            _composed_has_lp_sub(ctx.detmap[node], ctx)
+        haskey(ctx.pred_idx, node) &&
+            return _is_composed_sub(node, ctx, true, reading)
+        haskey(ctx.detmap, node) && ctx.detmap[node] !== node || return false
+        return _definition_answer!(reading.lp_subs, node) do
+            _composed_trigger(node, ctx, reading) &&
+                _composed_has_lp_sub(ctx.detmap[node], ctx, reading)
+        end
     end
     node isa Expr || return false
-    return any(a -> _composed_has_lp_sub(a, ctx), node.args)
+    return any(a -> _composed_has_lp_sub(a, ctx, reading), node.args)
 end
 
 function _composed_has_scalar_leaf(node, ctx)
@@ -14642,20 +14656,20 @@ function _composed_has_scalar_leaf(node, ctx)
     return any(a -> _composed_has_scalar_leaf(a, ctx), node.args[2:end])
 end
 
-function _composed_count_subs(node, ctx)
-    node isa Symbol && return _is_composed_sub(node, ctx) ? 1 : 0
+function _composed_count_subs(node, ctx, reading::_ComposedReading)
+    node isa Symbol && return _is_composed_sub(node, ctx, false, reading) ? 1 : 0
     node isa Expr || return 0
     # A dotted unary map over a sub (`exp.(la)`) is one sub operand.
     _is_composed_map(node) &&
-        return _composed_has_sub(node, ctx, true) ? 1 : 0
+        return _composed_has_sub(node, ctx, true, reading) ? 1 : 0
     node.head === :call || return 0
     isempty(node.args) && return 0
     op = node.args[1]
     op isa Symbol || return 0
     # Recurse through the additive spine only — a sub under `.*`
     # triggers the product rule, not the operand count.
-    op !== :.+ && op !== :.- && return _composed_has_sub(node, ctx) ? 1 : 0
-    return sum(a -> _composed_count_subs(a, ctx), node.args[2:end])
+    op !== :.+ && op !== :.- && return _composed_has_sub(node, ctx, false, reading) ? 1 : 0
+    return sum(a -> _composed_count_subs(a, ctx, reading), node.args[2:end])
 end
 
 """Whether a raw predictor body routes to composed analysis: a `.*`
@@ -14667,12 +14681,16 @@ data-only combinations keep today's paths."""
 _is_composed_map(node) = node isa Expr && node.head === :. &&
     length(node.args) == 2 && Meta.isexpr(node.args[2], :tuple)
 
-function _composed_trigger(rhs, ctx)
+function _composed_trigger(rhs, ctx, reading::_ComposedReading = _ComposedReading())
     # A name bound to a composition is one (naming a subexpression never
     # changes legality): `d = be .* th; eta = d .- s1` composes like the
     # inline `eta = be .* th .- s1`.
-    rhs isa Symbol && return haskey(ctx.detmap, rhs) &&
-        ctx.detmap[rhs] !== rhs && _composed_trigger(ctx.detmap[rhs], ctx)
+    if rhs isa Symbol
+        haskey(ctx.detmap, rhs) && ctx.detmap[rhs] !== rhs || return false
+        return _definition_answer!(reading.composes, rhs) do
+            _composed_trigger(ctx.detmap[rhs], ctx, reading)
+        end
+    end
     rhs isa Expr || return false
     # An array-cell plate column is one per-observation value its retained
     # cell computes, whatever the cell reads (`c[i] = sum(exp.(f[rows[i]]))`
@@ -14683,7 +14701,7 @@ function _composed_trigger(rhs, ctx)
     # An admitted elementwise map over a subtree reaching a sub-predictor
     # (`resp = logistic.((log_dose .- dl) .* exp.(dls))`) is a composition.
     _is_composed_map(rhs) && _symbol_in(rhs.args[1], _COMPOSED_UNARY) &&
-        return _composed_has_sub(rhs, ctx, true)
+        return _composed_has_sub(rhs, ctx, true, reading)
     # Any other elementwise map (`hypot.(s1, mu .* s2)`, `sqrt.(mu)`) or
     # dotted operator (`mu ./ s`, `mu .^ 2`) reading a sub-predictor whose
     # value exists only as an LP node composes too: the reader takes that
@@ -14691,15 +14709,15 @@ function _composed_trigger(rhs, ctx)
     # definitions the derived-column path already reads a named local, so
     # it stays.
     _is_composed_map(rhs) && _composed_map_fn(rhs.args[1]) &&
-        return _composed_has_lp_sub(rhs, ctx)
+        return _composed_has_lp_sub(rhs, ctx, reading)
     rhs.head === :call || return false
     isempty(rhs.args) && return false
     op = rhs.args[1]
     op isa Symbol || return false
-    op in _COMPOSED_MORE_OPS && _composed_has_lp_sub(rhs, ctx) &&
+    op in _COMPOSED_MORE_OPS && _composed_has_lp_sub(rhs, ctx, reading) &&
         return true
     if op === :.*
-        return any(a -> _composed_has_sub(a, ctx, true), rhs.args[2:end])
+        return any(a -> _composed_has_sub(a, ctx, true, reading), rhs.args[2:end])
     elseif op === :* && length(rhs.args) == 3
         a, b = rhs.args[2], rhs.args[3]
         sa = _shape_of(a, ctx.data, ctx.detmap, Dict{Symbol,Symbol}(),
@@ -14711,17 +14729,17 @@ function _composed_trigger(rhs, ctx)
         # per-observation value (`_maybe_array_operand`).
         scaling(s, x) = s === :scalar &&
             !_maybe_array_operand(x, ctx.detmap, ctx.shape_env)
-        return (scaling(sa, a) && _composed_has_sub(b, ctx, true)) ||
-               (scaling(sb, b) && _composed_has_sub(a, ctx, true))
+        return (scaling(sa, a) && _composed_has_sub(b, ctx, true, reading)) ||
+               (scaling(sb, b) && _composed_has_sub(a, ctx, true, reading))
     elseif op === :.+ || op ===:.-
         # An operand that composes on its own (a product over a sub, or
         # a name bound to a composition) makes the whole sum composed.
-        any(a -> _composed_trigger(a, ctx), rhs.args[2:end]) && return true
-        return _composed_count_subs(rhs, ctx) >= 2 ||
-            (_composed_count_subs(rhs, ctx) >= 1 &&
+        any(a -> _composed_trigger(a, ctx, reading), rhs.args[2:end]) && return true
+        return _composed_count_subs(rhs, ctx, reading) >= 2 ||
+            (_composed_count_subs(rhs, ctx, reading) >= 1 &&
                 _composed_has_scalar_leaf(rhs, ctx))
     else
-        return any(a -> _composed_trigger(a, ctx), rhs.args[2:end])
+        return any(a -> _composed_trigger(a, ctx, reading), rhs.args[2:end])
     end
 end
 
@@ -14755,7 +14773,8 @@ scalar definitions) and sub-free scalar subexpressions, a literal
 included (`hypot.(1.0, mu)`, `mu .^ 2`), each one scalar leaf.
 Everything else fails closed with guidance."""
 function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
-        scalars::Vector{Symbol}, datas::Vector{Symbol} = Symbol[])
+        scalars::Vector{Symbol}, datas::Vector{Symbol} = Symbol[],
+        reading::_ComposedReading = _ComposedReading())
     where = "predictor $pname"
     if node isa Symbol
         # A retained value is read by name, also through a pure alias
@@ -14766,14 +14785,16 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             return target
         end
         # A name bound to a composition inlines its tree (the definition
-        # is absorbed — it never also emits as a derived column).
-        if haskey(ctx.detmap, node) && _composed_trigger(node, ctx)
+        # is absorbed — it never also emits as a derived column). Each further
+        # read shares that tree, whose leaves are already listed.
+        if haskey(ctx.detmap, node) && _composed_trigger(node, ctx, reading)
+            haskey(reading.trees, node) && return reading.trees[node]
             push!(ctx.absorbed, node)
             push!(ctx.inlined, node)
-            return _extract_composed_tree(pname, ctx.detmap[node], ctx,
-                subs, scalars, datas)
+            return reading.trees[node] = _extract_composed_tree(pname,
+                ctx.detmap[node], ctx, subs, scalars, datas, reading)
         end
-        if _is_composed_sub(node, ctx, true)
+        if _is_composed_sub(node, ctx, true, reading)
             node in subs || push!(subs, node)
             return node
         elseif _is_composed_scalar(node, ctx)
@@ -14807,7 +14828,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             node in datas || push!(datas, node)
             return node
         elseif get(ctx.detshape, node, :scalar) === :vector &&
-                _composed_data_only(node, ctx, Set{Symbol}())
+                _composed_data_only(node, ctx, reading.data_only)
             # A data-only definition (`v = log.(x .+ 2)`) is a derived
             # column, read like the data its inline spelling reads.
             node in datas || push!(datas, node)
@@ -14829,7 +14850,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
     end
     # A sub-free scalar subexpression (a literal, `s + 1`, `sqrt(v)`) is
     # one scalar leaf, exactly as if bound to a name first.
-    _is_composed_scalar_expr(node, ctx) &&
+    _is_composed_scalar_expr(node, ctx, reading) &&
         return _composed_scalar_leaf!(pname, node, ctx, scalars)
     node isa Expr || return _sfail("$where composition node " *
         "$(repr(node)) is not admitted (v1: `. .*`/`.+`/`.−` over " *
@@ -14838,7 +14859,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
     # affine summand: a declared array's (`z[g]`), or a data value's
     # (`v[g]`), as its named spelling `vg = v[g]` is a data-only leaf.
     if node.head === :ref && (_reads_array_value(node, ctx; follow = false) ||
-            !_composed_has_sub(node, ctx, true))
+            !_composed_has_sub(node, ctx, true, reading))
         column = _extract_column(pname, node, ctx)
         push!(datas, column)
         return column
@@ -14857,7 +14878,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
         isempty(fargs) && return _sfail("$where $(repr(f)). takes at " *
             "least one operand")
         return Expr(:., f, Expr(:tuple, (_extract_composed_tree(pname, a,
-            ctx, subs, scalars, datas) for a in fargs)...))
+            ctx, subs, scalars, datas, reading) for a in fargs)...))
     end
     node.head === :call || return _sfail("$where composition node " *
         "$(repr(node)) is not admitted (v1: `. .*`/`.+`/`.−` over " *
@@ -14876,7 +14897,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
     if op === :.* || op === :.+ || op ===:.-
         if (op === :.+ || op === :.*) && length(args) == 1
             return _extract_composed_tree(pname, only(args), ctx, subs,
-                scalars, datas)
+                scalars, datas, reading)
         end
         if (op === :.+ || op === :.*) && length(args) > 2
             # `.+(a, b, c)` broadcasts Julia's n-ary `+`, which folds
@@ -14884,18 +14905,18 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             # emits Julia's n-ary `a + b + c` this way.
             return _extract_composed_tree(pname, Expr(:call, op,
                 Expr(:call, op, args[1:end-1]...), args[end]), ctx, subs,
-                scalars, datas)
+                scalars, datas, reading)
         end
         ok = op === :.- ? length(args) in (1, 2) : length(args) == 2
         ok || return _sfail("$where `$op` takes " *
             (op === :.- ? "one or two operands" : "at least one operand"))
         return Expr(:call, op, (_extract_composed_tree(pname, a, ctx,
-            subs, scalars, datas) for a in args)...)
+            subs, scalars, datas, reading) for a in args)...)
     elseif op in _COMPOSED_MORE_OPS
         length(args) == 2 || return _sfail("$where `$op` takes two " *
             "operands")
         return Expr(:call, op, (_extract_composed_tree(pname, a, ctx,
-            subs, scalars, datas) for a in args)...)
+            subs, scalars, datas, reading) for a in args)...)
     elseif op === :* && length(args) >= 2
         # Julia-valid scalar `*` normalizes to dotted (Base broadcasts —
         # behavior-preserving, the canonicalization doctrine); an n-ary
@@ -14916,12 +14937,12 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             return column
         end
         return _extract_composed_tree(pname, Expr(:call, :.*, lhs,
-            args[end]), ctx, subs, scalars, datas)
+            args[end]), ctx, subs, scalars, datas, reading)
     elseif op === :- && length(args) == 1
         # Unary negation is ordinary Julia array arithmetic. Its
         # elementwise canonical form preserves the authored value.
         return Expr(:call, :.-, _extract_composed_tree(pname, only(args),
-            ctx, subs, scalars, datas))
+            ctx, subs, scalars, datas, reading))
     elseif op === :+ || op === :- || op === :/ || op === :^
         return _sfail("$where combines vectors without dots: " *
             "$(repr(node)) — as in Julia, write the dotted form " *
@@ -14939,12 +14960,12 @@ end
 # itself a composition operator node (those recurse): a scalar value. A
 # column read only wholly (`1 + sum(x)^2`, `sum(th) / 2`) leaves a scalar
 # too, as the named definition `m = 1 + sum(x)^2` is one scalar leaf.
-function _is_composed_scalar_expr(node, ctx)
+function _is_composed_scalar_expr(node, ctx, reading::_ComposedReading)
     node isa Number && return true
     node isa Expr || return false
     Meta.isexpr(node, :call) && !isempty(node.args) &&
         _symbol_in(node.args[1], REDUCTION_FNS) && return true
-    _composed_has_sub(node, ctx, true) && return false
+    _composed_has_sub(node, ctx, true, reading) && return false
     _reads_column(node, ctx) && _canon_shape(node, ctx) !== :scalar &&
         return false
     _is_composed_map(node) && return false
@@ -15094,8 +15115,9 @@ function _analyze_predictor(pname, rhs, ctx, lhs; composed_sub::Bool = false)
     return terms, uses
 end
 
-function _inline_structure(ex, ctx, visited::Set{Symbol}, where)
-    ex isa Symbol || return _inline_structure_expr(ex, ctx, visited, where)
+function _inline_structure(ex, ctx, visited::Set{Symbol}, where,
+        expanded::Set{Symbol} = Set{Symbol}())
+    ex isa Symbol || return _inline_structure_expr(ex, ctx, visited, where, expanded)
     haskey(ctx.detmap, ex) || return ex
     ex in ctx.declaration_data && return ex
     # A computed definition stays one named value for its readers.
@@ -15105,18 +15127,49 @@ function _inline_structure(ex, ctx, visited::Set{Symbol}, where)
     if ex in ctx.structural || ctx.detshape[ex] ∉ (:vector, :array) ||
             _is_factor_coefficient_alias(ex, ctx)
         ex in visited && _sfail("$where: cyclic definition through $ex")
+        if ex in expanded
+            # Folding in a computed definition already means this plan is made
+            # again with the definition as a named value
+            # (`_inlined_computed_defs`). Its further reads take the name that
+            # plan reads.
+            _computed_value_def(ex, ctx, ctx.detmap, ctx.data) && return ex
+            # A number computed from data folds wherever it is read, unless
+            # that writes out again what its own definition already repeats:
+            # in a chain whose every step reads the one before twice, the
+            # folded expression would double with every step.
+            if ctx.detshape[ex] === :scalar && ex ∉ ctx.structural &&
+                    _fold_repeats(ex, ctx)
+                push!(ctx.repeated, ex)
+                return ex
+            end
+        end
         push!(ctx.absorbed, ex)
         push!(visited, ex)
         push!(ctx.inlined, ex)
-        out = _inline_structure(ctx.detmap[ex], ctx, visited, where)
+        out = _inline_structure(ctx.detmap[ex], ctx, visited, where, expanded)
         delete!(visited, ex)
+        push!(expanded, ex)
         return out
     end
     return ex
 end
-function _inline_structure_expr(ex, ctx, visited, where)
+
+# Whether folding the data-only number `nm` writes a computed definition out
+# more than once. A name of a literal (`c = 2.0`) costs no more than the
+# literal, and a definition that is a named value is read by its name.
+function _fold_repeats(nm::Symbol, ctx, seen::Set{Symbol} = Set{Symbol}())
+    repeats(ex) = if ex isa Symbol
+        haskey(ctx.detmap, ex) && ctx.detmap[ex] isa Expr && ex ∉ ctx.shared_defs &&
+            ex ∉ ctx.value_defs && (ex in seen || _fold_repeats(ex, ctx, seen))
+    else
+        ex isa Expr && any(repeats, ex.args)
+    end
+    push!(seen, nm)
+    return repeats(ctx.detmap[nm])
+end
+function _inline_structure_expr(ex, ctx, visited, where, expanded)
     ex isa Expr || return ex
-    sub(a) = _inline_structure(a, ctx, visited, where)
+    sub(a) = _inline_structure(a, ctx, visited, where, expanded)
     # The quoted cell body reads the named dependencies carried beside it.
     # Keep both together: substituting only the dependency arguments would
     # discard definitions that the body still indexes by their original name.
@@ -15134,11 +15187,9 @@ function _inline_structure_expr(ex, ctx, visited, where)
             for a in ex.args)...)
     end
     if ex.head === :ref && _is_model_value_def(ex.args[1], ctx)
-        return Expr(:ref, ex.args[1],
-            (_inline_structure(a, ctx, visited, where) for a in ex.args[2:end])...)
+        return Expr(:ref, ex.args[1], (sub(a) for a in ex.args[2:end])...)
     end
-    return Expr(ex.head, (_inline_structure(a, ctx, visited, where)
-                          for a in ex.args)...)
+    return Expr(ex.head, (sub(a) for a in ex.args)...)
 end
 
 # The definition a pure alias chain (`z = q`, `q = v`) names.
@@ -15179,9 +15230,12 @@ _indexes_module_value(ex, ctx) = ex isa Expr &&
     ((ex.head === :ref && _is_model_value_def(ex.args[1], ctx) &&
         _def_reads_module(ex.args[1], ctx)) ||
      any(a -> _indexes_module_value(a, ctx), ex.args))
-_def_reads_module(s, ctx) = _contains_module_call(ctx.detmap[s]) ||
-    any(t -> haskey(ctx.detmap, t) && _def_reads_module(t, ctx),
-        _value_symbols(ctx.detmap[s]))
+_def_reads_module(s, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}()) =
+    _definition_answer!(known, s) do
+        _contains_module_call(ctx.detmap[s]) ||
+            any(t -> haskey(ctx.detmap, t) && _def_reads_module(t, ctx, known),
+                _value_symbols(ctx.detmap[s]))
+    end
 # A retained `@plate` cell computes any Julia value per index (an array
 # literal, a module call's result), so a read of its output by position
 # (`cells[1]`) or through a reduction (`sum(cells)`) has the cells' own
@@ -15672,6 +15726,19 @@ _literal_position(i) = i isa Integer || i === :end || i === :begin ||
     _is_bound_value_call(i) ||
     (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
         all(_literal_position, i.args[2:end]))
+# The same position through a number that stayed named because folding would
+# repeat it (`_fold_repeats`). A bound input (`n`) or a computed value is never
+# folded in here, so its name is no fixed position.
+function _fixed_position(i, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+    i isa Symbol && haskey(ctx.detmap, i) && i ∉ ctx.declaration_data &&
+        !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
+        return _definition_answer!(known, i) do
+            _fixed_position(ctx.detmap[i], ctx, known)
+        end
+    return _literal_position(i) ||
+        (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
+            all(a -> _fixed_position(a, ctx, known), i.args[2:end]))
+end
 
 # A read of data that the predictor analysis has no column for: a slice
 # (`M[1, :]`), or an entry at a bound number written in the law (`v[n]`,
@@ -15742,7 +15809,7 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     # One entry of data at fixed positions (`M[2, 3]`, `M[end, end]`,
     # `v[n - 1]` for a bound number `n`) is a value, as in Julia.
     _symbol_in(core.args[1], ctx.data) &&
-        all(i -> _literal_position(i), core.args[2:end]) &&
+        all(i -> _fixed_position(i, ctx), core.args[2:end]) &&
         return _extract_summand(pname, core, sign, ctx)
     _symbol_in(core.args[1], ctx.data) && _data_read_in_definition(pname, core)
     length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
@@ -17240,15 +17307,13 @@ _module_number(mod::Module, name::Symbol) = isdefined(mod, name) &&
 # (`Poisson(exp(a))`, `Bernoulli(logistic(a))`). This proof adds no input
 # constraints: unknown inputs, reductions, indexing and selection retain
 # their complete-result check, even if some operands happen to be arrays.
-function _proven_number_result(ex, ctx, active = Set{Symbol}())
+function _proven_number_result(ex, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return true
     if ex isa Symbol
         if haskey(ctx.detmap, ex)
-            ex in active && return false
-            push!(active, ex)
-            result = _proven_number_result(ctx.detmap[ex], ctx, active)
-            delete!(active, ex)
-            return result
+            return _definition_answer!(known, ex) do
+                _proven_number_result(ctx.detmap[ex], ctx, known)
+            end
         end
         ex in ctx.data && return false
         ex in ctx.vector_params && return false
@@ -17269,7 +17334,7 @@ function _proven_number_result(ex, ctx, active = Set{Symbol}())
     end
     head isa Symbol && (head in ELEMENTWISE_FNS || head in (:+, :-, :*, :/, :^,
         :tanh) || haskey(_AUXILIARY_LINKS, head)) || return false
-    return all(a -> _proven_number_result(a, ctx, active), args)
+    return all(a -> _proven_number_result(a, ctx, known), args)
 end
 
 # Follow direct aliases only; expressions must be checked at their result.

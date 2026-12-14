@@ -10,18 +10,23 @@
 #
 # Only code that can see `ReactiveKernels` can construct a `NumericalFailure`.
 # Within ReactiveKernels, ReactiveKernelsPPL and ReactiveKernelsDistributionKernels,
-# only the ODE solves throw one (`ODESolveFailure`, from RK's ODE extensions,
-# reached through the entries in `_ODE_FUNCTIONS`); `test_sampler_direct_calls`
-# pins that. Any other package that depends on RK, such as the caller's model
-# module (a helper function, a caller-owned law `LogDensity.(f, …)`), may
-# throw one. A package that does not depend on RK, Base included, could only
-# pass one on from a function value the program hands it, and every such value
-# is part of what is checked here. (A method added to a package's function for
-# a package's types, type piracy, is outside this argument.)
+# two kinds of code throw one: the ODE solves (`ODESolveFailure`, from RK's ODE
+# extensions, reached through the entries in `_ODE_FUNCTIONS`), and this
+# package's multivariate laws, whose covariance or Cholesky factor may not
+# factor at a point (`FactorizationFailure`, `mv_slices.jl`), reached through
+# the functions `_fallible_entries` reads from this package's code;
+# `test_sampler_direct_calls` pins that. Any other package that depends on RK,
+# such as the caller's model module (a helper function, a caller-owned law
+# `LogDensity.(f, …)`), may throw one. A package that does not depend on RK,
+# Base included, could only pass one on from a function value the program hands
+# it, and every such value is part of what is checked here. (A method added to
+# a package's function for a package's types, type piracy, is outside this
+# argument.)
 #
 # So a program cannot fail numerically when every module, function and type it
-# references or holds belongs to one of `_numerical_failure_free_roots()` and
-# no function is an ODE entry. The check walks what runs: a prepared kernel's
+# references or holds belongs to one of `_numerical_failure_free_roots()`, no
+# function is an ODE entry or one of `_fallible_entries()`, and no type is a
+# `NumericalFailure`. The check walks what runs: a prepared kernel's
 # compiled body (the `RuntimeGeneratedFunction`'s expression, whose bare names
 # and `A.b` paths it resolves in the function's module), its operation table
 # and its bound constants, into embedded kernels, closures' captured values and
@@ -49,15 +54,20 @@ function _numerical_failure_free_roots()
     end
     isdefined(LogExpFunctions, :IrrationalConstants) &&
         push!(roots, Base.moduleroot(LogExpFunctions.IrrationalConstants))
-    packages = map(p -> Base.PkgId(p).uuid,
-                   (ReactiveKernels, @__MODULE__, parentmodule(DistributionKernelSources)))
-    for m in Base.loaded_modules_array()
-        nameof(m) in _ODE_EXTENSIONS && continue
-        uuid = Base.PkgId(m).uuid
-        uuid === nothing && continue
-        any(p -> Base.uuid5(p, String(nameof(m))) == uuid, packages) && push!(roots, m)
+    for m in _loaded_extensions((ReactiveKernels, @__MODULE__,
+                                 parentmodule(DistributionKernelSources)))
+        nameof(m) in _ODE_EXTENSIONS || push!(roots, m)
     end
     return roots
+end
+
+# The loaded extensions of `packages`, in load order.
+function _loaded_extensions(packages)
+    uuids = map(p -> Base.PkgId(p).uuid, packages)
+    return filter(Base.loaded_modules_array()) do m
+        uuid = Base.PkgId(m).uuid
+        uuid !== nothing && any(p -> Base.uuid5(p, String(nameof(m))) == uuid, uuids)
+    end
 end
 # ReactiveKernels' ODE entries and the adapter behind them (`native_ode.jl`):
 # their methods, in RK's ODE extensions, throw `ODESolveFailure`.
@@ -69,6 +79,133 @@ const _ODE_TYPES = map(typeof, _ODE_FUNCTIONS)
 # The extensions that define their methods.
 const _ODE_EXTENSIONS = (:ReactiveKernelsSciMLODEExt, :ReactiveKernelsBDFExt,
                          :ReactiveKernelsLowOrderRKExt)
+
+# The functions of this package and its loaded extensions whose methods may
+# throw a `NumericalFailure`, read from their lowered code: those whose code
+# builds one (the multivariate laws' factorization checks, `mv_slices.jl`) or
+# names an ODE entry, and, to a fixed point, those whose code names one of them
+# (`_ppl_mvnormal_logdensity` calls `_covariance_cholesky`). Code that only
+# catches a failure (`err isa NumericalFailure`) builds none. The check treats
+# them as it treats the ODE entries, wherever a program names or holds one, so
+# a program that factors no covariance keeps no handler. A function counts as a
+# whole: one fallible method keeps the handler for every call of it. A closure
+# counts by its own type.
+struct _FallibleEntries
+    types::Base.IdSet{Any}
+    names::Set{Symbol}
+end
+
+# Read once per set of loaded extensions; this package's code does not change.
+const _WORLD_ANSWERS_LOCK = ReentrantLock()
+const _FALLIBLE_ENTRIES = Ref{Any}(nothing)
+
+function _fallible_entries()
+    modules = (@__MODULE__, _loaded_extensions((@__MODULE__,))...)
+    lock(_WORLD_ANSWERS_LOCK) do
+        cached = _FALLIBLE_ENTRIES[]
+        cached !== nothing && first(cached) == modules && return last(cached)
+        entries = _read_fallible_entries(modules)
+        _FALLIBLE_ENTRIES[] = (modules, entries)
+        entries
+    end
+end
+
+function _read_fallible_entries(modules)
+    owned = Base.IdSet{Module}(modules)
+    world = Base.get_world_counter()
+    # Every callable type the modules define: a named function's or a closure's.
+    callables, seen = Any[], Base.IdSet{Any}()
+    for m in modules, name in names(m; all = true)
+        isdefined(m, name) && isconst(m, name) || continue
+        T = _callable_type(getglobal(m, name))
+        (T === nothing || !(T.name.module in owned) || T in seen) && continue
+        push!(seen, T)
+        push!(callables, T)
+    end
+    read = map(T -> _callable_code(T, world), callables)
+    fallible = Base.IdSet{Any}()
+    for (T, (_, called)) in zip(callables, read)
+        any(_builds_failure, called) && push!(fallible, T)
+    end
+    grown = true
+    while grown
+        grown = false
+        for (T, (named, _)) in zip(callables, read)
+            T in fallible && continue
+            any(v -> any(f -> v === f, _ODE_FUNCTIONS) ||
+                     (C = _callable_type(v); C !== nothing && C in fallible), named) || continue
+            push!(fallible, T)
+            grown = true
+        end
+    end
+    # The names of the named functions among them (a closure's is `#…`).
+    named = Set{Symbol}(n for n in (nameof(T.instance) for T in fallible
+                                    if isdefined(T, :instance)) if !startswith(String(n), '#'))
+    return _FallibleEntries(fallible, named)
+end
+
+_callable_type(@nospecialize(x)) = x isa Function ? typeof(x) :
+    x isa DataType && x <: Function && !isabstracttype(x) ? x : nothing
+
+_builds_failure(@nospecialize(v)) =
+    v isa DataType && !isabstracttype(v) && v <: ReactiveKernels.NumericalFailure
+
+# What the methods of callable type `T` name (their globals, `M.x` for a module
+# `M`, and literal values) and what they call.
+function _callable_code(@nospecialize(T), world)
+    named, called = Any[], Any[]
+    matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, world)
+    matches isa Vector || return named, called
+    for match in matches
+        m = match.method
+        isdefined(m, :source) && m.source !== nothing && !Base.hasgenerator(m) || continue
+        code = Base.uncompressed_ast(m).code
+        # The global each statement names, if any: `M.x` is a statement of its
+        # own in lowered code, and a call refers to its callee by position.
+        values = Vector{Any}(nothing, length(code))
+        for (i, stmt) in enumerate(code)
+            values[i] = _named_value(stmt, values)
+            _collect_named!(named, called, stmt, values)
+        end
+    end
+    return named, called
+end
+
+# `Some(value)` of the global `x` names, or `nothing`.
+function _named_value(@nospecialize(x), values)
+    if x isa GlobalRef
+        return isdefined(x.mod, x.name) && isconst(x.mod, x.name) ?
+            Some{Any}(getglobal(x.mod, x.name)) : nothing
+    elseif x isa Core.SSAValue
+        return values[x.id]
+    elseif x isa Expr && x.head === :call && length(x.args) == 3 &&
+           x.args[3] isa QuoteNode && x.args[3].value isa Symbol
+        f = _named_value(x.args[1], values)
+        (f === nothing || something(f) !== Base.getproperty) && return nothing
+        m = _named_value(x.args[2], values)
+        (m === nothing || !(something(m) isa Module)) && return nothing
+        m, name = something(m), x.args[3].value
+        return isdefined(m, name) && isconst(m, name) ? Some{Any}(getglobal(m, name)) : nothing
+    end
+    return nothing
+end
+
+function _collect_named!(named, called, @nospecialize(x), values)
+    v = _named_value(x, values)
+    v === nothing || push!(named, something(v))
+    if x isa Expr
+        if x.head === :call && !isempty(x.args)
+            callee = _named_value(x.args[1], values)
+            callee === nothing || push!(called, something(callee))
+        end
+        for a in x.args
+            _collect_named!(named, called, a, values)
+        end
+    elseif x isa Function || x isa Type
+        push!(named, x)
+    end
+    return named
+end
 
 # The check only spares a handler: if reading a program fails, the query keeps
 # it, as before the check existed, and the failure is reported once. An
@@ -104,7 +241,7 @@ _numerical_failure_witness(@nospecialize(kernels...)) =
 # `@nospecialize`. Otherwise it compiles a method instance for nearly every
 # value it reads, which took minutes for a large program (todo `0yrjjhn`).
 function _latest_failure_witness(@nospecialize(kernels...))
-    scan = _FailureScan(_current_failure_free_roots())
+    scan = _FailureScan(_current_failure_free_roots(), _fallible_entries())
     _failure_free_fields(scan, kernels) && return nothing
     return something(scan.witness[])
 end
@@ -113,12 +250,15 @@ struct _FailureScan
     roots::Base.IdSet{Module}
     seen::Base.IdSet{Any}
     witness::Base.RefValue{Any}
+    fallible::_FallibleEntries
     # Whether the scan read a mutable value, whose contents can change in the
     # same world: its answer is not kept (`_cached_part`).
     volatile::Base.RefValue{Bool}
 end
-_FailureScan(roots, seen, witness) = _FailureScan(roots, seen, witness, Ref(false))
-_FailureScan(roots) = _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing))
+_FailureScan(roots, seen, witness, fallible::_FallibleEntries = _fallible_entries()) =
+    _FailureScan(roots, seen, witness, fallible, Ref(false))
+_FailureScan(roots, fallible::_FallibleEntries = _fallible_entries()) =
+    _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing), fallible)
 
 # What the check reads changes only with the world: the modules loaded, the
 # methods defined, the constant bindings (an RGF's expression never changes) —
@@ -127,7 +267,6 @@ _FailureScan(roots) = _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing))
 # body's and each generated function's answer (`_cached_part`) whose reading
 # met no mutable value. A world that moves without changing any of these (a
 # method defined elsewhere) only reads them again.
-const _WORLD_ANSWERS_LOCK = ReentrantLock()
 const _ROOTS_BY_WORLD = Ref{Union{Nothing,Tuple{UInt,Base.IdSet{Module}}}}(nothing)
 
 function _current_failure_free_roots()
@@ -141,25 +280,27 @@ function _current_failure_free_roots()
     end
 end
 
-# Type => (world, roots, witness): `nothing`, or `Some` of what keeps the handler.
-const _BODY_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},Any}}()
-const _METHOD_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},Any}}()
+# Type => (world, roots, fallible, witness): `nothing`, or `Some` of what keeps the handler.
+const _BODY_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
+const _METHOD_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
 
 # `read(scan)` checks one part (`key`) in a scan of its own; the answer is kept
-# for this world and these roots unless the reading met a mutable value.
+# for this world, these roots and these fallible entries unless the reading met
+# a mutable value.
 function _cached_part(read, scan::_FailureScan, answers::IdDict, @nospecialize(key))
     world = Base.get_world_counter()
     cached = lock(() -> get(answers, key, nothing), _WORLD_ANSWERS_LOCK)
-    witness = if cached !== nothing && cached[1] == world && cached[2] === scan.roots
-        cached[3]
+    witness = if cached !== nothing && cached[1] == world &&
+                 cached[2] === scan.roots && cached[3] === scan.fallible
+        cached[4]
     else
-        own = _FailureScan(scan.roots)
+        own = _FailureScan(scan.roots, scan.fallible)
         found = read(own) ? nothing :
             own.witness[] === nothing ? Some{Any}(key) : own.witness[]
         if own.volatile[]
             scan.volatile[] = true
         else
-            lock(() -> answers[key] = (world, scan.roots, found), _WORLD_ANSWERS_LOCK)
+            lock(() -> answers[key] = (world, scan.roots, scan.fallible, found), _WORLD_ANSWERS_LOCK)
         end
         found
     end
@@ -180,8 +321,10 @@ function _failure_free_type(scan::_FailureScan, @nospecialize(T))
     T isa Union && return _failure_free_type(scan, T.a) && _failure_free_type(scan, T.b)
     T isa DataType || return _rejects(scan, T)
     _failure_free_module(scan, T.name.module) || return _rejects(scan, T)
-    # An ODE entry, also where it travels as a type (a singleton in a tuple).
-    any(F -> T === F, _ODE_TYPES) && return _rejects(scan, T)
+    # A failure type, an ODE entry or a fallible function of this package, also
+    # where it travels as a type (a singleton in a tuple).
+    (T <: ReactiveKernels.NumericalFailure || any(F -> T === F, _ODE_TYPES) ||
+     T in scan.fallible.types) && return _rejects(scan, T)
     _generated_scope(T.name.module) && !_failure_free_methods(scan, T) && return false
     T <: _CompiledBody && return _failure_free_compiled_body(scan, T)
     return all(p -> _failure_free_parameter(scan, p), T.parameters)
@@ -226,7 +369,8 @@ end
 _failure_free(scan::_FailureScan, ::Union{Nothing,Missing,Char,String,LineNumberNode}) = true
 _failure_free(scan::_FailureScan, @nospecialize(x::Number)) =
     isbits(x) ? _failure_free_type(scan, typeof(x)) : _rejects(scan, x)
-_failure_free(scan::_FailureScan, x::Symbol) = !(x in _ODE_NAMES) || _rejects(scan, x)
+_failure_free(scan::_FailureScan, x::Symbol) = !_fallible_name(scan, x) || _rejects(scan, x)
+_fallible_name(scan::_FailureScan, x::Symbol) = x in _ODE_NAMES || x in scan.fallible.names
 _failure_free(scan::_FailureScan, x::Module) = _failure_free_module(scan, x) || _rejects(scan, x)
 _failure_free(scan::_FailureScan, x::Type) = _failure_free_type(scan, x)
 _failure_free(scan::_FailureScan, x::TypeVar) = _failure_free_type(scan, x)
@@ -239,7 +383,7 @@ _failure_free(scan::_FailureScan, x::Expr) = all(a -> _failure_free(scan, a), x.
 # bindings of Base's functions. A binding that can change, or is not defined
 # yet, may later hold anything.
 function _failure_free(scan::_FailureScan, x::GlobalRef)
-    !(x.name in _ODE_NAMES) && isdefined(x.mod, x.name) && isconst(x.mod, x.name) ||
+    !_fallible_name(scan, x.name) && isdefined(x.mod, x.name) && isconst(x.mod, x.name) ||
         return _rejects(scan, x)
     return _failure_free(scan, getglobal(x.mod, x.name))
 end

@@ -460,8 +460,7 @@ function _sr_data_only(ctx::_SRContext, s::Symbol, active::Set{Symbol} = Set{Sym
         # without a definition is a parameter or a latent.
         !(s in ctx.names)
     end
-    isempty(active) && (ctx.data_only[s] = ok)
-    ok
+    ctx.data_only[s] = ok
 end
 _sr_data_only(ctx::_SRContext, ex) = all(s -> _sr_data_only(ctx, s), _expr_value_symbols(ex))
 

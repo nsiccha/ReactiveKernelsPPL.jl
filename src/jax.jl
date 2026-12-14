@@ -1001,6 +1001,9 @@ def _rkppl_mvnormal_logpdf(x, mu, S, n, factor):
              - 0.5 * n * jnp.log(2 * jnp.pi))
     return value, ok
 """
+# A matrix that does not factor fails the check as the native law throws:
+# a `FactorizationFailure`, which a density function `jax_source` emits as
+# rejecting answers with `-inf` (`_FactorizationFailure`, `mv_slices.jl`).
 function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, what)
     if length(args) == 4 && args[4].T === Nothing
         args = args[1:3]
@@ -1019,7 +1022,7 @@ function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, wha
     ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
         [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
          ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
-                                     " is not positive definite"), DomainError)])
+                                     " is not positive definite"), _FactorizationFailure)])
     ReactiveKernels._PyVal(pair.code * "[0]", Float64)
 end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
@@ -1089,7 +1092,7 @@ function _jax_mvnormal_broadcast_sum(ctx::ReactiveKernels._JaxContext, args, fac
     ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
         [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
          ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
-                                     " is not positive definite"), DomainError)])
+                                     " is not positive definite"), _FactorizationFailure)])
     ReactiveKernels._PyVal(pair.code * "[0]", Float64)
 end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
