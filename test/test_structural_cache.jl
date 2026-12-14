@@ -287,7 +287,7 @@ _scache_mentions(ex, name::Symbol) = ex === name ? 1 :
     # A recorded walk of `name`: its axes and the definitions it kept.
     recorded(name) = _SCACHE._with_structural_cache() do
         _SCACHE._data_facts(bound, (:walked_definitions_probe, name)) do
-            (walk(name), copy(_SCACHE._data_facts_scratch()[:walked_definitions]))
+            (walk(name), _SCACHE._data_facts_scratch()[:walked_definitions])
         end
     end
     # A definition that reads another in three terms holds it once.
@@ -297,7 +297,7 @@ _scache_mentions(ex, name::Symbol) = ex === name ? 1 :
     for (outer, inner) in reads
         dims, walked = recorded(outer)
         @test isequal(dims, walk(outer)) && dims == Any[4]
-        @test length(walked[(inner, true, false, false)]) == 1
+        @test length(walked.definitions[(inner, true, false, false)]) == 1
     end
     # Recorded axes, kept definitions included, equal their recomputation.
     _SCACHE._STRUCTURAL_CACHE_CHECK[] = true

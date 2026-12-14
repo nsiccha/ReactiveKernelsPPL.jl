@@ -1645,6 +1645,19 @@ function _find_definition(plan::StructuralPlan, name; derived::Bool = true)
     return j === nothing ? nothing : plan.derived[j]
 end
 
+# The answer a walk over the definitions gives for `name`, computed once per
+# walk (`known` holds the walk's answers). Definitions are shared: when each
+# step of a chain reads the one before twice (`a2 = a1 .+ 0.5 .* a1`), `n`
+# definitions have `2^n` read paths, so a walk that answers again at every
+# read does not finish on a program Julia evaluates in `n` steps. A read
+# inside the definition's own answer (a cycle, which planning refuses
+# elsewhere) counts as `false`.
+function _definition_answer!(answer, known::Dict{K,Bool}, name::K) where {K}
+    haskey(known, name) && return known[name]
+    known[name] = false
+    return known[name] = answer()::Bool
+end
+
 """Find a design matrix by name, or `nothing`."""
 function _find_matrix(plan::StructuralPlan, name::Symbol)
     i = findfirst(m -> m.name === name, plan.matrices)
@@ -3483,22 +3496,21 @@ _named_matrix_products(plan::StructuralPlan) =
 # An opaque helper can obscure sizes without making a broadcast with a
 # known array scalar-valued. Follow definitions and elementwise operands;
 # an undotted opaque call alone proves no array shape.
-function _observation_array_operand(plan, ex, seen = Set{Symbol}())
+function _observation_array_operand(plan, ex,
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     a = _value_axes(plan, ex; data_axes = true)
     a === nothing || return !isempty(a)
     if ex isa Symbol
-        ex in seen && return false
-        push!(seen, ex)
-        d = _find_definition(plan, ex)
-        result = d !== nothing && _observation_array_operand(plan, d.expr, seen)
-        delete!(seen, ex)
-        return result
+        return _definition_answer!(known, ex) do
+            d = _find_definition(plan, ex)
+            d !== nothing && _observation_array_operand(plan, d.expr, known)
+        end
     end
     ex isa Expr || return false
     if _is_dotted_call(ex)
-        return any(x -> _observation_array_operand(plan, x, seen), ex.args[2].args)
+        return any(x -> _observation_array_operand(plan, x, known), ex.args[2].args)
     elseif ex.head === :call && _symbol_in(ex.args[1], ELEMENTWISE_OPS)
-        return any(x -> _observation_array_operand(plan, x, seen), ex.args[2:end])
+        return any(x -> _observation_array_operand(plan, x, known), ex.args[2:end])
     end
     return false
 end
@@ -4437,8 +4449,10 @@ function _check_gather_index(ex::Expr, plan::StructuralPlan, label,
     return nothing
 end
 
-function _reads_integer_index(plan::StructuralPlan, s::Symbol, names, active::Set{Symbol})
+function _reads_integer_index(plan::StructuralPlan, s::Symbol, names, active::Set{Symbol},
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     s in names || return true
+    haskey(known, s) && return known[s]
     s in active && return false
     any(p -> p.name === s && _integer_parameter(p),
         (plan.parameters..., plan.array_parameters..., plan.plate_parameters...)) && return true
@@ -4448,16 +4462,18 @@ function _reads_integer_index(plan::StructuralPlan, s::Symbol, names, active::Se
         j !== nothing ? plan.assignments[j].expr : nothing
     defn === nothing && return false
     push!(active, s)
-    ok = all(t -> _reads_integer_index(plan, t, names, active), _expr_value_symbols(defn))
+    ok = all(t -> _reads_integer_index(plan, t, names, active, known),
+        _expr_value_symbols(defn))
     delete!(active, s)
-    return ok
+    return known[s] = ok
 end
 
 # `s` names data alone: a raw column (any name the plan does not define),
 # or a definition whose expression reads only such names.
 function _reads_data_only(plan::StructuralPlan, s::Symbol, names,
-        active::Set{Symbol})
+        active::Set{Symbol}, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     s in names || return true
+    haskey(known, s) && return known[s]
     s in active && return false
     i = findfirst(d -> d.name === s, plan.derived)
     j = findfirst(a -> a.name === s, plan.assignments)
@@ -4465,10 +4481,10 @@ function _reads_data_only(plan::StructuralPlan, s::Symbol, names,
         j !== nothing ? plan.assignments[j].expr : nothing
     defn === nothing && return false  # a parameter or latent
     push!(active, s)
-    ok = all(t -> _reads_data_only(plan, t, names, active),
+    ok = all(t -> _reads_data_only(plan, t, names, active, known),
         _expr_value_symbols(defn))
     pop!(active, s)
-    return ok
+    return known[s] = ok
 end
 
 # Elementwise walker for derived columns (contract v3). Vector mode admits
@@ -4887,26 +4903,24 @@ end
 # Matrix values retain Julia's whole-value arithmetic even when a matrix
 # definition is stored in the observation-column table. This shape test
 # never evaluates live values or changes their dimensions.
-function _is_matrix_value(ex, plan::StructuralPlan, active = Set{Symbol}())
+function _is_matrix_value(ex, plan::StructuralPlan,
+        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     if ex isa Symbol
         haskey(plan.columns, ex) && return plan.columns[ex] isa AbstractMatrix
-        ex in active && return false
-        i = findfirst(d -> d.name === ex, plan.derived)
-        j = findfirst(a -> a.name === ex, plan.assignments)
-        rhs = i !== nothing ? plan.derived[i].expr :
-            j !== nothing ? plan.assignments[j].expr : nothing
-        rhs === nothing && return false
-        push!(active, ex)
-        result = _is_matrix_value(rhs, plan, active)
-        delete!(active, ex)
-        return result
+        return _definition_answer!(known, ex) do
+            i = findfirst(d -> d.name === ex, plan.derived)
+            j = findfirst(a -> a.name === ex, plan.assignments)
+            rhs = i !== nothing ? plan.derived[i].expr :
+                j !== nothing ? plan.assignments[j].expr : nothing
+            rhs !== nothing && _is_matrix_value(rhs, plan, known)
+        end
     end
     ex isa Expr || return false
     ex.head === :call && !isempty(ex.args) || return false
     fn = ex.args[1]
     fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
     _symbol_in(fn, (:+, :-, :*, :/, ELEMENTWISE_OPS...)) || return false
-    return any(a -> _is_matrix_value(a, plan, active), ex.args[2:end])
+    return any(a -> _is_matrix_value(a, plan, known), ex.args[2:end])
 end
 
 # Base's `+`, `-`, `*` and `/`, the heads `_whole_arithmetic_calls` gives
@@ -4915,10 +4929,13 @@ end
 _base_arithmetic_head(fn) = fn isa GlobalRef && fn.mod === Base &&
     fn.name in (:+, :-, :*, :/)
 
-_is_matrix_math(ex, plan) = ex isa Expr && ex.head === :call &&
-    !isempty(ex.args) && (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
-        _base_arithmetic_head(ex.args[1])) &&
-    any(a -> _is_matrix_value(a, plan), ex.args[2:end])
+function _is_matrix_math(ex, plan)
+    ex isa Expr && ex.head === :call && !isempty(ex.args) &&
+        (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
+            _base_arithmetic_head(ex.args[1])) || return false
+    known = Dict{Symbol,Bool}()
+    return any(a -> _is_matrix_value(a, plan, known), ex.args[2:end])
+end
 
 # `A[:, j]`: every row of a per-observation value (a derived column such
 # as `P = X * B`, or a bound data matrix) at literal positions or `:` on
@@ -5023,10 +5040,12 @@ function _validate_law_branches(plan::StructuralPlan, p::SampledParameter, names
         first(last(p.arms)) === true || _fail(p.label,
         "a law chosen by a condition needs two or more laws, the last for when no condition holds")
     definitions = Dict{Symbol,Any}(a.name => a.expr for a in plan.assignments)
-    canonical(support) = map(b -> _support_canonical(b, definitions), support)
+    terms = _SupportTerms(definitions)
+    canonical(support) = map(b -> _support_canonical(b, terms), support)
+    same(a, b) = all(map((x, y) -> x isa Expr ? x === y : isequal(x, y), a, b))
     first_law = last(first(p.arms))
     support = canonical(_law_support(first_law))
-    isequal(support, canonical(_law_support(p))) || _fail(p.label,
+    same(support, canonical(_law_support(p))) || _fail(p.label,
         "the support of a law chosen by a condition is its first law's")
     for (i, (condition, law)) in enumerate(p.arms)
         condition isa Bool || condition isa Symbol && condition in names ||
@@ -5035,7 +5054,7 @@ function _validate_law_branches(plan::StructuralPlan, p::SampledParameter, names
         law.name === p.name || _fail(p.label, "an arm of $(p.name)'s law scores $(law.name)")
         _validate_sampled_parameter(plan, law, names)
         arm = canonical(_law_support(law))
-        isequal(arm, support) || _fail(p.label, "the laws $(p.name) is chosen from " *
+        same(arm, support) || _fail(p.label, "the laws $(p.name) is chosen from " *
             "differ in support: $(_law_summary(first_law)) has support " *
             "$(_support_summary(support)), $(_law_summary(law)) has " *
             "$(_support_summary(arm)). Every law a condition chooses between needs the " *
@@ -5079,14 +5098,39 @@ _support_max(a, b) = a isa Real && b isa Real ? Float64(max(a, b)) :
 _support_min(a, b) = a isa Real && b isa Real ? Float64(min(a, b)) :
     isequal(a, Inf) ? b : isequal(b, Inf) ? a : Expr(:call, :min, a, b)
 
+# The canonical terms of the bounds one comparison reads. Equal terms are one
+# object (`_support_term`), so comparing two bounds compares two objects, and a
+# definition read twice is worked out once: written out, the term of a chain
+# that reads each step twice doubles with every step.
+struct _SupportTerms
+    definitions::Dict{Symbol,Any}
+    known::Dict{Symbol,Any}
+    terms::Dict{Vector{Any},Expr}
+    order::IdDict{Expr,Int}
+end
+_SupportTerms(definitions) = _SupportTerms(definitions, Dict{Symbol,Any}(),
+    Dict{Vector{Any},Expr}(), IdDict{Expr,Int}())
+
+function _support_term(head::Symbol, args, t::_SupportTerms)
+    key = Any[head, (a isa Expr ? (:term, t.order[a]) : a for a in args)...]
+    return get!(t.terms, key) do
+        term = Expr(head, args...)
+        t.order[term] = length(t.order) + 1
+        term
+    end
+end
+
 # A bound as the data it reads: definitions expanded, numbers as Float64,
 # `max` and `min` of numbers folded and their operands ordered.
-function _support_canonical(ex, definitions, seen = Set{Symbol}())
+function _support_canonical(ex, t::_SupportTerms)
     ex isa Real && return Float64(ex)
     ex === :Inf && return Inf
     if ex isa Symbol
-        haskey(definitions, ex) && !(ex in seen) || return ex
-        return _support_canonical(definitions[ex], definitions, union(seen, (ex,)))
+        haskey(t.definitions, ex) || return ex
+        haskey(t.known, ex) && return t.known[ex]
+        # Read inside its own definition, a name stands for itself.
+        t.known[ex] = ex
+        return t.known[ex] = _support_canonical(t.definitions[ex], t)
     end
     ex isa Expr || return ex
     if Meta.isexpr(ex, :call) && length(ex.args) == 2 && ex.args[2] === :Inf &&
@@ -5097,14 +5141,15 @@ function _support_canonical(ex, definitions, seen = Set{Symbol}())
     # in the model's module) is that function's name.
     callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
         getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
-    args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, definitions, seen)
+    args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, t)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
     if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]
         a isa Real && b isa Real && return args[1] === :max ? max(a, b) : min(a, b)
-        return Expr(:call, args[1], sort!(Any[a, b]; by = repr)...)
+        place(x) = x isa Expr ? (1, t.order[x], "") : (0, 0, repr(x))
+        return _support_term(:call, Any[args[1], sort!(Any[a, b]; by = place)...], t)
     end
-    return Expr(ex.head, args...)
+    return _support_term(ex.head, args, t)
 end
 
 function _validate_factors(plan::StructuralPlan)
