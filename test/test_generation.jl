@@ -66,8 +66,10 @@ end
         a ~ Normal(0, 1)
         h = a + 1
         b ~ DrawFixtures.Shift(h)
+        seen ~ Normal(b, 1)
     end
-    plan = bind_data(m())
+    # The observation reads `b`, so `a` and `b` are the sampler's parameters.
+    plan = m() | (; seen = 0.5)
     layout = assign_layout(plan)
     @test [e.name for e in layout.entries] == [:a, :b]
     emitted = ReactiveKernelsPPL._assigned_name.(kernel_expr(plan, layout).args[2].args)
@@ -80,7 +82,8 @@ end
             expected = u[1] + 1 + exp(u[2])
             @test constrain(built.layout, u).b ≈ expected
             @test Base.invokelatest(value, u) ≈ expected
-            @test Base.invokelatest(density, u) ≈ logpdf(Normal(), u[1]) - exp(u[2]) + u[2]
+            @test Base.invokelatest(density, u) ≈ logpdf(Normal(), u[1]) - exp(u[2]) + u[2] +
+                logpdf(Normal(expected, 1), 0.5)
         end
     end
 end
@@ -94,9 +97,11 @@ end
         s ~ Dirichlet(alpha)
         L ~ LKJCholesky(3, 1.5)
         readout = design .* b
+        seen ~ Normal(b + sum(v) + sum(s) + sum(L), 1)
     end
     fixed = (; mu=0.4, k=3, alpha=[1.0,2.0,3.0])
-    target(x) = bind_data(m(; fixed..., design=x))
+    # The observation reads every site, so each is a coordinate of the target.
+    target(x) = m(; fixed..., design=x) | (; seen = 0.5)
     plan = target([1.,2.])
     layout = assign_layout(plan)
     @test [e.name for e in layout.entries[1:2]] == [:a, :b]
@@ -150,15 +155,16 @@ end
         scales[1:2] .~ HalfNormal.(scale)
         F = scales .* L
         eachrow(B[levels(group), 1:2]) .~ MvNormalCholesky(zeros(2), F)
+        seen ~ Normal(sum(B), 1)
     end
     for groups in ([2,1,1,3], [4,4])
-        fit = m(; group=groups, scale=0.7)
+        # The observation reads `B`, so `L`, `scales` and `B` are coordinates.
+        fit = m(; group=groups, scale=0.7) | (; seen = 0.5)
         q = prepare_prior(fit)
         d = q(Xoshiro(9))
         @test size(d.B) == (length(unique(groups)),2)
         @test all(>(0), d.scales)
-        p = bind_data(fit)
-        @test constrain(assign_layout(p), unconstrain(assign_layout(p), d)).B ≈ d.B
+        @test constrain(assign_layout(fit), unconstrain(assign_layout(fit), d)).B ≈ d.B
         source = Meta.parse(string(code_expr(q)))
         replay = Core.eval(@__MODULE__, source)
         @test Base.invokelatest(replay, Xoshiro(9), q.inputs) == d

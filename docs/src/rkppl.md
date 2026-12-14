@@ -144,6 +144,55 @@ q = prepare_prior(model(; location=0.2, n=3))
 q(Xoshiro(7), 4)
 ```
 
+## Generated quantities
+
+A sampled site is a parameter when its value reaches a likelihood term
+through any chain of values. A likelihood term is an observation's law, or a
+law on a value another statement gives. A site that reaches none is a
+generated quantity, and so is a definition that reads one. Nothing marks it:
+the role follows from the program and from what the call observes. A
+generated quantity has no sampler coordinate and no density, and the density
+and its gradient compute nothing of it.
+
+```@example generated
+using ReactiveKernelsPPL, Random, Distributions
+model = @rkppl begin
+    a ~ Normal(0, 5)
+    sigma ~ Exponential(1.0)
+    mu = a .+ x
+    y .~ Normal.(mu, sigma)
+    yrep .~ Normal.(mu, sigma)
+end
+fit = model(; x = [0.0, 1.0, 2.0]) | (; y = [0.1, 1.3, 1.9])
+authored_roles(fit)
+```
+
+The replicate `yrep` is no coordinate of the fit. `prepare_generated` draws
+it at a parameter draw:
+
+```@example generated
+built = build_kernel(fit)
+u = unconstrain(built.layout, (; a = 0.2, sigma = 0.5))
+prepare_generated(fit)(u, Xoshiro(3))
+```
+
+A call that omits the response observes nothing. Every site is then a
+generated quantity, and the model has no coordinates:
+
+```@example generated
+prior = model(; x = [0.0, 1.0, 2.0])
+prepare_generated(prior)(Float64[], Xoshiro(4))
+```
+
+To keep the fit's coordinates on a design without response values, condition
+on the response without a value, or rebind the fit:
+
+```@example generated
+design = (; x = [3.0, 4.0])
+held = bind_data(lower_rkppl(model, design; conditioned = (:y,)), design)
+authored_roles(held)
+```
+
 ## Inspection
 
 The model view shows the bound model's generated program and graph.
