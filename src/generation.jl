@@ -809,7 +809,8 @@ end
 # `omitted` are the responses a model call leaves without a value. Such a
 # response is no observation. One that is generated is neither an input nor
 # an observation afterwards, and is removed from both sets.
-function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(), response_args = ())
+function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(),
+        response_args = (), scoped_edits = Union{Symbol,Expr}[])
     roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
     isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
@@ -873,7 +874,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
     source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
-        names.generated, sites, readers, draws, names.fitted, names.unreached)
+        names.generated, sites, readers, draws, names.fitted, names.unreached, scoped_edits)
     return fitted, source, fitted_scopes
 end
 

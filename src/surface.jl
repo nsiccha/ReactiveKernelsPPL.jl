@@ -1456,7 +1456,8 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
-        omitted = unsupplied, response_args)
+        omitted = unsupplied, response_args, scoped_edits = Union{Symbol,Expr}[
+            sort!(collect(keys(scoped)))...; m.rewrites...; sort!(collect(keys(scoped_observed)))...])
     if reusable && isempty(draw_source.scopes) && isempty(scoped_values)
         _remember_source!(cache, key, source, ast, draw_source, names.count)
     end

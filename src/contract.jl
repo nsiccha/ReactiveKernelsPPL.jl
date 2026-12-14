@@ -1229,8 +1229,9 @@ end
 # can reuse both the iteration variable and every local name.
 const _PlateDataLocals = Vector{Pair{Expr,Dict{Symbol,Symbol}}}
 
-# The expanded author program is used by shape checks and native random queries. Density
-# planning, row counts and the numerical build cache do not read this field.
+# Shape checks, native random queries and source export read the expanded
+# program. Density planning, row counts and the numerical build cache do not
+# read this field.
 struct _DrawSource
     model::Expr
     mod::Module
@@ -1251,6 +1252,9 @@ struct _DrawSource
     # the definitions that none reaches and that read no draw.
     fitted::Vector{Symbol}
     unreached::Vector{Symbol}
+    # Model-level changes to call locals are in the expanded program, but
+    # not in the original call definitions used to reconstruct Wren code.
+    scoped_edits::Vector{Union{Symbol,Expr}}
 end
 
 """

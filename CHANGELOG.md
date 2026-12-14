@@ -18,30 +18,23 @@ are recorded in the git history only.
 
 ## 0.2.53
 
-A pin can now name a local of a submodel called in a plate cell. For
-`@plate for i in eachindex(y); v[i] ~ levels_law(n[i]); … end`, a pin written
-for the model, `merge(model, (; var"v.tau" = taus))` or the call keyword
-`model(; n, var"v.tau" = taus)`, supplies the column `v.tau`: one entry per
-cell, the shape `constrain(layout, u).v.tau` has in a draw (decision
-`1dmzw88`). Each entry replaces that cell's declaration whole, so a ragged
-local such as `b[1:n[i]]` takes one array per cell. Nested paths work the same
-way (`var"v.s.t"`). The pinned local loses its density, coordinates and
-Jacobian in every cell, and the model equals the definition
+For `v[i] ~ law(n[i])` inside a plate, `merge(model, (; var"v.tau" = taus))`
+and `model(; n, var"v.tau" = taus)` now pin the local `tau` in every cell.
+Supply the column as it appears in a draw, with one entry per cell. A ragged
+local takes one array per cell. Nested paths such as `var"v.s.t"` work too.
+Each entry replaces the declaration in that cell, removing its density,
+coordinates and Jacobian. This gives the same model as
 `merge(model, :(v[i].tau = taus[i]))` with `taus` supplied as data.
-Before, these pins were refused with "pins of a per-cell call's locals are not
-supported".
 
-A variant's pin of a nested call's local (`merge(outer, (; var"s.t" = 0.7))`)
-now applies when the variant is called in a plate cell: it is the value of
-each call, the same in every cell, as a variant's pin is wherever it is called.
-Before, that was refused too. A pin the model writes for the same path wins
-over the variant's.
+A pin on a variant, including `merge(outer, (; var"s.t" = 0.7))`, supplies
+the same value to every call of the variant. A model pin of the same path
+takes precedence. Model pins require a vector. Binding checks its length
+against the cell count.
 
-A pin of a per-cell local whose value is not a vector (a number, a matrix) is
-refused, naming the column it needs and the spellings that give every cell one
-value: `fill(value, number_of_cells)` or the definition
-`merge(model, :(v[i].tau = value))`. A column with the wrong number of entries
-is refused when data are bound.
+`to_wren` and `wren_source` now name and reject a model's own pin, condition
+or replacement of a submodel local. Export reconstructs each call from its
+definition and could silently lose the model's changes, leaving a pinned
+local such as `k.b` free. A variant's own pin remains part of its definition.
 
 ## 0.2.52
 
