@@ -1575,10 +1575,20 @@ using LogExpFunctions: log1pexp
 # dotted vocabulary, using the same primal as RK's streamed logsumexp fold.
 const logaddexp = ReactiveKernels._tie_exact_logaddexp
 # Plain `logistic` here is the Logistic distribution kernel object. Keep the
-# inverse link as ordinary stable math, including its differentiated graph:
-# differentiating a positive-tail exp(x)/(1 + exp(x)) produces Inf/Inf.
+# inverse link as ordinary stable math with a lazy sign branch, including its
+# differentiated graph: differentiating a positive-tail `exp(x)/(1 + exp(x))`
+# produces Inf/Inf, while calling `log1pexp` infers `nothrow = false` and
+# blocks RK's lazy cell-broadcast composition (`_cell_broadcast_composable`).
 import LogExpFunctions: cexpexp as _ppl_cexpexp
-_ppl_logistic(x) = exp(-log1pexp(-x))
+function _ppl_logistic(x::Real)
+    y = float(x)
+    if y >= zero(y)
+        return inv(one(y) + exp(-y))
+    else
+        e = exp(y)
+        return e / (one(y) + e)
+    end
+end
 _ppl_normcdf(x) = 0.5 * erfc(-x / sqrt(2))
 # Bijector objects the generated program splices (constrained-parameter
 # transforms); imported from the enclosing module so the emitted
@@ -3149,9 +3159,14 @@ function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
     p = findfirst(p -> p.name === name, plan.predictors)
     if p !== nothing
         terms = plan.predictors[p].terms
-        length(terms) == 1 && only(terms).kind === OffsetTerm &&
-            length(only(terms).columns) == 1 || return nothing
-        name = only(only(terms).columns)
+        if length(terms) == 1 && only(terms).kind === OffsetTerm &&
+                length(only(terms).columns) == 1
+            name = only(only(terms).columns)
+        elseif (source = _identity_location_value(plan, name)) !== nothing
+            name = source
+        else
+            return nothing
+        end
     end
     column = _selected_column_value(plan, name)
     column === nothing && return nothing
