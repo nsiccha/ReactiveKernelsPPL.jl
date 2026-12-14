@@ -1767,15 +1767,19 @@ end
     hi = -0.5
     x = [0.5, -1.0, 0.25, 1.5, -0.75, 0.0]
     y = [0.3, 1.2, -0.5, 2.1, 0.0, 1.7]
-    cols = Dict{Symbol,AbstractVector}(:x => x, :y => y)
+    # The observation `seen` reads `w`, so `w` is a parameter with a
+    # coordinate and a prior density.
+    cols = Dict{Symbol,Any}(:x => x, :y => y, :seen => 0.5)
     expr = Expr(:block,
         :(w ~ truncated(Normal(-1.0, 1.0), -Inf, $hi)),
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 1)),
         :(mu = a .+ b .* x),
         :(s ~ Exponential(1)),
-        :(y .~ Normal.(mu, s)))
-    plan = bind_data(lower_rkppl(expr, (:y, :x); conditioned = (:y, :x)), cols)
+        :(y .~ Normal.(mu, s)),
+        :(seen ~ Normal(w, 1.0)))
+    plan = bind_data(lower_rkppl(expr, (:y, :x, :seen);
+        conditioned = (:y, :x, :seen)), cols)
     built = build_kernel(plan)
     @test coordinate_names(built.layout) == [:w, :a, :b, :s]
     u = [0.1, 0.3, -0.2, 0.25]
@@ -1784,7 +1788,7 @@ end
     @test c ≈ hi - exp(u[1])
     @test c < hi
     mu = a .+ b .* x
-    ll = sum(logpdf.(Normal.(mu, s), y))
+    ll = sum(logpdf.(Normal.(mu, s), y)) + logpdf(Normal(c, 1.0), 0.5)
     pr = logpdf(Normal(0, 1), a) + logpdf(Normal(0, 1), b) +
         logpdf(truncated(Normal(-1.0, 1.0), -Inf, hi), c) + logpdf(Exponential(1), s)
     @test _query(built.spec, plan, :likelihood, u) ≈ ll
@@ -1798,7 +1802,9 @@ end
             :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)),
             :(mu = a .+ b .* x),
             :(s ~ Exponential(1)),
-            :(y .~ Normal.(mu, s))), (:y, :x); conditioned = (:y, :x)), cols)
+            :(y .~ Normal.(mu, s)),
+            :(seen ~ Normal(w, 1.0))), (:y, :x, :seen);
+        conditioned = (:y, :x, :seen)), cols)
     built_i = build_kernel(interim)
     u_i = unconstrain(built_i.layout, (; w = c, a, b, s))
     @test _query(built.spec, plan, :prior, u) ≈
