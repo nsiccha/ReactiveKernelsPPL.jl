@@ -47,6 +47,6 @@ end
     bad = merge(fx.inputs, (; y1=zeros(4)))
     # refused: the same x is used elementwise by the likelihood, where six
     # entries cannot broadcast with four (standard Julia array semantics).
-    @test_throws "[x] column length 6 ≠ n_obs 4" bind_data(
+    @test_throws "its laws, of size (6,), do not broadcast with its left side, of size (4,)" bind_data(
         lower_rkppl(fx.ast, bad; conditioned=(:y1, :y2)), bad)
 end

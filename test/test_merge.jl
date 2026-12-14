@@ -240,6 +240,91 @@ end
     @test_throws SurfaceLoweringError _lower_y(clash)
 end
 
+# Replacing a plate's output rebuilds every plate of the program, those the
+# same edit added included. An added plate is still placed above its first read
+# (todo 1tt2hog). The programs are compared without their line numbers, which a
+# plan quotes in its refusals.
+_merge_no_lines(x) = x isa Expr ? Expr(x.head, Any[_merge_no_lines(a)
+    for a in x.args if !(a isa LineNumberNode)]...) : x
+_merge_same_program(a, b) = _merge_no_lines(a.ast) == _merge_no_lines(b.ast)
+@testset "merge places a new plate above a replaced plate output that reads it" begin
+    base = @rkppl begin
+        s ~ Exponential(1)
+        @plate for j in 1:3
+            c[j] ~ Normal(0, s)
+        end
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(c[g[i]], 1)
+        end
+    end
+    before = deepcopy(base.ast)
+    _lower_g(m) = lower_rkppl(m.ast, (:y, :g); mod = @__MODULE__, conditioned = (:y,))
+    hand = @rkppl begin
+        s ~ Exponential(1)
+        @plate for j in 1:3
+            w[j] = s * j
+        end
+        c[1:3] .~ Normal.(0, w)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(c[g[i]], 1)
+        end
+    end
+    # The replacement is a plain statement, or a plate.
+    plain = Base.merge(base, quote
+        @plate for j in 1:3
+            w[j] = s * j
+        end
+        c[1:3] .~ Normal.(0, w)
+    end)
+    @test _merge_same_program(plain, hand)
+    plated = Base.merge(base, quote
+        @plate for j in 1:3
+            w[j] = s * j
+        end
+        @plate for j in 1:3
+            c[j] ~ Normal(0, w[j])
+        end
+    end)
+    @test _merge_same_program(plated, @rkppl begin
+        s ~ Exponential(1)
+        @plate for j in 1:3
+            w[j] = s * j
+        end
+        @plate for j in 1:3
+            c[j] ~ Normal(0, w[j])
+        end
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(c[g[i]], 1)
+        end
+    end)
+    # A later statement of the edit may replace one output of the added plate.
+    partly = Base.merge(base, quote
+        @plate for j in 1:3
+            w[j] = s * j
+            c[j] ~ Normal(0, 5)
+        end
+        c[1:3] .~ Normal.(0, w)
+    end)
+    @test _merge_same_program(partly, hand)
+    # refused: the edit reads `w` above the plate that defines it (decision 1c6l3c5).
+    backward = Base.merge(base, quote
+        @plate for j in 1:3
+            v[j] = 2 * w[j]
+        end
+        w[1:3] .~ Normal.(0, 1)
+        c[1:3] .~ Normal.(v, 1)
+    end)
+    @test_throws "reads `w` before" _lower_g(backward)
+    @test base.ast == before
+    G, Y = [1, 2, 3, 3], [0.3, -0.8, 1.1, 0.2]
+    u = [0.1, -0.2, 0.4, 0.3]
+    s = exp(u[1])
+    bound = plated(; g = G) | (; y = Y)
+    @test _query(build_kernel(bound).spec, bound, :posterior, u) ≈
+        logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal.(0, s .* (1:3)), u[2:4])) +
+        sum(logpdf.(Normal.(u[2:4][G], 1), Y))
+end
+
 # A model text states a law (`c[levels(g)] .~ Normal.(0, sg)`), and an overlay
 # passed to `merge` re-spells it non-centred without editing that text: the
 # overlay's definition of `c` takes the declaration's place and its fresh

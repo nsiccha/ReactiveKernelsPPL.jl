@@ -2510,7 +2510,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         elseif _is_shape_read(x) || _is_presence_read(x)
             return nothing
         elseif x isa Expr
-            foreach(visit, x.args)
+            foreach(visit, _read_args(x))
         elseif x isa QuoteNode
             visit(x.value)
         elseif x isa Union{AbstractArray,Tuple,NamedTuple,AbstractSet,Pair}
@@ -2518,9 +2518,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         elseif x isa AbstractDict
             foreach(p -> (visit(first(p)); visit(last(p))), x)
         elseif isstructtype(typeof(x)) && parentmodule(typeof(x)) === @__MODULE__
-            for f in fieldnames(typeof(x))
-                isdefined(x, f) && visit(getfield(x, f))
-            end
+            _visit_named_fields((_, value) -> visit(value), x)
         end
         return nothing
     end
@@ -2531,8 +2529,8 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
         visit(getfield(plan, f))
     end
     for r in plan.responses, f in fieldnames(LikelihoodSpec)
-        f === :range && continue
-        r.response === name && f in (:response, :label) && continue
+        (f === :range || f in _tag_fields(LikelihoodSpec)) && continue
+        r.response === name && f === :response && continue
         visit(getfield(r, f))
     end
     # A caller-owned law's own observation (`y .~ Categorical(p)`, or its
@@ -3698,14 +3696,14 @@ function _uncached_label_only_columns(plan::StructuralPlan)
         if x isa Symbol
             x in raw && push!(numeric, x)
         elseif x isa ArrayParameter
-            for f in fieldnames(ArrayParameter)
+            _visit_named_fields(x) do f, value
                 if f === :dims
-                    for d in x.dims
+                    for d in value
                         g = _level_pool_source(d)
                         g === nothing ? visit(d) : push!(labels, g)
                     end
                 else
-                    visit(getfield(x, f))
+                    visit(value)
                 end
             end
         elseif x isa LevelMap
@@ -3743,15 +3741,13 @@ function _uncached_label_only_columns(plan::StructuralPlan)
                     return nothing
                 end
             end
-            foreach(visit, x.args)
+            foreach(visit, _read_args(x))
         elseif x isa Union{AbstractArray,Tuple,NamedTuple,AbstractSet}
             for v in x
                 visit(v)
             end
         elseif isstructtype(typeof(x)) && parentmodule(typeof(x)) === @__MODULE__
-            for f in fieldnames(typeof(x))
-                isdefined(x, f) && visit(getfield(x, f))
-            end
+            _visit_named_fields((_, value) -> visit(value), x)
         end
         return nothing
     end
@@ -9375,6 +9371,14 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
         g = _level_pool_source(dim)
         g === nothing || push!(axes, g)
     end
+    # Data-only plate-cell order checks (`_ppl_earlier_index`) bind at
+    # `bind_data`, so reading a later entry at a data index fails on binding
+    # and valid validated indices fold to a constant column before preparation.
+    for (nm, ex) in nodes
+        _contains_earlier_index(ex) || continue
+        push!(required, nm)
+        push!(axes, nm)
+    end
     union!(required, axes)
     # A data-only plate column binds only for a bind-time slot (weights, a
     # scale, nu or zi, a dimension or index); otherwise preparation folds it.
@@ -9921,7 +9925,52 @@ function _product_matrix_closure(defs, matrices::AbstractSet{Symbol})
     return out
 end
 
-# Drop from `out` every Symbol `x` holds, at any depth.
+# A plan record's Symbols are not all model names. Some are tags, which say what
+# evidence, law, statement or levels function the record is, and some are labels,
+# its provenance for messages and generated nodes. Neither reads a value, and an
+# input may spell the same word (`none`, `gamma`, `intercept`, `y_resp`), so the
+# walks below skip them. A term's addressee repeats its column, its matrix or its
+# label, and a level map's labels and subset belong to its column.
+_tag_fields(::Type) = ()
+_tag_fields(::Type{ResponseEvidence}) = (:kind,)
+_tag_fields(::Type{LikelihoodSpec}) = (:label, :ordinal_structure)
+_tag_fields(::Type{TermSpec}) = (:kind, :addressee, :label)
+_tag_fields(::Type{PopulationPrior}) = (:family,)
+_tag_fields(::Type{<:Union{SampledParameter,PlateParameter,VectorParameter,ArrayParameter}}) =
+    (:family, :label)
+_tag_fields(::Type{<:Union{PredictorSpec,AssignmentSpec,VectorAssignmentSpec,DesignMatrix,
+    ScanSpec}}) = (:label,)
+_tag_fields(::Type{<:Union{ScanSetup,ScanStep}}) = (:kind, :family)
+_tag_fields(::Type{LevelMap}) = (:values, :source, :subset)
+
+# What a name-bearing field holds besides tags: a support's bounds without the
+# kind of support, a cell geometry's arguments without how each cell reads them,
+# and no `:Intercept`, which addresses a coefficient that has no column.
+_named_value(x, f::Symbol, value) = value
+_named_value(::Union{SampledParameter,PlateParameter,ArrayParameter,ScanSetup,ScanStep},
+    f::Symbol, value) = f in (:support, :support_override) ? _support_args(value) : value
+_named_value(::PopulationPrior, f::Symbol, value) =
+    f === :addressee && value === :Intercept ? nothing : value
+_named_value(::CellGeometry, f::Symbol, value) = f === :arguments ? map(last, value) :
+    f === :keywords ? map(last ∘ last, value) : value
+
+# Call `visit(field, value)` for each field of the record `x` that can name a
+# model value.
+function _visit_named_fields(visit, x::T) where {T}
+    for f in fieldnames(T)
+        f in _tag_fields(T) && continue
+        isdefined(x, f) && visit(f, _named_value(x, f, getfield(x, f)))
+    end
+    return nothing
+end
+
+# The arguments of an expression that can read a value: a keyword's name and a
+# property's name read none.
+_read_args(x::Expr) = x.head === :kw ? @view(x.args[2:end]) :
+    x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode ? @view(x.args[1:1]) :
+    @view(x.args[1:end])
+
+# Drop from `out` every model name `x` holds, at any depth.
 _drop_held_names!(out::Set{Symbol}, x::Symbol) = (delete!(out, x); nothing)
 # A `GlobalRef` names a module function (a composed tree's dotted map),
 # never a model name; its binding is cyclic, so the struct walk below
@@ -9953,7 +10002,7 @@ function _drop_held_names!(out::Set{Symbol}, x::Expr)
         _drop_held_names!(out, x.args[2])
         return nothing
     end
-    for a in x.args
+    for a in _read_args(x)
         x.head === :tuple && (a = _tuple_field_value(a))
         _drop_held_names!(out, a)
     end
@@ -9963,24 +10012,23 @@ _drop_held_names!(::Set{Symbol}, ::SubmodelScope) = nothing
 # Sizing an innovation by a matrix axis reads its shape, not one value
 # per observation. Other array fields still pin their ordinary readers.
 function _drop_held_names!(out::Set{Symbol}, p::ArrayParameter)
-    for f in fieldnames(ArrayParameter)
+    _visit_named_fields(p) do f, value
         if f === :dims
-            for d in p.dims
+            for d in value
                 (_is_axis_dim(d) || _is_bound_extent_dim(d) ||
                     _level_pool_source(d) !== nothing) ||
                     _drop_held_names!(out, d)
             end
         else
-            _drop_held_names!(out, getfield(p, f))
+            _drop_held_names!(out, value)
         end
     end
     return nothing
 end
 function _drop_held_names!(out::Set{Symbol}, x::T) where {T}
     isstructtype(T) || return nothing
-    for f in fieldnames(T)
-        isempty(out) && return nothing
-        isdefined(x, f) && _drop_held_names!(out, getfield(x, f))
+    _visit_named_fields(x) do _, value
+        isempty(out) || _drop_held_names!(out, value)
     end
     return nothing
 end
@@ -10123,6 +10171,10 @@ function _materialize_module_data!(plan::StructuralPlan,
         catch e
             e isa ContractValidationError && rethrow()
             _selected_column_bounds(exprs, nm, e)
+            if e isa ArgumentError && _generated_value_name(nm) &&
+                    haskey(exprs, nm) && _contains_earlier_index(exprs[nm])
+                throw(ContractValidationError("[bind] " * e.msg))
+            end
             throw(ContractValidationError(
                 "[bind] data definition $nm failed to evaluate: " *
                 sprint(showerror, e)))

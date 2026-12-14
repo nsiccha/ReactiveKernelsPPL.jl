@@ -99,6 +99,16 @@ end
         @test r.likelihood ≈ sum(logpdf(Normal(centers[Z[i]], 0.8), Y[i]) for i in eachindex(Y)) rtol=1e-12
         @test r.g ≈ r.fd rtol=1e-5 atol=1e-7
     end
+    # Beside another summand, and scaled.
+    shifted = @rkppl begin
+        w ~ Dirichlet(ones(2))
+        s ~ Exponential(1)
+        z[axes(y, 1)] .~ Categorical(w)
+        y .~ Normal.(s .* centers[z] .+ centers[z] .- s, s)
+    end
+    r = evaluate(shifted, (; centers), (; w=W, s=0.8), (; z=Z))
+    @test r.likelihood ≈ sum(logpdf(Normal(1.8centers[Z[i]] - 0.8, 0.8), Y[i]) for i in eachindex(Y)) rtol=1e-12
+    @test r.g ≈ r.fd rtol=1e-5 atol=1e-7
     scalar = @rkppl begin
         s ~ Exponential(1)
         k ~ Categorical(p)
@@ -108,6 +118,14 @@ end
         r = evaluate(scalar, (; centers, p=W), (; s=0.8), (; k))
         @test r.likelihood ≈ sum(logpdf.(Normal(centers[k], 0.8), Y)) rtol=1e-12
         @test r.prior ≈ logpdf(Exponential(1), 0.8) + log(W[k]) rtol=1e-12
+    end
+    # refused: `centers[0.5]` throws in Julia, so a real parameter is no index.
+    @test_throws ReactiveKernelsPPL.ContractValidationError let
+        model = @rkppl begin
+            k ~ Normal(0, 1)
+            y .~ Normal.(centers[k], 1.0)
+        end
+        build_kernel(model(; centers) | (; y=Y))
     end
 end
 

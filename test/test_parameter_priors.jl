@@ -313,13 +313,18 @@ end
         y .~ Normal.(x, 1)
     end, columns, (x = 0.4,), q -> D.logpdf(D.truncated(D.Cauchy(0.3, 1.2), -1, 2), q.x) +
         sum(D.logpdf.(D.Normal(q.x, 1), columns[:y])))
-    # The bound's sampled value is deliberately declared after its user:
-    # coordinate order must not determine evaluation order.
-    _parameter_prior_check(quote
+    # refused: the bound reads a sampled value that a later line declares, in
+    # Julia an UndefVarError (decision `1c6l3c5`)
+    @test_throws "reads `a` before" lower_rkppl(quote
         x ~ truncated(Normal(a, 1 + exp(a)), a - 1, a + 2)
         a ~ Normal(0, 1)
         y .~ Normal.(x, 1)
-    end, columns, (x = 0.4, a = 0.2), q -> D.logpdf(D.Normal(), q.a) +
+    end, columns; conditioned = (:y,))
+    _parameter_prior_check(quote
+        a ~ Normal(0, 1)
+        x ~ truncated(Normal(a, 1 + exp(a)), a - 1, a + 2)
+        y .~ Normal.(x, 1)
+    end, columns, (a = 0.2, x = 0.4), q -> D.logpdf(D.Normal(), q.a) +
         D.logpdf(D.truncated(D.Normal(q.a, 1 + exp(q.a)), q.a - 1, q.a + 2), q.x) +
         sum(D.logpdf.(D.Normal(q.x, 1), columns[:y])))
     _parameter_prior_check(quote

@@ -17,6 +17,8 @@
 "test_data_definition_cuts.jl" = 0.4
 "test_alias_runtime_inputs.jl" = 2.5
 "test_bound_data_aliases.jl" = 1.7
+"test_input_names.jl" = 1.9
+"test_plate_local_names.jl" = 1.5
 "test_repeated_data_definitions.jl" = 0.8
 "test_wren_broadcast.jl" = 1.0
 "test_wren_likelihood_terms.jl" = 1.7
