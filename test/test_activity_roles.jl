@@ -438,4 +438,163 @@ end
     @test Set(roles.generated) == Set([Symbol("effect.scale"), Symbol("effect.z"), :effect])
 end
 
+@testset "a recurrence follows the same rule and is drawn as the loop it states" begin
+    T = 5
+    ydata = [0.1, -0.2, 0.3, 0.0, 0.5]
+    # Its sampled seed and innovations reach the observation through the
+    # carried array: they are parameters, held as the layout holds them.
+    m = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        sigma ~ Exponential(1)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + sigma * innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+        yrep .~ Normal.(h, 0.3)
+    end
+    without = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        sigma ~ Exponential(1)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + sigma * innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    p = plan_of(m(; T) | (; y = ydata))
+    @test coordinates(p) == [:phi, :sigma, :_ppl_scan_z_h]
+    @test generated(p) == [:yrep]
+    @test authored_roles(p) == (; observed = [:y], fitted = [:phi, :sigma, :h],
+        generated = [:yrep], unreached = Symbol[])
+    layout = assign_layout(p)
+    u = collect(range(-0.4, 0.6; length = layout.total))
+    density = prepare_query(build_kernel(p), p, :sampler)
+    reference = plan_of(without(; T) | (; y = ydata))
+    @test Base.invokelatest(density, u) ==
+        Base.invokelatest(prepare_query(build_kernel(reference), reference, :sampler), u)
+    # The generated quantity reads the trajectory the density computes.
+    draw = constrain(layout, u)
+    values = draw._ppl_scan_z_h
+    h = [values[1]]
+    for t in 2:T
+        push!(h, draw.phi * h[end] + draw.sigma * values[t])
+    end
+    @test Base.invokelatest(prepare_query(build_kernel(p), p, (:h,)), u) ≈ h
+    oracle = Xoshiro(1)
+    @test prepare_generated(p)(u, Xoshiro(1)).yrep == [rand(oracle, Normal(mean, 0.3)) for mean in h]
+
+    # With nothing observed the recurrence is drawn with everything else.
+    nothing_observed = plan_of(m(; T))
+    @test isempty(coordinates(nothing_observed))
+    @test generated(nothing_observed) == [:phi, :sigma, :h, :_ppl_scan_z_h, :y, :yrep]
+    @test authored_roles(nothing_observed).generated == [:phi, :sigma, :h, :y, :yrep]
+    q = prepare_generated(nothing_observed)
+    all_drawn = q(Float64[], Xoshiro(3))
+    oracle = Xoshiro(3)
+    phi, sigma = rand(oracle, Normal(0, 0.5)), rand(oracle, Exponential(1))
+    h = [rand(oracle, Normal(0, 1))]
+    values = copy(h)
+    for t in 2:T
+        push!(values, rand(oracle, Normal(0, 1)))
+        push!(h, phi * h[end] + sigma * values[end])
+    end
+    @test (all_drawn.phi, all_drawn.sigma) == (phi, sigma)
+    @test all_drawn.h == h
+    # The sampled values under the name the fitted layout gives them, so the
+    # draw packs into the layout of the model with its response observed.
+    @test all_drawn._ppl_scan_z_h == values
+    @test unconstrain(layout, all_drawn) ≈ [phi, log(sigma), values...]
+    again = q((; phi, sigma, _ppl_scan_z_h = values), Xoshiro(9))
+    @test again.h == h
+    @test again.y != all_drawn.y
+    # A prior draw of the fitted model draws the recurrence too.
+    prior = prepare_prior(p)(Xoshiro(3))
+    @test (prior.phi, prior.sigma, prior._ppl_scan_z_h) == (phi, sigma, values)
+
+    # A recurrence that samples its carried array at every step is held as
+    # that array.
+    centered = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                h[t] ~ Normal(phi * h[t - 1], 0.7)
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    fitted = plan_of(centered(; T) | (; y = ydata))
+    @test coordinates(fitted) == [:phi, :h]
+    drawn = plan_of(centered(; T))
+    @test isempty(coordinates(drawn))
+    @test plan_of(centered(; T)).draw_source.generated_sites == [:phi, :h, :y]
+    value = prepare_generated(drawn)(Float64[], Xoshiro(5))
+    oracle = Xoshiro(5)
+    phi = rand(oracle, Normal(0, 0.5))
+    h = [rand(oracle, Normal(0, 1))]
+    for t in 2:T
+        push!(h, rand(oracle, Normal(phi * h[end], 0.7)))
+    end
+    @test (value.phi, value.h) == (phi, h)
+    @test prepare_prior(fitted)(Xoshiro(5)) == (; phi, h)
+    @test prepare_generated(drawn)((; phi, h = fill(2.0, T)), Xoshiro(5)).h == fill(2.0, T)
+
+    # A recurrence that samples nothing is a definition: fitted when an
+    # observation reads it, and recomputed for a generated quantity.
+    decay = @rkppl begin
+        rate ~ Exponential(1)
+        @scan begin
+            level[1] = 1.0
+            for t in 2:T
+                level[t] = level[t - 1] * exp(-rate)
+            end
+        end
+        y .~ Normal.(level, 0.3)
+        yrep .~ Normal.(level, 0.3)
+    end
+    observed = plan_of(decay(; T) | (; y = ydata))
+    @test coordinates(observed) == [:rate]
+    @test generated(observed) == [:yrep]
+    level = accumulate((value, _) -> value * exp(-0.5), 1:T-1; init = 1.0)
+    level = [1.0; level]
+    oracle = Xoshiro(6)
+    @test prepare_generated(observed)((; rate = 0.5), Xoshiro(6)).yrep ==
+        [rand(oracle, Normal(mean, 0.3)) for mean in level]
+    unobserved = plan_of(decay(; T))
+    @test generated(unobserved) == [:rate, :level, :y, :yrep]
+    @test unobserved.draw_source.generated_sites == [:rate, :y, :yrep]
+    @test prepare_generated(unobserved)((; rate = 0.5), Xoshiro(6)).level == level
+
+    # A recurrence no observation reads is drawn while the rest is fitted.
+    side = @rkppl begin
+        mu ~ Normal(0, 1)
+        @scan begin
+            walk[1] ~ Normal(mu, 1)
+            for t in 2:T
+                step ~ restricted(Normal(0, 1), 0, Inf)
+                walk[t] = walk[t - 1] + step
+            end
+        end
+        y .~ Normal.(mu, 0.3)
+    end
+    s = plan_of(side(; T) | (; y = ydata))
+    @test coordinates(s) == [:mu]
+    @test generated(s) == [:walk, :_ppl_scan_z_walk]
+    value = prepare_generated(s)((; mu = 0.25), Xoshiro(7))
+    oracle = Xoshiro(7)
+    walk = [rand(oracle, Normal(0.25, 1))]
+    for t in 2:T
+        push!(walk, walk[end] + rand(oracle, truncated(Normal(0, 1), 0, Inf)))
+    end
+    @test value.walk == walk
+    @test issorted(value.walk)
+end
+
 end
