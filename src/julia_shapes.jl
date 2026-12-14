@@ -314,9 +314,7 @@ function _shape_rejected(e, st, line)
     if e isa MethodError && _shape_standard(e.f) && _shape_julia_arguments(e.args)
         f, args = _shape_authored_call(e.f, e.args)
         types = join(("::" * _shape_type(a) for a in args), ", ")
-        hint = any(a -> a isa AbstractArray, args) ?
-            "; the elementwise spelling is `$(_shape_dotted(f))`" :
-            "; `$(nameof(f))` takes an array here, and its argument is a number"
+        hint = _shape_call_hint(f, args)
         throw(_ShapeRefusal("$where calls `$(nameof(f))($types)`, which " *
             "Julia does not define (`MethodError`)$hint" *
             " (decision `0qvzfus`: RKPPL gives a form Julia's meaning or refuses it)"))
@@ -331,6 +329,20 @@ function _shape_rejected(e, st, line)
             "or refuses it)"))
     end
     return nothing
+end
+
+# What to change in a call Julia does not define, or "" where the types say it.
+function _shape_call_hint(f, args)
+    any(a -> a isa AbstractArray, args) &&
+        return "; the elementwise spelling is `$(_shape_dotted(f))`"
+    any(a -> a isa Union{AbstractString,AbstractChar}, args) &&
+        return "; an argument is text, not a number"
+    f === ifelse && !(first(args) isa Bool) &&
+        return "; the condition must be `true` or `false`"
+    arrays = Any[a isa Number ? [a] : a for a in args]
+    applicable(f, arrays...) &&
+        return "; `$(nameof(f))` takes an array here, and its argument is a number"
+    return ""
 end
 
 # Julia's own values: a number or an array of numbers among them, and no
