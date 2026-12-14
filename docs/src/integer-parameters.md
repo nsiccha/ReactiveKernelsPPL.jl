@@ -292,11 +292,10 @@ prepare_query(loop_built, loop_plan, :sampler)(loop_u, (; z = mixture_z)) ≈
 ```
 
 A cell's `Categorical` reads its probabilities as one whole vector: a sampled
-simplex (`w`) or bound data. Data arrays are indexed by integers too, so
-known component centers read `y .~ Normal.(centers[z], s)`, and a scalar
-integer reads one entry (`centers[k]`), sampled or observed: conditioned on
-`k = 2`, the model reads `centers[2]`, as Julia does. An observed `2.0` or
-`true` is no index in Julia, and binding refuses it.
+simplex (`w`) or bound data. Integers index data arrays too: known centers
+read `y .~ Normal.(centers[z], s)`, and a sampled or observed scalar integer
+reads `centers[k]` (`k = 2` reads `centers[2]`; binding refuses observed
+`2.0` or `true`).
 
 The assignments can instead be summed out, `marginalize(model, :z)`, when
 every term that reads `z` sums cells that read only their own element, as in
