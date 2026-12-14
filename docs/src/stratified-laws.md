@@ -49,6 +49,13 @@ reusable submodel variants use the same rule.
 The two models give the same distribution of `c` in different coordinates;
 their sampler densities at corresponding points need not be equal.
 
+A pin of a local of a submodel called in each plate cell, `v[i] ~ law(n[i])`,
+supplies the local's column as a draw holds it:
+`merge(model, (; var"v.tau" = [0.3, 0.5]))` gives cell `k` the `k`th entry,
+and a ragged local takes one array per cell. For one value in every cell,
+write the definition `merge(model, :(v[i].tau = 0.3))` or pin the variant
+`merge(law, (; tau = 0.3))` that the cell calls.
+
 Moving arithmetic from each observation to a shared group value can change
 floating-point gradient accumulation. An overlay intended to continue an
 earlier non-centred program exactly can also replace its observation rows
