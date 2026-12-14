@@ -53,12 +53,18 @@ end
 # Every sampled site's constrained value at `_shape_point`, by its flat
 # name, or `nothing` where the layout cannot give one.
 function _shape_stand_ins(bound::StructuralPlan)
-    try
+    values = try
         layout = assign_layout(bound)
-        return _flat_draw_values(layout, constrain(layout, _shape_point(layout.total)))
+        _flat_draw_values(layout, constrain(layout, _shape_point(layout.total)))
     catch
         return nothing
     end
+    # One factor per level (`L[k] ~ LKJCholesky(K, eta)` in a loop) is stored
+    # as one array; the model reads `L[k]`, the factor of level `k`.
+    stacks = [p.name for p in bound.array_parameters
+        if p.family === :lkj_cholesky_stack && haskey(values, p.name)]
+    return merge(values, NamedTuple{Tuple(stacks)}(Tuple(
+        collect(eachslice(values[name]; dims = 3)) for name in stacks)))
 end
 
 # `n` fixed unconstrained coordinates in [0.05, 0.55), from a splitmix64

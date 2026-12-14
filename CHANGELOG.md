@@ -137,6 +137,10 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
   It threw a `DimensionMismatch` when the density ran, unless the location was
   computed in the loop.
+- A matrix built from one factor per level may be multiplied again, as in
+  `F = sd[s[i], :] .* L[s[i]]; row = F * z[g[i], :]` with
+  `L[k] ~ LKJCholesky(2, 1)` in a loop over levels. From 0.2.0 it was refused,
+  because the check at binding took `L[k]` for a number.
 - A law may read data at an integer parameter again:
   `y .~ Normal.(centers[z], s)` with `centers` as data. From 0.2.0 it was
   refused unless the model named the value first.
