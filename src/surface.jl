@@ -1643,7 +1643,7 @@ function _authored_statements(source, data, mod)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
     ast = _module_own_heads(_julia_surface_forms(ast), mod)
     _check_definition_order(ast, data)
-    return ast
+    return _separate_plate_locals(ast, data)
 end
 
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
@@ -1697,6 +1697,13 @@ end
 # statement defines, or the statement's own, is Julia's `UndefVarError` and is
 # refused here, naming both lines (user decision `1c6l3c5`). Inside a
 # `@plate` body the same holds for its cells' statements.
+#
+# A cell's own names (`t = …` in the loop body) are not definitions of the
+# enclosing scope. Where that scope defines the same name, Julia has one
+# variable and the loop rebinds it. The two values can be kept apart
+# (`_separate_plate_locals`) unless something would see the other one, which
+# is refused: a read after the loop, and a model-level name defined above the
+# loop, since each of those is an output of the model.
 function _check_definition_order(ast::Expr, data)
     _definition_order!(Any[a for a in ast.args], Set{Symbol}(data), Set{Symbol}(), "")
     return nothing
@@ -1735,8 +1742,12 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
     for (st, line, defs, _) in Iterators.reverse(entries), d in defs
         later[d] = line === nothing ? st : line
     end
+    above = Set{Symbol}()
+    looped = Dict{Symbol,Any}()
     for (st, line, defs, reads) in entries
         for r in sort!(collect(reads))
+            haskey(looped, r) && haskey(later, r) &&
+                _rebound_read_failure(r, st, line, looped[r], where)
             r in defined && continue
             haskey(later, r) || continue
             if cell_index !== nothing && r in _cell_indexed_names(stmts, cell_index, defined)
@@ -1746,9 +1757,86 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
             at = own ? "its own statement" : _order_where(later[r])
             _definition_order_failure(r, st, line, at, where)
         end
+        for (name, at) in _plate_cell_assignments(st)
+            isempty(where) && name in above && _sfail("single assignment: `$name` is " *
+                "defined at $(_order_where(later[name])), and the `@plate` cell at " *
+                "$(_order_where(at)) assigns it again. In Julia the loop's assignment " *
+                "rebinds `$name`; a model defines each name once: give the cell's " *
+                "value its own name")
+            looped[name] = at
+        end
+        foreach(d -> delete!(looped, d), defs)
+        union!(above, defs)
         union!(defined, defs)
     end
     return nothing
+end
+
+function _rebound_read_failure(r, st, line, at, where)
+    here = line === nothing ? "`$(repr(st))`" : "the statement at line $(line.line)"
+    _sfail("$where$here reads `$r` after the `@plate` cell at $(_order_where(at)) " *
+        "assigns it: in Julia both are one variable, so this would read the last " *
+        "cell's value. Give the cell's value its own name")
+end
+
+# The names a `@plate`'s cells assign for themselves, each with its line (or
+# statement): `t = …`, also in an inner `@plate`, and what a cell `@scan`
+# computes, its carried arrays (`s[t] = …`, indexed by the scan's variable)
+# included. An output (`c[i] = …`) is indexed by the plate's own variable.
+function _plate_cell_assignments(st)
+    out = Pair{Symbol,Any}[]
+    loop = _plate_loop(st)
+    loop === nothing || _cell_assignments!(out, loop.args[2], _for_variables(loop.args[1]), nothing)
+    return out
+end
+function _cell_assignments!(out, ex, vars, line)
+    ex isa Expr || return out
+    if Meta.isexpr(ex, :(=), 2)
+        lhs = ex.args[1]
+        name = lhs isa Symbol ? lhs : Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
+            !any(v -> any(a -> _expr_has_sym(a, v), lhs.args[2:end]), vars) ? lhs.args[1] : nothing
+        name === nothing || any(p -> first(p) === name, out) ||
+            push!(out, name => something(line, ex))
+    elseif _order_macro(ex) || Meta.isexpr(ex, :block)
+        for a in ex.args
+            a isa LineNumberNode ? (line = a) : _cell_assignments!(out, a, vars, line)
+        end
+    elseif Meta.isexpr(ex, :for)
+        _cell_assignments!(out, ex.args[2], vars, line)
+    end
+    return out
+end
+
+# Give a cell's own name its own spelling (`t#2`) where the enclosing program
+# defines that name too, after the loop (`_check_definition_order`). Every
+# later pass then sees two names for the two values.
+function _separate_plate_locals(ast::Expr, data)
+    any(a -> _plate_loop(a) !== nothing, ast.args) || return ast
+    assigned = Set{Symbol}(_definition_base(st.args[1]) for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && _definition_base(st.args[1]) isa Symbol)
+    defined = Set{Symbol}()
+    foreach(st -> union!(defined, _statement_definitions(st, assigned)), ast.args)
+    taken = union!(_expr_names(ast), data)
+    statements = map(ast.args) do st
+        own = filter(in(defined), first.(_plate_cell_assignments(st)))
+        setdiff!(own, _statement_definitions(st, assigned))
+        isempty(own) && return st
+        spelling = Dict{Symbol,Any}(name => _plate_local_spelling!(taken, name) for name in own)
+        loop = _plate_loop(st)
+        cells = _hsubst(loop.args[2], spelling; shadow = true)
+        return Expr(st.head, st.args[1:end-1]..., Expr(:for, loop.args[1], cells))
+    end
+    return Expr(ast.head, statements...)
+end
+
+function _plate_local_spelling!(taken::Set{Symbol}, name::Symbol)
+    k = 2
+    while Symbol(name, "#", k) in taken
+        k += 1
+    end
+    spelling = Symbol(name, "#", k)
+    push!(taken, spelling)
+    return spelling
 end
 
 # Moving x[i] earlier can resolve a forward read of x[i], but a read of
@@ -1781,7 +1869,8 @@ _order_macro(st) = Meta.isexpr(st, :macrocall) && !isempty(st.args) &&
 
 # The names a statement defines: an assignment's name, a `~`/`.~` left side
 # that no assignment defines (a declaration; observing an assigned name
-# reads it), and what a `@plate` or `@scan` body writes.
+# reads it), and what a `@plate` or `@scan` body writes for the enclosing
+# scope.
 function _statement_definitions(st, assigned::Set{Symbol})
     out = Symbol[]
     if Meta.isexpr(st, :(=), 2)
@@ -1792,6 +1881,7 @@ function _statement_definitions(st, assigned::Set{Symbol})
         b isa Symbol && !(b in assigned) && push!(out, b)
     elseif _order_macro(st)
         _macro_definitions!(out, last(st.args))
+        setdiff!(out, first.(_plate_cell_assignments(st)))
     end
     return out
 end
@@ -6564,12 +6654,8 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
     for name in names
         spelling = name
         if name in plate_locals
-            k = 2
-            while Symbol(name, "#", k) in taken
-                k += 1
-            end
-            spelling = Symbol(name, "#", k)
-            body = _respell_value(body, name, spelling)
+            spelling = _plate_local_spelling!(taken, name)
+            body = _hsubst(body, Dict{Symbol,Any}(name => spelling); shadow = true)
         end
         push!(taken, spelling)
         push!(plate_locals, name)
@@ -6577,22 +6663,6 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
     end
     body === loop.args[2] && return st, locals
     return Expr(st.head, st.args[1:2]..., Expr(:for, loop.args[1], body)), locals
-end
-
-# Rename a value symbol (never a call head, keyword name or field name).
-_respell_value(ex, from::Symbol, to::Symbol) = ex === from ? to : ex
-function _respell_value(ex::Expr, from::Symbol, to::Symbol)
-    if ex.head === :call && !isempty(ex.args)
-        return Expr(:call, ex.args[1],
-            (_respell_value(a, from, to) for a in ex.args[2:end])...)
-    elseif ex.head === :kw && length(ex.args) == 2
-        return Expr(:kw, ex.args[1], _respell_value(ex.args[2], from, to))
-    elseif ex.head === :. && length(ex.args) == 2 && !(Meta.isexpr(ex.args[2], :tuple))
-        return Expr(:., _respell_value(ex.args[1], from, to), ex.args[2])
-    elseif ex.head === :. && length(ex.args) == 2
-        return Expr(:., ex.args[1], _respell_value(ex.args[2], from, to))
-    end
-    return Expr(ex.head, (_respell_value(a, from, to) for a in ex.args)...)
 end
 
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
@@ -10157,6 +10227,7 @@ function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
         inputs = union(Set{Symbol}(_submodel_args(sm)), keys(sm.fixed))
         _check_definition_order(Expr(:block, _desugar_destructuring(source.args)...), inputs)
     end
+    source = _separate_plate_locals(source, _submodel_args(sm))
     items = Any[a for a in source.args if !(a isa LineNumberNode)]
     isempty(items) && _sfail("submodel `$(sm.name)` has an empty body")
     ret = last(items)
