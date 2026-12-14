@@ -31,6 +31,16 @@ integer in `0:n`, including a `Float64` count, `NaN` and `±Inf`). Generated
 draws (`prepare_generated`) still construct the Distributions law and call its
 `rand`. Other arities keep `sampling_logdensity`.
 
+**Breaking:** a model body that passes a `BetaBinomial(n, α, β)` value to a
+Distributions function other than `logpdf`, such as `cdf(BetaBinomial(n, α,
+β), k)` or `mean(BetaBinomial(n, α, β))` in a definition, now fails with a
+`MethodError`. A constructor written as a value is RK's own law (decision
+`1h2jmlk`), and this law has only a `logpdf` endpoint, as the law a
+`Binomial(n, p)` value already maps to has. Before, such a call evaluated
+Distributions' own function. `logpdf(BetaBinomial(n, α, β), k)` keeps working
+and now evaluates RK's law. Write any other quantity from the law's arguments
+(the mean is `n * α / (α + β)`).
+
 ## 0.2.4
 
 A sampler no longer stops when it proposes a point where an `MvNormal` or
