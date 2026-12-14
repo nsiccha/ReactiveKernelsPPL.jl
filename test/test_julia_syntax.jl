@@ -588,6 +588,8 @@ end
     built = build_kernel(bound)
     @test prepare_query(built, bound, :likelihood)(Float64[]) ≈
         sum(nl.(DATA.y, DATA.M[1, :], DATA.s))
+    # A top-level scan's bound expression is Julia's value of it before the
+    # loop, as a named length is (test_scan_bound_expressions.jl).
     message = refusal(quote
         @scan begin
             h[1] ~ Normal(0, 1)
@@ -597,8 +599,7 @@ end
         end
         y .~ Normal.(h, s)
     end)
-    @test message !== nothing && occursin("T = length(y)", message) &&
-        occursin("for t in 2:T", message)
+    @test message === nothing
 end
 
 @testset "rk_expm(collect(B)) is Julia's exp(B)" begin
