@@ -174,8 +174,8 @@ end
     @test only(yloc.terms).kind === LatentTerm
     @test :a in [p.name for p in plan.parameters]
     @test isempty(plan.population_priors)
-    # Undotted scaling keeps Julia scalar×vector semantics through the
-    # transform path too (the dotted spelling lowers to a ContinuousTerm).
+    # Undotted scaling is Julia's scalar times vector, whichever term holds it
+    # (the dotted spelling lowers to a ContinuousTerm).
     ast2 = Expr(:block,
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 2)),
@@ -186,10 +186,15 @@ end
         :(mu = a .+ b * x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
-    plan2 = lower_rkppl(ast2, (:y, :x_obs); conditioned = (:y, :x_obs))
-    yloc2 = only(p for p in plan2.predictors if p.name === :y_loc)
-    @test only(yloc2.terms).kind === LatentTerm
+    plan2 = bind_data(lower_rkppl(ast2, (:y, :x_obs); conditioned = (:y, :x_obs)),
+        first(_me_columns()))
     @test :b in [p.name for p in plan2.parameters]
+    built2 = build_kernel(plan2)
+    u = [0.1, -0.2, 0.3, 0.5, -0.4, 0.2, -0.1, 0.0, 0.15]
+    q = constrain(built2.layout, u)
+    want = _me_oracle(plan2.columns, q.a, q.b, q.sigma, Vector(q.x_true); loc = 0, scale = 1)
+    @test _query(built2.spec, plan2, :likelihood, u) ≈ want.ll_main + want.ll_obs
+    @test _query(built2.spec, plan2, :prior, u) ≈ want.pr_lat + want.pr_coef + want.pr_sig
 end
 
 @testset "surface me lowering: data-plus-latent stays a transform" begin
