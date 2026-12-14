@@ -1641,7 +1641,7 @@ end
 # before either lowering expands scopes or synthesizes definitions.
 function _authored_statements(source, data, mod)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
-    ast = _module_own_heads(_julia_surface_forms(ast), mod)
+    ast = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(ast)), mod)
     _check_definition_order(ast, data)
     return _separate_plate_locals(ast, data)
 end
@@ -4374,6 +4374,47 @@ end
 # scope, even when unused. The body then sees all its parameters together
 # (decisions `0qvzfus`, `05g605p`).
 @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+
+# A comprehension is always an array, while `map` over a tuple is a tuple:
+# `[f(x) for x in (a, b)]` is `collect(map(x -> f(x), (a, b)))`. `names` are the
+# tuples the model defines, so `t = (a, b); [f(x) for x in t]` reads the same.
+# Every other range keeps the `map` of `_julia_scope_form`, whose result is
+# already an array. A scan keeps its comprehensions (`_julia_surface_forms`).
+_tuple_comprehensions(ast) = _tuple_comprehensions(ast, _tuple_definitions(ast))
+function _tuple_comprehensions(ex, names::Set{Symbol})
+    ex isa Expr || return ex
+    (_symbol_in(ex.head, (:quote, :inert, :meta, :line)) || _is_cell_scan_block(ex)) && return ex
+    out = Expr(ex.head, Any[_tuple_comprehensions(a, names) for a in ex.args]...)
+    Meta.isexpr(out, :comprehension, 1) && Meta.isexpr(only(out.args), :generator, 2) || return out
+    body, range = only(out.args).args
+    Meta.isexpr(range, :(=), 2) && range.args[1] isa Symbol || return out
+    x, itr = range.args
+    Meta.isexpr(itr, :tuple) || itr isa Symbol && itr in names || return out
+    return Expr(:call, GlobalRef(Base, :collect), Expr(:call, :map, Expr(:->, x, body), itr))
+end
+
+# The names a model defines as a tuple: by a tuple literal, or as another name
+# of one. A name that is also defined as anything else is not among them.
+function _tuple_definitions(ast)
+    definitions = Dict{Symbol,Vector{Any}}()
+    _collect_definitions!(definitions, ast)
+    names = Set{Symbol}()
+    while true
+        found = Symbol[n for (n, values) in definitions if n ∉ names &&
+            all(v -> Meta.isexpr(v, :tuple) || v isa Symbol && v in names, values)]
+        isempty(found) && return names
+        union!(names, found)
+    end
+end
+_collect_definitions!(out, ex) = out
+function _collect_definitions!(out, ex::Expr)
+    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return out
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        push!(get!(() -> Any[], out, ex.args[1]), _value_block(ex.args[2]))
+    end
+    foreach(a -> _collect_definitions!(out, a), ex.args)
+    return out
+end
 
 # Outside scans, a one-iterator comprehension or generator uses map.
 # A rectangular comprehension collects a single Julia generator. Its
@@ -10220,7 +10261,7 @@ end
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
 function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
-    source = _module_own_heads(_julia_surface_forms(source), sm.mod)
+    source = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(source)), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.
     if check_order
