@@ -6912,6 +6912,11 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     values = _CellValues(ivar, nothing, indices, data)
     for c in cells
         checkrefs(c)
+        # An indexed output an earlier statement defined (`x[i] = …`) is this
+        # cell's own value from here on, so any read of it but `x[i]` would
+        # read that value in place of the entry it names.
+        read = _other_entry_read(c, ivar, indexedlocals)
+        read === nothing || _cell_read_error(read, ivar, own; scanned)
         if Meta.isexpr(c, :(=), 2)
             lhs, rhs = c.args
             col = lhs isa Symbol ? lhs :
@@ -8379,7 +8384,29 @@ function _cell_read_error(read, ivar, own = (); scanned::Bool = false)
         "`$base` is defined in this `@plate`'s cells, and each cell reads its own " *
         "entry, `$base[$ivar]`. A cell that reads another cell's entry makes the " *
         "cells a recurrence over `$ivar`, which a `@plate` does not express: write " *
-        "the loop over `$ivar` as a top-level `@scan`." * note)
+        "the loop over `$ivar` as a top-level `@scan`, or, if computing `$base` " *
+        "reads no other cell, read `$read` in a later `@plate`." * note)
+end
+
+# The first read in a cell statement of one of `names` at an index other than
+# the cell's own: `x[1]`, `x[min(i, 1)]`, `x[g[i]]`, or nothing. A name a
+# function, `let` or generator rebinds is that scope's own (`_scope_reads!`).
+function _other_entry_read(ex, ivar, names)
+    isempty(names) && return nothing
+    reads = Dict{Symbol,Expr}()
+    function walk(out, e)
+        e isa Expr && !(e.head in (:quote, :inert)) || return out
+        _is_scope_expr(e) && return _scope_reads!(walk, out, e)
+        if Meta.isexpr(e, :ref) && e.args[1] isa Symbol && e.args[1] in names &&
+                !(length(e.args) == 2 && e.args[2] === ivar)
+            push!(out, e.args[1])
+            get!(reads, e.args[1], e)
+        end
+        foreach(a -> walk(out, a), e.args)
+        return out
+    end
+    found = walk(Set{Symbol}(), ex)
+    return isempty(found) ? nothing : reads[minimum(found)]
 end
 
 # The names a plate's cells define per index, other than bound data: indexed
