@@ -594,15 +594,19 @@ or an optimizer: it implements `dimension`, `capabilities`
 which returns a fresh gradient vector on every call. Give each concurrent
 chain its own query; a `deepcopy` is an independent query.
 
-A point where a numerical method cannot evaluate the model, such as an ODE
-its solver cannot integrate there (`ReactiveKernels.NumericalFailure`, for
-example `ReactiveKernels.ODESolveFailure`), is outside the target's support:
-the value is `-Inf` and the gradient is filled with `NaN`, as Stan rejects a
-proposal whose ODE solve fails. Every other exception propagates. The query
-evaluates the next point as usual afterwards. A query whose program cannot
-reach such a failure (no ODE solve, and nothing but the packages' own code and
-the caller's data: no helper function or law of the caller's) skips the
-exception handler on every call; [`prepare_sampler`](@ref) decides that.
+A point where a numerical method cannot evaluate the model is outside the
+target's support (`ReactiveKernels.NumericalFailure`): an ODE its solver cannot
+integrate there (`ReactiveKernels.ODESolveFailure`), or an `MvNormal` or
+`MvTDist` covariance or Cholesky factor that does not factor in floating point
+there (`ReactiveKernels.FactorizationFailure`: a pivot that is not positive,
+a non-finite entry, or a factor's nonpositive diagonal). The value is `-Inf`
+and the gradient is filled with `NaN`, as Stan rejects such a proposal. Every
+other exception propagates, including an asymmetric covariance or a factor
+that is not lower triangular. The query evaluates the next point as usual
+afterwards. A query whose program cannot reach such a failure (no ODE solve,
+no multivariate normal or Student-t law, and nothing but the packages' own
+code and the caller's data: no helper function or law of the caller's) skips
+the exception handler on every call; [`prepare_sampler`](@ref) decides that.
 
 A query is an immutable value: its kernel, gradient and layout travel with it,
 so a caller holding the query in a local variable or an immutable field passes

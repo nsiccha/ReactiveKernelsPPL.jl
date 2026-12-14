@@ -56,13 +56,16 @@ end
     @test_throws DimensionMismatch _rows_prior_value(B, [0.], F)
     # refused: row, mean and covariance-factor dimensions must agree (distribution domain, P3)
     @test_throws DimensionMismatch _rows_prior_value(B, mu, ones(3, 3))
-    # refused: a Cholesky factor must be lower triangular with positive diagonal (distribution domain, P3)
-    @test_throws ArgumentError _rows_prior_value(B, mu, [1. 0.; .5 -1.])
-    # refused: a Cholesky factor must be lower triangular with positive diagonal (distribution domain, P3)
+    # refused: a Cholesky factor with a nonpositive diagonal is a numerical
+    # failure, which sampler targets reject (decision 1xy7nz7)
+    @test_throws ReactiveKernels.FactorizationFailure _rows_prior_value(B, mu, [1. 0.; .5 -1.])
+    # refused: a Cholesky factor must be lower triangular (distribution domain, P3)
     @test_throws ArgumentError _rows_prior_value(B, mu, [1. .2; .5 1.])
+    # refused: a covariance must be symmetric (distribution domain, P3)
     @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B, mu, [1. .2; .5 1.])
-    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_slices_logpdf(
+    # refused: a covariance that cannot be factored is a numerical failure (decision 1xy7nz7)
+    @test_throws ReactiveKernels.FactorizationFailure ReactiveKernelsPPL._mvnormal_slices_logpdf(
         ReactiveKernelsPPL._SliceRows(), B, mu, [1. 2.; 2. 1.])
     Sigma = F * F'
     @test ReactiveKernelsPPL._mvnormal_slices_logpdf(

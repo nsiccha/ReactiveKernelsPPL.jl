@@ -1,7 +1,8 @@
 module SamplerNumericalFailureTests
-using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme, LinearAlgebra
 using DifferentiationInterface: AutoEnzyme
 import LogDensityProblems
+include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # A point where a numerical method cannot evaluate the model, such as an ODE
 # its solver cannot integrate there (`ReactiveKernels.NumericalFailure`), is
@@ -60,6 +61,145 @@ const Y = [0.3, -0.1, 0.5, 0.2]
     q = prepare_sampler(built, plan, good; backend = BACKEND, retain = (:pointwise,))
     @test_throws ReactiveKernels.ODESolveFailure sampler_value_gradient_and_retained!(q, zeros(1), failing)
     @test first(sampler_value_gradient_and_retained!(q, zeros(1), good)) == q(good)
+end
+
+# A covariance, scale matrix or Cholesky factor computed from parameters can be
+# valid in exact arithmetic and still not factor in floating point at a point a
+# sampler proposes: scales many orders of magnitude apart lose the small part
+# to rounding, and an overflowing scale makes entries `Inf`. That point is
+# outside the support too (`ReactiveKernels.FactorizationFailure`, decision
+# 1xy7nz7, snag mvnormal-paramet-e521c2fe): density targets answer -Inf, as
+# Stan rejects it, and a plain query raises.
+const CELL_COVARIANCE = @rkppl begin
+    mu ~ Normal(0, 1)
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ MvNormal(fill(mu, length(y[i])), exp(2log_sigma) .* A[i] .+ exp(2log_tau) .* J[i])
+    end
+end
+const ROWS_COVARIANCE = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    Sigma = exp(2log_sigma) .* I3 .+ exp(2log_tau) .* J3
+    eachrow(b[1:2, 1:3]) .~ MvNormal(zeros(3), Sigma)
+    y ~ MvNormal(zeros(3), Sigma)
+end
+const ROWS_STUDENT = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    Sigma = exp(2log_sigma) .* I3 .+ exp(2log_tau) .* J3
+    eachrow(b[1:2, 1:3]) .~ MvTDist(5, zeros(3), Sigma)
+    y ~ Normal(log_sigma, 1)
+end
+const SHARED_COVARIANCE = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    Sigma = exp(2log_sigma) .* I3 .+ exp(2log_tau) .* J3
+    eachrow(Y) .~ MvNormal.(eachrow(M), Ref(Sigma))
+end
+const FACTOR = @rkppl begin
+    log_sigma ~ Normal(0, 1)
+    log_tau ~ Normal(0, 1)
+    y ~ MvNormalCholesky(zeros(3), exp(log_sigma) .* L3 .+ exp(log_tau) .* L3)
+end
+
+const CELL_DATA = (; A = [Matrix(1.0I, n, n) for n in (3, 2, 4)],
+                   J = [ones(n, n) for n in (3, 2, 4)],
+                   y = [[0.3, -0.2, 0.5], [0.1, 0.4], [-0.3, 0.2, 0.6, 0.1]])
+const I3, J3 = Matrix(1.0I, 3, 3), ones(3, 3)
+
+# Scales far apart, an overflowing scale, an underflowing one, `NaN`.
+const COVARIANCE_POINTS = ((:log_tau => 20.0,), (:log_tau => 400.0,), (:log_sigma => -400.0,),
+                           (:log_sigma => NaN,))
+# A factor scaled as a whole fails where it overflows, vanishes or is `NaN`.
+const FACTOR_POINTS = ((:log_tau => 800.0,), (:log_sigma => -800.0, :log_tau => -800.0),
+                       (:log_sigma => NaN,))
+# Each model with its data, its observations and the points where it fails.
+const FAILURE_CASES = (
+    (CELL_COVARIANCE, (; A = CELL_DATA.A, J = CELL_DATA.J), (; y = CELL_DATA.y), COVARIANCE_POINTS),
+    (ROWS_COVARIANCE, (; I3, J3), (; y = [0.2, -0.4, 0.1]), COVARIANCE_POINTS),
+    (ROWS_STUDENT, (; I3, J3), (; y = 0.3), COVARIANCE_POINTS),
+    (SHARED_COVARIANCE, (; I3, J3, M = [0.1 0.0 -0.1; 0.2 0.1 0.0]),
+        (; Y = [0.3 -0.2 0.5; 0.1 0.4 0.0]), COVARIANCE_POINTS),
+    (FACTOR, (; L3 = [1.0 0.0 0.0; 0.5 1.0 0.0; 0.2 0.3 1.0]), (; y = [0.2, -0.4, 0.1]),
+        FACTOR_POINTS))
+
+# The origin of the unconstrained coordinates, and each failing point beside it.
+function _failure_points(built, points)
+    names = coordinate_names(built.layout)
+    good = zeros(built.layout.total)
+    failing = map(points) do point
+        u = copy(good)
+        for (name, value) in point
+            u[findfirst(==(name), names)] = value
+        end
+        u
+    end
+    return good, failing
+end
+
+@testset "a covariance that cannot be factored is a numerical failure" begin
+    for (model, data, observed, points) in FAILURE_CASES
+        plan = model(; data...) | observed
+        built = build_kernel(plan)
+        good, failing = _failure_points(built, points)
+        for nonallocating in (:auto, false)
+            q = prepare_sampler(built, plan, good; backend = BACKEND, nonallocating)
+            @test q isa ReactiveKernelsPPL._FallibleSampler
+            g = zeros(length(good))
+            expected = sampler_value_and_gradient!(q, g, good)
+            expected = (expected[1], copy(expected[2]))
+            @test isfinite(expected[1]) && all(isfinite, expected[2])
+            for u in failing
+                @test q(u) == -Inf
+                value, returned = sampler_value_and_gradient!(q, g, u)
+                @test value == -Inf && returned === g && all(isnan, g)
+                @test LogDensityProblems.logdensity(q, u) == -Inf
+            end
+            # The query evaluates the next point as before.
+            @test sampler_value_and_gradient!(q, g, good) == expected
+            @test q(good) == expected[1]
+        end
+        # Outside a sampler target the failure is raised.
+        density = prepare_query(built, plan, :sampler)
+        @test isfinite(Base.invokelatest(density, good))
+        for u in failing
+            @test_throws ReactiveKernels.FactorizationFailure Base.invokelatest(density, u)
+        end
+    end
+end
+
+# The density functions `jax_source` emits reject such a point too: they answer
+# -inf, as the native sampler targets answer -Inf.
+@testset "a JAX density answers -inf where a covariance cannot be factored" begin
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        for (model, data, observed, points) in FAILURE_CASES
+            plan = model(; data...) | observed
+            built = build_kernel(plan)
+            good, failing = _failure_points(built, points)
+            source = jax_source(built, plan)
+            inputs = merge(data, observed)
+            names = first.(only(f for f in source.functions if f.name == "prepare_data").inputs)
+            raw = Tuple(getproperty(inputs, Symbol(name)) for name in names)
+            jax_density(u) = rk_jax_evaluate(source, "log_density", (u, raw...);
+                                             prepare = :arguments).value
+            native = Base.invokelatest(prepare_query(built, plan, :sampler), good)
+            if model === CELL_COVARIANCE
+                # JAX export of a plate cell's covariance computed from
+                # per-cell matrices of different sizes fails at every point,
+                # before this change too (todo `06xoazm`).
+                @test_broken jax_density(good) ≈ native
+                continue
+            end
+            @test jax_density(good) ≈ native rtol = 1e-10
+            for u in failing
+                @test jax_density(u) == -Inf
+            end
+        end
+    end
 end
 
 # The check reads what a program holds (`numerical_failure.jl`). Elements

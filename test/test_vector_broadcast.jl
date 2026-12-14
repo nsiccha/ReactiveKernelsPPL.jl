@@ -109,7 +109,9 @@ end
             :(MvNormalCholesky(mu, badS)), :(Ref(MvNormalCholesky(mu, badS))),
             :(MvNormal.(Ref(mu), Ref(badS))),
             :(MvNormalCholesky.(Ref(mu), Ref(badS))))
-        @test_throws ArgumentError vector_broadcast_value(quote
+        # A covariance or factor that cannot be factored is a numerical failure
+        # (decision 1xy7nz7).
+        @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
             eachrow(Y) .~ $rhs
         end, (;mu, badS), (;Y))
     end
@@ -275,13 +277,15 @@ end
     M = hcat(0.3 .+ x, mu2)
 
     # Exact count of matrix reads proves one factorization for shared Ref(S),
-    # count-1 [S], and 0-D fill(S), and per-row factorization for Ss.
+    # count-1 [S], and 0-D fill(S), and per-row factorization for Ss. For 2x2,
+    # one factorization reads 7 entries: the checks read each entry once (4),
+    # the Cholesky factor its lower triangle (3).
     C = _CountedCovMatrix(S1, Ref(0))
     for (rhs, inputs, expected_reads) in (
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(C))), (; x, mu2, C), 5),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=[C]), 5),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C)), 5),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C, n)), 5n))
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(C))), (; x, mu2, C), 7),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=[C]), 7),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C)), 7),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C, n)), 7n))
         model = Core.eval(@__MODULE__, :(@rkppl begin
             a ~ Normal(0, 1)
             mu1 = a .+ x
@@ -298,14 +302,14 @@ end
     end
 
     # Cholesky factor validation runs once for Ref(L) and count-1 [L], per row for Ls.
-    # For 2x2: _cholesky_factor_logdet reads 5 entries; _lower_triangular_inverse
-    # reads 4 entries (9 total once), while row-varying _lower_solve_vector_quad
-    # reads 3 entries per row (8n total).
+    # For 2x2: _cholesky_factor_logdet reads each of the 4 entries once;
+    # _lower_triangular_inverse reads 4 entries (8 total once), while
+    # row-varying _lower_solve_vector_quad reads 3 entries per row (7n total).
     CL = _CountedCovMatrix(L1, Ref(0))
     for (rhs, inputs, expected_reads) in (
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(CL))), (; x, mu2, CL), 9),
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=[CL]), 9),
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=fill(CL, n)), 8n))
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(CL))), (; x, mu2, CL), 8),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=[CL]), 8),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=fill(CL, n)), 7n))
         model = Core.eval(@__MODULE__, :(@rkppl begin
             a ~ Normal(0, 1)
             mu1 = a .+ x
@@ -334,21 +338,21 @@ end
         eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ls)
     end, (; M=M3, Ls), (; Y=Y3))
     @test val_l ≈ sum(D.logpdf(D.MvNormal(M3[i, :], Ss[i]), Y3[i, :]) for i in 1:3)
-    @test_throws ArgumentError vector_broadcast_value(quote
+    @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Ss)
     end, (; M=M3, Ss=[S1, badS, S3]), (; Y=Y3))
-    @test_throws ArgumentError vector_broadcast_value(quote
+    @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ls)
     end, (; M=M3, Ls=[L1, badL, L3]), (; Y=Y3))
 
-    # Non-PD shared covariance refused once with ArgumentError on non-empty rows,
-    # and skipped on empty rows.
+    # Non-PD shared covariance refused once, as a numerical failure (decision
+    # 1xy7nz7), on non-empty rows, and skipped on empty rows.
     badC = _CountedCovMatrix(badS, Ref(0))
-    @test_throws ArgumentError vector_broadcast_value(quote
+    @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badC))
     end, (; M=M3, badC), (; Y=Y3))
-    @test badC.reads[] <= 5
-    @test_throws ArgumentError vector_broadcast_value(quote
+    @test badC.reads[] <= 7
+    @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Cs)
     end, (; M=M3, Cs=[badS]), (; Y=Y3))
     badC.reads[] = 0
@@ -357,7 +361,7 @@ end
     end, (; M=zeros(0, 2), badC), (; Y=zeros(0, 2)))
     @test empty_val == 0.0 && badC.reads[] == 0
 
-    # DimensionMismatch precedes non-PD ArgumentError.
+    # DimensionMismatch precedes the non-PD failure.
     @test_throws DimensionMismatch vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badS))
     end, (; M=zeros(3, 3), badS), (; Y=Y3))

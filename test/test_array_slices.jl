@@ -292,8 +292,9 @@ end
     # refused: a covariance must be symmetric positive definite (distribution domain, P3)
     @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_slices_logpdf(o,
         B, zeros(2), [1.0 0.5; 0.0 1.0])
-    # refused: a covariance must be symmetric positive definite (distribution domain, P3)
-    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_slices_logpdf(o,
+    # refused: a covariance that cannot be factored is a numerical failure, which
+    # sampler targets reject (decision 1xy7nz7)
+    @test_throws ReactiveKernels.FactorizationFailure ReactiveKernelsPPL._mvnormal_slices_logpdf(o,
         B, zeros(2), [1.0 2.0; 2.0 1.0])
 end
 
