@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.2.3
 
-Three fixes to what `bind_data`, lowering and `merge` accept.
+Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
 - A data input may have any name. `bind_data` took some words RKPPL uses for
   itself as reads of an input of that name: laws and evidence kinds (`none`,
@@ -68,6 +68,33 @@ Three fixes to what `bind_data`, lowering and `merge` accept.
   The added plate goes above its first read, as `merge` documents. It stayed
   at the end of the program, so from 0.2.0 the merged model was refused with
   "reads `factors` before".
+- A `@plate` cell can assign a name that the model defines after the loop:
+
+  ```julia
+  @plate for i in eachindex(y)
+      t = a + x[i]
+      y[i] ~ Normal(t, s)
+  end
+  t = a * 3
+  z ~ Normal(t, s)
+  ```
+
+  Each `t` is its own value, as running the statements in order gives. From
+  0.2.0 the model was refused with "captured from the enclosing scope and is
+  assigned".
+- **Breaking:** for models whose density was wrong. A name that an inner
+  `@plate` assigns is refused where the enclosing cell defines it above the
+  loop and reads it below. Julia has one variable there and reads the inner
+  loop's last value; RKPPL used the cell's own. At model level, a name defined
+  above a loop that assigns it was already refused; the message now says
+  "single assignment" and names both lines. Give the cell's value its own
+  name.
+- Two plates may use the same cell name when the second also has a
+  `NamedTuple` field of that name (`p = (t = a, u = x[i]); t = p.t * p.u`). The
+  field was renamed with the value, and reading it failed.
+- `marginalize` of a scalar integer together with an integer array builds
+  again: `marginalize(model, :a, :z)`. From 0.2.0 it was refused with "reads
+  `_ppl_integer_elements`, which a later statement defines".
 
 ## 0.2.2
 
