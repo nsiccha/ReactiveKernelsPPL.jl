@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.5
+
+`Distributions.BetaBinomial(n, α, β)`, the three-argument shape form that BRM
+emits for its `BetaBinomial(trials, alpha, beta)`, now scores RK's own
+`beta_binomial` law, as `Binomial(n, p)` and the other mapped constructors
+already did. It applies wherever a model module binds the constructor:
+qualified, imported or aliased. Before, each observation called
+`Distributions.logpdf`, and native Enzyme differentiated Distributions' own
+implementation once per term (snag `rkppl-betabinomi-c242016d`). The density is
+the same: Distributions' argument checks (`n ≥ 0`, both shapes positive, each
+violation a `DomainError`) and its support (`-Inf` for a value that is not an
+integer in `0:n`, including a `Float64` count, `NaN` and `±Inf`). Generated
+draws (`prepare_generated`) still construct the Distributions law and call its
+`rand`. Other arities keep `sampling_logdensity`.
+
 ## 0.2.4
 
 A sampler no longer stops when it proposes a point where an `MvNormal` or
