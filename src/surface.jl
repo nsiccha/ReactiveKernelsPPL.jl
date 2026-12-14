@@ -1241,6 +1241,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
+    ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
     setdiff!(data, observed_parameters)
@@ -1681,6 +1682,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes)
+    ast = _named_scan_bounds(ast, union(data, observing))
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
     _check_observed_inputs(ast, data, observing)
@@ -2114,6 +2116,61 @@ function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
             "it, as $example")
     end
     return nothing
+end
+
+# The recurrence loop of a top-level `@scan` statement and its upper bound,
+# when that bound is neither a literal integer nor a name; else `nothing`.
+function _scan_bound_expression(st)
+    Meta.isexpr(st, :macrocall) && length(st.args) >= 3 &&
+        _symbol_in(st.args[1], (Symbol("@scan"),)) || return nothing
+    block = last(st.args)
+    Meta.isexpr(block, :block) || return nothing
+    k = findlast(a -> Meta.isexpr(a, :for), block.args)
+    k === nothing && return nothing
+    head = block.args[k].args[1]
+    Meta.isexpr(head, :(=), 2) && Meta.isexpr(head.args[2], :call, 3) &&
+        head.args[2].args[1] === :(:) || return nothing
+    hi = head.args[2].args[3]
+    hi isa Int || hi isa Symbol ? nothing : (k, hi)
+end
+
+# A top-level `@scan` loop `for t in 2:length(y)` evaluates its bound once,
+# before the loop, as Julia does: the value the named spelling `T = length(y)`
+# binds above the scan for `for t in 2:T`. The bound becomes that definition,
+# directly above its scan, under a generated name the loop then reads, so
+# every check and extent of a named bound applies to it (todo `0sp3554`). A
+# cell's scan keeps its expression (`_stochastic_cell_scan`).
+#
+# Before the loop the scan has written nothing: a bound that reads its
+# carried arrays, step locals or loop variable reads a name Julia has not
+# defined yet. An observed carried array is data, which has a value.
+function _named_scan_bounds(ast::Expr, data)
+    any(st -> _scan_bound_expression(st) !== nothing, ast.args) || return ast
+    out = Any[]
+    for st in ast.args
+        found = _scan_bound_expression(st)
+        found === nothing && (push!(out, st); continue)
+        k, hi = found
+        block = last(st.args)
+        forx = block.args[k]
+        own = _macro_definitions!(Symbol[], block)
+        append!(own, _for_variables(forx.args[1]))
+        for r in sort!(collect(_value_reads!(Set{Symbol}(), hi)))
+            r in own && !(r in data) || continue
+            range = sprint(Base.show_unquoted, forx.args[1].args[2])
+            _sfail("`@scan` runs `for $(forx.args[1].args[1]) in $range`, whose " *
+                "bound reads `$r` before the scan defines it: the bound is " *
+                "evaluated before the loop, where Julia would throw " *
+                "`UndefVarError`. Bound the loop by data or by a definition above the scan")
+        end
+        name = ReactiveKernels._kernel_gensym(:_rkppl_scan_bound)
+        push!(out, Expr(:(=), name, hi))
+        loop = Expr(:for, Expr(:(=), forx.args[1].args[1],
+            Expr(:call, :(:), forx.args[1].args[2].args[2], name)), forx.args[2:end]...)
+        push!(out, Expr(:macrocall, st.args[1:end-1]...,
+            Expr(:block, block.args[1:k-1]..., loop, block.args[k+1:end]...)))
+    end
+    return Expr(:block, out...)
 end
 
 # A data-indexed observation is an ordinary gather followed by an
