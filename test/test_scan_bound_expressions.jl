@@ -292,7 +292,9 @@ end
         y ~ $call
     end
     for n in (2, 8)
-        time = cumsum([1.0 + 0.5 * isodd(t) for t in 1:n])
+        # Irregular integer gaps (2, 1, 2, …): `phi^k` is real for a negative
+        # `phi` too.
+        time = cumsum([1 + isodd(t) for t in 1:n])
         data = (; y = [0.3sin(t) for t in 1:n], time)
         reference = build(Expr(:block, :(T = length(time)),
             body(:(sbe_ar1_errors_n(mu, sigma, phi, time, T))).args...), data, (:y,))
@@ -361,14 +363,17 @@ end
         value .~ Normal.(mu .+ x, noise)
     end
     data = (; measured = [0.1, 0.4, 0.2], limit = [0.5], K = 1, order = [1, 4, 2, 3])
-    message = try
-        marginalize(RKPPLModel(censored, @__MODULE__)(; data...), :x)
+    # `marginalize` returns the bound model; building it applies the marginal.
+    refusal(ast) = try
+        build_kernel(marginalize(RKPPLModel(ast, @__MODULE__)(; data...), :x))
         "no error"
     catch e
         sprint(showerror, e)
     end
+    message = refusal(censored)
     @test occursin("the length `length(order)` of its `@scan` is not supplied", message)
     @test occursin("model(; T = …)", message)
+    @test occursin("the length `T` of its `@scan` is not supplied", refusal(named(censored)))
 end
 
 lowering_error(ast, data; observed = (:y,)) = try
