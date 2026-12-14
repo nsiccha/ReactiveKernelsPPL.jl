@@ -194,7 +194,8 @@ end
         e
     end
     @test err isa DimensionMismatch && occursin("length 3", sprint(showerror, err))
-    # A covariance that is not positive definite has no density.
+    # A covariance that is not positive definite has no density: a numerical
+    # failure, which sampler targets reject (decision 1xy7nz7).
     ast = quote
         a ~ Normal(0, 1)
         @plate for i in eachindex(y)
@@ -204,7 +205,7 @@ end
     data = (; y = [[0.1, 0.2]])
     bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,)), data)
     built = build_kernel(bound)
-    @test_throws ArgumentError _cmv_q(built, bound, :likelihood, [0.1])
+    @test_throws ReactiveKernels.FactorizationFailure _cmv_q(built, bound, :likelihood, [0.1])
     # A number per index is not a vector to observe jointly.
     ast = quote
         a ~ Normal(0, 1)

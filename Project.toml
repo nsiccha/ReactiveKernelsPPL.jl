@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.4"
+version = "0.2.5"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -109,6 +109,8 @@ PrecompileTools = "1.2"
 # JavaScript export preserves package-defined errors in input checks (0.1.694).
 # On the 0.2 line, JAX export broadcasts a plate cell's matrix draw with a
 # vector or row and multiplies it by a matrix on its right (0.2.5).
+# A covariance that cannot be factored is a FactorizationFailure there
+# (0.2.4); on 0.1, which has none, it stays an ArgumentError.
 ReactiveKernels = "0.1.694, 0.2.5"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
