@@ -107,8 +107,8 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
   `z[g]` again: a density that needs both was wrong, without an error. It
   happened to arithmetic that reads a gather which is also read elsewhere.
   Queries that do not supply `zg` give the same values as before.
-- **Wrong density fixed.** Summing an integer array out (`marginalize(…, :z)`)
-  gave a wrong density when several observations read the same element through
+- **Breaking:** for models whose density was wrong. Summing an integer array
+  out (`marginalize(…, :z)`) gave a wrong density when several observations read the same element through
   broadcasting, such as one class per row of a matrix response:
 
   ```julia
