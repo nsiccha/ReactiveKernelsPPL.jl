@@ -377,6 +377,28 @@ end
         logpdf(Normal(0, 1), 0.1)
     @test_throws SurfaceLoweringError prepare_prior(q)
 
+    # A bound computed from the model's inputs alone is a constant. One
+    # computed from a sampled value moves with it.
+    bounded = @rkppl begin
+        lo = minimum(x)
+        hi = lo + 2
+        a ~ restricted(Normal(0, 1), lo, hi)
+        y ~ Normal(0, 1)
+    end
+    constant = plan_of(bounded(; x) | (; y = 0.1))
+    @test isempty(coordinates(constant))
+    @test generated(constant) == [:a]
+    oracle = Xoshiro(4)
+    @test prepare_generated(constant)(Float64[], Xoshiro(4)).a ==
+        rand(oracle, truncated(Normal(0, 1), 0.5, 2.5))
+    derived = @rkppl begin
+        center ~ Normal(0, 1)
+        lo = center - 1
+        a ~ restricted(Normal(0, 1), lo, Inf)
+        y ~ Normal(0, 1)
+    end
+    @test coordinates(plan_of(derived() | (; y = 0.1))) == [:center, :a]
+
     # An improper flat density has no draw. The model lowers, and the draw
     # says so when it is asked for.
     flat = @rkppl begin

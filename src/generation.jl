@@ -12,11 +12,12 @@
 #
 # The analysis runs once per lowering, on the expanded authored program and
 # before any other lowering step, in time linear in the program: one traversal
-# lists what each statement writes and reads, one reachability from the
-# likelihood terms marks the fitted statements, and one closure from the
-# unreached sites marks the generated ones. The fitted program is the authored
-# one without its generated statements, so the density and its gradient
-# compute nothing of them.
+# lists what each statement writes and reads, each law's kind is decided once
+# every statement is listed, one reachability from the likelihood terms marks
+# the fitted statements, and one closure from the unreached sites marks the
+# generated ones. The fitted program is the authored one without its
+# generated statements, so the density and its gradient compute nothing of
+# them.
 #
 # A statement's role does not depend on where it stands: a law on a name is a
 # density factor whether the statement that defines the name is above it or
@@ -104,8 +105,33 @@ end
 # gives `k` a value. `writers` counts the statements that write each name.
 _activity_given(ctx, k, outputs) = k in ctx.observed || k in ctx.inputs ||
     get(ctx.writers, k, 0) > (k in outputs)
-# Whether `k` is a value the model samples or computes.
-_activity_moves(ctx, k) = haskey(ctx.writers, k) && !(k in ctx.observed) && !(k in ctx.inputs)
+# Whether `k` is a value that moves with a draw (`_activity_live!`).
+_activity_moves(ctx, k) = k in ctx.live
+
+# The names whose values move with a draw: what a statement other than a
+# definition writes and the caller does not supply, and what a definition
+# that reads one of them writes. A definition of the model's inputs alone
+# is a constant.
+function _activity_live!(live::Set{Any}, statements, ctx)
+    undecided = Set{Int}(first.(ctx.deferred))
+    readers = Dict{Any,Vector{Int}}()
+    queue = Any[]
+    for (k, s) in enumerate(statements)
+        if s.kind === :define && !(k in undecided)
+            foreach(r -> push!(get!(() -> Int[], readers, r), k), s.reads)
+        else
+            for o in s.outputs
+                o in ctx.observed || o in ctx.inputs || o in live || (push!(live, o); push!(queue, o))
+            end
+        end
+    end
+    while !isempty(queue)
+        for j in get(readers, pop!(queue), ()), o in statements[j].outputs
+            o in live || (push!(live, o); push!(queue, o))
+        end
+    end
+    return live
+end
 
 # `restricted(law, lower, upper)` or its broadcast: the law and its bounds.
 function _restriction(rhs)
@@ -467,9 +493,10 @@ function _activity_roles(ast::Expr, inputs, observed)
     model = union!(Set{Symbol}(inputs), observed)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
     ctx = (; inputs, observed, model, writers = Dict{Any,Int}(), plates = Ref(0),
-        normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[])
+        normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[], live = Set{Any}())
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
+    _activity_live!(ctx.live, statements, ctx)
     for (k, decide) in ctx.deferred
         kind, reads = decide()
         statements[k] = _ActivityStatement(statements[k].raw, kind, statements[k].outputs, reads)
