@@ -107,6 +107,28 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
   `z[g]` again: a density that needs both was wrong, without an error. It
   happened to arithmetic that reads a gather which is also read elsewhere.
   Queries that do not supply `zg` give the same values as before.
+- A comprehension over a tuple is a vector again, as in Julia:
+  `v = [b * x for x in (2.0, 3.0)]`. From 0.2.0 it was a tuple, so `X * v` was
+  refused, and `sum` of plate cells built that way threw a `MethodError`.
+- A loop over some of the groups may use a vector as its location:
+
+  ```julia
+  @plate for j in 2:K
+      y[j] .~ Normal.(theta[j], 1)
+  end
+  ```
+
+  It threw a `DimensionMismatch` when the density ran, unless the location was
+  computed in the loop.
+- `prepare_coordinate_conditional` reads matrix products from its cache again,
+  and a `@plate` over the groups of a response at the moved group only. Both
+  were recomputed whole for each trial value. One trial of a logistic
+  regression with 4,000 rows and 200 coefficients takes 14 µs instead of
+  62 µs, and one of a model with 1,000 groups 0.14 µs instead of 3.5 µs.
+  Results are the same up to the constant that a conditional omits.
+- `prepare_gibbs` accepts a parameter whose bounds read an integer parameter,
+  as in `k ~ Bernoulli(0.3); x ~ Uniform(0, k + 1)`. From 0.2.0 it stopped
+  with "`_ppl_int_x` is assigned twice".
 - The refusal of a call that Julia does not define no longer says "takes an
   array here, and its argument is a number" where that is not the reason:
   `log.(x .+ 3)` over a column of text says that an argument is text, and
