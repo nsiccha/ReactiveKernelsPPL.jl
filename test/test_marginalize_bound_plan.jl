@@ -67,6 +67,20 @@ end
     same_marginal(rebound, marginalize(MIXTURE(; K = 3), :z) | (; y = reverse(Y)), POINT)
 end
 
+@testset "elements shared through a data index sum out as in the binding" begin
+    # Several observations read one element (`mu[z[g]]`): the build sums each
+    # element over the cells that read it, from the names lowering records.
+    grouped = @rkppl begin
+        w ~ Dirichlet(ones(K))
+        mu[1:K] .~ Normal.(0, 5)
+        z[1:G] .~ Categorical(w)
+        y .~ Normal.(mu[z[g]], 1.0)
+    end
+    g = [1, 2, 1, 3, 2]
+    plan = marginalize(grouped(; G = 3, K = 3, g) | (; y = Y), :z)
+    same_marginal(plan, marginalize(grouped(; G = 3, K = 3, g), :z) | (; y = Y), POINT)
+end
+
 @testset "scalar integers, together and one call after another" begin
     model = @rkppl begin
         p ~ Beta(2, 3)
