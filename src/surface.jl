@@ -5915,6 +5915,10 @@ function _is_retired_panel_sample(st::Expr)
     return Meta.isexpr(call, :call) && !isempty(call.args) && first(call.args) === :plate
 end
 
+# Refused whatever the statement's role: a retired form is not a draw either.
+_refuse_retired_panel_sample(st) = st isa Expr && _is_retired_panel_sample(st) &&
+    _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
+
 function _partition_statements(ast::Expr, data::Set{Symbol};
         array_entries::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
     sample = SampleStmt[]
@@ -5998,9 +6002,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 "use BRM-owned statistical preparation and an ordinary " *
                 "`BayesianRegressionModels.rkppl_model` body with explicit priors")
         end
-        if _is_retired_panel_sample(st)
-            _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
-        end
+        _refuse_retired_panel_sample(st)
 
         if st isa Expr && st.head === :call && !isempty(st.args) &&
                 first(st.args) === :r2d2

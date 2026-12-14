@@ -1,6 +1,7 @@
 module ActivityRoleTests
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Enzyme
 using DifferentiationInterface: AutoEnzyme
+using LogExpFunctions: logistic
 
 # Which unobserved sampled sites the sampler fits follows from the program
 # (decision 00ksn5f; todo 0djb1l0): a site whose value reaches a likelihood
@@ -399,15 +400,45 @@ end
     end
     @test coordinates(plan_of(derived() | (; y = 0.1))) == [:center, :a]
 
-    # An improper flat density has no draw. The model lowers, and the draw
-    # says so when it is asked for.
+    # An improper flat density has no draw. The model lowers, and the draw of
+    # that site says so. A draw that supplies the site's value does not ask;
+    # a prior draw supplies none, and refuses when it is prepared.
     flat = @rkppl begin
         a ~ Flat()
+        b ~ Normal(a, 1)
         y ~ Normal(0, 1)
     end
     r = plan_of(flat() | (; y = 0.1))
     @test isempty(coordinates(r))
-    @test_throws SurfaceLoweringError prepare_generated(r)
+    flat_query = prepare_generated(r)
+    @test_throws "draw at `a`: an improper flat density" flat_query(Float64[], Xoshiro(1))
+    seed = Xoshiro(4)
+    supplied = flat_query((; a = 2.0), seed)
+    @test supplied.a == 2.0
+    @test supplied.b == rand(copy(seed), Normal(2.0, 1))
+    @test_throws SurfaceLoweringError prepare_prior(r)
+
+    # A query for some of the generated quantities draws only what they
+    # read, so a site without a draw that they do not read is never asked.
+    apart = @rkppl begin
+        a ~ Flat()
+        tau ~ Exponential(1)
+        b ~ Normal(0, tau)
+        twice = 2 * b
+        y ~ Normal(0, 1)
+    end
+    r = plan_of(apart() | (; y = 0.1))
+    @test generated(r) == [:a, :tau, :b, :twice]
+    @test_throws "draw at `a`" prepare_generated(r)(Float64[], Xoshiro(1))
+    seed = Xoshiro(6)
+    oracle = copy(seed)
+    part = prepare_generated(r, (:twice,))(Float64[], seed)
+    @test keys(part) == (:twice,)
+    @test part.twice == 2 * rand(oracle, Normal(0, rand(oracle, Exponential(1))))
+    # A supplied site is read, as in the whole query.
+    @test prepare_generated(r, [:b, :twice])((; tau = 0.5, b = 1.5), Xoshiro(1)) == (; b = 1.5, twice = 3.0)
+    @test_throws "draw at `a`" prepare_generated(r, (:a, :twice))(Float64[], Xoshiro(1))
+    @test_throws "`y` is not a generated quantity of this model; it has `a`, `tau`, `b`, `twice`" prepare_generated(r, (:y,))
     unbounded = @rkppl begin
         a ~ restricted(Flat(), 0, Inf)
         y ~ Normal(0, 1)
@@ -989,6 +1020,96 @@ end
     end
     @test_throws "redefines bound data" plan_of(
         carried(; n = [3, 2]) | (; y = [[0.1, 0.2, 0.3], [0.5, -0.5]]))
+end
+
+@testset "an omitted response is drawn from the law its density states" begin
+    xs = [0.2, -0.4]
+    n = [5, 7]
+    w = [0.5, 2.0]
+    a0 = 0.3
+    eta = a0 .+ xs
+    p = logistic.(eta)
+    rate = exp.(eta)
+    inflated(count, zi) = MixtureModel([Dirac(0), count], [zi, 1 - zi])
+    hurdle(rate, zero) = MixtureModel([Dirac(0), truncated(Poisson(rate); lower = 1)], [zero, 1 - zero])
+    # The law as the model writes it, the law of each response at `a = a0`,
+    # and a response the density is read at.
+    cases = Any[
+        (:(Poisson.(exp.(a .+ x))), Poisson.(rate), [1, 3]),
+        (:(PoissonLog.(a .+ x)), Poisson.(rate), [1, 3]),
+        (:(Bernoulli.(logistic.(a .+ x))), Bernoulli.(p), [1, 0]),
+        (:(BernoulliLogit.(a .+ x)), Bernoulli.(p), [1, 0]),
+        (:(Binomial.(n, logistic.(a .+ x))), Binomial.(n, p), [2, 6]),
+        (:(BinomialLogit.(n, a .+ x)), Binomial.(n, p), [2, 6]),
+        (:(NegativeBinomial2.(exp.(a .+ x), 2.5)), NegativeBinomial.(2.5, 2.5 ./ (2.5 .+ rate)), [0, 4]),
+        (:(NegativeBinomial2Log.(a .+ x, 2.5)), NegativeBinomial.(2.5, 2.5 ./ (2.5 .+ rate)), [0, 4]),
+        (:(NegativeBinomial.(exp.(a .+ x), 0.4)), NegativeBinomial.(rate, 0.4), [0, 4]),
+        (:(GammaLog.(2.0, a .+ x)), Gamma.(2.0, rate ./ 2.0), [0.7, 1.9]),
+        (:(BetaLogit.(a .+ x, 6.0)), Beta.(p .* 6, (1 .- p) .* 6), [0.3, 0.8]),
+        (:(BetaBinomial2.(n, logistic.(a .+ x), 3.0)), BetaBinomial.(n, p .* 3, (1 .- p) .* 3), [2, 6]),
+        (:(InverseGaussian.(exp.(a .+ x), 1.7)), InverseGaussian.(rate, 1.7), [0.7, 1.9]),
+        (:(ZeroInflatedPoisson.(exp.(a .+ x), 0.2)), inflated.(Poisson.(rate), 0.2), [0, 3]),
+        (:(ZeroInflatedBinomial.(n, logistic.(a .+ x), 0.2)), inflated.(Binomial.(n, p), 0.2), [0, 6]),
+        (:(HurdlePoisson.(exp.(a .+ x), 0.2)), hurdle.(rate, 0.2), [0, 3]),
+        (:(VonMises.(a .+ x, 1.5)), VonMises.(eta, 1.5), [0.1, 0.4]),
+        (:(censored.(Normal.(a .+ x, 1.0), -1.0, 1.0)), censored.(Normal.(eta, 1.0), -1.0, 1.0), [0.1, 1.0]),
+    ]
+    inputs = (; x = xs, n)
+    for (k, (law, expected, ydata)) in enumerate(cases)
+        ast = quote
+            a ~ Normal(0, 1)
+            y .~ $law
+        end
+        # Unconditioned, the response is generated: the fit's `a` supplies
+        # its law, and each element is one draw from it.
+        free = bind_data(lower_rkppl(ast, inputs; mod = @__MODULE__, conditioned = ()), inputs)
+        @test generated(free) == [:a, :y]
+        seed = Xoshiro(k)
+        drawn = prepare_generated(free)((; a = a0), seed)
+        oracle = copy(seed)
+        @test drawn.y == map(d -> rand(oracle, d), expected)
+        # Conditioned on, its density is that law's.
+        data = (; inputs..., y = ydata)
+        fit = bind_data(lower_rkppl(ast, data; mod = @__MODULE__, conditioned = (:y,)), data)
+        @test first(density_and_gradient(fit, [a0])) ≈
+            logpdf(Normal(0, 1), a0) + sum(logpdf.(expected, ydata))
+    end
+
+    # A weight scales the density and changes no draw.
+    weighted_ast = quote
+        a ~ Normal(0, 1)
+        y .~ weighted.(Normal.(a .+ x, 1.0), w)
+    end
+    weighted_inputs = (; x = xs, w)
+    free = bind_data(lower_rkppl(weighted_ast, weighted_inputs; mod = @__MODULE__, conditioned = ()),
+        weighted_inputs)
+    seed = Xoshiro(31)
+    oracle = copy(seed)
+    @test prepare_generated(free)((; a = a0), seed).y == map(d -> rand(oracle, d), Normal.(eta, 1.0))
+
+    # An angle on a circle is drawn on the circle.
+    circular_ast = quote
+        a ~ Normal(0, 1)
+        y .~ CircularVonMises.(a .+ x, 1.5, 0.0, $(2pi))
+    end
+    free = bind_data(lower_rkppl(circular_ast, (; x = xs); mod = @__MODULE__, conditioned = ()), (; x = xs))
+    seed = Xoshiro(32)
+    oracle = copy(seed)
+    angles = prepare_generated(free)((; a = a0), seed).y
+    @test angles == map(d -> mod(rand(oracle, d), 2pi), VonMises.(eta, 1.5))
+    @test all(angle -> 0 <= angle < 2pi, angles)
+
+    # A law with no draw refuses at its own site, when that site is drawn.
+    interval_ast = quote
+        a ~ Normal(0, 1)
+        y .~ interval_censored.(Normal.(a .+ x, 1.0), hi)
+    end
+    interval_inputs = (; x = xs, hi = [1.0, 2.0])
+    free = bind_data(lower_rkppl(interval_ast, interval_inputs; mod = @__MODULE__, conditioned = ()),
+        interval_inputs)
+    query = prepare_generated(free)
+    @test_throws "draw at `y`: no native draw constructor for `interval_censored`" query((; a = a0), Xoshiro(1))
+    @test query((; a = a0, y = [0.5, 0.6]), Xoshiro(1)).y == [0.5, 0.6]
 end
 
 end

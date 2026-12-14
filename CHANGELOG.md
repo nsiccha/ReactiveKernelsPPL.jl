@@ -77,8 +77,22 @@ value the model holds, is refused as before.
 refused empty columns before. A site conditioned without a value is then an
 observation without a value.
 
-A site with an improper `Flat()` density that no observation reads lowers and
-has no draw: `prepare_generated` says so when it is asked for.
+An omitted response is drawn from the law its density states. The count laws
+(`Poisson`, `NegativeBinomial`, `NegativeBinomial2`, `BetaBinomial2`,
+`ZeroInflatedPoisson`, `ZeroInflatedBinomial`, `HurdlePoisson`),
+`InverseGaussian`, `VonMises`, `CircularVonMises` and the fused heads
+(`PoissonLog`, `BernoulliLogit`, `BinomialLogit`, `NegativeBinomial2Log`,
+`GammaLog`, `BetaLogit`) now have a draw. A `censored` response draws the
+clamped value, and a weight changes no draw.
+
+A site whose law has no draw lowers, and the draw that asks for it fails with
+the site's name: an improper `Flat()` or `ICAR` law, and a `CategoricalLogit`,
+`OrderedLogistic`, `Ordinal`, `Multinomial`, `MixtureModel` or
+`interval_censored` response. A `draw` that supplies the site's value does
+not ask. `prepare_generated(bound, names)` prepares only the generated
+quantities `names`: it returns those and draws only what they read, so a
+site without a draw that they do not read does not stop them.
+`prepare_prior` draws every site and refuses when it is prepared, as before.
 
 ## 0.2.12
 

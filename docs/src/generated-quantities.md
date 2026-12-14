@@ -75,6 +75,10 @@ site drawn once from the values it reads, in statement order and once per
 `@plate` cell, and each definition recomputed from them. The random stream is
 a copy of `rng`.
 
+`prepare_generated(bound, names)` prepares only the quantities `names`, each
+an entry of `authored_roles(bound).generated` or the binding of a submodel
+call. It returns those and draws only what they read.
+
 Sampled sites are named as a layout names them. A submodel call is the record
 of its sampled locals, and a recurrence's sampled values stand under the
 layout's array names. A draw therefore packs into the layout of the same
@@ -102,7 +106,11 @@ q(Xoshiro(7), 4)
 
 ## Limits
 
-- A site with an improper `Flat()` law that no likelihood term reads lowers,
-  and asking for its draw fails.
+- A site whose law has no draw lowers, and the draw that asks for it fails
+  with the site's name: an improper `Flat()` or `ICAR` law, and a
+  `CategoricalLogit`, `OrderedLogistic`, `Ordinal`, `Multinomial`,
+  `MixtureModel` or `interval_censored` response. A draw that supplies the
+  site's value does not ask, and neither does `prepare_generated(bound, names)`
+  when `names` read nothing of it.
 - The JAX and C++ sources hold the fitted program. They draw no generated
   quantity.

@@ -401,6 +401,7 @@ function _activity_statements!(out, st, scope, ctx)
     end
     st isa Expr || return out
     body = _is_block_macro(st) ? st : _unwrap_trivia(st)
+    _refuse_retired_panel_sample(body)
     key = n -> _activity_key(scope, n)
     domain = scope === nothing ? () : scope.domain
     list = (kind, outputs, reads, decide = nothing) -> begin
@@ -633,8 +634,26 @@ Loading Distributions supplies this method for its distributions.
 """
 sampling_draw(rng, rhs) = throw(ArgumentError("sampling RHS $(typeof(rhs)) needs a sampling_draw method"))
 
-function _generation_constructor(::Val{name}) where {name}
-    throw(ArgumentError("no native draw constructor for `$name`; the Distributions extension supplies the supported built-in laws"))
+# The native constructor of a built-in law, or `nothing` where none draws it.
+_generation_constructor(::Val) = nothing
+
+# A site whose law has no draw refuses when it is drawn. A draw that supplies
+# the site's value never asks, and a prior draw, which draws every site,
+# refuses when it is prepared (`_prepare_draw`).
+_refuse_draw(reason::String) = throw(ArgumentError(reason))
+_draw_refusal(site, reason) = Expr(:call, GlobalRef(@__MODULE__, :_refuse_draw),
+    "draw at `$site`: $reason")
+function _first_draw_refusal(ex)
+    ex isa Expr || return nothing
+    if Meta.isexpr(ex, :call, 2) && ex.args[1] isa GlobalRef &&
+            ex.args[1].mod === @__MODULE__() && ex.args[1].name === :_refuse_draw
+        return ex.args[2]
+    end
+    for a in ex.args
+        found = _first_draw_refusal(a)
+        found === nothing || return found
+    end
+    return nothing
 end
 
 # Substitute only the distribution constructor. Parameters, keywords and
@@ -651,24 +670,31 @@ function _generation_law(rhs, mod, names, site)
     if Meta.isexpr(rhs, :call) || dotted
         head = first(rhs.args)
         if head isa Symbol && _builtin_rhs_head(head)
-            head in (:flat, :Flat) && _sfail("draw at `$site`: an improper flat density has no normalized conditional generator")
-            head === :restricted && _sfail("draw at `$site`: the mass of this restricted density " *
+            head in (:flat, :Flat) && return _draw_refusal(site,
+                "an improper flat density has no normalized conditional generator")
+            head === :restricted && return _draw_refusal(site, "the mass of this restricted density " *
                 "depends on values the model samples, so the site has no conditional draw; it needs a normalized joint generation law")
+            args = dotted ? rhs.args[2].args : rhs.args[2:end]
+            # A fused head draws from the law it abbreviates.
+            fused = _desugar_fused_base(site, head, args)
+            fused === nothing || return _generation_law(fused, mod, names, site)
+            missing_law = name -> _draw_refusal(site, "no native draw constructor for `$name`; " *
+                "the Distributions extension supplies the supported built-in laws")
             # Name the public package in the executable expression. Extensions
             # can provide a constructor without binding their module in Main.
-            _generation_constructor(Val(head))
+            _generation_constructor(Val(head)) === nothing && return missing_law(head)
             ctor = :($(GlobalRef(@__MODULE__, :_generation_constructor))(Val($(QuoteNode(head)))))
-            args = dotted ? rhs.args[2].args : rhs.args[2:end]
             if head === :truncated && length(args) == 3 && _flat_law(first(args))
                 # A flat density between two finite bounds is uniform there.
-                _generation_constructor(Val(:Uniform))
+                _generation_constructor(Val(:Uniform)) === nothing && return missing_law(:Uniform)
                 uniform = :($(GlobalRef(@__MODULE__, :_generation_constructor))(Val(:Uniform)))
                 bounds = Any[_resolve_module_calls(a, mod, names, site) for a in args[2:3]]
                 flat = GlobalRef(@__MODULE__, :_bounded_flat)
                 return dotted ? Expr(:., flat, Expr(:tuple, uniform, bounds...)) :
                     Expr(:call, flat, uniform, bounds...)
             end
-            vals = if head in (:truncated, :Ordered)
+            # A wrapper's first argument is the law it wraps.
+            vals = if head in (:truncated, :Ordered, :censored, :weighted) && !isempty(args)
                 Any[_generation_law(first(args), mod, names, site),
                     (_resolve_module_calls(a, mod, names, site) for a in args[2:end])...]
             else
@@ -761,6 +787,8 @@ struct _NativeDrawQuery{Role,F,D,L}
     plan::StructuralPlan
     variants::Dict{Tuple{Vararg{Symbol}},Any}
     lock::ReentrantLock
+    # The generated quantities a caller asked for, or `nothing` for all.
+    selection::Union{Nothing,Vector{Symbol}}
 end
 
 # Read one physical site or an axis from the current binding, including the
@@ -1094,7 +1122,7 @@ end
 # quantities. `:generated` draws the generated quantities that activity
 # analysis found (`_draw_source`) at a supplied parameter draw. It reads the
 # sites in `given` from that draw, beside the parameters, and draws the rest.
-function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
+function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = nothing) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
@@ -1138,6 +1166,28 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     outputs = prior ? [n for n in order if n in sites] :
         [n for n in src.generated
             if (haskey(paths, n) ? n in roots || n in drawn : !(n in records))]
+    if selection !== nothing
+        # A name is one `authored_roles` lists as generated, or the binding of
+        # a submodel call for everything generated in it. The program holds
+        # what the outputs read, so a quantity that is not asked for, and that
+        # none asked for reads, is neither drawn nor computed.
+        author = n -> get(paths, n, (n,))
+        dotted = n -> Symbol(join(author(n), '.'))
+        listed = Set{Symbol}(outputs)
+        for n in src.generated
+            haskey(paths, n) || !_internal_name(n) || continue
+            push!(listed, dotted(n), first(author(n)))
+        end
+        for name in selection
+            name in listed && continue
+            known = authored_roles(plan).generated
+            throw(ArgumentError("`$name` is not a generated quantity of this model" *
+                (isempty(known) ? ", which has none" : "; it has `$(join(known, "`, `"))`")))
+        end
+        wanted = Set{Symbol}(selection)
+        outputs = [n for n in outputs
+            if n in wanted || first(author(n)) in wanted || dotted(n) in wanted]
+    end
     for n in (prior ? sites : drawn)
         haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
     end
@@ -1255,12 +1305,18 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     end
     arguments = prior ? Expr(:tuple, rng, bundle) : Expr(:tuple, rng, bundle, params)
     expr = Expr(:->, arguments, Expr(:block, lines..., result))
+    if prior
+        # A prior draw draws every site, so a site without a draw refuses now.
+        refusal = _first_draw_refusal(Expr(:block, expr, (last(cell) for cell in cells)...))
+        refusal === nothing || _sfail(refusal)
+    end
     compiled = ReactiveKernels.compile(expr)
     program = isempty(cells) ? compiled : ReactiveKernels._ArrayFunction(compiled)
     merge!(paths, layout.name_paths)
     return _NativeDrawQuery{R,typeof(program),typeof(values),typeof(layout)}(
         program, values, layout, paths, copy(src.generated_sites), plan,
-        Dict{Tuple{Vararg{Symbol}},Any}(), ReentrantLock())
+        Dict{Tuple{Vararg{Symbol}},Any}(), ReentrantLock(),
+        selection === nothing ? nothing : collect(Symbol, selection))
 end
 
 """
@@ -1297,9 +1353,21 @@ query reads them, draws the other sites from them and recomputes every
 generated definition. A value drawn on one binding, such as a new group's
 effect, is reused on another this way. [`authored_roles`](@ref) lists the
 generated quantities without drawing them.
+
+    prepare_generated(bound, names)
+
+Prepare only the generated quantities `names`: entries of
+`authored_roles(bound).generated`, or the binding of a submodel call for
+everything generated in it. `q(u, rng)` returns those, and draws and computes
+only what they read. A site whose law has no draw, such as one with an
+improper `Flat()` density, fails the draw that asks for it; a query that
+names neither it nor a quantity reading it does not ask.
 """
 prepare_generated(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:generated))
+prepare_generated(plan::StructuralPlan, names) =
+    Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names))
 prepare_generated(bound::RKPPLBoundModel) = prepare_generated(bind_data(bound))
+prepare_generated(bound::RKPPLBoundModel, names) = prepare_generated(bind_data(bound), names)
 
 _draw_values(q, flat) = isempty(q.paths) ? flat :
     _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])
@@ -1317,7 +1385,7 @@ function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng)
         if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
     isempty(given) && return _generated_draw(q, draw, (;), rng)
     variant = lock(q.lock) do
-        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given),
+        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, selection = q.selection),
             q.variants, given)
     end
     values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
