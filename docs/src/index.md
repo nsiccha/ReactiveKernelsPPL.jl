@@ -14,8 +14,9 @@ them for Julia 1.10 to 1.12:
 julia -e 'using Pkg; Pkg.add(url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl")'
 ```
 
-A model declares parameters with `~`. Call it with the inputs and use `|`
-to observe `y`. This gives you a bound plan ready for `build_kernel`.
+A model declares sampled values with `~`. Call it with the inputs and use `|`
+to observe `y`: what reaches `y` is a parameter. This gives you a bound plan
+ready for `build_kernel`.
 
 ```@example start
 using ReactiveKernelsPPL
