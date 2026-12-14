@@ -18,6 +18,7 @@
 # | `b[1:K] ~ MvNormal(m, S)`                  | `b ~ MvNormalScale(m, cholesky(Symmetric(S)).L)`  |
 # | `eachrow(B[levels(g), 1:K]) .~ D`          | `B = Matrix{Float64}(undef, …)`, then `B[j, :] ~ D` per row |
 # | `z ~ sm(a)`                                | `z_value = (z ~ sm(a))`, `@wren function sm(…)`   |
+# | `z ~ sm(a)`, `sm`'s body reading `w`       | `z ~ sm(a, w)`, `@wren function sm(a, w)` when the caller binds `w` |
 
 # The authored program of a model, a binding or a bound plan, with the values
 # of its inputs and observations.
@@ -1084,12 +1085,31 @@ end
 # program's reads of `z` read it. The program's reads of a local, `z.b`, read
 # the value the function returns beside its return value.
 
+# A read a submodel's body makes of a name around its call (§12 "free names
+# resolve in the caller"): the name `w`, or a path of locals of a call `z`
+# that it reads, `z.b` (`path == [:b]`). `indexed` marks a path read through
+# an index, `col[i].b`: the calls a plate cell makes hold each such local in
+# a column, `col.b`, which the read takes at `i`.
+struct _Read
+    root::Symbol
+    path::Vector{Symbol}
+    indexed::Bool
+end
+_Read(root::Symbol) = _Read(root, Symbol[], false)
+Base.:(==)(a::_Read, b::_Read) = a.root === b.root && a.path == b.path && a.indexed == b.indexed
+Base.hash(r::_Read, h::UInt) = hash(r.indexed, hash(r.path, hash(r.root, hash(_Read, h))))
+
 # A call as the program states it: the submodel and its arguments, one per
-# formal (keyword defaults written out).
+# formal (keyword defaults written out), then one per read of a name around
+# the call that its body makes (`reads`): each read and its formal, which is
+# the read name itself for `w`, and a name of its own for a path `z.b`.
 struct _SubmodelCall
     definition::RKPPLSubmodel
     arguments::Vector{Any}
+    reads::Vector{Pair{_Read,Symbol}}
 end
+_SubmodelCall(definition::RKPPLSubmodel, arguments) =
+    _SubmodelCall(definition, arguments, Pair{_Read,Symbol}[])
 Base.show(io::IO, call::_SubmodelCall) =
     Base.show_unquoted(io, Expr(:call, call.definition.name, call.arguments...))
 
@@ -1107,13 +1127,18 @@ struct _CallBinding
     columns::Dict{Vector{Symbol},Symbol}
 end
 
-function _submodel_call(t::RKPPLTranslation, rhs)
+_submodel_call(t::RKPPLTranslation, rhs) = _submodel_call(t.program.mod, rhs)
+function _submodel_call(mod::Module, rhs)
     rhs isa _SubmodelCall && return rhs
     Meta.isexpr(rhs, :call) || return nothing
-    sm = ReactiveKernelsPPL._resolve_submodel(rhs, t.program.mod)
+    sm = ReactiveKernelsPPL._resolve_submodel(rhs, mod)
     sm === nothing && return nothing
     return _SubmodelCall(sm, ReactiveKernelsPPL._bind_submodel_arguments(rhs, sm))
 end
+
+# The submodel call a statement `lhs ~ sm(args...)` makes, else `nothing`.
+_statement_call(ex, mod::Module) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :~ ?
+    _submodel_call(mod, ex.args[3]) : nothing
 
 # The value of a data-only expression `ex` of the program, or `nothing`.
 function _data_value(t::RKPPLTranslation, ex)
@@ -1171,9 +1196,14 @@ end
 # `root.p.q` for the path `[p, q]`.
 _chain(root, path) = foldl((ex, q) -> Expr(:., ex, QuoteNode(q)), path; init = root)
 
+# A call the program states by its definition, `_SubmodelCall`, reads its
+# arguments as any call does: the reads below look into them.
+_reads(call::_SubmodelCall, name::Symbol) = any(a -> _reads(a, name), call.arguments)
+
 # How many times `ex` names `z`; a call's own statement names it once.
 _occurrences(ex, z::Symbol) = ex === z ? 1 :
     ex isa Expr ? sum((_occurrences(a, z) for a in ex.args); init = 0) : 0
+_occurrences(call::_SubmodelCall, z::Symbol) = sum((_occurrences(a, z) for a in call.arguments); init = 0)
 
 # The paths `[p, q]` the program reads as `z.p.q`, or as `z[i].p.q` of the
 # calls a plate cell makes.
@@ -1188,6 +1218,8 @@ function _path_reads!(out::Set{Vector{Symbol}}, ex, z::Symbol)
     foreach(a -> _path_reads!(out, a, z), ex.args)
     return out
 end
+_path_reads!(out::Set{Vector{Symbol}}, call::_SubmodelCall, z::Symbol) =
+    (foreach(a -> _path_reads!(out, a, z), call.arguments); out)
 
 # How many times `ex` reads the value of a call `z`, not a local of it.
 _value_reads(ex, z::Symbol) = ex === z ? 1 : !(ex isa Expr) ? 0 :
@@ -1195,6 +1227,7 @@ _value_reads(ex, z::Symbol) = ex === z ? 1 : !(ex isa Expr) ? 0 :
     Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && Meta.isexpr(ex.args[1], :ref) &&
         ex.args[1].args[1] === z ? sum((_value_reads(a, z) for a in ex.args[1].args[2:end]); init = 0) :
     sum((_value_reads(a, z) for a in ex.args); init = 0)
+_value_reads(call::_SubmodelCall, z::Symbol) = sum((_value_reads(a, z) for a in call.arguments); init = 0)
 
 # A variant made with `merge(submodel, …)` holds its edits and pins of its
 # own locals in its body, a pin as `p = _bound_value(value)`: the value is
@@ -1286,19 +1319,257 @@ _renamed_reads(edit::Expr, renamed) = isempty(renamed) ? edit :
         ReactiveKernelsPPL._replace_statement(st, ReactiveKernelsPPL._merge_edit_lhs(st), rhs)
     end
 
+# ── Names a body reads from its callers ────────────────────────────────────
+#
+# A submodel's body reads each name it neither binds nor takes from the calls
+# around it, innermost first, then from the calling program (§12): `rho =
+# exp(w)` reads the caller's draw `w`. A Wren function reads only its own
+# arguments and globals, so each call passes what its body reads of the names
+# its caller holds as arguments of their own, after the submodel's: `w` as the
+# formal `w`, and a local of a call, `z.b`, as a formal the body reads in its
+# place. A call the body makes reads the names around it through those
+# formals, so a body that does not read a name itself still passes it on.
+
+# The statements and return value of a call's body as its function states
+# them: each call the body makes of a variant of its locals' calls
+# (`_scoped_variants`), and each pin written as its value.
+function _body_parts(sm::RKPPLSubmodel, statement)
+    statements, ret = ReactiveKernelsPPL._submodel_body_parts(sm)
+    statements = _scoped_variants(sm, statements, statement)
+    return Any[_pinned_literals(s) for s in statements], ret
+end
+
+# The names a body binds or takes: its formals and each binder of its statements.
+_own_names(formals, statements) =
+    foldl((own, s) -> ReactiveKernelsPPL._collect_binders!(own, s), statements;
+        init = Set{Symbol}(formals))
+
+# `ex` with each `_SubmodelCall` it holds written as a call of a fresh name,
+# recorded in `calls`, so that `_hsubst` reads and replaces in its arguments;
+# `_raised_calls` writes each back.
+function _lowered_calls(ex, calls::Dict{Symbol,_SubmodelCall})
+    if ex isa _SubmodelCall
+        head = gensym(ex.definition.name)
+        calls[head] = ex
+        return Expr(:call, head, Any[_lowered_calls(a, calls) for a in ex.arguments]...)
+    end
+    ex isa Expr || return ex
+    return Expr(ex.head, Any[_lowered_calls(a, calls) for a in ex.args]...)
+end
+function _raised_calls(ex, calls::Dict{Symbol,_SubmodelCall})
+    ex isa Expr || return ex
+    args = Any[_raised_calls(a, calls) for a in ex.args]
+    if ex.head === :call && args[1] isa Symbol && haskey(calls, args[1])
+        call = calls[args[1]]
+        return _SubmodelCall(call.definition, args[2:end], call.reads)
+    end
+    return Expr(ex.head, args...)
+end
+
+# `ex` with each name in `names` that it reads as a value replaced by a fresh
+# name, as `@rkppl` substitutes a body's names: a call head, keyword or field
+# keeps its name, and so does a name a lambda, generator or `let` in `ex`
+# binds. Returns it, the fresh name of each replaced name, and the calls
+# `_lowered_calls` recorded.
+function _marked(ex, names)
+    marks = Dict{Symbol,Any}(n => gensym(n) for n in names)
+    calls = Dict{Symbol,_SubmodelCall}()
+    marked = ReactiveKernelsPPL._hsubst(_lowered_calls(ex, calls), marks; shadow = true)
+    return marked, Dict{Symbol,Symbol}(m => n for (n, m) in marks), calls
+end
+
+# The reads of `roots` (fresh name => name) in a marked expression.
+function _reads_of!(out::Vector{_Read}, ex, roots::Dict{Symbol,Symbol})
+    if ex isa Symbol
+        haskey(roots, ex) && push!(out, _Read(roots[ex]))
+    elseif ex isa Expr
+        read = _read_path(ex)
+        if read !== nothing && haskey(roots, read.z)
+            push!(out, _Read(roots[read.z], read.path, read.indices !== nothing))
+            read.indices === nothing || foreach(i -> _reads_of!(out, i, roots), read.indices)
+        else
+            foreach(a -> _reads_of!(out, a, roots), ex.args)
+        end
+    end
+    return out
+end
+
+# The reads a call of `sm` makes of names around it: its body's reads of the
+# names it neither binds nor takes, and those of each call it makes. Most
+# are names of the program's module; `_pass_reads` keeps the ones a caller
+# binds. `statement` is the call, for an error.
+function _free_reads(sm::RKPPLSubmodel, statement)
+    statements, ret = _body_parts(sm, statement)
+    own = _own_names(ReactiveKernelsPPL._submodel_args(sm), statements)
+    reads = _Read[]
+    for ex in Any[statements..., ret]
+        names = setdiff!(ReactiveKernelsPPL._all_symbols!(Set{Symbol}(), _lowered_calls(ex,
+            Dict{Symbol,_SubmodelCall}())), own)
+        marked, roots, _ = _marked(ex, names)
+        _reads_of!(reads, marked, roots)
+    end
+    for s in statements
+        _foreach_call(s, sm.mod) do call_statement, call
+            for r in _free_reads(call.definition, call_statement)
+                r.root in own || push!(reads, r)
+            end
+        end
+    end
+    return unique!(reads)
+end
+
+# `f(statement, call)` for each submodel call `ex` states, in a `@plate` too.
+function _foreach_call(f, ex, mod::Module)
+    ex isa Expr || return nothing
+    call = _statement_call(ex, mod)
+    call === nothing || return (f(ex, call); nothing)
+    foreach(a -> _foreach_call(f, a, mod), ex.args)
+    return nothing
+end
+
+# The body `ex` of a call with each read of a local of a call around it,
+# `z.b`, read as the formal passed for it, and `z[i].b` as that formal at `i`.
+function _passed_reads(ex, reads::Vector{Pair{_Read,Symbol}})
+    formals = Dict{_Read,Symbol}(r => f for (r, f) in reads if !isempty(r.path))
+    isempty(formals) && return ex
+    marked, roots, calls = _marked(ex, unique(r.root for r in keys(formals)))
+    return _raised_calls(_unmarked(marked, roots, formals), calls)
+end
+function _unmarked(ex, roots::Dict{Symbol,Symbol}, formals::Dict{_Read,Symbol})
+    ex isa Symbol && return get(roots, ex, ex)
+    ex isa Expr || return ex
+    read = _read_path(ex)
+    if read !== nothing && haskey(roots, read.z)
+        formal = get(formals, _Read(roots[read.z], read.path, read.indices !== nothing), nothing)
+        if formal !== nothing
+            read.indices === nothing && return formal
+            return Expr(:ref, formal, Any[_unmarked(i, roots, formals) for i in read.indices]...)
+        end
+    end
+    return Expr(ex.head, Any[_unmarked(a, roots, formals) for a in ex.args]...)
+end
+
+# What a program holds that a call it makes reads (§12): the names it binds
+# or takes, the names among them that a submodel call binds (`calls`), those
+# that a plate cell's calls bind (`cells`), and each read of a local of a call
+# around the program that it is passed as a formal of its own (`passed`).
+struct _Scope
+    names::Set{Symbol}
+    calls::Set{Symbol}
+    cells::Set{Symbol}
+    passed::Dict{_Read,Symbol}
+end
+
+# The scope of `statements`, which bind `names` or take them.
+function _scope(names::Set{Symbol}, statements, mod::Module, passed = Dict{_Read,Symbol}())
+    calls, cells = Set{Symbol}(), Set{Symbol}()
+    foreach(statements) do s
+        _foreach_call(s, mod) do call_statement, _
+            lhs = call_statement.args[2]
+            if lhs isa Symbol
+                push!(calls, lhs)
+            elseif Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol
+                push!(calls, lhs.args[1])
+                push!(cells, lhs.args[1])
+            end
+        end
+    end
+    # A loop's variable is a name of its loop alone (`_pass_reads`).
+    loops = Set{Symbol}()
+    foreach(s -> _loop_variables!(loops, s), statements)
+    return _Scope(setdiff(names, loops), calls, cells, passed)
+end
+
+function _loop_variables!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    Meta.isexpr(ex, :for, 2) && ReactiveKernelsPPL._collect_iter_binders!(out, ex.args[1])
+    foreach(a -> _loop_variables!(out, a), ex.args)
+    return out
+end
+
+# What the program of `scope` passes for a read `r` of a call it makes, and
+# the read the call's body makes in its place; `nothing` for a name the
+# program does not hold, a name of its module. A path read through a name
+# that no call binds, `x.b` or `x[i].b`, is of the name's value: it passes `x`.
+function _scope_read(scope::_Scope, r::_Read)
+    haskey(scope.passed, r) && return r => scope.passed[r]
+    r.root in scope.names || return nothing
+    isempty(r.path) || r.root in (r.indexed ? scope.cells : scope.calls) || (r = _Read(r.root))
+    return r => _chain(r.root, r.path)
+end
+
+# `ex` with each submodel call it makes passed the reads of names around it
+# that its body makes and `scope` holds, as arguments after its own.
+function _pass_reads(ex, scope::_Scope, mod::Module)
+    ex isa Expr || return ex
+    call = _statement_call(ex, mod)
+    if call === nothing
+        if Meta.isexpr(ex, :for, 2)
+            names = ReactiveKernelsPPL._collect_iter_binders!(Set{Symbol}(), ex.args[1])
+            scope = _Scope(union(scope.names, names), scope.calls, scope.cells, scope.passed)
+        end
+        args = Any[_pass_reads(a, scope, mod) for a in ex.args]
+        return all(((a, b),) -> a === b, zip(args, ex.args)) ? ex : Expr(ex.head, args...)
+    end
+    isempty(call.reads) || error("unreachable: a call passed its reads twice")
+    passed = Dict{_Read,Any}()
+    for r in _free_reads(call.definition, ex)
+        resolved = _scope_read(scope, r)
+        resolved === nothing || (passed[first(resolved)] = last(resolved))
+    end
+    isempty(passed) && return ex
+    # Each read's formal: the name it reads, or for a path a name the body
+    # does not read.
+    statements, ret = _body_parts(call.definition, ex)
+    taken = ReactiveKernelsPPL._all_symbols!(Set{Symbol}(ReactiveKernelsPPL._submodel_args(call.definition)),
+        _lowered_calls(Expr(:block, statements..., ret), Dict{Symbol,_SubmodelCall}()))
+    reads = Pair{_Read,Symbol}[]
+    for r in sort!(collect(keys(passed)); by = r -> (string(_chain(r.root, r.path)), r.indexed))
+        formal = r.root
+        if !isempty(r.path)
+            formal = Symbol(join([r.root; r.path], :_))
+            while formal in taken
+                formal = Symbol(formal, :_)
+            end
+        end
+        push!(taken, formal)
+        push!(reads, r => formal)
+    end
+    extended = _SubmodelCall(call.definition, Any[call.arguments; Any[passed[first(p)] for p in reads]], reads)
+    return Expr(:call, :~, ex.args[2], extended)
+end
+
+# The program with each submodel call it makes passed what its body reads of
+# the program's names (`_pass_reads`).
+function _passing_reads(program::RKPPLProgram)
+    statements = program.block.args
+    scope = _scope(_own_names(keys(program.values), statements), statements, program.mod)
+    block = Expr(:block, Any[_pass_reads(s, scope, program.mod) for s in statements]...)
+    return RKPPLProgram(block, program.mod, program.values, program.observed, program.missing)
+end
+
 # The function a call `z ~ sm(args...)` is translated to: the Wren function's
 # name (one per distinct translated body), the call's arguments, the body's
 # translation and return value, and the locals the caller reads beside it.
 function _submodel_function!(t::RKPPLTranslation, z::Symbol, call::_SubmodelCall, statement)
     sm = call.definition
-    formals = ReactiveKernelsPPL._submodel_args(sm)
+    # The submodel's formals, then one per read of a name around the call.
+    formals = Any[ReactiveKernelsPPL._submodel_args(sm); last.(call.reads)]
     # The paths the caller reads; the body reads the part of each that
     # continues into a call it makes, `w.b` of `z.w.b`.
     paths = _path_reads!(Set{Vector{Symbol}}(), t.program.block, z)
     onward = Any[_chain(p[1], p[2:end]) for p in paths if length(p) > 1]
-    statements, ret = ReactiveKernelsPPL._submodel_body_parts(sm)
-    statements = _scoped_variants(sm, statements, statement)
-    statements = Any[_pinned_literals(s) for s in statements]
+    statements, ret = _body_parts(sm, statement)
+    # The body reads a local of a call around it, `z.b`, as its formal, and
+    # each call it makes is passed what that call reads of the body's names
+    # and of the names around it.
+    statements = Any[_passed_reads(s, call.reads) for s in statements]
+    ret = _passed_reads(ret, call.reads)
+    names = _own_names(Symbol[ReactiveKernelsPPL._submodel_args(sm);
+        Symbol[f for (r, f) in call.reads if isempty(r.path)]], statements)
+    scope = _scope(names, statements, sm.mod,
+        Dict{_Read,Symbol}(r => f for (r, f) in call.reads if !isempty(r.path)))
+    statements = Any[_pass_reads(s, scope, sm.mod) for s in statements]
     arguments = Any[_label_reads!(t, _call_reads(t, a, statement), statement)
         for a in call.arguments]
     if _is_observed(t, z)
@@ -1531,6 +1802,7 @@ end
 # ── The model function ─────────────────────────────────────────────────────
 
 function _translation(program::RKPPLProgram, constructor, independent)
+    program = _passing_reads(program)
     shapes = Dict{Symbol,Symbol}(k => _value_shape(v) for (k, v) in program.values)
     t = RKPPLTranslation(program, constructor, independent, shapes, Any[],
         Dict{Symbol,Vector{Any}}(), Dict{Tuple{Any,Any},Symbol}(), Tuple{Symbol,Expr,Module}[],
@@ -1707,9 +1979,10 @@ _called_functions(ex, functions::Dict{Symbol,Any}) = !(ex isa Expr) ? ex :
 function to_wren(model::_Translatable; name::Symbol = :model)
     program = _program(model)
     t = _translation(program, name -> GlobalRef(WrenDists, name), GlobalRef(WrenCore, :independent))
-    # Each submodel's function before the functions that call it. Every body
-    # reads the names of the program's module: RKPPL resolves a submodel's
-    # free names in its caller, wherever the submodel is defined.
+    # Each submodel's function before the functions that call it. A body's
+    # free names resolve in its caller, wherever the submodel is defined: the
+    # names a caller binds are passed to it (`_pass_reads`), and every other
+    # name is one of the program's module.
     functions = Dict{Symbol,Any}()
     for (f, definition, _) in t.submodels
         functions[f] = _wren_model_function(definition.args[end], program.mod, functions)

@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.9
+
+`to_wren` and `wren_source` pass a submodel's function the names its body
+reads from its callers. An `@rkppl` body resolves a name it neither binds nor
+takes in the calls around it, innermost first, then in the calling program
+(§12). Its Wren function was passed only the submodel's arguments, so a body
+such as `b ~ Normal(0, exp(w))` under a program that draws `w` translated, but
+evaluating the model failed with ``UndefVarError: `w` not defined``. Each call
+now passes each such name its caller binds as an argument after the
+submodel's own: `c ~ reads_draw(w)` and `@wren function reads_draw(w)`. This
+covers draws, definitions, data, call values, a plate's index and a cell's
+local, reads at any depth (a call that binds none of the names passes them on
+to the calls it makes), variants whose replacement reads them, and calls made
+per plate cell. A read of a local of a call, `z.b`, is passed as that local
+(`z_parts.b`), and `col[i].b` of the calls an earlier cell made as the column
+`col_b`. A free name no caller binds is still read from the program's module.
+The source of a model whose submodels read no caller's names is unchanged.
+
 ## 0.2.8
 
 - Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
