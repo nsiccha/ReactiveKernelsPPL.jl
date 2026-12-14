@@ -63,7 +63,8 @@ function _precompile_lowering_calls()
     for (f, types) in (
             (_canonical_expr, (Expr, symbols, definitions, shapes, _ShapeEnv, String, Bool)),
             (_mentions_array, (Symbol, StructuralPlan, symbols, Bool)),
-            (_value_metadata, (StructuralPlan, Expr, symbols, Bool, Bool, Bool)),
+            (_value_metadata, (StructuralPlan, Expr, symbols, Bool, Bool, Bool,
+                _WalkedDefinitions)),
             (VectorAssignmentSpec, (Symbol, Expr, Symbol)),
             (_AbsentArray{Float64,1}, (Symbol, Tuple{Int})),
             (_obs_axis, (Expr, symbols, definitions, shapes, symbols, _ShapeEnv)),
