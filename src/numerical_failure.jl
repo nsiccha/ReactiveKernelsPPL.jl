@@ -96,15 +96,18 @@ struct _FallibleEntries
 end
 
 # Read once per set of loaded extensions; this package's code does not change.
+const _WORLD_ANSWERS_LOCK = ReentrantLock()
 const _FALLIBLE_ENTRIES = Ref{Any}(nothing)
 
 function _fallible_entries()
     modules = (@__MODULE__, _loaded_extensions((@__MODULE__,))...)
-    cached = _FALLIBLE_ENTRIES[]
-    cached !== nothing && first(cached) == modules && return last(cached)
-    entries = _read_fallible_entries(modules)
-    _FALLIBLE_ENTRIES[] = (modules, entries)
-    return entries
+    lock(_WORLD_ANSWERS_LOCK) do
+        cached = _FALLIBLE_ENTRIES[]
+        cached !== nothing && first(cached) == modules && return last(cached)
+        entries = _read_fallible_entries(modules)
+        _FALLIBLE_ENTRIES[] = (modules, entries)
+        entries
+    end
 end
 
 function _read_fallible_entries(modules)
@@ -238,7 +241,7 @@ _numerical_failure_witness(@nospecialize(kernels...)) =
 # `@nospecialize`. Otherwise it compiles a method instance for nearly every
 # value it reads, which took minutes for a large program (todo `0yrjjhn`).
 function _latest_failure_witness(@nospecialize(kernels...))
-    scan = _FailureScan(_numerical_failure_free_roots(), Base.IdSet{Any}(), Ref{Any}(nothing))
+    scan = _FailureScan(_current_failure_free_roots(), _fallible_entries())
     _failure_free_fields(scan, kernels) && return nothing
     return something(scan.witness[])
 end
@@ -248,8 +251,62 @@ struct _FailureScan
     seen::Base.IdSet{Any}
     witness::Base.RefValue{Any}
     fallible::_FallibleEntries
+    # Whether the scan read a mutable value, whose contents can change in the
+    # same world: its answer is not kept (`_cached_part`).
+    volatile::Base.RefValue{Bool}
 end
-_FailureScan(roots, seen, witness) = _FailureScan(roots, seen, witness, _fallible_entries())
+_FailureScan(roots, seen, witness, fallible::_FallibleEntries = _fallible_entries()) =
+    _FailureScan(roots, seen, witness, fallible, Ref(false))
+_FailureScan(roots, fallible::_FallibleEntries = _fallible_entries()) =
+    _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing), fallible)
+
+# What the check reads changes only with the world: the modules loaded, the
+# methods defined, the constant bindings (an RGF's expression never changes) —
+# except the contents of a mutable value, such as a constant `Vector{Any}` of
+# functions. So the roots are computed once per world, and so is each compiled
+# body's and each generated function's answer (`_cached_part`) whose reading
+# met no mutable value. A world that moves without changing any of these (a
+# method defined elsewhere) only reads them again.
+const _ROOTS_BY_WORLD = Ref{Union{Nothing,Tuple{UInt,Base.IdSet{Module}}}}(nothing)
+
+function _current_failure_free_roots()
+    world = Base.get_world_counter()
+    lock(_WORLD_ANSWERS_LOCK) do
+        cached = _ROOTS_BY_WORLD[]
+        cached !== nothing && first(cached) == world && return last(cached)
+        roots = _numerical_failure_free_roots()
+        _ROOTS_BY_WORLD[] = (world, roots)
+        roots
+    end
+end
+
+# Type => (world, roots, fallible, witness): `nothing`, or `Some` of what keeps the handler.
+const _BODY_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
+const _METHOD_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
+
+# `read(scan)` checks one part (`key`) in a scan of its own; the answer is kept
+# for this world, these roots and these fallible entries unless the reading met
+# a mutable value.
+function _cached_part(read, scan::_FailureScan, answers::IdDict, @nospecialize(key))
+    world = Base.get_world_counter()
+    cached = lock(() -> get(answers, key, nothing), _WORLD_ANSWERS_LOCK)
+    witness = if cached !== nothing && cached[1] == world &&
+                 cached[2] === scan.roots && cached[3] === scan.fallible
+        cached[4]
+    else
+        own = _FailureScan(scan.roots, scan.fallible)
+        found = read(own) ? nothing :
+            own.witness[] === nothing ? Some{Any}(key) : own.witness[]
+        if own.volatile[]
+            scan.volatile[] = true
+        else
+            lock(() -> answers[key] = (world, scan.roots, scan.fallible, found), _WORLD_ANSWERS_LOCK)
+        end
+        found
+    end
+    witness === nothing && return true
+    return _rejects(scan, something(witness))
+end
 
 # Record what keeps the handler: the first module, type or function found.
 _rejects(scan::_FailureScan, @nospecialize(x)) =
@@ -292,6 +349,11 @@ const _CompiledBody = ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGenerated
 function _failure_free_compiled_body(scan::_FailureScan, T::DataType)
     T in scan.seen && return true
     push!(scan.seen, T)
+    # Every preparation of a shared build holds the same compiled bodies.
+    return _cached_part(own -> _read_compiled_body(own, T), scan, _BODY_ANSWERS, T)
+end
+
+function _read_compiled_body(scan::_FailureScan, T::DataType)
     argnames, cache_tag, context_tag, id, B = T.parameters
     _failure_free_parameter(scan, argnames) && _failure_free_parameter(scan, id) &&
         _failure_free_parameter(scan, B) || return false
@@ -362,6 +424,11 @@ _generated_scope(m::Module) =
 function _failure_free_methods(scan::_FailureScan, @nospecialize(T::DataType))
     T in scan.seen && return true
     push!(scan.seen, T)
+    # Every preparation of a shared build holds the same model functions.
+    return _cached_part(own -> _read_methods(own, T), scan, _METHOD_ANSWERS, T)
+end
+
+function _read_methods(scan::_FailureScan, @nospecialize(T::DataType))
     matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
     matches isa Vector || return _rejects(scan, T)
     return all(match -> _failure_free_method(scan, match.method), matches)
@@ -396,6 +463,7 @@ _failure_free(scan::_FailureScan, @nospecialize(x)) = _failure_free_value(scan, 
 function _failure_free_value(scan::_FailureScan, @nospecialize(x), @nospecialize(parts))
     _failure_free_type(scan, typeof(x)) || return false
     isbits(x) && !_reaches_body(typeof(x)) && return true
+    ismutable(x) && (scan.volatile[] = true)
     x in scan.seen && return true
     push!(scan.seen, x)
     _stores_elements(x) && return _failure_free_elements(scan, x)

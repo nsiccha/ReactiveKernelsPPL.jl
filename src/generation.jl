@@ -31,14 +31,67 @@ function _draw_source(ast, mod, inputs, observed, scopes)
                 union!(gen_names, _draw_plate_columns(loop))
             end
         end
-        overlap = intersect(gen_names, union(inputs, _collect_binders!(Set{Symbol}(), fitted)))
+        overlap = intersect(gen_names, union(inputs, _draw_scope_binders!(Set{Symbol}(), fitted)))
         isempty(overlap) || _sfail("@generate redefines a fitted or input name: $(first(overlap))")
-        reads = intersect(gen_names, _statement_value_reads!(Set{Symbol}(), fitted))
+        reads = intersect(gen_names, _draw_scope_reads!(Set{Symbol}(), fitted))
         isempty(reads) || _sfail("the fitted program reads generated value `$(first(reads))`")
         fitted_scopes = filter(s -> s.binding ∉ gen_names, scopes)
     end
     source = _DrawSource(fitted, generated, mod, copy(inputs), copy(observed), scopes)
     return fitted, source, fitted_scopes
+end
+
+# The names a fitted statement binds in the model's scope, as Julia scopes a
+# loop: the variables of a `@plate` cell's or `@scan` step's loop and the
+# bare locals its body assigns stay in it, and the arrays it writes by index
+# are the model's.
+_draw_loop_macro(st) = Meta.isexpr(st, :macrocall) && length(st.args) == 3 &&
+    st.args[1] in (Symbol("@plate"), Symbol("@scan"))
+
+function _draw_scope_binders!(out::Set{Symbol}, st)
+    if Meta.isexpr(st, :for, 2)
+        return _draw_loop_writes!(out, st.args[2])
+    elseif Meta.isexpr(st, :block) || _draw_loop_macro(st)
+        foreach(a -> _draw_scope_binders!(out, a), st.args)
+        return out
+    end
+    return _collect_binders!(out, st)
+end
+
+function _draw_loop_writes!(out::Set{Symbol}, st)
+    if Meta.isexpr(st, :for, 2)
+        return _draw_loop_writes!(out, st.args[2])
+    elseif Meta.isexpr(st, :block) || _draw_loop_macro(st)
+        foreach(a -> _draw_loop_writes!(out, a), st.args)
+    elseif st isa Expr && (_is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2))
+        lhs = _stmt_lhs(st)
+        lhs isa Symbol || Meta.isexpr(lhs, :tuple) || _collect_lhs_binders!(out, lhs)
+    end
+    return out
+end
+
+# The model-scope names a fitted statement reads. A loop reads its ranges
+# and what its body closes over, as `_closure_reads` gives for a closure.
+function _draw_scope_reads!(out::Set{Symbol}, st)
+    if Meta.isexpr(st, :for, 2)
+        iterators = Meta.isexpr(st.args[1], :block) ? st.args[1].args : Any[st.args[1]]
+        locals = _collect_iter_binders!(Set{Symbol}(), st.args[1])
+        for it in iterators
+            Meta.isexpr(it, :(=), 2) && _statement_value_reads!(out, it.args[2])
+        end
+        body = st.args[2]
+        for a in (Meta.isexpr(body, :block) ? body.args : Any[body])
+            # Bare locals, sampled ones included, are the body's own.
+            a isa Expr && (_is_sample(a) || _is_broadcast_sample(a) || Meta.isexpr(a, :(=), 2)) || continue
+            lhs = _stmt_lhs(a)
+            (lhs isa Symbol || Meta.isexpr(lhs, :tuple)) && _collect_lhs_binders!(locals, lhs)
+        end
+        return union!(out, setdiff!(_draw_scope_reads!(Set{Symbol}(), body), locals))
+    elseif Meta.isexpr(st, :block) || _draw_loop_macro(st)
+        foreach(a -> _draw_scope_reads!(out, a), _draw_loop_macro(st) ? st.args[3:end] : st.args)
+        return out
+    end
+    return _statement_value_reads!(out, st)
 end
 
 """
@@ -168,11 +221,18 @@ function _draw_input(plan, name)
     _sfail("generation needs a value for `$name`")
 end
 
+_draw_second_law(name) =
+    _sfail("joint generation needs one conditional law for `$name`; a second factor does not specify a draw")
+
+# A fitted plate's column that another statement also declares. A draw that
+# needs it is refused; until then it stays unread, as the plate was.
+struct _DrawConflict end
+
 function _draw_declarations(stmts, observed; generated = false, factors = Set{Symbol}())
-    defs = Dict{Symbol,Expr}()
+    defs = Dict{Symbol,Any}()
     order = Symbol[]
     function declare(name, st)
-        haskey(defs, name) && _sfail("joint generation needs one conditional law for `$name`; a second factor does not specify a draw")
+        haskey(defs, name) && _draw_second_law(name)
         defs[name] = st
         push!(order, name)
     end
@@ -182,11 +242,32 @@ function _draw_declarations(stmts, observed; generated = false, factors = Set{Sy
         if generated && loop !== nothing
             foreach(n -> declare(n, st), _draw_plate_columns(loop))
             continue
+        elseif loop !== nothing
+            # A fitted plate's columns are its outputs. Its cell runs only
+            # when a draw reads one, so a statement it cannot run is
+            # refused then (`_draw_plate_cell`).
+            for n in _draw_plate_columns(loop; strict = false)
+                n in observed && continue
+                if haskey(defs, n)
+                    defs[n] = _DrawConflict()
+                else
+                    defs[n] = st
+                    push!(order, n)
+                end
+            end
+            continue
         elseif _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
             name = _merge_stem(_stmt_lhs(st))
             name in observed && continue
             name in factors && !Meta.isexpr(st, :(=)) && continue
             if name isa Symbol
+                # A plate above may already write it: the two declarations
+                # cannot both specify the draw.
+                get(defs, name, nothing) isa _DrawConflict && continue
+                if !generated && haskey(defs, name) && _plate_loop(defs[name]) !== nothing
+                    defs[name] = _DrawConflict()
+                    continue
+                end
                 declare(name, st)
                 continue
             end
@@ -198,18 +279,22 @@ end
 
 # The LHS visible outside a plate loses one cell index. A nested plate
 # writing x[i][j] first produces x[i] and the outer plate then produces x.
-function _draw_plate_columns(loop)
+# Without `strict`, the columns of the statements a draw can run are listed
+# and the others are skipped.
+function _draw_plate_columns(loop; strict = true)
     index = loop.args[1].args[1]
     columns = Any[]
     for st in loop.args[2].args
         st isa LineNumberNode && continue
         inner = _plate_loop(st)
         targets = if inner !== nothing
-            _draw_plate_columns(inner)
+            _draw_plate_columns(inner; strict)
         elseif _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
             (_stmt_lhs(st),)
+        elseif strict
+            _sfail("generation cannot run the `@plate` statement `$st`")
         else
-            _sfail("unsupported generated plate declaration `$st`")
+            ()
         end
         for lhs in targets
             lhs isa Symbol && continue
@@ -218,11 +303,36 @@ function _draw_plate_columns(loop)
             while Meta.isexpr(target, :ref) && !(length(target.args) == 2 && target.args[2] === index)
                 target = target.args[1]
             end
-            Meta.isexpr(target, :ref, 2) || _sfail("generated plate output `$lhs` needs its cell index `$index`")
+            if !Meta.isexpr(target, :ref, 2)
+                strict && _sfail("generated plate output `$lhs` needs its cell index `$index`")
+                continue
+            end
             push!(columns, target.args[1])
         end
     end
     return unique!(columns)
+end
+
+# The statements of a fitted plate that a draw runs. A sampled column whose
+# value the draw takes from the parameters or the data is left out, so the
+# cell's reads of it at its index read that value. `keep(name)` keeps the
+# law of a sampled column, which a prior draw draws in the cell. Returns
+# `nothing` when no statement remains.
+function _draw_fitted_plate(st, keep)
+    loop = _plate_loop(st)
+    body = Any[]
+    for s in loop.args[2].args
+        if _plate_loop(s) !== nothing
+            inner = _draw_fitted_plate(s, keep)
+            inner === nothing || push!(body, inner)
+        elseif s isa Expr && (_is_sample(s) || _is_broadcast_sample(s)) && !(_stmt_lhs(s) isa Symbol)
+            keep(_merge_stem(_stmt_lhs(s))) && push!(body, s)
+        else
+            push!(body, s)
+        end
+    end
+    all(s -> s isa LineNumberNode, body) && return nothing
+    return Expr(:macrocall, st.args[1], st.args[2], Expr(:for, loop.args[1], Expr(:block, body...)))
 end
 
 _draw_cell_refs(ex, index, locals) = ex
@@ -231,6 +341,29 @@ function _draw_cell_refs(ex::Expr, index, locals)
         return locals[ex.args[1]]
     ex.head === :quote && return ex
     return Expr(ex.head, (_draw_cell_refs(a, index, locals) for a in ex.args)...)
+end
+
+# Each cell reads its own entry of a column its plate defines, which
+# `_draw_cell_refs` has replaced. Any other read of the column, of another
+# entry or of the whole vector, is another cell's value: the cells would be a
+# recurrence over the plate's index, which a `@plate` does not express.
+function _check_draw_cell_reads(cell, index, columns)
+    reads = intersect(_statement_value_reads!(Set{Symbol}(), cell), columns)
+    isempty(reads) && return nothing
+    name = minimum(reads)
+    entry = nothing
+    walk(e) = e isa Expr && !(e.head in (:quote, :inert)) &&
+        (Meta.isexpr(e, :ref) && e.args[1] === name ? (entry = e; true) : any(walk, e.args))
+    walk(cell)
+    entry === nothing && _sfail("a `@plate` cell reads `$name` without an index: " *
+        "the plate defines `$name` one entry per cell, so the whole vector exists " *
+        "only after the loop. Read this cell's own entry as `$name[$index]`, or " *
+        "use the whole `$name` below the `@plate`")
+    _sfail("a `@plate` cell reads `$entry`, an entry of `$name` other than its own: " *
+        "each cell reads its own entry, `$name[$index]`. A cell that reads another " *
+        "cell's entry makes the cells a recurrence over `$index`, which a `@plate` " *
+        "does not express: write the loop as a `@scan`, or, if computing `$name` " *
+        "reads no other cell, read `$entry` in a later `@plate`")
 end
 
 _draw_rhs(st, name, mod, names, rng) = Meta.isexpr(st, :(=), 2) ?
@@ -243,7 +376,9 @@ function _draw_lines(valueof, outputs, names; order=outputs)
     function visit(n)
         haskey(needed, n) && return
         value = valueof(n)
-        deps = sort!(collect(intersect(_value_symbols(value), names)); by=string)
+        # What the value reads as Julia scopes it: a closure's or a
+        # generator's own variables are not reads (`v = map(v -> 2v, xs)`).
+        deps = sort!(collect(intersect(_statement_value_reads!(Set{Symbol}(), value), names)); by=string)
         needed[n] = (value, deps)
         foreach(visit, deps)
     end
@@ -270,46 +405,69 @@ end
 
 # Draw a record in one invocation of the cell. Only columns read outside
 # this plate leave the cell. Selecting another local projects that same row.
-function _draw_plate_values(defs, declaration_order, outputs, mod, names, rng, cells)
+# With `fitted`, a cell computes the definitions of a fitted plate, and its
+# sampled locals have no generation law.
+function _draw_plate_values(defs, declaration_order, outputs, mod, names, rng, cells;
+        fitted = false)
     expressions = Dict{Symbol,Expr}()
     for plate in unique(defs[n] for n in declaration_order if _plate_loop(defs[n]) !== nothing)
-        loop = _plate_loop(plate)
-        index, domain = loop.args[1].args
-        columns = _draw_plate_columns(loop)
-        outside = Set(outputs)
+        columns = _draw_plate_columns(_plate_loop(plate))
+        outside = Set{Symbol}(outputs)
         for st in values(defs)
-            st === plate || union!(outside, _value_symbols(st))
+            st === plate || _statement_value_reads!(outside, st)
         end
         exports = filter(in(outside), columns)
         isempty(exports) && continue
-        locals = Dict(n => gensym(n) for n in columns)
-        cell = _draw_cell_refs(loop.args[2], index, locals)
-        cell_defs, order = _draw_declarations(cell.args, (); generated=true)
-        projected = [locals[n] for n in exports]
-        cell_names = union(names, keys(cell_defs), (index,))
-        nested = _draw_plate_values(cell_defs, order, projected, mod, cell_names, rng, cells)
-        lines = _draw_lines(projected, union(keys(cell_defs), keys(nested)); order) do n
-            haskey(nested, n) && return nested[n]
-            _draw_rhs(cell_defs[n], n, mod, cell_names, rng)
-        end
-        body = Expr(:block, lines..., Expr(:tuple, projected...))
-        reads = _closure_reads(Expr(:->, index, body))
-        captures = sort!(collect(intersect(reads, union(names, (rng,), first.(cells)))); by=string)
-        # The ordinary RK comprehension cell gives empty domains their
-        # inferred element type. Pack the captures just as wide RK cells do.
-        env = gensym(:captures)
-        bindings = [Expr(:(=), n, Expr(:ref, env, k)) for (k, n) in enumerate(captures)]
-        program = Expr(:->, Expr(:tuple, env, index), Expr(:block, bindings..., body))
-        handle = gensym(:cell)
-        push!(cells, handle => ReactiveKernels._ArrayFunction(ReactiveKernels.compile(program)))
-        indices = _resolve_module_calls(_draw_axis_expr(domain), mod, names, :plate)
-        rows = gensym(:records)
-        expressions[rows] = Expr(:call, GlobalRef(@__MODULE__, :_draw_records),
-            handle, Expr(:tuple, captures...), indices)
-        for (k, n) in enumerate(exports)
-            field = Expr(:call, Expr(:curly, GlobalRef(ReactiveKernels, :_PackIndex), k))
-            expressions[n] = Expr(:call, GlobalRef(Base, :map), field, rows)
-        end
+        cell = _draw_plate_cell(plate, exports, mod, names, rng, cells; fitted)
+        _draw_plate_records!(expressions, cell, exports, cells)
+    end
+    return expressions
+end
+
+# The record cell of one plate that returns the columns `exports`: its body,
+# the enclosing names it reads, and the indices it runs over. A nested
+# plate's cell is added to `cells`.
+function _draw_plate_cell(plate, exports, mod, names, rng, cells; fitted = false)
+    loop = _plate_loop(plate)
+    index, domain = loop.args[1].args
+    columns = _draw_plate_columns(loop)
+    locals = Dict(n => gensym(n) for n in columns)
+    cell = _draw_cell_refs(loop.args[2], index, locals)
+    _check_draw_cell_reads(cell, index, columns)
+    cell_defs, order = _draw_declarations(cell.args, (); generated=true)
+    projected = [locals[n] for n in exports]
+    cell_names = union(names, keys(cell_defs), (index,))
+    nested = _draw_plate_values(cell_defs, order, projected, mod, cell_names, rng, cells; fitted)
+    lines = _draw_lines(projected, union(keys(cell_defs), keys(nested)); order) do n
+        haskey(nested, n) && return nested[n]
+        st = cell_defs[n]
+        fitted && !Meta.isexpr(st, :(=)) &&
+            _sfail("generation reads the sampled cell local `$n` of a fitted `@plate`, which has no value in the supplied parameter draw")
+        _draw_rhs(st, n, mod, cell_names, rng)
+    end
+    body = Expr(:block, lines..., Expr(:tuple, projected...))
+    reads = _closure_reads(Expr(:->, index, body))
+    captures = sort!(collect(intersect(reads, union(names, (rng,), first.(cells)))); by=string)
+    indices = _resolve_module_calls(_draw_axis_expr(domain), mod, names, :plate)
+    return (; index, body, captures, indices)
+end
+
+# The expression drawing a cell's records, and each exported column of it.
+# The cell's program is compiled with the others once the query is complete.
+function _draw_plate_records!(expressions, cell, exports, cells)
+    # The ordinary RK comprehension cell gives empty domains their
+    # inferred element type. Pack the captures just as wide RK cells do.
+    env = gensym(:captures)
+    bindings = [Expr(:(=), n, Expr(:ref, env, k)) for (k, n) in enumerate(cell.captures)]
+    program = Expr(:->, Expr(:tuple, env, cell.index), Expr(:block, bindings..., cell.body))
+    handle = gensym(:cell)
+    push!(cells, handle => program)
+    rows = gensym(:records)
+    expressions[rows] = Expr(:call, GlobalRef(@__MODULE__, :_draw_records),
+        handle, Expr(:tuple, cell.captures...), cell.indices)
+    for (k, n) in enumerate(exports)
+        field = Expr(:call, Expr(:curly, GlobalRef(ReactiveKernels, :_PackIndex), k))
+        expressions[n] = Expr(:call, GlobalRef(Base, :map), field, rows)
     end
     return expressions
 end
@@ -327,6 +485,18 @@ function _prepare_draw(plan::StructuralPlan, role::Val{R}) where {R}
         _sfail("the prior has a density factor on a computed value; supply a normalized joint generation law")
     fitted, order = _draw_declarations(src.model.args, observed;
         factors = Set(p.name for p in plan.factors))
+    # The columns of each fitted plate that its cell gives a draw: its
+    # definitions, and in a prior draw also its sampled columns. A generated
+    # draw reads the sampled ones from the parameters, as at top level.
+    keep = prior ? (n -> n ∉ observed) : (_ -> false)
+    fitted_plates = Dict{Symbol,Any}()
+    for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
+        kept = _draw_fitted_plate(st, keep)
+        kept === nothing && continue
+        for n in _draw_plate_columns(_plate_loop(kept); strict = false)
+            fitted[n] === st && (fitted_plates[n] = kept)
+        end
+    end
     gen, generated_order = _draw_declarations(src.generated.args, (); generated=true)
     sites = Set(e.name for e in layout.entries)
     paths = _scope_name_paths(src.scopes)
@@ -348,7 +518,7 @@ function _prepare_draw(plan::StructuralPlan, role::Val{R}) where {R}
     cells = Pair{Symbol,Any}[]
     plates = prior ? Dict{Symbol,Expr}() :
         _draw_plate_values(gen, generated_order, outputs, src.mod, names, rng, cells)
-    lines = _draw_lines(outputs, union(names, keys(plates))) do n
+    function valueof(n, inputs, fitted_column)
         if haskey(plates, n)
             plates[n]
         elseif !prior && n in sites
@@ -356,20 +526,48 @@ function _prepare_draw(plan::StructuralPlan, role::Val{R}) where {R}
         elseif n in observed || (!haskey(gen, n) && !haskey(fitted, n))
             push!(inputs, n)
             Expr(:call, GlobalRef(Base, :getproperty), data, QuoteNode(n))
+        elseif !haskey(gen, n) && haskey(fitted_plates, n)
+            fitted_column(n)
         else
             st = haskey(gen, n) ? gen[n] : fitted[n]
+            st isa _DrawConflict && _draw_second_law(n)
             if !Meta.isexpr(st, :(=)) && !prior && !haskey(gen, n)
                 _sfail("generated quantity reads fitted site `$n` with no value in the supplied parameter draw")
             end
+            _plate_loop(st) === nothing ||
+                _sfail("generation reads `$n`, which its fitted `@plate` does not define")
             _draw_rhs(st, n, src.mod, names, rng)
         end
+    end
+    # Find the fitted plate columns the draw reads. Each one stands for what
+    # its own cell reads; one cell per plate then computes all of them.
+    fitted_cell(columns) = _draw_plate_cell(fitted_plates[first(columns)], columns,
+        src.mod, names, rng, Pair{Symbol,Any}[]; fitted = !prior)
+    probe = _draw_lines(outputs, union(names, keys(plates))) do n
+        valueof(n, Symbol[], n -> begin
+            cell = fitted_cell([n])
+            Expr(:call, GlobalRef(@__MODULE__, :_draw_records),
+                Expr(:tuple, cell.captures...), cell.indices)
+        end)
+    end
+    needed = Set{Symbol}(first(line.args) for line in probe)
+    for plate in unique(objectid, collect(Base.values(fitted_plates)))
+        columns = filter(n -> n in needed && fitted_plates[n] === plate,
+            _draw_plate_columns(_plate_loop(plate)))
+        isempty(columns) && continue
+        cell = _draw_plate_cell(plate, columns, src.mod, names, rng, cells; fitted = !prior)
+        _draw_plate_records!(plates, cell, columns, cells)
+    end
+    lines = _draw_lines(outputs, union(names, keys(plates))) do n
+        valueof(n, inputs, n -> error("internal: fitted plate column `$n` has no cell"))
     end
     result = Expr(:tuple, Expr(:parameters, (Expr(:kw, n, n) for n in outputs)...))
     values = NamedTuple{Tuple(inputs)}(Tuple(_draw_input(plan, n) for n in inputs))
     bundle = data
     if !isempty(cells)
         bundle = gensym(:bindings)
-        values = (; data=values, cells=Tuple(last(cell) for cell in cells))
+        values = (; data=values, cells=Tuple(
+            ReactiveKernels._ArrayFunction(ReactiveKernels.compile(last(cell))) for cell in cells))
         pushfirst!(lines,
             Expr(:(=), data, Expr(:., bundle, QuoteNode(:data))),
             (Expr(:(=), first(cell), Expr(:ref, Expr(:., bundle, QuoteNode(:cells)), k))
