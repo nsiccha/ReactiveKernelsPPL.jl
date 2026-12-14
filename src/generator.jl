@@ -2174,7 +2174,7 @@ function _predictor_statements(plan::StructuralPlan)
         # A value of known extent other than the rows (a one-entry declared
         # array) broadcasts to them directly: its type then does not depend
         # on `_ppl_rows`'s run-time length test.
-        if rows
+        if rows && !_gathered_location(plan, pred)
             n = _located_rows_source(plan, pred)
             if _known_row_mismatch(plan, pred, rhs)
                 rhs = Expr(:call, :.*, Expr(:call, :ones, n), rhs)
@@ -2443,6 +2443,19 @@ function _located_responses(plan::StructuralPlan, name::Symbol,
         end
     end
     return located
+end
+
+# A loop over some positions of a response (`@plate for j in 2:K`, `y[j] .~
+# Normal.(theta[j], 1)`) gathers its location at those positions, so the
+# location keeps its own entries: `theta` whole, not one entry per selected
+# row. A loop over every position reads the same entries either way.
+function _gathered_location(plan::StructuralPlan, pred::PredictorSpec)
+    located = _located_responses(plan, pred.name)
+    return !isempty(located) && all(located) do r
+        r.range isa Expr && r.response in plan.indexed_observations &&
+            !_gibbs_all_positions(_range_index_expr(r)) &&
+            !_selected_cell_value(plan, r, pred.name)
+    end
 end
 
 # Rows of the responses a predictor locates — their own observation axis,
