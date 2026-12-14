@@ -140,27 +140,35 @@ end
 end
 
 @testset "native ordered vectors preserve packed inputs and gradients" begin
+    # The observation `seen` reads `c`, so `c` is a parameter with packed
+    # coordinates. Its law adds `logpdf(Normal(sum(c), 1), 0.5)` to the density.
     model = @rkppl begin
         c ~ Ordered(Normal(0, 1), length(indices))
+        seen ~ Normal(sum(c), 1.0)
     end
     for n in (0, 1, 3, 32)
-        bound = bind_data(model(; indices = collect(1:n)))
+        bound = model(; indices = collect(1:n)) | (; seen = 0.5)
         built = build_kernel(bound)
         u = [0.4 * sin(i) - 0.3 for i in 1:n]
         original = copy(u)
         q = prepare_sampler(built, bound, u;
             backend = AutoEnzyme(; mode = Enzyme.Reverse))
         c = ordered_constrain(u)
+        total = sum(c; init = 0.0)
         expected = -n * log(2pi) / 2 - sum(abs2, c; init = 0.0) / 2 +
-            (n < 2 ? 0.0 : sum(view(u, 2:n)))
+            (n < 2 ? 0.0 : sum(view(u, 2:n))) + logpdf(Normal(total, 1.0), 0.5)
         @test q(u) ≈ expected rtol = 1e-12 atol = 1e-12
         g = similar(u)
         value, _ = sampler_value_and_gradient!(q, g, u)
         @test value ≈ expected rtol = 1e-12 atol = 1e-12
         @test u == original
+        # The observation's term has derivative `0.5 - sum(c)` in `sum(c)`,
+        # and `sum(c)` has derivative `n` in `u[1]` and
+        # `(n - i + 1) * exp(u[i])` in a later `u[i]`.
+        pull = 0.5 - total
         for i in eachindex(u)
-            expected_g = i == 1 ? -sum(c) :
-                1 - exp(u[i]) * sum(view(c, i:n))
+            expected_g = i == 1 ? -sum(c) + n * pull :
+                1 - exp(u[i]) * sum(view(c, i:n)) + (n - i + 1) * exp(u[i]) * pull
             @test g[i] ≈ expected_g rtol = 1e-11 atol = 1e-11
         end
     end
@@ -343,20 +351,29 @@ end
     @test _query(built.spec, bound, :likelihood, at(0.3, [0.6, -0.4])) == -Inf
     @test _query(built.spec, bound, :prior, at(0.3, [0.6, -0.4])) ≈
         logpdf(Normal(), 0.3)
-    # One and zero elements: no gaps, no density.
+    # One and zero elements: no gaps, no density. The response reads the one
+    # element, so that `k` is a parameter. The empty `k` has no element to
+    # read: it reaches no likelihood term, so it is a generated quantity
+    # without a coordinate.
     for n in (0, 1)
+        z_location = n == 0 ? :a : :(a + k[1])
         plan = _oe_lower(quote
             a ~ Normal(0, 1)
             k ~ Ordered(Flat(), $n)
-            z .~ Normal.(a, 1)
+            z .~ Normal.($z_location, 1)
         end, (:z,))
         bound = bind_data(plan, cols)
         built = build_kernel(bound)
         u = _oe_point(built.layout.total)
         nt = constrain(built.layout, u)
-        @test length(nt.k) == n
+        if n == 0
+            @test !haskey(nt, :k)
+        else
+            @test length(nt.k) == n
+        end
+        z_center = n == 0 ? nt.a : nt.a + nt.k[1]
         @test _query(built.spec, bound, :posterior, u) ≈
-            logpdf(Normal(), nt.a) + sum(logpdf.(Normal(nt.a, 1), cols[:z]))
+            logpdf(Normal(), nt.a) + sum(logpdf.(Normal(z_center, 1), cols[:z]))
     end
 end
 

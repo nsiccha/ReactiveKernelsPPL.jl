@@ -176,8 +176,12 @@ end
     end
     _external_gradient(built, plan, u, oracle)
 
-    pair_ast = quote p[1:2] ~ ExternalSamplingFixtures.PairSimplex() end
-    pair_plan, pair_built = _external_built(pair_ast)
+    # `seen` reads `p`, so `p` is a parameter. On the simplex `sum(p)` is one.
+    pair_ast = quote
+        p[1:2] ~ ExternalSamplingFixtures.PairSimplex()
+        seen ~ Normal(sum(p), 1)
+    end
+    pair_plan, pair_built = _external_built(pair_ast, Dict(:seen=>0.5))
     v = [0.25]
     @test pair_built.layout.total == 1
     @test coordinate_names(pair_built.layout) == [Symbol("p.balance")]
@@ -187,7 +191,8 @@ end
     @test unconstrain(pair_built.layout, (p=pair,)) ≈ v
     reference = w -> begin
         s = 1/(1+exp(-w[1]))
-        log(6.0)+2log(s)+2log1p(-s)
+        log(6.0)+2log(s)+2log1p(-s) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, s+(1-s))
     end
     @test logjac(pair_built.layout, v) ≈ log(pair[1])+log(pair[2])
     _external_gradient(pair_built, pair_plan, v, reference)
@@ -206,22 +211,27 @@ end
     oracle = w -> -log(2pi)/2-(w[1]-0.2)^2/2 +
         sum(-log(2pi)/2-(x-w[1])^2/2 for x in y)
     _external_gradient(built, plan, u, oracle)
+    # The constant fragment reads nothing. `seen` reads `a`, so `a` is a parameter.
     constant_plan, constant_built = _external_built(quote
         a ~ Normal(0, 1)
         y ~ ExternalSamplingFixtures.foreign_constant()
-    end, Dict(:y=>y))
+        seen ~ Normal(a, 1)
+    end, Dict(:y=>y, :seen=>0.5))
     _external_gradient(constant_built, constant_plan, u,
         w -> -log(2pi)/2-w[1]^2/2 +
-            sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)))
+            sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, w[1]))
 end
 
 @testset "data-sized custom parameters and density-only RHS values" begin
     for n in (0, 3, 11)
+        # `seen` reads `v`, whose law reads `a`, so both are parameters.
         ast = quote
             a ~ Normal(0, 1)
             v[1:N] .~ ExternalSamplingFixtures.NormalDensity.(a)
+            seen ~ Normal(sum(v), 1)
         end
-        plan, built = _external_built(ast, Dict(:N=>n))
+        plan, built = _external_built(ast, Dict(:N=>n, :seen=>0.5))
         u = vcat(0.2, collect(range(-0.1, 0.4; length=n)))
         @test built.layout.total == n+1
         nt = constrain(built.layout, u)
@@ -229,27 +239,34 @@ end
         @test unconstrain(built.layout, nt) ≈ u
         @test logjac(built.layout, u) == 0
         oracle = w -> -log(2pi)/2-w[1]^2/2 +
-            sum(-log(2pi)/2-(x-w[1])^2/2 for x in w[2:end]; init=0.0)
+            sum(-log(2pi)/2-(x-w[1])^2/2 for x in w[2:end]; init=0.0) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, sum(w[2:end]))
         _external_gradient(built, plan, u, oracle)
     end
+    # A density-only RHS value reads nothing. `seen` reads `a`, so `a` is a
+    # parameter here and in the whole-event model after the loop.
     for broadcast in (false, true)
         statement = broadcast ? :(y .~ ExternalSamplingFixtures.standard_normal) :
             :(y ~ ExternalSamplingFixtures.standard_normal)
         y = broadcast ? [0.1, -0.2] : 0.1
-        plan, built = _external_built(Expr(:block, :(a ~ Normal(0, 1)), statement), Dict(:y=>y))
+        plan, built = _external_built(Expr(:block, :(a ~ Normal(0, 1)), statement,
+            :(seen ~ Normal(a, 1))), Dict(:y=>y, :seen=>0.5))
         @test built.layout.total == 1
         reference = w -> -log(2pi)/2-w[1]^2/2 +
             (broadcast ? sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)) :
-                ExternalSamplingFixtures.normal_lpdf(y, 0.0))
+                ExternalSamplingFixtures.normal_lpdf(y, 0.0)) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, w[1])
         _external_gradient(built, plan, [0.2], reference)
     end
     # Whole-event observations do not acquire a parameter geometry or layout.
     plan, built = _external_built(quote
         a ~ Normal(0, 1)
         y ~ ExternalSamplingFixtures.PairSimplex()
-    end, Dict(:y=>[0.3, 0.7]))
+        seen ~ Normal(a, 1)
+    end, Dict(:y=>[0.3, 0.7], :seen=>0.5))
     @test built.layout.total == 1
-    @test _external_value(built, plan, [0.2], :likelihood) ≈ log(6*0.3*0.7)
+    @test _external_value(built, plan, [0.2], :likelihood) ≈ log(6*0.3*0.7) +
+        ExternalSamplingFixtures.normal_lpdf(0.5, 0.2)
 end
 
 @testset "custom RHS source replay and observation expressions" begin
@@ -349,32 +366,43 @@ end
     plan, built = _external_built(ast, Dict(:y=>y))
     _external_gradient(built, plan, [0.2], w -> -log(2pi)/2-w[1]^2/2 +
         sum(ExternalSamplingFixtures.normal_lpdf.(y, w[1])))
-    sized = quote v[1:N] .~ ExternalSamplingFixtures.NormalDensity.(0.0) end
-    original, small = _external_built(sized, Dict(:N=>2))
-    rebound = bind_data(original, Dict(:N=>5))
+    # `seen` reads `v`, so `v` is a parameter and binding sizes it from `N`.
+    sized = quote
+        v[1:N] .~ ExternalSamplingFixtures.NormalDensity.(0.0)
+        seen ~ Normal(sum(v), 1)
+    end
+    original, small = _external_built(sized, Dict(:N=>2, :seen=>0.5))
+    rebound = bind_data(original, Dict(:N=>5, :seen=>0.5))
     @test build_kernel(rebound).layout.total == 5
     @test small.layout.total == 2
     @test original.columns[:N] == 2
     # Missing geometry is diagnosed before any statistical constructor runs.
-    @test_throws ArgumentError lower_rkppl(quote x ~ LogDensity(identity) end, ())
+    # `seen` reads `x`, so `x` is a parameter and needs a geometry.
+    @test_throws ArgumentError lower_rkppl(quote
+        x ~ LogDensity(identity)
+        seen ~ Normal(x, 1)
+    end, (; seen=0.5); conditioned=(:seen,))
     @test_throws ArgumentError sampling_logdensity(1, 0.0)
-    @test_throws ContractValidationError _external_built(sized, Dict(:N=>-1))
-    @test_throws ContractValidationError _external_built(sized, Dict(:N=>2.5))
+    @test_throws ContractValidationError _external_built(sized, Dict(:N=>-1, :seen=>0.5))
+    @test_throws ContractValidationError _external_built(sized, Dict(:N=>2.5, :seen=>0.5))
     active = quote
         N ~ Normal(0, 1)
         v[1:N] .~ ExternalSamplingFixtures.NormalDensity.(0.0)
+        seen ~ Normal(sum(v), 1)
     end
-    @test_throws ContractValidationError _external_built(active)
+    @test_throws ContractValidationError _external_built(active, Dict(:seen=>0.5))
 end
 
 @testset "ordinary RHS keyword constructors and geometry" begin
     y = [0.4, 0.8]
+    # `seen` reads `b`, so `b` is a parameter.
     plan, built = _external_built(quote
         a ~ Normal(0, 1)
         b ~ ExternalSamplingFixtures.KeywordExp(a; rate=1+exp(a))
         y .~ ExternalSamplingFixtures.KeywordExp.(a; rate=1+exp(a))
         z .~ LogDensity.(ExternalSamplingFixtures.keyword_lpdf, a; rate=1+exp(a))
-    end, Dict(:y=>y, :z=>copy(y)))
+        seen .~ ExternalSamplingFixtures.NormalDensity.(b)
+    end, Dict(:y=>y, :z=>copy(y), :seen=>[0.5, 0.1]))
     u = [0.2, -0.3]
     nt = constrain(built.layout, u)
     @test nt.b ≈ u[1]+exp(u[2])/(1+exp(u[1]))
@@ -382,8 +410,10 @@ end
     @test logjac(built.layout, u) ≈ u[2]-log(1+exp(u[1]))
     reference = w -> begin
         rate = 1+exp(w[1])
+        b = w[1]+exp(w[2])/rate
         -log(2pi)/2-w[1]^2/2-exp(w[2])+w[2] +
-            2sum(log(rate)-rate*(x-w[1]) for x in y)
+            2sum(log(rate)-rate*(x-w[1]) for x in y) +
+            sum(ExternalSamplingFixtures.normal_lpdf.([0.5, 0.1], b))
     end
     _external_gradient(built, plan, u, reference)
     @test _external_value(built, plan, u, :pointwise).y ==

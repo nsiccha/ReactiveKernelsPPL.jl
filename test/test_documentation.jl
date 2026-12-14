@@ -253,9 +253,10 @@ end
                 h[t] ~ Normal(h[t-1], 1)
             end
         end
+        y .~ Normal.(h, 1)
     end
     captured = RKPPLModel(ast, @__MODULE__)
-    plan = lower_rkppl(ast, (:T,); mod=@__MODULE__)
+    plan = lower_rkppl(ast, (:T, :y); mod=@__MODULE__, conditioned=(:y,))
     @test records(plan) == records(captured)
     @test textat(plan, (:h,)) == ["Initial state.", "State transition."]
     @test length(plan.scans) == 1
