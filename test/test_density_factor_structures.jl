@@ -11,7 +11,9 @@ Base.size(v::DensityStructureReads) = size(v.values)
 Base.IndexStyle(::Type{DensityStructureReads}) = IndexLinear()
 Base.getindex(v::DensityStructureReads, i::Int) = (push!(v.reads, i); v.values[i])
 
-function _check_density_structure(built, plan, selected, u, support, reference)
+# `reads` are the coordinates the query reads: the support, unless an event's
+# value is a constant of coordinates its support names.
+function _check_density_structure(built, plan, selected, u, support, reference; reads = support)
     @test factor_support(selected; u0 = u) == support
     for event in selected
         @test factor_support(selected.catalogue, event; u0 = u) ⊆ support
@@ -19,7 +21,7 @@ function _check_density_structure(built, plan, selected, u, support, reference)
     q = prepare_query(built, plan, selected; u0 = u)
     recording = DensityStructureReads(u, Int[])
     @test q(recording) ≈ reference(u)
-    @test sort(unique(recording.reads)) == support
+    @test sort(unique(recording.reads)) == reads
     ad = prepare_query_ad(prepare_ad, built, plan, selected,
         _STRUCTURE_FACTOR_REVERSE, u; coordinates = :support)
     for shift in (0.0, 0.1)
