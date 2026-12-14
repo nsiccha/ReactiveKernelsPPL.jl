@@ -56,13 +56,15 @@ _mvt_rows(B, nu, mu, F) = sum(logpdf(_mvt(nu, mu, F), B[j, :]) for j in axes(B, 
     for nu in (0.0, -1.0, Inf)
         @test_throws ArgumentError P._mvt_cholesky_slices_logpdf(rows, B, nu, mu, F)
     end
-    # refused: the scale factor is lower triangular with a positive diagonal (distribution domain)
+    # refused: a scale factor with a nonpositive diagonal is a numerical failure,
+    # which sampler targets reject (decision 1xy7nz7)
     err = try
         P._mvt_cholesky_slices_logpdf(rows, B, 3.0, mu, -F)
     catch e
         e
     end
-    @test err isa ArgumentError && occursin("MvTDistCholesky", err.msg)
+    @test err isa ReactiveKernels.FactorizationFailure && occursin("MvTDistCholesky", err.message)
+    # refused: the scale factor is lower triangular (distribution domain)
     @test_throws ArgumentError P._mvt_cholesky_slices_logpdf(rows, B, 3.0, mu, F')
     # refused: a scale matrix is symmetric positive definite (distribution domain)
     @test_throws ArgumentError P._mvt_slices_logpdf(rows, B, 3.0, mu, [1.0 0.5 0; 0 1 0; 0 0 1])

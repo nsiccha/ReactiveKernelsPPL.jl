@@ -30,13 +30,38 @@ end
         A = [4.0 2.0+delta; 2.0 5.0]
         @test P._covariance_cholesky(A, 2) ≈ [2.0 0.0; 1.0 2.0]
     end
-    # The covariance domain and declared dimensions are unchanged by adoption.
-    for A in ([0.0;;], [-1.0;;], [NaN;;], [1.0 2.0; 2.0 1.0])
-        err = try P._covariance_cholesky(A, size(A, 1)) catch e; e end
-        @test err isa ArgumentError
-        @test occursin("not positive definite", sprint(showerror, err))
+    # A covariance that cannot be factored, here or at a point a sampler
+    # proposes, is a numerical failure: sampler targets reject that point and
+    # every other caller sees the error (decision 1xy7nz7). Non-finite entries
+    # are reported before they are compared for symmetry.
+    for (A, message) in (([0.0;;], "not positive definite"), ([-1.0;;], "not positive definite"),
+                         ([1.0 2.0; 2.0 1.0], "not positive definite"),
+                         ([NaN;;], "non-finite entry"), ([1.0 Inf; Inf 1.0], "non-finite entry"),
+                         ([1.0 NaN; 0.5 1.0], "non-finite entry"),
+                         ([1.0 0.5; -Inf 1.0], "non-finite entry"))
+        for factor in (A -> P._covariance_cholesky(A, size(A, 1)),
+                       A -> MutatingFunctions.apply!!(fill(NaN, size(A)), P._covariance_cholesky,
+                                                      A, size(A, 1)))
+            err = try factor(A) catch e; e end
+            @test err isa ReactiveKernels.FactorizationFailure
+            @test err isa ReactiveKernels.NumericalFailure
+            @test occursin(message, sprint(showerror, err))
+        end
     end
+    # refused: a finite covariance must be symmetric (distribution domain, P3)
     @test_throws ArgumentError P._covariance_cholesky([4.0 2.0+2e-8; 2.0 5.0], 2)
+    # A Cholesky factor with a nonpositive or non-finite diagonal, or a
+    # non-finite entry, is a numerical failure too.
+    for (F, message) in (([0.0;;], "nonpositive diagonal"), ([-1.0 0.0; 0.5 1.0], "nonpositive diagonal"),
+                         ([NaN;;], "non-finite entry"), ([1.0 0.0; Inf 1.0], "non-finite entry"),
+                         ([1.0 NaN; 0.5 1.0], "non-finite entry"))
+        err = try P._cholesky_factor_logdet(F, size(F, 1)) catch e; e end
+        @test err isa ReactiveKernels.FactorizationFailure
+        @test occursin(message, sprint(showerror, err))
+    end
+    # refused: a finite factor must be lower triangular (distribution domain, P3)
+    @test_throws ArgumentError P._cholesky_factor_logdet([1.0 0.2; 0.5 1.0], 2)
+    @test P._cholesky_factor_logdet([2.0 0.0; 0.5 3.0], 2) ≈ log(6.0)
     @test_throws DimensionMismatch P._covariance_cholesky(zeros(2, 3), 2)
     @test_throws DimensionMismatch P._covariance_cholesky(zeros(2, 2), 3)
 
