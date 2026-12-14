@@ -298,24 +298,15 @@ integer reads one entry (`centers[k]`), sampled or observed: conditioned on
 `k = 2`, the model reads `centers[2]`, as Julia does. An observed `2.0` or
 `true` is no index in Julia, and binding refuses it.
 
-The assignments can instead be summed out, `marginalize(model, :z)`, when
-every term that reads `z` sums cells that each read a single element of `z`:
-one cell per element (as in both spellings above), or several observations or
-latent-array entries sharing an element through broadcasting (`z[axes(y, 1)]`
-or `z[1:1, axes(y, 2)]` against a matrix `y`, or single-entry `z[1:1]`) or
-through a data index (`y .~ Normal.(mu[z[g]], s)`, `zg = z[g]; mu[zg]`, or
-`@plate` reading `z[g[i]]`). The density then sums each element's log-sum-exp
-over its support, at a cost linear in cells and support size, and equals the
-components written out as `MixtureModel.(…)` in value and gradient. Each
-element's posterior is under `parameters.elements`. A coupling term that reads
-several elements together — such as `sum(z)` or `z[g1] .+ z[g2]` — is refused:
-summing it out would enumerate every joint assignment.
-For each response entry, `predictive_laws` returns the mixture weighted by its
-owning element's posterior. A joint `predictive_draws` call draws each element's
-component once and reuses it across every observation and response that reads
-that element. In JAX, request `values = (:pointwise, :_ppl_latents)` to recover
-the sequential per-entry log likelihoods and element probabilities alongside the
-density.
+`marginalize(model, :z)` sums `z` out by element when each cell reads one
+element: one-to-one (above), broadcast rows/columns or `z[1:1]`, group indices
+(`mu[z[g]]`, `zg = z[g]`, `@plate` `z[g[i]]`), or latent-array priors. Cost is
+linear in cells and support, matching `MixtureModel.(…)` in value and gradient;
+coupling terms (`sum(z)`, `z[g1] .+ z[g2]`) stay refused. Element posteriors
+live under `parameters.elements`, `predictive_laws` returns each owning
+element's mixture, `predictive_draws` reuses one draw per element across its
+cells, and JAX `values = (:pointwise, :_ppl_latents)` returns sequential
+pointwise factors and probabilities.
 
 ```@example integer
 summed_plan = marginalize(mixture(; K = 2), :z) | (; y = mixture_y)
