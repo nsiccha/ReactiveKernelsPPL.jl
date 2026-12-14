@@ -16,16 +16,131 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.10
+
+**Breaking:** `@generate` is removed, and a model's generated quantities come
+from its activity analysis. An author does not mark them: whether an
+unobserved sampled site is a parameter or a generated quantity follows from
+the program, never from an annotation. `@generate` was added in 0.1.265
+without that design being approved. A model that still contains `@generate`
+fails when it lowers.
+
+The rule is StanBlocks'. An observation is a sampled site the caller
+conditions on. A likelihood term is an observation's law, a law on a value
+another statement gives (a density factor), or a `restricted(...)` whose mass
+moves with a value the model samples. A site whose value reaches a likelihood
+term through any chain of values is a parameter. A site that reaches none is
+a generated quantity, and so is a definition that reads one. A generated
+quantity has no sampler coordinate and no density, and the density and its
+gradient compute nothing of it. The analysis is one pass over the program
+when it lowers.
+
+What changes for an existing model:
+
+- **A response the call omits is drawn, not fitted.** `m(; x)` without `y`
+  kept the parameters `y` reads as coordinates, with an absent observation.
+  Now nothing reaches a likelihood term through an unobserved `y`. With
+  nothing observed the model has zero coordinates and `prepare_generated`
+  draws everything (StanBlocks' fixed-parameter case). To keep the
+  coordinates of a fit without the response's values, condition on the
+  response without a value (`conditioned = (:y,)`).
+- **An unobserved site that no observation reads leaves the sampler.** A
+  replicate `yrep .~ Normal.(mu, sigma)` or a new group's effect was a
+  parameter with its prior as density. `prepare_generated` now draws it at
+  each parameter draw, and `coordinate_names`, the layout and the sampler's
+  dimension no longer hold it.
+
+`prepare_generated(bound)` prepares the generated quantities. `q(u, rng)`,
+or `q(draw, rng)` with a constrained NamedTuple, returns each one under its
+authored name at that parameter draw, drawn in dependency order and once per
+`@plate` cell. Sampled sites are named as a layout names them: a submodel
+call is the record of its sampled locals, and a recurrence's sampled values
+stand under the layout's array names. A generated draw therefore packs into
+the layout of the same model with its response observed
+(`unconstrain(layout, draw)`). A `draw` that also names generated sampled
+sites supplies them: the query reads them, draws the others and recomputes
+every generated definition, which carries a draw to another design.
+
+`authored_roles(bound)` is new. It returns `(; observed, fitted, generated,
+unreached)`, each authored name once, without building anything.
+
+Draws cover more programs. A `@scan`, at model level or in a `@plate` cell,
+is drawn as the loop it states, by `prepare_prior` too, which refused it
+before. A restriction whose mass is a constant draws from the truncated law.
+A `prepare_prior` program printed by `code_expr` takes `(rng, inputs)`.
+
+A site with an improper `Flat()` density that no observation reads lowers and
+has no draw: `prepare_generated` says so when it is asked for.
+
+## 0.2.9
+
+`to_wren` and `wren_source` pass a submodel's function the names its body
+reads from its callers. An `@rkppl` body resolves a name it neither binds nor
+takes in the calls around it, innermost first, then in the calling program
+(§12). Its Wren function was passed only the submodel's arguments, so a body
+such as `b ~ Normal(0, exp(w))` under a program that draws `w` translated, but
+evaluating the model failed with ``UndefVarError: `w` not defined``. Each call
+now passes each such name its caller binds as an argument after the
+submodel's own: `c ~ reads_draw(w)` and `@wren function reads_draw(w)`. This
+covers draws, definitions, data, call values, a plate's index and a cell's
+local, reads at any depth (a call that binds none of the names passes them on
+to the calls it makes), variants whose replacement reads them, and calls made
+per plate cell. A read of a local of a call, `z.b`, is passed as that local
+(`z_parts.b`), and `col[i].b` of the calls an earlier cell made as the column
+`col_b`. A free name no caller binds is still read from the program's module.
+The source of a model whose submodels read no caller's names is unchanged.
+
+## 0.2.8
+
+- Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
+  every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
+  `diagm(sd) * C`, `sd .* C`, `C .* sd`, `C * Diagonal(sd)`, `C .* sd'`,
+  `s * C` for a positive-support scalar `s`, bare `C`, `LowerTriangular(...)`,
+  and inline `Ref(...)` expressions), data-sized scales (`sd[1:K]` with `K`
+  bound as data alongside `LKJCholesky(K, η)`), and bound outcome matrices
+  (`eachrow(Y)`) paired with either `eachrow(hcat(mu1, ...))` or a matrix mean
+  (`eachrow(M)`).
+- Matrix-mean correlated outcomes (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M),
+  Ref(L))`) emit one data-independent program shared across bindings with
+  different `K` (no unrolling by `K`, zero per-row allocations under
+  `prepare_nonallocating`, and matching `jax_source` emission). Factors that
+  are not proven lower-triangular Cholesky factors, shadowed `Diagonal`/`diagm`
+  bindings, and width mismatches keep the general density or fail closed at
+  lowering/`bind_data`.
+- `LikelihoodSpec` adds trailing optional `joint_outcomes` and `factor_kind`
+  fields (defaulting to `nothing`, preserving corpus goldens for existing
+  models).
+- Translating a Wren model again reuses the preparation an earlier translation
+  made. The translations of one `@wren` definition with the same `loops` and the
+  same conditioned names share one owner, as the bindings of one `@rkppl` model
+  do without a `KernelBuildCache`: a fresh [`from_wren`](@ref) of a model, or of
+  another model of the definition with other data values or row counts, builds
+  on the last build and shares its sampler and workflow-query preparation. A
+  translation whose program or parameter count differs builds afresh. The owner
+  lives as long as the definition.
+- Preparing a query or sampler on a build no longer generates the build's
+  program again to check it: the build records that its own binding generated
+  it. The check for a possible `NumericalFailure` reads each compiled body, and
+  each function the build defined for the model, once per world instead of on
+  every preparation; an answer that read a mutable value is read again.
+
 ## 0.2.7
 
-**Breaking:** `@generate` and `prepare_generated` are removed. An author
-does not mark generated quantities: whether a site is data, a parameter or
-a generated quantity comes from the model's activity analysis, never from an
-annotation. `@generate` was added in 0.1.265 without that design being
-approved. A model that still contains `@generate` now fails when it lowers.
-Joint prior draws (`prepare_prior`) and posterior-predictive draws of
-observations (`prepare_predictive`) are unchanged. A `prepare_prior` program
-printed by `code_expr` now takes `(rng, inputs)`.
+`jax_source` translates a plate cell's `y[i] ~ MvNormal(mu, Sigma)` or
+`MvNormalCholesky(mu, L)` whose matrix differs in size between cells, such as
+`exp(2log_sigma) .* A[i] .+ exp(2log_tau) .* J[i]` computed from per-cell data
+matrices of sizes 3, 2 and 4. The module was emitted, but its `log_density`
+raised `ValueError: Incompatible shapes for broadcasting` at every point
+(todo `06xoazm`): such a cell holds the matrix packed, its entries in one
+vector with its two sizes, and the density read that vector as a square
+matrix. The density now reads the matrix at its sizes and gives the native
+value, `-inf` where the matrix cannot be factored. A matrix whose sizes are
+not the length of the cell's vector raises
+`DimensionMismatch: MvNormal observes a vector whose length differs from the
+sizes of its covariance` when the module runs (`factor` for
+`MvNormalCholesky`), as native evaluation throws `DimensionMismatch`.
+Tested with ReactiveKernels 0.2.5; the 0.1 line runs the same translation,
+untested there.
 
 ## 0.2.6
 

@@ -62,6 +62,8 @@ wren_point = WrenCore.VarNamedTuple(; walk_point..., k=WrenCore.VarNamedTuple(; 
 | `y ~ stream(x)`, `y` observed, `stream` returning its observed response | `y ~ stream(x, y)`: the observations are the submodel's last argument |
 | a read of a call's local, `z.r` | the submodel returns `(; value, r)`, read as `z_parts.r` |
 | a read of a local of a call the body makes, `z.w.b` | the submodel returns `(; value, w_b)`, read as `z_parts.w_b` |
+| a body that reads a name its caller binds, `exp(w)` in `sm` under `w ~ Normal(0, 1)`, `c ~ sm(x)` | `c_value = (c ~ sm(x, w))`, `@wren function sm(x, w)`: the name is an argument after the submodel's own |
+| a body that reads a local of a call its caller made, `z.b` | the caller passes `z_parts.b`, which the function takes as `z_b` |
 | `z ~ v(x)`, `v = merge(sm, :(a ~ D), (; b = 0.25))` | the function of `v`'s body: `a ~ D`, and `b = 0.25` in place of `b`'s draw |
 | `v = merge(sm, :(w.tau ~ D))`, `w ~ sw(…)` in `sm`'s body | `w ~ sw(…)` calls the function of `merge(sw, :(tau ~ D))`, named `sw_` where `sw`'s own function is written too; a name of `sm` that `D` reads is passed to it as a last argument |
 | `@plate for i in eachindex(y) col[i] ~ sm(x[i]) … end` | `col = Vector{Any}(undef, length(y))`, then `col_value[i] = (col[i] ~ sm(x[i]))` in the loop |
@@ -71,7 +73,7 @@ A latent integer, such as `z[i] ~ Poisson(lam)` in a `@plate`, is drawn into a `
 
 ## Names
 
-Both languages name the draws of a submodel call by their paths: `z ~ sm(…)` draws `z.a` in each. They differ in what `z` names. In an `@rkppl` program it is the call's return value. In a Wren model it is the record of the call's draws, and the return value is the value of the `~` expression, so the translation binds it to `z_value`. A submodel's function is written once per distinct body, before the functions that call it; `wren_source` returns them together in a block. Its body reads the names of the submodel's module.
+Both languages name the draws of a submodel call by their paths: `z ~ sm(…)` draws `z.a` in each. They differ in what `z` names. In an `@rkppl` program it is the call's return value. In a Wren model it is the record of the call's draws, and the return value is the value of the `~` expression, so the translation binds it to `z_value`. A submodel's function is written once per distinct body, before the functions that call it; `wren_source` returns them together in a block.
 
 A scan with one sampled carried array stores its trajectory under that array's name in both languages (`h`). Another scan stores its draws packed into one vector, `_ppl_scan_z_<first carried array>`, in an `@rkppl` program: the sampled seeds, then each sampled step statement's draws. Its Wren model names each draw by the program's own name. So the step draws `e` of a scan that carries `level` are `e` in Wren and `_ppl_scan_z_level` in the program, with the same values in the same order.
 
@@ -79,7 +81,7 @@ Besides the functions [Wren models](wren.md) names, `levels` resolves to DataAPI
 
 A submodel called in a `@plate` cell, `col[i] ~ sm(…)`, makes one call per index. Wren names its draws `col[i].t`, so a Wren model's `col` is a vector of the calls' records, and its values are a vector of `VarNamedTuple`s. An `@rkppl` program holds the same draws as columns, `col.t[i]`. The calls' return values, and each local the program reads, go into vectors of their own (`col_value`, `col_b`).
 
-A submodel's function reads the names of the program's module, wherever the submodel is defined, as `@rkppl` resolves a submodel's free names in its caller.
+A submodel's body reads a name it neither binds nor takes from its callers, as `@rkppl` resolves it: the calls around it, innermost first, then the program. Its function takes each such name a caller binds as an argument after its own: a draw, a definition, data, a call's value, a plate's index or a cell's local. A local of a call, `z.b`, or of the calls an earlier cell made, `col[i].b`, is passed as that local (`z_parts.b`, the column `col_b`). A call that binds none of these names passes them on to the calls it makes. Every other free name is a name of the program's module, except that a function the submodel's own module binds stays that module's.
 
 ## Loops
 

@@ -940,6 +940,237 @@ end
     check(case)
 end
 
+# ── A submodel's reads of its caller's values ──────────────────────────────
+#
+# A body reads a name it neither binds nor takes from its callers (rkppl-use
+# §12): the calls around it, innermost first, then the program. Each call
+# passes its function what the body reads of the names its caller binds, the
+# body itself or a call it makes.
+
+# The caller's draw `w`, read by a submodel and by a variant's replacement.
+@rkppl reads_draw() = begin
+    b ~ Normal(0, exp(w))
+    return b
+end
+const shifted_draw = merge(reads_draw, :(b ~ Normal(w, 2.0)))
+
+const CALLER_DRAW = @rkppl begin
+    w ~ Normal(0, 1)
+    c ~ reads_draw()
+    s ~ shifted_draw()
+    y .~ Normal.(c + s, 1.0)
+end
+
+# The program's data `x` and the innermost caller's `w`: `passes_on` binds
+# neither and passes the program's on; `binds_w` draws its own `w`, which
+# hides the program's.
+@rkppl reads_caller(n) = begin
+    rho = exp(w)
+    b[1:n] .~ Normal.(0, rho)
+    return sum(b) + sum(x)
+end
+@rkppl passes_on(n) = begin
+    m ~ reads_caller(n)
+    return m
+end
+@rkppl binds_w(n) = begin
+    w ~ Normal(0, 1)
+    v ~ reads_caller(n)
+    return v
+end
+
+const CALLER_NAMES = @rkppl begin
+    w ~ Normal(0, 1)
+    k ~ passes_on(2)
+    h ~ binds_w(3)
+    y .~ Normal.(k + h, 1.0)
+end
+
+# A local of a call the caller made, `z.b` (not its value `z`), and a submodel
+# called per plate cell that reads the caller's draw `u`, its data `x` and the
+# plate's index `i`.
+@rkppl reads_local() = begin
+    a ~ Normal(z.b, 1)
+    return a
+end
+@rkppl reads_cell(scale) = begin
+    e ~ Normal(u * x[i], scale)
+    return e
+end
+
+const CALLER_CELLS = @rkppl begin
+    u ~ Normal(0, 1)
+    z ~ half_scale(1.0)
+    q ~ reads_local()
+    @plate for i in eachindex(y)
+        col[i] ~ reads_cell(z)
+        y[i] ~ Normal(col[i] + q, 0.5)
+    end
+end
+
+# A local of the calls an earlier cell made, read at the cell's index.
+@rkppl reads_column() = begin
+    g ~ Normal(col[i].b, 1)
+    return g
+end
+
+const CELL_COLUMN = @rkppl begin
+    @plate for i in eachindex(y)
+        col[i] ~ half_scale(1.0)
+        d[i] ~ reads_column()
+        y[i] ~ Normal(d[i], col[i])
+    end
+end
+
+@testset "a submodel reads its caller's values" begin
+    halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
+    # The reported case: the body reads the program's draw `w`.
+    draws = map((0, 2, 5)) do n
+        y = [0.3 - 0.2 * i for i in 1:n]
+        w, c, s = 0.1, (; b = 0.2), (; b = -0.4)
+        reference = normal(w, 0, 1) + normal(c.b, 0, exp(w)) + normal(s.b, w, 2.0) +
+            sum(normal.(y, c.b + s.b, 1.0); init = 0.0)
+        values = (; w, c, s)
+        (CALLER_DRAW() | (; y), values, values, reference)
+    end
+    @test check(draws) == clean(quote
+        @wren function reads_draw(w)
+            b ~ WrenDists.Normal(0, exp(w))
+            return b
+        end
+        @wren function reads_draw_(w)
+            b ~ WrenDists.Normal(w, 2.0)
+            return b
+        end
+        @wren function model(y)
+            w ~ WrenDists.Normal(0, 1)
+            c_value = (c ~ reads_draw(w))
+            s_value = (s ~ reads_draw_(w))
+            @observe @iid y ~ WrenDists.Normal(c_value + s_value, 1.0)
+            return nothing
+        end
+    end)
+    # Through a call that binds neither name, and beside one that binds `w`.
+    names = map(((0, 0), (2, 1), (5, 3))) do (nx, ny)
+        x, y = [0.2 * i - 0.3 for i in 1:nx], [0.4 - 0.1 * i for i in 1:ny]
+        w, kb = 0.3, [0.1, -0.2]
+        hw, hb = -0.2, [0.3, 0.0, -0.1]
+        reference = normal(w, 0, 1) + sum(normal.(kb, 0, exp(w))) + normal(hw, 0, 1) +
+            sum(normal.(hb, 0, exp(hw))) +
+            sum(normal.(y, (sum(kb) + sum(x; init = 0.0)) + (sum(hb) + sum(x; init = 0.0)), 1.0);
+                init = 0.0)
+        values = (; w, k = (; m = (; b = kb)), h = (; w = hw, v = (; b = hb)))
+        (CALLER_NAMES(; x) | (; y), values, values, reference)
+    end
+    @test check(names) == clean(quote
+        @wren function reads_caller(n, w, x)
+            rho = exp(w)
+            @iid b ~ WrenDists.Normal(0, rho) size = n
+            return sum(b) + sum(x)
+        end
+        @wren function passes_on(n, w, x)
+            m_value = (m ~ reads_caller(n, w, x))
+            return m_value
+        end
+        @wren function binds_w(n, x)
+            w ~ WrenDists.Normal(0, 1)
+            v_value = (v ~ reads_caller(n, w, x))
+            return v_value
+        end
+        @wren function model(x, y)
+            w ~ WrenDists.Normal(0, 1)
+            k_value = (k ~ passes_on(2, w, x))
+            h_value = (h ~ binds_w(3, x))
+            @observe @iid y ~ WrenDists.Normal(k_value + h_value, 1.0)
+            return nothing
+        end
+    end)
+    # A local of a call, and calls per plate cell.
+    cells = map((0, 1, 4)) do n
+        x, y = [0.2 * i - 0.3 for i in 1:n], [0.5 - 0.15 * i for i in 1:n]
+        u, t, b, a = 0.6, 0.8, -0.3, 0.2
+        e = [0.1 * i - 0.2 for i in 1:n]
+        reference = normal(u, 0, 1) + halfnormal(t, 1.0) + normal(b, 0, 1) + normal(a, b, 1) +
+            sum(normal.(e, u .* x, t); init = 0.0) + sum(normal.(y, e .+ a, 0.5); init = 0.0)
+        wren = (; u, z = (; t, b), q = (; a), col = [vnt((; e = e[i])) for i in 1:n])
+        rkppl = (; u, z = (; t, b), q = (; a), col = (; e))
+        (CALLER_CELLS(; x) | (; y), wren, rkppl, reference)
+    end
+    @test check(cells) == clean(quote
+        @wren function half_scale_with_b(s)
+            t ~ WrenDists.HalfNormal(0.0, s)
+            b ~ WrenDists.Normal(0, 1)
+            return (; value = t, b = b)
+        end
+        @wren function reads_local(z_b)
+            a ~ WrenDists.Normal(z_b, 1)
+            return a
+        end
+        @wren function reads_cell(scale, i, u, x)
+            e ~ WrenDists.Normal(u * x[i], scale)
+            return e
+        end
+        @wren function model(y, x)
+            u ~ WrenDists.Normal(0, 1)
+            z_parts = (z ~ half_scale_with_b(1.0))
+            z_value = z_parts.value
+            q_value = (q ~ reads_local(z_parts.b))
+            col = Vector{Any}(undef, length(y))
+            col_value = Vector{Float64}(undef, length(y))
+            for i = eachindex(y)
+                col_value[i] = (col[i] ~ reads_cell(z_value, i, u, x))
+                @observe y[i] ~ WrenDists.Normal(col_value[i] + q_value, 0.5)
+            end
+            return nothing
+        end
+    end)
+    # A column of an earlier cell's calls, `col[i].b`.
+    column = map((0, 1, 4)) do n
+        y = [0.5 - 0.15 * i for i in 1:n]
+        t, b, g = [0.5 + 0.1 * i for i in 1:n], [0.2 * i - 0.5 for i in 1:n], [0.1 - 0.05 * i for i in 1:n]
+        reference = sum(halfnormal.(t, 1.0); init = 0.0) + sum(normal.(b, 0, 1); init = 0.0) +
+            sum(normal.(g, b, 1); init = 0.0) + sum(normal.(y, g, t); init = 0.0)
+        # No cells leave no parameters, and Wren builds no gradient of a
+        # model without any (snag Wren/wren-vecmodel-ze-da8efe03): empty
+        # values check the density alone.
+        wren = n == 0 ? (;) :
+            (; col = [vnt((; t = t[i], b = b[i])) for i in 1:n], d = [vnt((; g = g[i])) for i in 1:n])
+        (CELL_COLUMN() | (; y), wren, (; col = (; t, b), d = (; g)), reference)
+    end
+    @test check(column) == clean(quote
+        @wren function half_scale_with_b(s)
+            t ~ WrenDists.HalfNormal(0.0, s)
+            b ~ WrenDists.Normal(0, 1)
+            return (; value = t, b = b)
+        end
+        @wren function reads_column(col_b, i)
+            g ~ WrenDists.Normal(col_b[i], 1)
+            return g
+        end
+        @wren function model(y)
+            col = Vector{Any}(undef, length(y))
+            col_value = Vector{Float64}(undef, length(y))
+            col_b = Vector{Float64}(undef, length(y))
+            d = Vector{Any}(undef, length(y))
+            d_value = Vector{Float64}(undef, length(y))
+            for i = eachindex(y)
+                col_parts = (col[i] ~ half_scale_with_b(1.0))
+                col_value[i] = col_parts.value
+                col_b[i] = col_parts.b
+                d_value[i] = (d[i] ~ reads_column(col_b, i))
+                @observe y[i] ~ WrenDists.Normal(d_value[i], col_value[i])
+            end
+            return nothing
+        end
+    end)
+    # A captured program states each call as its bound plan does.
+    x, y = [0.1, 0.4], [0.2, -0.3]
+    @test wren_source(CALLER_DRAW | (; y)) == wren_source(CALLER_DRAW() | (; y))
+    @test wren_source(CALLER_NAMES | (; x, y)) == wren_source(CALLER_NAMES(; x) | (; y))
+    @test wren_source(CALLER_CELLS | (; x, y)) == wren_source(CALLER_CELLS(; x) | (; y))
+    @test wren_source(CELL_COLUMN | (; y)) == wren_source(CELL_COLUMN() | (; y))
+end
+
 # ── Integer and missing values in these constructs ─────────────────────────
 
 const PLATE_COUNTS = @rkppl begin
