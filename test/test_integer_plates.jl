@@ -129,6 +129,77 @@ end
     end
 end
 
+@testset "an observed integer indexes a data array as in Julia" begin
+    # `k` observed binds the caller's number, which reads one entry, as
+    # `centers[k]` does in Julia.
+    centers = [-2.0, 2.0]
+    inline = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Categorical(p)
+        y .~ Normal.(centers[k] .+ m, 0.8)
+    end
+    named = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Categorical(p)
+        r = centers[k]
+        y .~ Normal.(r .+ m, 0.8)
+    end
+    julia(k, m, y) = logpdf(Normal(0, 1), m) + log(W[k]) +
+        sum(logpdf.(Normal(centers[k] + m, 0.8), y))
+    for model in (inline, named), k in (1, 2), y in (Y, Float64[])
+        plan = model(; centers, p=W) | (; y, k)
+        built = build_kernel(plan)
+        joint = prepare_query(built, plan, :sampler)
+        sampler = prepare_sampler(built, plan, [0.3]; backend=BACKEND)
+        value, g = sampler_value_and_gradient!(sampler, zeros(1), [0.3])
+        @test joint([0.3]) ≈ julia(k, 0.3, y) rtol=1e-12
+        @test value ≈ julia(k, 0.3, y) rtol=1e-12
+        @test g ≈ fdgrad(u -> julia(k, only(u), y), [0.3]) rtol=1e-5 atol=1e-7
+    end
+    # The data's lengths are inputs of one program.
+    bodies = map(((centers, y),) -> begin
+            plan = inline(; centers, p=fill(1 / length(centers), length(centers))) | (; y, k=2)
+            Base.remove_linenums!(deepcopy(kernel_expr(plan, build_kernel(plan).layout)))
+        end, ((centers, Y), ([-2.0, 2.0, 0.5, 1.0], Y), (centers, repeat(Y, 4))))
+    @test all(==(first(bodies)), bodies)
+    # A declared array is read the same way.
+    sampled = @rkppl begin
+        mu[1:2] .~ Normal.(0, 5)
+        k ~ Categorical(p)
+        y .~ Normal.(mu[k], 1.0)
+    end
+    plan = sampled(; p=W) | (; y=Y, k=2)
+    built = build_kernel(plan)
+    joint = prepare_query(built, plan, :sampler)
+    sampler = prepare_sampler(built, plan, MU; backend=BACKEND)
+    julia_mu(mu) = sum(logpdf.(Normal(0, 5), mu)) + log(W[2]) + sum(logpdf.(Normal(mu[2], 1.0), Y))
+    value, g = sampler_value_and_gradient!(sampler, zeros(2), MU)
+    @test joint(MU) ≈ julia_mu(MU) rtol=1e-12
+    @test value ≈ julia_mu(MU) rtol=1e-12
+    @test g ≈ fdgrad(julia_mu, MU) rtol=1e-5 atol=1e-7
+    # The law observing `k` does not decide what it holds: an integer
+    # observed under a real law indexes as well.
+    real_law = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Normal(0, 1)
+        y .~ Normal.(centers[k] .+ m, 0.8)
+    end
+    plan = real_law(; centers) | (; y=Y, k=2)
+    built = build_kernel(plan)
+    @test prepare_query(built, plan, :likelihood)([0.3]) ≈
+        logpdf(Normal(0, 1), 2) + sum(logpdf.(Normal(centers[2] + 0.3, 0.8), Y)) rtol=1e-12
+    # refused: Julia's `centers[2.0]` and `centers[true]` throw, so an
+    # observed `Float64` or `Bool` is no index; a rebinding checks again.
+    @test_throws ReactiveKernelsPPL.ContractValidationError real_law(; centers) | (; y=Y, k=2.0)
+    @test_throws ReactiveKernelsPPL.ContractValidationError inline(; centers, p=W) | (; y=Y, k=2.0)
+    coin = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Bernoulli(0.5)
+        y .~ Normal.(centers[k] .+ m, 0.8)
+    end
+    @test_throws ReactiveKernelsPPL.ContractValidationError coin(; centers) | (; y=Y, k=true)
+end
+
 @testset "Gibbs draws a loop cell's integers like the declared array" begin
     rng = Xoshiro(20261117)
     n = 200

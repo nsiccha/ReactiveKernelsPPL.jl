@@ -4368,9 +4368,22 @@ function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
     end
     for i in ex.args[2:end]
         (i === :(:) || _is_endpoint_position(i) || _is_range_position(i)) && continue
-        _collect_assignment_refs!(refs, i, plan, label, bound)
+        _collect_position_refs!(refs, i, plan, label, bound)
     end
     return nothing
+end
+
+# The names a position reads. `end` and `begin` are the indexed array's
+# endpoints, never names, also beside a bound number (`v[end - n + 2]`).
+function _collect_position_refs!(refs, i, plan, label, bound::Bool)
+    _is_endpoint(i) && return nothing
+    if Meta.isexpr(i, :call) && _symbol_in(i.args[1], _ENDPOINT_OPS)
+        for a in i.args[2:end]
+            _collect_position_refs!(refs, a, plan, label, bound)
+        end
+        return nothing
+    end
+    return _collect_assignment_refs!(refs, i, plan, label, bound)
 end
 
 # A lazy branch (`c ? a : b`, `if`/`elseif`, `&&`, `||`) in a definition is
@@ -4479,9 +4492,12 @@ function _check_gather_index(ex::Expr, plan::StructuralPlan, label,
     idx = ex.args[2]
     names = _all_name_set(plan)
     for s in _expr_value_symbols(idx)
-        _reads_integer_index(plan, s, names, Set{Symbol}()) || _fail(label,
-            "gather `$(repr(ex))` indexes by $s, which reads a real-valued " *
-            "parameter; indices must be integers")
+        _reads_integer_index(plan, s, names, Set{Symbol}()) && continue
+        what = _symbol_in(s, plan.conditioned) ?
+            "is observed as a $(_observed_value_type(plan, s)), not an integer" :
+            "reads a real-valued parameter"
+        _fail(label, "gather `$(repr(ex))` indexes by $s, which $what; " *
+            "indices must be integers")
     end
     bound && idx isa Symbol && _data_check(plan) do plan
         # Bound or computed at binding, an index holding one array per entry
@@ -4508,6 +4524,8 @@ function _reads_integer_index(plan::StructuralPlan, s::Symbol, names, active::Se
     s in names || return true
     haskey(known, s) && return known[s]
     s in active && return false
+    # An observed number is the caller's, whatever law observes it.
+    _is_observed_scalar(plan, s) && return _observed_integer_index(plan, s)
     any(p -> p.name === s && _integer_parameter(p),
         (plan.parameters..., plan.array_parameters..., plan.plate_parameters...)) && return true
     i = findfirst(d -> d.name === s, plan.derived)
@@ -4520,6 +4538,22 @@ function _reads_integer_index(plan::StructuralPlan, s::Symbol, names, active::Se
         _expr_value_symbols(defn))
     delete!(active, s)
     return known[s] = ok
+end
+
+# An observed scalar's value is the caller's (`k ~ Categorical(w)`
+# conditioned on `k = 2`), so it indexes as a bound number does, when it is
+# an integer as Julia's indexing requires (a `Bool` is none); binding checks
+# it, and before binding nothing is known to refuse.
+function _observed_integer_index(plan::StructuralPlan, s::Symbol)
+    T = _observed_value_type(plan, s)
+    return T === nothing || T <: Integer && !(T <: Bool)
+end
+
+# The type of an observed declaration's bound value (an absent number: the
+# type it stands for), or `nothing` before binding.
+function _observed_value_type(plan::StructuralPlan, s::Symbol)
+    v = get(plan.columns, _conditioned_input(s), nothing)
+    return v === nothing ? nothing : _value_type(v)
 end
 
 # `s` names data alone: a raw column (any name the plan does not define),

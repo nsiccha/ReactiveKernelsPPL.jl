@@ -16745,14 +16745,18 @@ _literal_position(i) = i isa Integer || i === :end || i === :begin ||
     (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
         all(_literal_position, i.args[2:end]))
 # The same position through a number that stayed named because folding would
-# repeat it (`_fold_repeats`). A bound input (`n`) or a computed value is never
-# folded in here, so its name is no fixed position.
+# repeat it (`_fold_repeats`), or through a bound number's name (`n`), whose
+# value binding checks as a position (`_value_position_check`). Another
+# computed value is no fixed position.
 function _fixed_position(i, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
-    i isa Symbol && haskey(ctx.detmap, i) && i ∉ ctx.declaration_data &&
-        !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
-        return _definition_answer!(known, i) do
-            _fixed_position(ctx.detmap[i], ctx, known)
-        end
+    if i isa Symbol && haskey(ctx.detmap, i)
+        d = ctx.detmap[i]
+        _is_bound_value_call(d) && return !_is_bound_array_value_call(d)
+        i ∉ ctx.declaration_data && !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
+            return _definition_answer!(known, i) do
+                _fixed_position(d, ctx, known)
+            end
+    end
     return _literal_position(i) ||
         (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
             all(a -> _fixed_position(a, ctx, known), i.args[2:end]))

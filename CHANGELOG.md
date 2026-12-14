@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.13
+## 0.2.14
 
 **Breaking:** `@generate` is removed, and a model's generated quantities come
 from its activity analysis. An author does not mark them: whether an
@@ -93,6 +93,29 @@ not ask. `prepare_generated(bound, names)` prepares only the generated
 quantities `names`: it returns those and draws only what they read, so a
 site without a draw that they do not read does not stop them.
 `prepare_prior` draws every site and refuses when it is prepared, as before.
+
+## 0.2.13
+
+Two reads of data at a position the program decides at run time now give
+Julia's value; each was refused before, never computed wrongly.
+
+- An observed integer indexes as a sampled one does. With `k ~
+  Categorical(w)` conditioned on `k = 2`, `y .~ Normal.(centers[k], s)`,
+  `centers[k] .+ m`, `r = centers[k]` and a declared array's `mu[k]` read
+  entry 2, whatever law observes `k`. Before, binding refused them with
+  "indexes by k, which reads a real-valued parameter". An observed `2.0` or
+  `true` is no index in Julia, and binding refuses it with "is observed as a
+  Float64, not an integer".
+- An entry of data at a bound number's position, `v[n]` or `v[n - 1]` with
+  `n` bound as an integer, reads as written in a law argument, as it already
+  did in a definition. Before, lowering refused it ("does not read in a law
+  argument yet"), and so it refused the definition `r = v[n - 1]` that its
+  message suggested when `r` was read beside a sampled value (`r .+ m`).
+  An endpoint beside the number, `v[end - n + 2]` or `v[begin + n - 2]`,
+  reads its entry too, in a law or a definition; before, binding refused
+  even the definition with "references unknown name end". Like the
+  definition, an `n` that is no valid position raises Julia's own
+  `BoundsError` or `ArgumentError` when the density runs.
 
 ## 0.2.12
 
