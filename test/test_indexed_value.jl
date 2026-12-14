@@ -10,11 +10,14 @@ const _INDEXED_MODEL = @rkppl begin
     @plate for i in eachindex(group)
         offset[i] = a + z[group[i]]
     end
+    # The observation reads `a` and every `z`, so they are the packed
+    # coordinates the indexed values are evaluated over.
+    seen ~ Normal(a + sum(z), 1.0)
 end
 
 function _indexed_fixture(n)
     rows = [[1, 2], Int[], [2], [2, 1, 2]]
-    model = _INDEXED_MODEL(; group=collect(1:n), rows)
+    model = _INDEXED_MODEL(; group=collect(1:n), rows) | (; seen = 0.5)
     built = build_kernel(model)
     names = coordinate_names(built.layout)
     selected = [findfirst(==(:a), names), findfirst(==(Symbol("z.2")), names)]
