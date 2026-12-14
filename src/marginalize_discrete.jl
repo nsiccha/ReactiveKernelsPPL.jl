@@ -145,15 +145,10 @@ function _integer_marginal_program(plan, def)
     paths = _scope_name_paths(plan.submodel_scopes)
     values = _integer_columns_expr(_scope_namedtuple(Any[
         (get(paths, n, (n,)), v) for (n, v) in columns]))
-    elements = any(st -> _assigned_name(st) === :_ppl_integer_elements, statements)
-    record = elements ?
-        :((; values = $values, probabilities = _ppl_integer_probabilities,
-            elements = _ppl_integer_elements)) :
-        :((; values = $values, probabilities = _ppl_integer_probabilities))
-    push!(outer, :(_ppl_latents = (; parameters = $record)))
-    for target in (:_ppl_predictive, :_ppl_latents, :_ppl_integer_elements)
-        any(st -> _assigned_name(st) === target, statements) || continue
-        target === :_ppl_integer_elements && target ∉ dependent && continue
+    assigned(target) = any(st -> _assigned_name(st) === target, statements)
+    # One plate over the joint states holding `target` conditional on each,
+    # with the statements it needs; the result is its stacked columns.
+    function conditional_columns(target)
         conditional = Symbol(target, :_conditional)
         needed = Set([target])
         while true
@@ -171,20 +166,31 @@ function _integer_marginal_program(plan, def)
         conditional_loop = Expr(:do, Expr(:call, :plate, :(vec(_ppl_integer_states))),
             Expr(:->, Expr(:tuple, :_ppl_integer_state), conditional_body))
         push!(outer, :($conditional = $conditional_loop))
-        columns = Expr(:call, GlobalRef(@__MODULE__, :_integer_conditional_columns), conditional)
-        if target === :_ppl_predictive
-            push!(outer, :(_ppl_predictive = (;
-                _integer_mixture = (; probabilities = vec(_ppl_integer_probabilities),
-                    conditional = $columns))))
-        elseif target === :_ppl_integer_elements
-            # A trailing joint-state axis on every element record.
-            push!(outer, :(_ppl_integer_elements = $columns))
-        else
-            # Replace the integer-only record, rather than defining its port twice.
-            popat!(outer, findfirst(st -> _assigned_name(st) === :_ppl_latents, outer))
-            push!(outer, :(_ppl_latents = (; parameters = $record, _conditional = $columns)))
-        end
+        return Expr(:call, GlobalRef(@__MODULE__, :_integer_conditional_columns), conditional)
     end
+    if assigned(:_ppl_predictive)
+        recovered = conditional_columns(:_ppl_predictive)
+        push!(outer, :(_ppl_predictive = (;
+            _integer_mixture = (; probabilities = vec(_ppl_integer_probabilities),
+                conditional = $recovered))))
+    end
+    # A kernel is read in order, so the element record comes before the latent
+    # record that holds it. Its columns have a trailing joint-state axis.
+    if :_ppl_integer_elements in dependent
+        recovered = conditional_columns(:_ppl_integer_elements)
+        push!(outer, :(_ppl_integer_elements = $recovered))
+    end
+    record = assigned(:_ppl_integer_elements) ?
+        :((; values = $values, probabilities = _ppl_integer_probabilities,
+            elements = _ppl_integer_elements)) :
+        :((; values = $values, probabilities = _ppl_integer_probabilities))
+    latents = if assigned(:_ppl_latents)
+        recovered = conditional_columns(:_ppl_latents)
+        :((; parameters = $record, _conditional = $recovered))
+    else
+        :((; parameters = $record))
+    end
+    push!(outer, :(_ppl_latents = $latents))
     push!(outer, :(posterior = _ppl_integer_joint + log_jacobian))
     push!(outer, :(return posterior))
     return Expr(:(=), def.args[1], Expr(:block, outer...))
