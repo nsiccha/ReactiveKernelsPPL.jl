@@ -16,6 +16,40 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.8
+
+- Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
+  every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
+  `diagm(sd) * C`, `sd .* C`, `C .* sd`, `C * Diagonal(sd)`, `C .* sd'`,
+  `s * C` for a positive-support scalar `s`, bare `C`, `LowerTriangular(...)`,
+  and inline `Ref(...)` expressions), data-sized scales (`sd[1:K]` with `K`
+  bound as data alongside `LKJCholesky(K, η)`), and bound outcome matrices
+  (`eachrow(Y)`) paired with either `eachrow(hcat(mu1, ...))` or a matrix mean
+  (`eachrow(M)`).
+- Matrix-mean correlated outcomes (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M),
+  Ref(L))`) emit one data-independent program shared across bindings with
+  different `K` (no unrolling by `K`, zero per-row allocations under
+  `prepare_nonallocating`, and matching `jax_source` emission). Factors that
+  are not proven lower-triangular Cholesky factors, shadowed `Diagonal`/`diagm`
+  bindings, and width mismatches keep the general density or fail closed at
+  lowering/`bind_data`.
+- `LikelihoodSpec` adds trailing optional `joint_outcomes` and `factor_kind`
+  fields (defaulting to `nothing`, preserving corpus goldens for existing
+  models).
+- Translating a Wren model again reuses the preparation an earlier translation
+  made. The translations of one `@wren` definition with the same `loops` and the
+  same conditioned names share one owner, as the bindings of one `@rkppl` model
+  do without a `KernelBuildCache`: a fresh [`from_wren`](@ref) of a model, or of
+  another model of the definition with other data values or row counts, builds
+  on the last build and shares its sampler and workflow-query preparation. A
+  translation whose program or parameter count differs builds afresh. The owner
+  lives as long as the definition.
+- Preparing a query or sampler on a build no longer generates the build's
+  program again to check it: the build records that its own binding generated
+  it. The check for a possible `NumericalFailure` reads each compiled body, and
+  each function the build defined for the model, once per world instead of on
+  every preparation; an answer that read a mutable value is read again.
+
 ## 0.2.7
 
 `jax_source` translates a plate cell's `y[i] ~ MvNormal(mu, Sigma)` or
