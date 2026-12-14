@@ -196,11 +196,14 @@ end
 
 @testset "empty-domain malformed controls" begin
     data = (; y = [0.2])
+    # The law of `y` reads `z` in each refused model, so `z` is a parameter
+    # and its axes and prior arguments are checked.
     for axis in (:(1:-1), :(0:0), :(1:true))
         ast = quote
             z[$axis] .~ Normal.(0, 1)
             a ~ Normal(0, 1)
-            y .~ Normal.(a, 1)
+            s = _empty_domain_scale(z)
+            y .~ Normal.(a, s)
         end
         # refused: a declaration size is a nonnegative integer and is 1-based
         # (CONTRIBUTING.md preserves the authored Julia indexing).
@@ -220,7 +223,8 @@ end
     ast = quote
         z[1:0] .~ Normal.([0.0, 1.0], 1)
         a ~ Normal(0, 1)
-        y .~ Normal.(a, 1)
+        s = _empty_domain_scale(z)
+        y .~ Normal.(a, s)
     end
     # refused: a per-element prior vector whose length does not broadcast to
     # its array's (Julia's DimensionMismatch, `zeros(0) .+ [0.0, 1.0]`).
@@ -231,7 +235,8 @@ end
     ast = quote
         z[1:0] .~ Normal.([0.0], 1)
         a ~ Normal(0, 1)
-        y .~ Normal.(a, 1)
+        s = _empty_domain_scale(z)
+        y .~ Normal.(a, s)
     end
     singleton = build_kernel(bind_data(lower_rkppl(ast, data; conditioned = data),
         Dict{Symbol,Any}(pairs(data))))
@@ -239,7 +244,8 @@ end
     ast = quote
         z[1:length(levels(g)) - 2] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
-        y .~ Normal.(a, 1)
+        s = _empty_domain_scale(z)
+        y .~ Normal.(a, s)
     end
     bad = Dict{Symbol,Any}(:y => [0.2], :g => [1])
     # refused: the declared count is negative on the bound data.

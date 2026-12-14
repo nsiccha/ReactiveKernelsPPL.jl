@@ -137,8 +137,13 @@ end
         (:(Bernoulli(p)), (; p = 0.3), 0:1, Bernoulli(0.3)),
         (:(Categorical(p)), (; p = [0.2, 0.3, 0.5]), 1:3, Categorical([0.2, 0.3, 0.5])),
         (:(DiscreteUniform(lo, hi)), (; lo = -2, hi = 3), -2:3, DiscreteUniform(-2, 3)))
-        model = RKPPLModel(quote k ~ $rhs end, @__MODULE__)
-        plan = bind_data(model(; data...))
+        # The observation `seen` reads `k`, so `k` is an integer parameter with
+        # a prior density.
+        model = RKPPLModel(quote
+            k ~ $rhs
+            seen ~ Normal(k, 1.0)
+        end, @__MODULE__)
+        plan = model(; data...) | (; seen = 0.5)
         built = build_kernel(plan)
         q = prepare_query(built, plan, :prior)
         @test built.layout.total == 0
