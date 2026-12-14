@@ -736,6 +736,13 @@ end
 # that meets one column or parameter many times reads it once.
 _column_metadata(plan::StructuralPlan, name::Symbol) =
     _data_fact(plan -> _OS.value_info(plan.columns[name]), plan, (:column, name))
+# The type of the number an observed scalar declaration binds (an absent one:
+# the type it stands for), or `nothing` when it binds none.
+_observed_number_type(plan::StructuralPlan, name::Symbol) =
+    _data_fact(plan, (:observed_number_type, name)) do plan
+        v = get(plan.columns, _conditioned_input(name), nothing)
+        v isa Number ? _value_type(v) : nothing
+    end
 _bound_array_dims(plan::StructuralPlan, p::ArrayParameter, within::Set{Symbol}) =
     _data_fact(plan, (:array_dims, p.name, within)) do plan
         p.family === :external ?
@@ -1043,7 +1050,15 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
             end
         end
         i = findfirst(p -> p.name === ex, plan.parameters)
-        i === nothing || return _parameter_metadata(plan.parameters[i], Any[])
+        if i !== nothing
+            # An observed scalar is the caller's number as bound
+            # (`_conditioned_value_statements`): `k = 2` reads `centers[k]`
+            # as one entry.
+            T = data_axes && _symbol_in(ex, plan.conditioned) ?
+                _observed_number_type(plan, ex) : nothing
+            T === nothing || return _OS.scalar_info(T)
+            return _parameter_metadata(plan.parameters[i], Any[])
+        end
         d = _find_definition(plan, ex; derived = data_axes || symbolic_data)
         d === nothing && return _OS.ValueInfo()
         key = (ex, data_axes, symbolic_data, throw_conflicts)
@@ -1369,7 +1384,13 @@ _is_row_index(plan::StructuralPlan, i) =
 _integer_index_parameter(plan::StructuralPlan, i) = i isa Symbol &&
     any(p -> p.name === i, _integer_parameters(plan))
 _is_integer_position(plan::StructuralPlan, i) =
-    _integer_index_parameter(plan, i) && !_is_array_param(plan, i)
+    _integer_index_parameter(plan, i) && !_is_array_param(plan, i) ||
+    _is_observed_scalar(plan, i)
+# A scalar declaration the caller observes (`k ~ Categorical(w)` conditioned
+# on `k = 2`) binds one number, which reads one position as a bound number
+# does; binding checks that it is an integer (`_observed_integer_index`).
+_is_observed_scalar(plan::StructuralPlan, i) = i isa Symbol &&
+    _symbol_in(i, plan.conditioned) && any(p -> p.name === i, plan.parameters)
 function _integer_column_definition(plan::StructuralPlan, i::Symbol)
     for d in plan.derived
         d.name === i && return d.expr
