@@ -1230,6 +1230,8 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # A recurrence a submodel holds is named by its author path (`z.x`) and
     # lowers under the local's private identifier.
     marginalized = Symbol[_marginalized_identifier(x, ctx) for x in m.marginalized]
+    # A latent that reaches no likelihood term is drawn, not integrated out.
+    setdiff!(marginalized, draw_source.generated)
     integer_marginals = _integer_marginal_names(ast, marginalized)
     marginalized = setdiff(marginalized, integer_marginals)
     # Filter values a `marginalize` call names (`predictive`, `filtered`).

@@ -62,14 +62,71 @@ function _activity_cell_locals(index::Symbol, cell::Expr)
     return locals
 end
 
-# An unnormalized restriction's mass is a density factor on whatever its law
-# and bounds read. Over the model's inputs alone that mass is a constant.
-function _moving_restriction(rhs, written, key)
-    restricted(e) = e isa Expr && (((Meta.isexpr(e, :call) || _is_dotted_call(e)) &&
-        first(e.args) === :restricted) || any(restricted, e.args))
-    restricted(rhs) || return false
-    return any(r -> key(r) in written, _statement_value_reads!(Set{Symbol}(), rhs))
+# `restricted(law, lower, upper)` or its broadcast: the law and its bounds.
+function _restriction(rhs)
+    rhs isa Expr || return nothing
+    dotted = _is_dotted_call(rhs)
+    (Meta.isexpr(rhs, :call) || dotted) && first(rhs.args) === :restricted || return nothing
+    args = dotted ? rhs.args[2].args : rhs.args[2:end]
+    length(args) == 3 && !any(a -> Meta.isexpr(a, :parameters) || Meta.isexpr(a, :kw), args) ||
+        return nothing
+    return (; dotted, law = args[1], lower = args[2], upper = args[3])
 end
+
+_restriction_number(b) = b isa Real ? Float64(b) : b === :Inf ? Inf :
+    Meta.isexpr(b, :call, 2) && b.args[1] in (:-, :+) ?
+        (v = _restriction_number(b.args[2]); v === nothing ? nothing : b.args[1] === :- ? -v : v) :
+    nothing
+
+# One half of a symmetric law, cut at its literal location: half its mass,
+# whatever its other arguments are.
+function _symmetric_half(r)
+    law = r.law
+    dotted = _is_dotted_call(law)
+    Meta.isexpr(law, :call) || dotted || return false
+    head = first(law.args)
+    head isa Symbol && haskey(_TRUNCATED_BASES, head) || return false
+    args = dotted ? law.args[2].args : law.args[2:end]
+    any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args) && return false
+    position = last(_TRUNCATED_BASES[head])
+    location = length(args) >= position ? _restriction_number(args[position]) : 0.0
+    location isa Float64 && isfinite(location) || return false
+    lower, upper = _restriction_number(r.lower), _restriction_number(r.upper)
+    return (lower == location && upper == Inf) || (lower == -Inf && upper == location)
+end
+
+# The mass an unnormalized restriction keeps is a factor of the density on
+# everything its law and bounds read. It is a constant when they read the
+# model's inputs alone, and when the restriction keeps one half of a symmetric
+# law. `moves(name)` says whether a name is a value the model samples or
+# computes. Any other restriction's mass moves with what it reads.
+function _moving_restriction(rhs, moves)
+    rhs isa Expr || return false
+    r = _restriction(rhs)
+    if r === nothing
+        rhs.head in (:quote, :inert) && return false
+        return any(a -> _moving_restriction(a, moves), rhs.args)
+    end
+    any(moves, _statement_value_reads!(Set{Symbol}(), rhs)) || return false
+    return !_symmetric_half(r)
+end
+
+_has_restriction(rhs) = rhs isa Expr && !(rhs.head in (:quote, :inert)) &&
+    (_restriction(rhs) !== nothing || any(_has_restriction, rhs.args))
+
+# A restriction whose mass is a constant is the truncated law, up to that
+# constant: the law a draw of it uses.
+function _normalized_restriction(rhs)
+    rhs isa Expr && !(rhs.head in (:quote, :inert)) || return rhs
+    r = _restriction(rhs)
+    r === nothing && return Expr(rhs.head, map(_normalized_restriction, rhs.args)...)
+    return r.dotted ? Expr(:., :truncated, Expr(:tuple, r.law, r.lower, r.upper)) :
+        Expr(:call, :truncated, r.law, r.lower, r.upper)
+end
+
+# `raw` with its statement `body`, found below its documentation, replaced.
+_with_statement(raw, body, new) = raw === body ? new :
+    Expr(raw.head, raw.args[1:end-1]..., _with_statement(raw.args[end], body, new))
 
 function _activity_statements!(out, st, scope, ctx)
     loop = _plate_loop(st)
@@ -97,9 +154,12 @@ function _activity_statements!(out, st, scope, ctx)
             # A law on an observation, on a value another statement already
             # gives, or on an input is a term of the density, and so is a
             # restriction whose mass moves. A term reads the value it scores.
-            term = any(k -> k in ctx.observed || k in ctx.inputs || k in ctx.written, outputs) ||
-                _moving_restriction(body.args[3], ctx.written, key)
+            moves = n -> (k = key(n); k in ctx.written && !(k in ctx.observed) && !(k in ctx.inputs))
+            moving = _moving_restriction(body.args[3], moves)
+            term = moving || any(k -> k in ctx.observed || k in ctx.inputs || k in ctx.written, outputs)
             term || filter!(r -> !(r in outputs), reads)
+            moving || !_has_restriction(body.args[3]) || (ctx.normalized[st] = _with_statement(st, body,
+                Expr(body.head, body.args[1], body.args[2], _normalized_restriction(body.args[3]))))
             append!(reads, domain)
             union!(ctx.written, outputs)
             push!(out, _ActivityStatement(st, term ? :term : :sample, outputs, reads))
@@ -137,7 +197,8 @@ end
 # The statements of `ast` and, for each, whether it is generated. `inputs` are
 # the names the caller supplies and `observed` those it conditions on.
 function _activity_roles(ast::Expr, inputs, observed)
-    ctx = (; inputs, observed, written = Set{Any}(), plates = Ref(0))
+    ctx = (; inputs, observed, written = Set{Any}(), plates = Ref(0),
+        normalized = IdDict{Any,Any}())
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
     writers = Dict{Any,Vector{Int}}()
@@ -169,26 +230,36 @@ function _activity_roles(ast::Expr, inputs, observed)
             fitted[j] || generated[j] || statements[j].kind !== :define || push!(queue, j)
         end
     end
-    return statements, generated
+    return (; statements, fitted, generated, normalized = ctx.normalized)
 end
 
-# The program without the statements in `removed`. A plate whose cell keeps
-# no statement is removed with them.
-function _without_statements(st, removed::Base.IdSet)
-    st in removed && return nothing
+# The program with each statement, those of its plates' cells included, passed
+# through `f`, which returns it, its replacement, or `nothing` to remove it.
+# A plate whose cell keeps no statement is removed. An unchanged statement is
+# returned as it is.
+function _map_statements(f, st)
     loop = _plate_loop(st)
-    loop === nothing && return st
+    loop === nothing && return f(st)
     body = Any[]
     changed = false
     for s in loop.args[2].args
-        kept = _without_statements(s, removed)
-        kept === nothing ? (changed = true) : push!(body, kept)
+        kept = _map_statements(f, s)
         kept === s || (changed = true)
+        kept === nothing || push!(body, kept)
     end
     changed || return st
     all(s -> s isa LineNumberNode, body) && return nothing
     return Expr(:macrocall, st.args[1], st.args[2],
         Expr(:for, loop.args[1], Expr(:block, body...)))
+end
+
+function _map_program(f, ast::Expr)
+    out = Expr(:block)
+    for st in ast.args
+        kept = _map_statements(f, st)
+        kept === nothing || push!(out.args, kept)
+    end
+    return out
 end
 
 # The authored program a draw reads, as lowering expanded it, and the program
@@ -197,32 +268,37 @@ end
 # response is no observation. One that is generated is neither an input nor
 # an observation afterwards, and is removed from both sets.
 function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}())
-    statements, generated = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted))
+    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted))
     removed = Base.IdSet{Any}()
-    names = Symbol[]
+    # Each model name in statement order, under the first role a statement
+    # gives it: one written by a fitted statement is fitted.
+    role = Dict{Symbol,Symbol}()
+    names = (; fitted = Symbol[], generated = Symbol[], unreached = Symbol[])
     sites = Symbol[]
-    for (k, s) in enumerate(statements)
-        generated[k] || continue
-        push!(removed, s.raw)
+    for (k, s) in enumerate(roles.statements)
+        kind = roles.generated[k] ? :generated : roles.fitted[k] ? :fitted : :unreached
+        kind === :generated && push!(removed, s.raw)
         for out in s.outputs
             out isa Symbol || continue
-            out in names || push!(names, out)
-            s.kind === :sample && !(out in sites) && push!(sites, out)
+            kind === :generated && s.kind === :sample && !(out in sites) && push!(sites, out)
+            out in omitted || !(out in observed || out in inputs) || continue
+            haskey(role, out) && continue
+            role[out] = kind
+            push!(getfield(names, kind), out)
         end
     end
     fitted = ast
     fitted_scopes = scopes
     if !isempty(removed)
-        fitted = Expr(:block)
-        for st in ast.args
-            kept = _without_statements(st, removed)
-            kept === nothing || push!(fitted.args, kept)
-        end
-        fitted_scopes = filter(s -> s.binding ∉ names, scopes)
+        fitted = _map_program(st -> st in removed ? nothing : st, ast)
+        fitted_scopes = filter(s -> s.binding ∉ names.generated, scopes)
         setdiff!(inputs, intersect(omitted, sites))
         setdiff!(observed, intersect(omitted, sites))
     end
-    source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes, names, sites)
+    draws = isempty(roles.normalized) ? ast :
+        _map_program(st -> get(roles.normalized, st, st), ast)
+    source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
+        names.generated, sites, draws, names.fitted, names.unreached)
     return fitted, source, fitted_scopes
 end
 
@@ -255,12 +331,22 @@ function _generation_law(rhs, mod, names, site)
         head = first(rhs.args)
         if head isa Symbol && _builtin_rhs_head(head)
             head in (:flat, :Flat) && _sfail("draw at `$site`: an improper flat density has no normalized conditional generator")
-            head === :restricted && _sfail("draw at `$site`: a restricted density needs a normalized joint generation law")
+            head === :restricted && _sfail("draw at `$site`: the mass of this restricted density " *
+                "depends on values the model samples, so the site has no conditional draw; it needs a normalized joint generation law")
             # Name the public package in the executable expression. Extensions
             # can provide a constructor without binding their module in Main.
             _generation_constructor(Val(head))
             ctor = :($(GlobalRef(@__MODULE__, :_generation_constructor))(Val($(QuoteNode(head)))))
             args = dotted ? rhs.args[2].args : rhs.args[2:end]
+            if head === :truncated && length(args) == 3 && _flat_law(first(args))
+                # A flat density between two finite bounds is uniform there.
+                _generation_constructor(Val(:Uniform))
+                uniform = :($(GlobalRef(@__MODULE__, :_generation_constructor))(Val(:Uniform)))
+                bounds = Any[_resolve_module_calls(a, mod, names, site) for a in args[2:3]]
+                flat = GlobalRef(@__MODULE__, :_bounded_flat)
+                return dotted ? Expr(:., flat, Expr(:tuple, uniform, bounds...)) :
+                    Expr(:call, flat, uniform, bounds...)
+            end
             vals = if head in (:truncated, :Ordered)
                 Any[_generation_law(first(args), mod, names, site),
                     (_resolve_module_calls(a, mod, names, site) for a in args[2:end])...]
@@ -271,6 +357,13 @@ function _generation_law(rhs, mod, names, site)
         end
     end
     return _resolve_module_calls(rhs, mod, names, site)
+end
+
+_flat_law(law) = (Meta.isexpr(law, :call) || _is_dotted_call(law)) && first(law.args) in (:flat, :Flat)
+function _bounded_flat(uniform, lower, upper)
+    isfinite(lower) && isfinite(upper) || throw(ArgumentError(
+        "a flat density on ($lower, $upper) is improper and has no draw"))
+    return uniform(lower, upper)
 end
 
 # The axes on a declaration describe the output domain. Broadcast a shared
@@ -340,6 +433,13 @@ struct _NativeDrawQuery{Role,F,D,L}
     inputs::D
     layout::L
     paths::Dict{Symbol,Tuple{Vararg{Symbol}}}
+    # A generated query draws the `sites`. For each set of them that a caller
+    # supplies with its parameter draw, one program reads those values and
+    # draws the others, prepared from `plan` when it is first asked for.
+    sites::Vector{Symbol}
+    plan::StructuralPlan
+    variants::Dict{Tuple{Vararg{Symbol}},Any}
+    lock::ReentrantLock
 end
 
 # Read one physical site or an axis from the current binding, including the
@@ -602,8 +702,9 @@ end
 # A native draw of the authored program. `:prior` draws every unobserved
 # sampled site jointly: the sampler's parameters and the sampled generated
 # quantities. `:generated` draws the generated quantities that activity
-# analysis found (`_draw_source`) at a supplied parameter draw.
-function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
+# analysis found (`_draw_source`) at a supplied parameter draw. It reads the
+# sites in `given` from that draw, beside the parameters, and draws the rest.
+function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
@@ -614,14 +715,15 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
     # individual declaration can be sampled.
     prior && any(p -> p.name ∉ observed, plan.factors) &&
         _sfail("the prior has a density factor on a computed value; supply a normalized joint generation law")
-    fitted, order = _draw_declarations(src.model.args, observed;
+    fitted, order = _draw_declarations(src.draws.args, observed;
         factors = Set(p.name for p in plan.factors))
     parameters = Set(e.name for e in layout.entries)
     drawn = Set(src.generated_sites)
+    supplied = Set{Symbol}(given)
     # The sampled columns each plate's cell draws: in a prior draw every
-    # unobserved one, at a parameter draw the generated ones. The others are
-    # read from the parameters.
-    keep = prior ? (n -> n ∉ observed) : (n -> n in drawn)
+    # unobserved one, at a parameter draw the generated ones the caller did
+    # not supply. The others are read from the parameter draw.
+    keep = prior ? (n -> n ∉ observed) : (n -> n in drawn && !(n in supplied))
     fitted_plates = Dict{Symbol,Any}()
     for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
         kept = _draw_fitted_plate(st, keep)
@@ -637,8 +739,14 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
     # identifier for its return and for that local.
     paths = _scope_name_paths(src.scopes)
     roots = Set(s.binding for s in src.scopes if length(s.path) == 1)
+    # A draw names a submodel call's sampled locals by their author path, as
+    # the sampler's constrained draw does: the call's name holds their record.
+    # A generated call that samples is returned as that record, and a
+    # definition names its returned value where one is wanted.
+    records = Set{Symbol}(first(paths[n]) for n in drawn if haskey(paths, n))
     outputs = prior ? [n for n in order if n in sites] :
-        [n for n in src.generated if !haskey(paths, n) || n in roots]
+        [n for n in src.generated
+            if (haskey(paths, n) ? n in roots || n in drawn : !(n in records))]
     for n in (prior ? sites : drawn)
         haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
     end
@@ -651,7 +759,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
     function valueof(n, inputs, fitted_column)
         if haskey(plates, n)
             plates[n]
-        elseif !prior && n in parameters
+        elseif !prior && (n in parameters || n in supplied)
             Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
         elseif n in observed || !haskey(fitted, n)
             push!(inputs, n)
@@ -704,7 +812,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}) where {R}
     program = isempty(cells) ? compiled : ReactiveKernels._ArrayFunction(compiled)
     merge!(paths, layout.name_paths)
     return _NativeDrawQuery{R,typeof(program),typeof(values),typeof(layout)}(
-        program, values, layout, paths)
+        program, values, layout, paths, copy(src.generated_sites), plan,
+        Dict{Tuple{Vararg{Symbol}},Any}(), ReentrantLock())
 end
 
 """
@@ -735,6 +844,12 @@ their constrained NamedTuple. It returns every generated quantity under its
 authored name, drawn in dependency order and once per `@plate` cell, using a
 copy of the RNG. A model with nothing observed has no coordinates: call
 `q(Float64[], rng)`, or use [`prepare_prior`](@ref).
+
+A `draw` that also names generated sampled sites supplies their values: the
+query reads them, draws the other sites from them and recomputes every
+generated definition. A value drawn on one binding, such as a new group's
+effect, is reused on another this way. [`authored_roles`](@ref) lists the
+generated quantities without drawing them.
 """
 prepare_generated(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:generated))
 prepare_generated(bound::RKPPLBoundModel) = prepare_generated(bind_data(bound))
@@ -750,8 +865,54 @@ function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
     return Base.invokelatest(map, _ -> _prior_draw(q, stream), 1:count)
 end
 (q::_NativeDrawQuery{:generated})(u::AbstractVector, rng) = q(constrain(q.layout, u), rng)
-(q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng) = _draw_values(q,
-    Base.invokelatest(q.program, copy(rng), q.inputs, _flat_draw_values(q.layout, draw)))
+function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng)
+    given = Tuple(n for n in q.sites
+        if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
+    isempty(given) && return _generated_draw(q, draw, (;), rng)
+    variant = lock(q.lock) do
+        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given),
+            q.variants, given)
+    end
+    values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
+    return _generated_draw(variant, draw, values, rng)
+end
+_generated_draw(q, draw, given, rng) = _draw_values(q, Base.invokelatest(q.program, copy(rng),
+    q.inputs, merge(_flat_draw_values(q.layout, draw), given)))
+
+"""
+    authored_roles(source) -> (; observed, fitted, generated, unreached)
+
+The role of each name the model's author wrote, in authoring order, as the
+model's activity analysis found it when the model lowered:
+
+- `observed`: the sampled sites the caller conditioned on.
+- `fitted`: the names a likelihood term reaches through any chain of values:
+  the sampler's parameters and the definitions between them and the terms.
+- `generated`: the generated quantities, which [`prepare_generated`](@ref)
+  draws: the sampled sites that reach no likelihood term and the definitions
+  that read one of them.
+- `unreached`: the definitions that no likelihood term reads and that read no
+  draw. A query computes one when it asks for it.
+
+A likelihood term is an observation's law, a law on a value another statement
+gives, or a restriction whose mass depends on a value the model samples. A
+name a submodel holds is listed by its author path (`Symbol("z.x")`). `source`
+is a bound plan or a binding. Nothing is built or drawn.
+"""
+function authored_roles(plan::StructuralPlan)
+    src = plan.draw_source
+    src === nothing && throw(ContractValidationError(
+        "[authored_roles] the plan has no authored `@rkppl` program to read " *
+        "(it was not lowered by `lower_rkppl`)"))
+    paths = _scope_name_paths(src.scopes)
+    order = _authored_names!(Symbol[], Dict{Symbol,Any}(), src.model.args)
+    pick(names) = (set = Set{Symbol}(names);
+        Symbol[haskey(paths, n) ? Symbol(join(paths[n], '.')) : n
+            for n in order if n in set && (haskey(paths, n) || !_internal_name(n))])
+    return (; observed = pick(src.observed), fitted = pick(src.fitted),
+        generated = pick(src.generated), unreached = pick(src.unreached))
+end
+authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))
 
 function ReactiveKernels.code_expr(q::_NativeDrawQuery)
     f = q.program

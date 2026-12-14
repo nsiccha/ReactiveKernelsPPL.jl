@@ -1187,6 +1187,13 @@ struct _DrawSource
     # in statement order, and those of them a `~` draws (`_draw_source`).
     generated::Vector{Symbol}
     generated_sites::Vector{Symbol}
+    # The program a draw runs: `model`, with each restriction whose mass is a
+    # constant as its normalized law.
+    draws::Expr
+    # The other names the model writes: those a likelihood term reaches, and
+    # the definitions that none reaches and that read no draw.
+    fitted::Vector{Symbol}
+    unreached::Vector{Symbol}
 end
 
 """
