@@ -156,7 +156,13 @@ end
         density(bind_data(lower_rkppl(program, data; conditioned = (name,),
             mod = @__MODULE__), data))
     end
-    @test response(:none) == response(:normal) == response(:past)
+    # A response named after the density its program calls (`normal`) gets a
+    # renamed cell variable, so its sum may round differently.
+    a = 0.2 * cos(1)
+    expected = -(a^2 + sum(abs2, Y5.y .- a) + 6log(2pi)) / 2
+    for name in (:past, :none, :normal)
+        @test response(name) ≈ expected
+    end
 end
 
 end
