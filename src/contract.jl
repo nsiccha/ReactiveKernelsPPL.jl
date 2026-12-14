@@ -1954,10 +1954,53 @@ function validate_data(plan::StructuralPlan)
         _validate_mixture_complement_support(r, plan)
     end
     _validate_plate_parameters_data(plan)
+    _validate_submodel_broadcasts(plan)
     for s in plan.scans
         _scan_length(plan, s)
     end
     return nothing
+end
+
+# A dotted submodel call `y .~ sm.(x, s)` is one call per entry of its axis,
+# and call `i` takes entry `i` of every array argument. Its plate cells read
+# `x[i]` only at the axis's indices, so binding checks the sizes Julia's
+# broadcast requires: each array an argument reads has the axis's size. A
+# size the bound data do not establish is not checked here.
+function _validate_submodel_broadcasts(plan::StructuralPlan)
+    for scope in plan.submodel_scopes
+        source = scope.source
+        source isa NamedTuple && haskey(source, :broadcast) || continue
+        b = source.broadcast
+        axis = _broadcast_value_size(plan, b.axis)
+        axis === nothing && continue
+        for name in b.operands
+            n = _broadcast_value_size(plan, name)
+            n === nothing || n == axis || _fail(name, "`$(b.statement)` " *
+                "broadcasts submodel `$(b.callee)`: one call per entry of " *
+                "`$(b.axis)`, of size $axis, each taking its entry of `$name`, " *
+                "of size $n. " * (prod(n) == 1 ?
+                    "Julia's broadcast would repeat that one entry for every " *
+                    "call, which this lowering refuses: bind a number instead, " :
+                    "Julia's broadcast throws a `DimensionMismatch` for these " *
+                    "sizes: ") *
+                "pass `Ref($name)` for every call to take the whole array, or " *
+                "write the calls with their indices in a `@plate`")
+        end
+    end
+    return nothing
+end
+
+# The bound size of a value a broadcast reads, or nothing when the data do
+# not establish it (an absent observation, an opaque value).
+function _broadcast_value_size(plan::StructuralPlan, name::Symbol)
+    if _symbol_haskey(plan.columns, name)
+        col = plan.columns[name]
+        return col isa AbstractArray ? size(col) : nothing
+    end
+    shape = _value_axes(plan, name, Set{Symbol}(); data_axes = true)
+    shape === nothing && return nothing
+    return Tuple(d isa Integer ? Int(d) : _array_dim_size(plan, name, name, d)
+        for d in shape)
 end
 
 # A latent plate owns its declared domain; aligned response uses must cover

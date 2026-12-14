@@ -154,6 +154,17 @@ admits scalar `~` / `=` statements over bare names; `col[i].b` reads local
 `b` at cell `i`, and `col.b` is the array of those locals. Loop variables
 remain scoped to their loop and cannot be read outside it.
 
+A dotted call is Julia's broadcast of the call: `y .~ sm.(x, s)` is one
+call per entry, `y[i] ~ sm(x[i], s)` for each `i`, and lowers as that
+`@plate` spelling. An array argument supplies entry `i`, a number is shared
+by every call, `Ref(v)` passes `v` whole, and keywords are passed unchanged.
+Each call owns its locals (`y[i].b`). The calls run over the entries of an
+observed left side, else of the first array argument; binding refuses an
+array argument of another size. With no array argument and no observed left
+side, `z .~ sm.(1.0)` is the one call `z ~ sm(1.0)`. An argument's shape is
+read from the program (data, declarations and definitions), and one the
+program does not show is refused.
+
 [`constrain`](@ref) and [`restore_draws`](@ref) return nested NamedTuples
 of sampled locals (`nt.z.b`, `nt.z.w.b`); [`coordinate_names`](@ref) uses
 dotted author paths. These draw containers omit deterministic locals,
@@ -1191,6 +1202,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
     ast = _authored_statements(source, data, m.mod)
+    ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
+        observed = union(data, observing),
+        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number))
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
@@ -1203,7 +1217,8 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
     scoped_values = Dict{Symbol,ColumnData}()
     ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true,
-        rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation)
+        rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation,
+        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number), broadcasts)
     merge!(values, scoped_values)
     used = Set{Symbol}()
     _all_symbols!(used, ast)
@@ -1644,6 +1659,10 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
     ast = _authored_statements(ast, data, mod)
+    ast, broadcasts = _broadcast_submodel_calls(ast, mod; data,
+        observed = union(data, observing),
+        scalar_data = values === nothing ? scalars : union(scalars,
+            Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)))
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
@@ -1652,7 +1671,9 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     setdiff!(data, primitive)
     union!(data, _conditioned_without_value(ast, observing, data, primitive))
     ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), mod)
-    ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation)
+    ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation,
+        scalar_data = values === nothing ? scalars : union(scalars,
+            Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)), broadcasts)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
@@ -4536,8 +4557,9 @@ function _module_binding(m::Module, s::Symbol, where, shown)
     v = getfield(m, s)
     v isa Module && _sfail("$where calls `$shown`, which is a module, not " *
                            "a function")
-    v isa RKPPLSubmodel && _sfail("$where calls submodel `$shown` with " *
-        "`=` — a submodel binds with `~` (`x ~ $shown(...)`)")
+    v isa RKPPLSubmodel && _sfail("$where calls submodel `$shown` inside an " *
+        "expression; a submodel call is a statement of its own: `x ~ $shown(...)`, " *
+        "or `x .~ $shown.(...)` for one call per entry")
     return GlobalRef(m, s)
 end
 
@@ -9693,10 +9715,10 @@ end
 # vector-shaped, so it accepts only a VECTORIZED callee whose logpdf consumes
 # the whole column — a stream submodel. A scalar callee (`y ~ Normal(...)`)
 # stays incompatible and is rejected downstream (`.~` required), and a latent
-# submodel on a data LHS is likewise incompatible. Two shapes are deliberately
-# left for later and NOT handled here: a scalar-observation LHS + scalar callee
-# (plain `~`, once scalar data columns exist) and an elementwise per-row
-# submodel broadcast as `y .~ sm.(x, g)`.
+# submodel on a data LHS is likewise incompatible. A scalar-observation LHS +
+# scalar callee (plain `~`, once scalar data columns exist) is left for later.
+# The elementwise call `y .~ sm.(x, g)` is rewritten into plate cells before
+# this expansion (`_broadcast_submodel_calls`).
 #
 # A `~` whose head is a distribution or unknown name passes through untouched —
 # the ordinary vocabulary/response screen still applies downstream.
@@ -9740,7 +9762,7 @@ function _reserve_submodel_names!(used::Set{Symbol}, ex, mod::Module,
         seen::Set{RKPPLSubmodel})
     ex isa Expr || return nothing
     if _is_sample(ex) || _is_broadcast_sample(ex)
-        sm = _resolve_submodel(ex.args[3], mod)
+        sm = _sampled_submodel(ex.args[3], mod)
         if sm !== nothing && !(sm in seen)
             push!(seen, sm)
             union!(used, _submodel_args(sm))
@@ -9781,6 +9803,254 @@ end
 _is_block_macro(st) = st isa Expr && st.head === :macrocall &&
     !isempty(st.args) && _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@scan"), Symbol("@generate")))
 
+# ── Elementwise submodel broadcasts (`y .~ sm.(x, s)`) ───────────────────
+# A dotted call of a submodel is Julia's broadcast of the call: submodel
+# calls follow standard broadcasting semantics, where `.~` marries scalars
+# with vectors (the user's feedback on decision `19hpqpr`, which named
+# `y .~ sm.(x, g)` the later elementwise case; decision `0qvzfus`: Julia
+# syntax means what it means in Julia, or it is refused). It is one call per
+# entry, `y[i] ~ sm(x[i], s)`: an array argument
+# supplies entry `i`, a number is shared by every call, `Ref(v)` passes `v`
+# whole, and keywords are passed unchanged (Julia broadcasts no keyword).
+# The statement is rewritten into that explicit plate-cell spelling before
+# any other pass reads the model, so it lowers exactly as
+# `@plate for i in eachindex(y); y[i] ~ sm(x[i], s); end` does, and each
+# call owns its locals per entry (`y[i].b`). With no array argument and no
+# observed left side, Julia's broadcast over numbers is one call:
+# `z .~ sm.(1.0)` is `z ~ sm(1.0)`.
+#
+# The lowering sees names, not values, so an argument's shape is read from
+# the program: numbers, scalar data and scalar declarations are shared; data
+# arrays (data names are columns unless bound to a number), declared arrays
+# and dotted expressions over them supply entries. A shape the lowering
+# cannot read is refused, naming `Ref` and the explicit spelling, rather
+# than guessed.
+
+"""The call `f(args...)` that a dotted call `f.(args...)` of a submodel
+broadcasts, or `nothing` when `rhs` is not a dotted call of a submodel."""
+function _dotted_submodel_call(rhs, mod::Module)
+    _is_dotted_call(rhs) || return nothing
+    call = Expr(:call, rhs.args[1], rhs.args[2].args...)
+    _resolve_submodel(call, mod) === nothing && return nothing
+    return call
+end
+
+# The submodel a sampling right side calls, plainly or dotted.
+_sampled_submodel(rhs, mod::Module) = _resolve_submodel(
+    something(_dotted_submodel_call(rhs, mod), rhs), mod)
+
+# A statement `lhs .~ f.(args...)` broadcasting submodel `f`: returns
+# `(statement, call)`, else nothing. A plain `lhs ~ f.(args...)` is refused:
+# the dotted call is one call per entry, which `.~` observes or draws.
+function _dotted_submodel_stmt(arg, mod::Module)
+    arg isa Expr && !_is_block_macro(arg) || return nothing
+    st = try
+        _unwrap_trivia(arg)
+    catch
+        return nothing
+    end
+    st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) || return nothing
+    call = _dotted_submodel_call(st.args[3], mod)
+    call === nothing && return nothing
+    lhs = st.args[2]
+    _is_sample(st) && _sfail("`$st`: `$(st.args[3])` broadcasts submodel " *
+        "`$(call.args[1])`, one call per entry, so its left side takes each " *
+        "entry with `.~`: `$lhs .~ $(st.args[3])`")
+    lhs isa Symbol || _sfail("`$st`: the left side of a broadcast submodel " *
+        "call is a name, which binds one call per entry (`y .~ sm.(x)`); for " *
+        "some entries write the calls in a plate, `@plate for i in …; " *
+        "$(_merge_stem(lhs))[i] ~ $(call.args[1])(…); end`")
+    return st, call
+end
+
+# What the program says about names an argument can read.
+struct _BroadcastShapes
+    observed::Set{Symbol}     # data and conditioned names: an observed left side
+    data::Set{Symbol}         # bound or named data (columns unless numbers)
+    scalar_data::Set{Symbol}  # data bound to numbers
+    scalars::Set{Symbol}      # scalar declarations
+    arrays::Set{Symbol}       # array declarations and plate outputs
+    defs::Dict{Symbol,Any}    # definitions `name = value`
+end
+
+# What `stmts`, the statements before a broadcast, declare and define.
+function _broadcast_shapes(stmts; observed, data, scalar_data)
+    scalars, arrays = Set{Symbol}(), Set{Symbol}()
+    defs = Dict{Symbol,Any}()
+    union!(arrays, (_merge_stem(d.lhs) for d in _complete_plate_declarations(stmts)))
+    for raw in stmts
+        raw isa Expr || continue
+        if _is_block_macro(raw)
+            if _is_cell_scan_block(raw)
+                union!(arrays, _scan_carried_arrays(raw))
+            end
+            continue
+        end
+        st = try
+            _unwrap_trivia(raw)
+        catch
+            continue
+        end
+        st isa Expr || continue
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+            defs[st.args[1]] = st.args[2]
+        elseif _is_sample(st) || _is_broadcast_sample(st)
+            lhs, rhs = st.args[2], st.args[3]
+            if lhs isa Symbol
+                _is_sample(st) && _scalar_sampling_constructor(rhs) && push!(scalars, lhs)
+            else
+                stem = _merge_stem(lhs)
+                stem isa Symbol && push!(arrays, stem)
+            end
+        end
+    end
+    return _BroadcastShapes(Set{Symbol}(observed), Set{Symbol}(data),
+        Set{Symbol}(scalar_data), scalars, arrays, defs)
+end
+
+# `:scalar`, `:array` or `:unknown`: how Julia's broadcast treats `ex`.
+function _broadcast_operand_shape(ex, s::_BroadcastShapes, active = Set{Symbol}())
+    ex isa Number && return :scalar
+    if ex isa Symbol
+        _symbol_in(ex, s.scalar_data) && return :scalar
+        _symbol_in(ex, s.data) && return :array
+        _symbol_in(ex, s.scalars) && return :scalar
+        _symbol_in(ex, s.arrays) && return :array
+        if _symbol_haskey(s.defs, ex) && !_symbol_in(ex, active)
+            push!(active, ex)
+            shape = _broadcast_operand_shape(s.defs[ex], s, active)
+            delete!(active, ex)
+            return shape
+        end
+        return :unknown
+    end
+    ex isa Expr || return :unknown
+    operands = if _is_dotted_call(ex)
+        ex.args[2].args
+    elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
+            _undotted_operator(ex.args[1]) !== nothing
+        ex.args[2:end]
+    else
+        nothing
+    end
+    if operands !== nothing
+        shapes = [_broadcast_operand_shape(a, s, active) for a in operands]
+        :unknown in shapes && return :unknown
+        return :array in shapes ? :array : :scalar
+    end
+    if ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol
+        f, args = ex.args[1], ex.args[2:end]
+        # A built-in reduction of one value is a number.
+        _symbol_in(f, REDUCTION_FNS) && length(args) == 1 &&
+            _broadcast_operand_shape(args[1], s, active) !== :unknown && return :scalar
+        shapes = [_broadcast_operand_shape(a, s, active) for a in args]
+        :unknown in shapes && return :unknown
+        if all(==(:scalar), shapes)
+            # Arithmetic and the elementwise vocabulary of numbers are numbers.
+            (_symbol_in(f, (:+, :-, :*, :/, :^)) || _symbol_in(f, ELEMENTWISE_FNS)) &&
+                return :scalar
+            return :unknown
+        end
+        # Julia's undotted scalar-array arithmetic that is defined: `2 * x`,
+        # `x * 2`, `x / 2` and `-x` are arrays.
+        f === :- && length(args) == 1 && return :array
+        f === :* && length(args) == 2 && :scalar in shapes && return :array
+        f === :/ && length(args) == 2 && shapes[2] === :scalar && return :array
+        return :unknown
+    end
+    return :unknown
+end
+
+# The array names an array-shaped argument reads, in reading order: every
+# one of them supplies entry `i` of each call, so binding checks that they
+# all have the axis's size (`_validate_submodel_broadcasts`).
+function _broadcast_array_names!(out::Vector{Symbol}, ex, s::_BroadcastShapes)
+    if ex isa Symbol
+        _broadcast_operand_shape(ex, s) === :array && !_symbol_in(ex, out) && push!(out, ex)
+    elseif ex isa Expr && _broadcast_operand_shape(ex, s) === :array
+        operands = _is_dotted_call(ex) ? ex.args[2].args : ex.args[2:end]
+        foreach(a -> _broadcast_array_names!(out, a, s), operands)
+    end
+    return out
+end
+
+# `lhs .~ f.(args...)` as the plate cells (or the one call) it means. The
+# plate's index variable keys the broadcast in `broadcasts`: the statement,
+# the axis the calls run over and the array names its arguments read.
+function _broadcast_submodel_plate(st::Expr, call::Expr, s::_BroadcastShapes,
+        broadcasts::AbstractDict)
+    lhs = st.args[2]::Symbol
+    ivar = ReactiveKernels._kernel_gensym(:_rkppl_broadcast_index)
+    axis = _symbol_in(lhs, s.observed) && !_symbol_in(lhs, s.scalar_data) ? lhs : nothing
+    args = Any[call.args[1]]
+    arrays = Symbol[]
+    for a in call.args[2:end]
+        if Meta.isexpr(a, :parameters)
+            push!(args, a)
+        elseif Meta.isexpr(a, :call, 2) && a.args[1] === :Ref
+            push!(args, a.args[2])
+        else
+            shape = _broadcast_operand_shape(a, s)
+            shape === :unknown && _sfail("`$st` broadcasts submodel " *
+                "`$(call.args[1])` over its arguments, so each argument is " *
+                "a number shared by every call or an array with one entry per " *
+                "call, and the model does not say which `$a` is. Pass a " *
+                "whole value to every call with `Ref($a)`, or write the " *
+                "calls in a plate: `@plate for i in eachindex(…); $lhs[i] ~ " *
+                "$(call.args[1])(…); end`")
+            if shape === :array
+                _broadcast_array_names!(arrays, a, s)
+                push!(args, Expr(:ref, a, ivar))
+            else
+                push!(args, a)
+            end
+        end
+    end
+    if axis === nothing
+        isempty(arrays) && return Expr(:call, :~, lhs, Expr(:call, args...))
+        axis = first(arrays)
+    end
+    broadcasts[ivar] = (statement = string(st), callee = call.args[1], axis,
+        operands = filter(!=(axis), arrays))
+    cell = Expr(:call, :~, Expr(:ref, lhs, ivar), Expr(:call, args...))
+    return Expr(:macrocall, Symbol("@plate"), LineNumberNode(0),
+        Expr(:for, Expr(:(=), ivar, Expr(:call, :eachindex, axis)), Expr(:block, cell)))
+end
+
+# Rewrite every model-scope `lhs .~ f.(args...)` (also in `@generate`) into
+# its plate. `observed`: data and conditioned names; `scalar_data`: data
+# bound to numbers. Returns the program and its broadcasts by index variable.
+function _broadcast_submodel_calls(ast::Expr, mod::Module; data, observed, scalar_data)
+    broadcasts = Dict{Symbol,Any}()
+    any(a -> _has_dotted_submodel(a, mod), ast.args) || return ast, broadcasts
+    out = Any[]
+    rewrite(raw, before) = _broadcast_submodel_rewrite(raw, mod, before, broadcasts;
+        data, observed, scalar_data)
+    for raw in ast.args
+        if _is_generate(raw)
+            body = Any[]
+            for child in _generated_statements(raw)
+                push!(body, rewrite(child, [out; body]))
+            end
+            push!(out, Expr(:macrocall, Symbol("@generate"), raw.args[2], Expr(:block, body...)))
+        else
+            push!(out, rewrite(raw, out))
+        end
+    end
+    return Expr(:block, out...), broadcasts
+end
+
+function _broadcast_submodel_rewrite(raw, mod, before, broadcasts; data, observed, scalar_data)
+    found = _dotted_submodel_stmt(raw, mod)
+    found === nothing && return raw
+    s = _broadcast_shapes(before; data, observed, scalar_data)
+    return _broadcast_submodel_plate(found..., s, broadcasts)
+end
+
+_has_dotted_submodel(raw, mod) = _is_generate(raw) ?
+    any(c -> _dotted_submodel_stmt(c, mod) !== nothing, _generated_statements(raw)) :
+    _dotted_submodel_stmt(raw, mod) !== nothing
+
 mutable struct _ScopeExpansion
     scopes::Vector{SubmodelScope}
     by_binding::Dict{Symbol,SubmodelScope}
@@ -9791,11 +10061,14 @@ mutable struct _ScopeExpansion
     bound_values::Union{Nothing,Dict{Symbol,ColumnData}}
     declared::Set{Symbol}
     documentation::Vector{RKPPLDocumentation}
+    scalar_data::Set{Symbol}
+    # Submodel broadcasts by plate index variable (`_broadcast_submodel_plate`).
+    broadcasts::Dict{Symbol,Any}
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,
         Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), nothing, Set{Symbol}(),
-        RKPPLDocumentation[])
+        RKPPLDocumentation[], Set{Symbol}(), Dict{Symbol,Any}())
 
 function _instantiate_documentation!(ctx::_ScopeExpansion, scope, sm)
     for (i, d) in pairs(ctx.documentation)
@@ -9893,7 +10166,8 @@ end
 
 function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
         with_scopes::Bool = false, rewrites = Expr[], fixes = Dict(), bound_values = nothing,
-        documentation = RKPPLDocumentation[])
+        documentation = RKPPLDocumentation[], scalar_data = Set{Symbol}(),
+        broadcasts = Dict{Symbol,Any}())
     if !any(_is_generate(a) || _stmt_is_submodel_call(a, mod) || _plate_has_submodel_cell(a, mod) for a in ast.args)
         isempty(rewrites) && isempty(fixes) || _sfail("merge scoped target matches no submodel declaration")
         return with_scopes ? (ast, SubmodelScope[]) : ast
@@ -9922,6 +10196,8 @@ function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
     ctx.fixes = Dict{Symbol,ColumnData}(fixes)
     ctx.bound_values = bound_values
     ctx.documentation = documentation
+    union!(ctx.scalar_data, scalar_data)
+    merge!(ctx.broadcasts, broadcasts)
     for arg in ast.args
         _expand_submodel_stmt!(out, arg, mod, data, ctx,
             RKPPLSubmodel[])
@@ -9950,6 +10226,14 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
                 enclosing)
         end
         push!(out, Expr(:macrocall, Symbol("@generate"), arg.args[2], Expr(:block, body...)))
+    elseif (found = _dotted_submodel_stmt(arg, mod)) !== nothing
+        # A body's dotted call (model-scope ones are rewritten before
+        # expansion), shaped by the statements expanded so far.
+        shapes = _broadcast_shapes(out; data, observed = data,
+            scalar_data = used.scalar_data)
+        _expand_submodel_stmt!(out, _broadcast_submodel_plate(found..., shapes,
+            used.broadcasts), mod,
+            data, used, chain; generated, enclosing)
     elseif _stmt_is_submodel_call(arg, mod)
         st = _unwrap_trivia(arg)
         sm, gen, returns, visible = _expand_one_submodel(st.args[2], st.args[3], mod,
@@ -10408,7 +10692,7 @@ function _stream_response(sm::RKPPLSubmodel, stmts, ret)
     # already defined, so it is not a slot to observe or sample at the call.
     any(st -> Meta.isexpr(st, :(=), 2) && st.args[1] === ret, stmts) && return nothing
     hits = findall(st -> st isa Expr && _is_broadcast_sample(st) &&
-        st.args[2] === ret, stmts)
+        st.args[2] === ret && _dotted_submodel_call(st.args[3], sm.mod) === nothing, stmts)
     isempty(hits) && return nothing
     length(hits) == 1 || _sfail("stream submodel `$(sm.name)`: return `$ret` " *
         "names more than one `.~` response")
@@ -10660,7 +10944,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
         return Expr(:for, spec, _resolve_submodel_stmt(st.args[2], sm, names; observes, generated))
     end
     if (_is_sample(st) || _is_broadcast_sample(st)) && _external_rhs(last(st.args)) &&
-            _resolve_submodel(last(st.args), sm.mod) === nothing
+            _sampled_submodel(last(st.args), sm.mod) === nothing
         rhs = st.args[3]
         resolved = rhs isa Symbol && rhs ∉ names ?
             _resolve_call_head(rhs, sm.mod, names, "submodel sampling RHS") :
@@ -10816,11 +11100,13 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     col = colref.args[1]::Symbol
     sm = _resolve_submodel(callexpr, mod)::RKPPLSubmodel
     _check_submodel_cycle(sm, chain)
+    # A broadcast's cells are named by the statement the author wrote.
+    broadcast = _symbol_get(used.broadcasts, ivar, nothing)
+    site = broadcast === nothing ? "$col[$ivar] ~ $(sm.name)(...)" : broadcast.statement
     callargs = _bind_submodel_arguments(callexpr, sm)
     length(callargs) == length(_submodel_args(sm)) || _sfail(
         "submodel `$(sm.name)` expects $(length(sm.argnames)) argument(s) " *
-        "$(Tuple(sm.argnames)), got $(length(callargs)) at `$col[$ivar] ~ " *
-        "$(sm.name)(...)`")
+        "$(Tuple(sm.argnames)), got $(length(callargs)) at `$site`")
     stmts, ret = _submodel_body_parts(sm)
     for st in stmts
         _all_symbols!(used.used, st)
@@ -10829,6 +11115,12 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     # A sized dotted draw keeps its axes through substitution. The cell
     # latent pass packs the declared shape at each index.
     for st in stmts
+        st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
+            (inner = _dotted_submodel_call(st.args[3], sm.mod)) !== nothing && _sfail(
+            "submodel `$(sm.name)` is called per cell (`$site`), and its body " *
+            "broadcasts submodel `$(inner.args[1])` in `$st`. A per-cell call " *
+            "passes one value per argument, so call `$(inner.args[1])` once: " *
+            "`$(st.args[2]) ~ $inner`")
         (st isa Expr && (_is_cell_scan_block(st) || _plate_loop(st) !== nothing ||
             (_is_broadcast_sample(st) && _cell_sized_lhs(_stmt_lhs(st)) &&
                 _stmt_lhs(st).args[1] isa Symbol && _is_cell_latent_object(st.args[3])) ||
@@ -10836,8 +11128,8 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
             (_is_sample(st) || _is_broadcast_sample(st) ||
                 (st.head === :(=) && length(st.args) == 2)) &&
             _stmt_lhs(st) isa Symbol)) || _sfail(
-            "submodel `$(sm.name)` is called per cell (`$col[$ivar] ~ " *
-            "$(sm.name)(...)`), so its body holds what a cell holds: `~`/`=` " *
+            "submodel `$(sm.name)` is called per cell (`$site`), so its " *
+            "body holds what a cell holds: `~`/`=` " *
             "statements over bare names, elementwise priors with `1:n` axes, " *
             "multivariate slices of a local with `1:n` axes " *
             "(`eachrow(b[1:n, 1:K]) .~ MvNormalCholesky(mu, F)`, `b[1:K] ~ " *
@@ -10865,14 +11157,15 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         isempty(hits) || (slot = first(hits))
     end
     if col in data && !scan_return
-        (slot !== nothing && _is_dotted_obj(lines[slot])) || _sfail(
+        (slot !== nothing && (_is_dotted_obj(lines[slot]) || _is_sample(lines[slot]) &&
+            _sampled_submodel(lines[slot].args[3], sm.mod) === nothing)) || _sfail(
             "`$col` is a data column, so `$(sm.name)` must be a per-cell " *
             "observation submodel: return a `slot` that is the LHS of an " *
-            "internal `slot ~ family.(...)` dotted response, or a carried " *
+            "internal `slot ~ family(...)` response, or a carried " *
             "array of an internal `@scan` — `$(sm.name)` " *
             "returns " *
             (slot === nothing ? "a value" :
-             _is_sample(lines[slot]) ? "a scalar (latent) distribution" :
+             _is_sample(lines[slot]) ? "the value of a nested submodel call" :
              "a derived assignment") *
             ", so use a non-data LHS.")
     end
@@ -10902,8 +11195,10 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     keep = scan_return ? Dict{Symbol,Any}(ret::Symbol => colref) :
         slot === nothing || latent_stream ? Dict{Symbol,Any}() :
         Dict{Symbol,Any}(_stmt_lhs(lines[slot])::Symbol => colref)
+    arguments = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))
     scope = _new_submodel_scope!(used, col; per_cell = true, source =
-        (definition = sm, arguments = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))))
+        broadcast === nothing ? (definition = sm, arguments) :
+        (definition = sm, arguments, broadcast))
     _instantiate_documentation!(used, scope, sm)
     submap = _submodel_substitution(sm, stmts, ret,
         callargs, data, _NsRoot(col, ivar, scope, used), keep)
@@ -13063,9 +13358,8 @@ function _lower_response_base_error(lhs, rhs, fam)
                   "MixtureModel). " *
                   "When `$fam` is a defined RKPPLSubmodel, a latent uses " *
                   "`latent ~ $fam(...)` and an observation stream uses plain " *
-                  "`$lhs ~ $fam(...)` (the whole-column vectorized callee); " *
-                  "an elementwise per-row submodel broadcast " *
-                  "`$lhs .~ $fam.(...)` is a follow-up slice.")
+                  "`$lhs ~ $fam(...)` (the whole-column vectorized callee), " *
+                  "and one call per entry is `$lhs .~ $fam.(...)`.")
 end
 
 function _lower_link_arg(lhs, arg, wrap)
