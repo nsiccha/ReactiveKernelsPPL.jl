@@ -21,17 +21,17 @@ _ccb_cols2() = Dict{Symbol,AbstractVector}(
 function _ccb_variant(v::Int)
     v == 1 && return Expr(:block,
         :(a ~ Normal(0, 5)),
-        :(mu = a .+ b .* x),
-        :(y .~ Normal.(mu, s)),
-        :(b ~ Normal(0, 2)),
-        :(s ~ Exponential(1))), _ccb_cols1(), (:y, :x)
-    return Expr(:block,
-        :(a ~ Normal(0, 5)),
-        :(mu = a .+ b .* x .+ d .* z),
-        :(y .~ Normal.(mu, s)),
         :(b ~ Normal(0, 2)),
         :(s ~ Exponential(1)),
-        :(d ~ Normal(1, 3))), _ccb_cols2(), (:y, :x, :z)
+        :(mu = a .+ b .* x),
+        :(y .~ Normal.(mu, s))), _ccb_cols1(), (:y, :x)
+    return Expr(:block,
+        :(a ~ Normal(0, 5)),
+        :(b ~ Normal(0, 2)),
+        :(s ~ Exponential(1)),
+        :(d ~ Normal(1, 3)),
+        :(mu = a .+ b .* x .+ d .* z),
+        :(y .~ Normal.(mu, s))), _ccb_cols2(), (:y, :x, :z)
 end
 
 _ccb_submodel_def() =
@@ -42,9 +42,9 @@ _ccb_submodel_def() =
 _ccb_submodel_main(sc) = Expr(:block,
     :(a ~ Normal(0, 5)),
     :(sig ~ ccb_scale($sc)),
+    :(b ~ Normal(0, 2)),
     :(eta = a .+ b .* x),
-    :(y .~ Normal.(eta, sig)),
-    :(b ~ Normal(0, 2)))
+    :(y .~ Normal.(eta, sig)))
 
 function _ccb_emit_module(defs)
     mod = Module(gensym(:CCBEmitModels))

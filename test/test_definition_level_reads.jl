@@ -94,12 +94,12 @@ const _DLR_HAND = quote
     a ~ Normal(0, 1)
     tau[levels(s), 1:1] .~ restricted.(Normal(0, 1), 0.0, Inf)
     sg = s[indexin(levels(g), g)]
+    z[levels(g), 1:1] .~ Normal.(0, 1)
     c = tau[sg, 1] .* z
     @plate for i in eachindex(g)
         b[i, 1:1] = c[g[i], :]
     end
     $(_DLR_LIKELIHOOD.args...)
-    z[levels(g), 1:1] .~ Normal.(0, 1)
 end
 
 # The same definition read at model level.

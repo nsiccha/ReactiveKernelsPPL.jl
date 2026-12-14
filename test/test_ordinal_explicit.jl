@@ -54,8 +54,10 @@ _oe_cloglog(z) = 1 - exp(-exp(z))
     declaration = :(y_cutpoints ~ Ordered(Normal(0, 1), length(levels(y)) - 1))
     response = :(y .~ OrderedLogistic.(eta, Ref(y_cutpoints)))
     ordered = Expr(:block, stated.args..., declaration, response)
-    @test _oe_canon(ordered) ==
-        _oe_canon(Expr(:block, stated.args..., response, declaration))
+    # refused: the response reads the cutpoints before their declaration, in
+    # Julia an UndefVarError (decision `1c6l3c5`)
+    @test_throws "reads `y_cutpoints` before" _oe_lower(
+        Expr(:block, stated.args..., response, declaration))
     cols = _oe_cols()
     bound(ex) = bind_data(_oe_lower(ex), cols)
     symbolic = build_kernel(bound(ordered))
@@ -502,8 +504,6 @@ end
     end, data)
     vector_data=Dict{Symbol,Any}(_oe_cols())
     vector_data[:y2]=zeros(length(vector_data[:x]))
-    vector_bound=bind_data(vector_plan,vector_data)
-    vector_built=build_kernel(vector_bound)
-    @test_throws DimensionMismatch _query(vector_built.spec,vector_bound,
-        :posterior,zeros(vector_built.layout.total))
+    @test_throws "`mu = c .* x` throws Julia's `DimensionMismatch`" bind_data(
+        vector_plan,vector_data)
 end

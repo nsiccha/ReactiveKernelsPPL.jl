@@ -149,11 +149,9 @@ end
     end
 end
 
-# A cell checks an undotted constructor's argument as a number. Under a link
-# the slot recognizes, that check moves onto the link's argument, so the
-# response keeps its link (above) and a whole vector under the link is still
-# refused as not a number, where Julia's `logistic(v)` or `exp(v)` would
-# throw a MethodError.
+# A whole vector under an undotted link is refused when the data is bound, as
+# Julia's `logistic(v)` or `exp(v)` would throw a MethodError (decision
+# `0qvzfus`).
 @testset "a linked cell argument keeps its number check" begin
     x = [0.2, -0.4, 0.6]
     for (obs, values, rhs) in ((:y, [true, false, true], :(Bernoulli(logistic(v)))),
@@ -171,7 +169,7 @@ end
         catch e
             sprint(showerror, e)
         end
-        @test occursin("must be numbers", err)
+        @test occursin("(::Vector{Float64})`, which Julia does not define (`MethodError`)", err)
     end
 end
 

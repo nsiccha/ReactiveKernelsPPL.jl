@@ -28,10 +28,10 @@ function _me_ast(; loc = 0.5, scale = 1.5, sd = 0.5)
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 2)),
         :(sigma ~ Exponential(1)),
-        :(mu = a .+ b .* x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(5),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal($loc, $scale))))),
+        :(mu = a .+ b .* x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, $sd)))
 end
@@ -82,12 +82,12 @@ end
     # gets no implicit Normal(0, 1) — undeclared, it fails naming the fix;
     # declared as that prior, it lowers to exactly the old default.
     undeclared = Expr(:block,
-        :(mu = a .+ b .* x_true),
         :(a ~ Normal(0, 1)),
         :(sigma ~ Exponential(1)),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(4),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(mu = a .+ b .* x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     err = try
@@ -101,12 +101,12 @@ end
     @test occursin("`b ~ Normal(0, 1)`", sprint(showerror, err))
     ast = Expr(:block,
         :(b ~ Normal(0, 1)),
-        :(mu = a .+ b .* x_true),
         :(a ~ Normal(0, 1)),
         :(sigma ~ Exponential(1)),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(4),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(mu = a .+ b .* x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     plan = lower_rkppl(ast, (:y, :x_obs); conditioned = (:y, :x_obs))
@@ -129,8 +129,8 @@ end
     # Two coefficients on one latent column.
     twice = lower_rkppl(Expr(:block,
         :(a ~ Normal(0, 1)), :(b ~ Normal(0, 1)), :(c ~ Normal(0, 1)),
-        :(sigma ~ Exponential(1)),
-        :(mu = a .+ b .* x_true .+ c .* x_true), plate,
+        :(sigma ~ Exponential(1)), plate,
+        :(mu = a .+ b .* x_true .+ c .* x_true),
         :(y .~ Normal.(mu, sigma))), Dn; conditioned = Dn)
     @test [t.options.parameter for t in only(p for p in twice.predictors if p.name === :mu).terms] == [:a, :b, :c]
     # A latent is not a factor index. With `c` undeclared, `a .+ c[x_true]`
@@ -145,7 +145,7 @@ end
     err = try
         lower_rkppl(Expr(:block,
             :(a ~ Normal(0, 1)), :(sigma ~ Exponential(1)),
-            :(mu = a .+ c[x_true]), plate,
+            plate, :(mu = a .+ c[x_true]),
             :(y .~ Normal.(mu, sigma))), Dn; conditioned = Dn)
         nothing
     catch e
@@ -163,10 +163,10 @@ end
     ast = Expr(:block,
         :(a ~ Normal(0, 1)),
         :(sigma ~ Exponential(1)),
-        :(mu = a .+ x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(4),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(mu = a .+ x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     plan = lower_rkppl(ast, (:y, :x_obs); conditioned = (:y, :x_obs))
@@ -180,10 +180,10 @@ end
         :(a ~ Normal(0, 1)),
         :(b ~ Normal(0, 2)),
         :(sigma ~ Exponential(1)),
-        :(mu = a .+ b * x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(5),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(mu = a .+ b * x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     plan2 = lower_rkppl(ast2, (:y, :x_obs); conditioned = (:y, :x_obs))
@@ -197,10 +197,10 @@ end
     # location path (the pre-me composition is preserved).
     ast = Expr(:block,
         :(sigma ~ Exponential(1)),
-        :(eta = x .+ x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(3),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(eta = x .+ x_true),
         :(y .~ Normal.(eta, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     plan = lower_rkppl(ast, (:y, :x, :x_obs); conditioned = (:y, :x, :x_obs))
@@ -215,10 +215,10 @@ end
     ast = Expr(:block,
         :(mu ~ Normal(0, 5)), :(tau ~ Exponential(1)),
         :(sigma ~ Exponential(1)),
-        :(eta = mu .+ tau .* x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(4),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(0, 1))))),
+        :(eta = mu .+ tau .* x_true),
         :(y .~ Normal.(eta, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     plan = lower_rkppl(ast, (:y, :x_obs); conditioned = (:y, :x_obs))
@@ -426,10 +426,10 @@ end
         :(sigma ~ Exponential(1)),
         :(xloc ~ Normal(0, 1)),
         :(xsca ~ Exponential(1)),
-        :(mu = a .+ b .* x_true),
         Expr(:macrocall, Symbol("@plate"), LineNumberNode(7),
             Expr(:for, Expr(:(=), :i, :(eachindex(x_obs))),
                 Expr(:block, :(x_true[i] ~ Normal(xloc, xsca))))),
+        :(mu = a .+ b .* x_true),
         :(y .~ Normal.(mu, sigma)),
         :(x_obs .~ Normal.(x_true, 0.5)))
     cols, n = _me_columns()

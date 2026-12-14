@@ -499,11 +499,9 @@ end
         y .~ Normal.(mu, 1.0)
     end), (:y, :x); conditioned = (:y, :x)); true)
     # Undotted elementwise math over an array is a Julia error.
-    # refused: undotted scalar + vector is a Julia MethodError (P3). RKPPL
-    # lowers the model as Julia reads it (0.1.291), so Julia refuses `s + z`
-    # with its own MethodError when the model is first evaluated, before any
-    # value is computed.
-    undotted = bindm(:(begin
+    # refused: undotted scalar + vector is a Julia MethodError (P3), reported
+    # when the data is bound (decision `0qvzfus`).
+    @test_throws "`v = s + z` calls `+(::Float64, ::Vector{Float64})`" bindm(:(begin
         z[1:3] .~ Normal.(0, 1)
         s ~ Exponential(1)
         v = s + z
@@ -512,9 +510,6 @@ end
         mu = a .+ w
         y .~ Normal.(mu, 1.0)
     end), (; y, x))
-    undotted_built = build_kernel(undotted)
-    @test_throws MethodError Base.invokelatest(
-        prepare_query(undotted_built, undotted, :sampler), zeros(undotted_built.layout.total))
     # LKJCholesky: non-literal eta, upper factor.
     # A sampled scalar is an ordinary LKJCholesky prior argument (P8).
     @test (lower_rkppl(:(begin

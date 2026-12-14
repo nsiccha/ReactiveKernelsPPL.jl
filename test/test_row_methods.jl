@@ -158,19 +158,14 @@ end
         @test cell(u, i) ≈ normal(DATA.y[i], m, 1.0)
     end
 
-    # A value of neither one entry nor one per row keeps its dimension error.
-    plan, built = build(quote
+    # refused: two entries do not broadcast over six rows (Julia's
+    # DimensionMismatch, reported at binding: decision `0qvzfus`)
+    @test_throws "its laws, of size (2,), do not broadcast" build(quote
         f ~ leading(2)
         h ~ trailing(2)
         mu = .+(f, h)
         y .~ Normal.(mu, 1.0)
     end, DATA)
-    @test reaches_rows(built)
-    u = collect(range(-0.4, 0.5; length=built.layout.total))
-    cell = prepare_cell_query(built, plan, :y; locality=:error)
-    @test_throws DimensionMismatch cell(u, 1)
-    whole = prepare_query(built, plan, :likelihood)
-    @test_throws DimensionMismatch Base.invokelatest(whole, u)
 
     # What each call returns: a number fills the rows, a row-aligned window is
     # itself, and any other element type converts as the whole broadcast does.
