@@ -520,14 +520,20 @@ _corr_surface(extra...) =
     end
     # refused: broadcasting a multivariate constructor over two mean vectors
     # and an unshared factor for one outcome is Julia's broadcast error (P3).
-    # Since 0.1.291 the dotted constructor keeps its Julia meaning, so the
-    # error is raised when the density is evaluated.
-    unshared = bind_data(lower_rkppl(
+    # Since 0.1.291 the dotted constructor keeps its Julia meaning, and since
+    # 0.2.0 binding the data already finds the shapes that do not broadcast
+    # (decision 0qvzfus).
+    unshared_plan = lower_rkppl(
         _corr_surface(F2.args..., :(y1 .~ MvNormalCholesky.([mu1, mu2], L))),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x)), _corr_data2())
-    unshared_built = build_kernel(unshared)
-    @test_throws DimensionMismatch _query(unshared_built.spec, unshared,
-        :likelihood, [0.1 * i for i in 1:unshared_built.layout.total])
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
+    unshared = try
+        bind_data(unshared_plan, _corr_data2())
+    catch e
+        e
+    end
+    @test unshared isa ContractValidationError
+    @test occursin("of size (2, 2), do not broadcast with its left side, of size (4,)",
+        sprint(showerror, unshared))
     # Factor-statement errors.
     # refused: LKJ dimension K = 0 (mathematically invalid)
     @test_throws SurfaceLoweringError lower_rkppl(
@@ -632,17 +638,23 @@ end
     value, nt = likelihood(:mu1, :mu2; definitions = (
         :(mu1 = fill(a1, length(x))), :(mu2 = a2 .+ b2 .* x)))
     @test value ≈ oracle(nt, _ -> nt.a1, varying(nt))
-    # A filled column of another length fails as `hcat` does.
-    short = bind_data(lower_rkppl(Expr(:block, :(a1 ~ Normal(0, 1)),
+    # A filled column of another length fails as `hcat` does, when the data is
+    # bound (decision 0qvzfus).
+    short_plan = lower_rkppl(Expr(:block, :(a1 ~ Normal(0, 1)),
         :(a2 ~ Normal(0, 1)), :(b2 ~ Normal(0, 1)), :(mu1 = fill(a1, 3)),
         :(mu2 = a2 .+ b2 .* x), factor.args...,
         :(eachrow(hcat(y1, y2)) .~
             MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
-        (:y1, :y2, :x); conditioned = (:y1, :y2, :x)), cols)
-    short_built = build_kernel(short)
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
     # refused: columns of 3 and 4 values (Julia DimensionMismatch)
-    @test_throws DimensionMismatch _query(short_built.spec, short, :likelihood,
-        [0.5, -0.25, 0.1, 0.3, -0.1, 0.7])
+    short = try
+        bind_data(short_plan, cols)
+    catch e
+        e
+    end
+    @test short isa ContractValidationError
+    @test occursin("`DimensionMismatch`: vectors must have same lengths",
+        sprint(showerror, short))
 end
 
 @testset "a docstring before joint rows documents each outcome column" begin
