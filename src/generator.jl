@@ -89,14 +89,23 @@ barrier) or wrap those calls in `Base.invokelatest` yourself.
 """
 build_kernel(plan::StructuralPlan; cache::Union{KernelBuildCache,Nothing}=nothing) =
     _with_build_structural_cache() do
-        Base.invokelatest(_build_kernel_latest, plan, cache)
+        Base.invokelatest(_build_kernel_latest, plan, cache, true)
+    end
+
+# Build a plan for an internal caller that prepares on the owner's build
+# without returning it (`prepare_sampler(plan, initial; …)`, `entry_data(plan)`).
+# Skips the public `rename`/`deepcopy` and `public_graphs` stamp when the
+# model owner's build serves the plan.
+_build_kernel_private(plan::StructuralPlan) =
+    _with_build_structural_cache() do
+        Base.invokelatest(_build_kernel_latest, plan, nothing, false)
     end
 
 # A bound plan is a finished binding, so its structural analyses are computed
 # once here too, and the ones `bind_data` computed for this plan are reused
 # (`_with_build_structural_cache`). The plan is validated once: `_kernel_definition`
 # emits the plan this function has just validated.
-function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
+function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=true)
     validate_plan(plan)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
@@ -116,7 +125,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     # A package-image workload prepares its example in that image's evaluation
     # module. Keep the example graph out of the model's runtime lookup.
     spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
-        _model_build_spec(owner, def, layout) :
+        _model_build_spec(owner, def, layout; public) :
         _fresh_build_spec(def, layout)
     return (; spec, layout, program)
 end
@@ -539,7 +548,7 @@ function _replayed_sampler_spec(spec::KernelSpec)
     end
 end
 
-function _model_build_spec(owner::_ModelBuilds, def, layout)
+function _model_build_spec(owner::_ModelBuilds, def, layout; public::Bool = true)
     lock(owner.lock) do
         entry = owner.entry
         if !(entry !== nothing && entry.spec.graph.version == entry.version &&
@@ -554,6 +563,9 @@ function _model_build_spec(owner::_ModelBuilds, def, layout)
                 WeakKeyDict{Graph,Tuple{Int,Dict{Symbol,Value}}}())
             owner.entry = entry
         end
+        # Internal callers (`_build_kernel_private`) never expose the build, so
+        # they prepare on the owner's spec directly without copying or stamping.
+        public || return entry.spec
         # rename allocates independent port identities and excludes preparations.
         # Copy the nested recipe bodies too, so edits to a public graph are local.
         spec = deepcopy(ReactiveKernels.rename(entry.spec))
