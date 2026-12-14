@@ -156,7 +156,7 @@ const COLUMN_SCALED = @rkppl begin
     end
 end
 
-# One correlation factor shared by all members, as in BRM.
+# One correlation factor shared by all members, as in BRM, and one per member.
 const CORRELATED = @rkppl begin
     @plate for i in eachindex(m)
         c[i] ~ jax_ppl_correlated(m[i], n, L)
@@ -164,10 +164,18 @@ const CORRELATED = @rkppl begin
     end
 end
 
+const MEMBER_CORRELATED = @rkppl begin
+    @plate for i in eachindex(m)
+        c[i] ~ jax_ppl_correlated(m[i], n[i], L[i])
+        y[i] ~ Normal(c[i], 1)
+    end
+end
+
 @testset "A matrix draw broadcasts with vectors and multiplies a matrix" begin
     # ReactiveKernels before 0.2.5 refused these at export, with "mixing a
     # packed matrix and an unpacked array" or "`*` on a packed matrix", also
-    # when every member has the same column count.
+    # when every member has the same column count. Per-member data matrices
+    # L[i] whose column counts differ require ReactiveKernels 0.2.7+.
     shapes = (([3, 2], [2, 2]), ([3, 2], [1, 1]), ([0, 2, 4], [3, 3, 3]),
         ([3, 2], [2, 3]), ([1, 3], [3, 1]), ([2, 0, 3], [1, 4, 2]))
     observed(m) = (; y = 0.1 .* collect(eachindex(m)))
@@ -181,6 +189,12 @@ end
     L = [1.0 0.0; 0.3 0.9]
     texts = map(([3, 2], [0, 2, 4], [1, 3])) do m
         check_matrix(CORRELATED(; m, n = 2, L) | observed(m), sum(2 .+ 2 .* m)).text
+    end
+    @test allequal(texts)
+    lower = Dict(1 => fill(0.7, 1, 1), 2 => L, 3 => [1.0 0.0 0.0; 0.3 0.9 0.0; -0.2 0.4 0.8])
+    texts = map((([3, 2], [2, 3]), ([2, 0, 3], [1, 3, 2]), ([1, 3], [3, 1]))) do (m, n)
+        plan = MEMBER_CORRELATED(; m, n, L = [lower[k] for k in n]) | observed(m)
+        check_matrix(plan, sum(n .+ m .* n)).text
     end
     @test allequal(texts)
 end

@@ -53,7 +53,7 @@ LogExpFunctions = "0.3.6, 1.0.2"
 MutatingFunctions = "0.1.6"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PrecompileTools = "1.2"
-ReactiveKernels = "0.1.694, 0.2.5"
+ReactiveKernels = "0.1.694, 0.2.15"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SciMLBase = "2.150, 3.46"
 SciMLSensitivity = "7.119"
@@ -74,8 +74,8 @@ Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = 
 LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333b02512afdfa9d788106f8c5daa506b870d4d5"}
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f7d0a83df5ef9f1c27304a78e86e418dda41d76a"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f7d0a83df5ef9f1c27304a78e86e418dda41d76a", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "c647c3428284eacd4f1af9f5289f43f3515ed0ae"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "c647c3428284eacd4f1af9f5289f43f3515ed0ae", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
