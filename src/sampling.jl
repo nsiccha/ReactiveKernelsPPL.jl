@@ -241,7 +241,7 @@ end
 Return `ParameterGeometry` for parameter use of an external RHS. This is a
 structural method: its arguments are the authored Julia expressions, not active
 parameter values. It must not evaluate the constructor or statistical arguments.
-Observed and generated-only uses of the RHS do not call this method.
+Observed uses and draws of the RHS do not call this method.
 """
 function sampling_geometry(constructor, args, shape)
     throw(ArgumentError("sampling RHS $constructor needs sampling_geometry for parameter use"))

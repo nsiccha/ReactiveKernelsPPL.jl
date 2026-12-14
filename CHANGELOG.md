@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.7
+
+**Breaking:** `@generate` and `prepare_generated` are removed. An author
+does not mark generated quantities: whether a site is data, a parameter or
+a generated quantity comes from the model's activity analysis, never from an
+annotation. `@generate` was added in 0.1.265 without that design being
+approved. A model that still contains `@generate` now fails when it lowers.
+Joint prior draws (`prepare_prior`) and posterior-predictive draws of
+observations (`prepare_predictive`) are unchanged. A `prepare_prior` program
+printed by `code_expr` now takes `(rng, inputs)`.
+
 ## 0.2.6
 
 `@generate` and prior draws read the values a fitted `@plate` defines. In

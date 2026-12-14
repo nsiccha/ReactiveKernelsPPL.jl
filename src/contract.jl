@@ -1179,7 +1179,6 @@ _BindingData(ranks = Dict{Symbol,Int}()) =
 # planning, row counts and the numerical build cache do not read this field.
 struct _DrawSource
     model::Expr
-    generated::Expr
     mod::Module
     inputs::Set{Symbol}
     observed::Set{Symbol}
