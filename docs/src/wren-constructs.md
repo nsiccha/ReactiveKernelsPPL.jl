@@ -92,6 +92,7 @@ Wren's `@batch` takes sampling statements only, each site once. A `@plate` that 
 Each of these is refused by name:
 
 - a submodel call per step of a `@scan` (`h[t] ~ sm(…)`), and an observed submodel called per index of a `@plate`;
+- a dotted submodel call, one call per entry (`z .~ sm.(x)`); its latent calls written in a `@plate` translate;
 - a variant whose edit or pin names a local of a call made in a plate cell of its body (`merge(sm, :(u[k].tau ~ D))`), or locals of two calls in one edit;
 - a latent `@plate`, or a submodel called in a plate cell, over a range that does not start at 1;
 - an array over part of a label axis;

@@ -50,4 +50,52 @@ end
     end
 end
 
+@rkppl broadcast_row(m, sc) = begin
+    yy ~ Normal(m, sc)
+    return yy
+end
+@rkppl broadcast_effect(x) = begin
+    b ~ Normal(0, 1)
+    return b * x
+end
+
+# `y .~ sm.(x, s)` is one call of the submodel per entry. Wren translation
+# refuses it, naming the `@plate` spelling, rather than reading the submodel
+# as a distribution.
+@testset "a dotted submodel call is refused, not read as a distribution" begin
+    x, y = [0.5, -1.0, 1.5], [1.0, 2.0, 1.5]
+    refusal(model) = try
+        wren_source(model)
+        nothing
+    catch err
+        err isa TranslationError || rethrow()
+        sprint(showerror, err)
+    end
+    observed = @rkppl begin
+        s ~ Exponential(1)
+        y .~ broadcast_row.(x, s)
+    end
+    latent = @rkppl begin
+        z .~ broadcast_effect.(x)
+        y .~ Normal.(z, 1)
+    end
+    # The authored model and its binding hold the dotted call; the lowered
+    # plan holds the plate cells it lowers to.
+    for (model, f) in ((observed, "broadcast_row"), (latent, "broadcast_effect")),
+            translated in (model, model(; x), model(; x) | (; y))
+        message = refusal(translated)
+        @test message !== nothing
+        @test occursin("`$(f == "broadcast_row" ? "y .~ broadcast_row.(x, s)" :
+            "z .~ broadcast_effect.(x)")` broadcasts submodel `$f`", message)
+        @test occursin("@plate for", message)
+    end
+    plate = @rkppl begin
+        @plate for i in eachindex(x)
+            z[i] ~ broadcast_effect(x[i])
+        end
+        y .~ Normal.(z, 1)
+    end
+    @test wren_source(plate(; x) | (; y)) isa Expr
+end
+
 end # module
