@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.19"
+version = "0.2.20"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -54,8 +54,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f7d0a83df5ef9f1c27304a78e86e418dda41d76a"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f7d0a83df5ef9f1c27304a78e86e418dda41d76a", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "c647c3428284eacd4f1af9f5289f43f3515ed0ae"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "c647c3428284eacd4f1af9f5289f43f3515ed0ae", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -108,10 +108,13 @@ PrecompileTools = "1.2"
 # JAX density functions accept the runtime_checks keyword (0.1.679).
 # JavaScript export preserves package-defined errors in input checks (0.1.694).
 # On the 0.2 line, JAX export broadcasts a plate cell's matrix draw with a
-# vector or row and multiplies it by a matrix on its right (0.2.5).
+# vector or row and multiplies it by a matrix on its right (0.2.5), transposes
+# and multiplies plate-cell matrices with per-member shapes (0.2.7), hoists
+# shared scalar rules behind per-entry guards (0.2.11), and keeps compact padded
+# row sums under domain checks (0.2.15).
 # A covariance that cannot be factored is a FactorizationFailure there
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
-ReactiveKernels = "0.1.694, 0.2.5"
+ReactiveKernels = "0.1.694, 0.2.15"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 julia = "1.10"

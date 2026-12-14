@@ -565,3 +565,133 @@ end
     end
     @test specs[1] !== specs[2] && specs[2] !== specs[3]
 end
+
+# One-call `prepare_sampler(plan, initial; …)` and `entry_data(plan)` never
+# return the build, so they prepare on the model owner's spec directly without
+# `rename`/`deepcopy` or stamping `public_graphs`, while leaving public
+# `build_kernel` copies independent and the owner's graph structurally intact.
+@testset "one-call prepare_sampler and entry_data reuse the owner without a public copy" begin
+    PPL = ReactiveKernelsPPL
+    model = deepcopy(_RP_MODEL)
+    binding(m, n) = (d = _rp_data(n); m(; P = 3, s0 = 2.0, X = d.X) | (; y = d.y))
+    sizes = (27, 41, 7)
+    plans = [binding(model, n) for n in sizes]
+    u = [0.1, -0.6, 0.3]
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+
+    q1 = prepare_sampler(plans[1], (; beta = u); backend = _RP_BACKEND)
+    entry = model.builds.entry
+    @test entry !== nothing
+    @test isempty(entry.public_graphs)
+    orig_version = entry.spec.graph.version
+    orig_recipes = length(entry.spec.graph.recipes)
+    orig_values = length(entry.spec.graph.values)
+    orig_checks = length(entry.spec.graph.checks)
+    orig_ports = copy(entry.spec.ports)
+
+    q2 = prepare_sampler(plans[2], u; backend = _RP_BACKEND)
+    q3 = prepare_sampler(plans[3], u; backend = _RP_BACKEND, nonallocating = false)
+    q4 = prepare_sampler(plans[1], u; backend = _RP_BACKEND, retain = (:pointwise,))
+    @test model.builds.entry === entry
+    @test isempty(entry.public_graphs)
+    @test entry.spec.graph.version == orig_version == entry.version
+    @test length(entry.spec.graph.recipes) == orig_recipes
+    @test length(entry.spec.graph.values) == orig_values
+    @test length(entry.spec.graph.checks) == orig_checks
+    @test entry.spec.ports == orig_ports
+    @test getfield(q2.kernel, :f) === getfield(q1.kernel, :f)
+    @test all(i -> getfield(q2.kernel, :caches)[i] === nothing ||
+                   getfield(q2.kernel, :caches)[i] !== getfield(q1.kernel, :caches)[i],
+              eachindex(getfield(q1.kernel, :caches)))
+    for (q, p) in ((q1, plans[1]), (q2, plans[2]), (q3, plans[3]))
+        own = prepare_sampler(_rp_fresh_build(p), p, u; backend = _RP_BACKEND)
+        for x in points
+            v1, g1 = LogDensityProblems.logdensity_and_gradient(q, x)
+            v2, g2 = LogDensityProblems.logdensity_and_gradient(own, x)
+            @test v1 === v2
+            @test g1 == g2
+        end
+    end
+    g4 = similar(u)
+    v4, _, ret4 = sampler_value_gradient_and_retained!(q4, g4, first(points))
+    v1, g1 = LogDensityProblems.logdensity_and_gradient(q1, first(points))
+    @test v4 ≈ v1 rtol = 1e-12
+    @test g4 ≈ g1 rtol = 1e-12
+    @test sum(ret4.pointwise.y) ≈ prepare_query(_rp_fresh_build(plans[1]), plans[1], :likelihood)(first(points)) rtol = 1e-12
+
+    # Interleaving with a public `build_kernel` shares the preparation created
+    # by one-call, while edits to the public copy stay local to it.
+    pub = build_kernel(plans[2])
+    @test pub.spec !== entry.spec && pub.spec.graph !== entry.spec.graph
+    @test haskey(entry.public_graphs, pub.spec.graph)
+    two_step = prepare_sampler(pub, plans[2], u; backend = _RP_BACKEND)
+    @test getfield(two_step.kernel, :f) === getfield(q1.kernel, :f)
+    ReactiveKernels.input_check!(pub.spec, :unconstrained, _rp_extra_check, :unconstrained)
+    @test_throws "this build requires one coordinate" begin
+        edited = prepare_sampler(pub, plans[2], u; backend = _RP_BACKEND)
+        edited(u)
+    end
+    after_edit = prepare_sampler(plans[2], u; backend = _RP_BACKEND)
+    @test after_edit(u) === q2(u)
+    @test length(entry.public_graphs) == 1
+    @test entry.spec.graph.version == orig_version
+
+    # Concurrent one-call preparations share the owner without public copies.
+    cmodel = deepcopy(_RP_MODEL)
+    cplans = [binding(cmodel, n) for n in (19, 31, 19)]
+    csamplers = fetch.([Threads.@spawn prepare_sampler(p, u; backend = _RP_BACKEND) for p in cplans])
+    @test cmodel.builds.entry !== nothing
+    @test isempty(cmodel.builds.entry.public_graphs)
+    @test cmodel.builds.entry.spec.graph.version == cmodel.builds.entry.version
+    for (q, p) in zip(csamplers, cplans)
+        own = prepare_sampler(_rp_fresh_build(p), p, u; backend = _RP_BACKEND)
+        v1, g1 = LogDensityProblems.logdensity_and_gradient(q, first(points))
+        v2, g2 = LogDensityProblems.logdensity_and_gradient(own, first(points))
+        @test v1 === v2 && g1 == g2
+    end
+
+    # Non-owner-eligible plans (lower_rkppl without an owner, and a model
+    # calling a user function) still take the fresh build path.
+    bare = bind_data(lower_rkppl(quote
+        a ~ Normal(0, 1)
+        y ~ Normal(a, 1)
+    end, (; y = 0.5); conditioned = (:y,)), (; y = 0.5))
+    qb = prepare_sampler(bare, [0.2]; backend = _RP_BACKEND)
+    vb, gb = LogDensityProblems.logdensity_and_gradient(qb, [0.2])
+    @test vb ≈ logpdf(Normal(), 0.2) + logpdf(Normal(0.2, 1), 0.5)
+    @test only(gb) ≈ 0.5 - 2 * 0.2
+    scope = Module(gensym(:OneCallPrivateHelper))
+    Core.eval(scope, :(using Distributions, ReactiveKernels, ReactiveKernelsPPL))
+    Core.eval(scope, :(shift_val(x) = x + 0.5))
+    helper_model = Core.eval(scope, :(@rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Normal(shift_val(a), 1)
+    end))
+    hplan = helper_model() | (; y = 0.8)
+    qh = prepare_sampler(hplan, (; a = 0.2); backend = _RP_BACKEND)
+    @test helper_model.builds.entry === nothing
+    vh, gh = LogDensityProblems.logdensity_and_gradient(qh, [0.2])
+    @test vh ≈ logpdf(Normal(), 0.2) + logpdf(Normal(0.7, 1), 0.8)
+    @test only(gh) ≈ (0.8 - 0.7) - 0.2
+
+    # `entry_data(plan)` on a model with a likelihood normalizer sum uses the
+    # owner's private build without copying or stamping `public_graphs`.
+    poiss = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Poisson.(exp.(a .+ x))
+    end
+    p1 = poiss(; x = [0.1, -0.2, 0.3]) | (; y = [1, 3, 2])
+    p2 = poiss(; x = [-0.4, 0.5, 0.0, 0.2]) | (; y = [0, 4, 1, 2])
+    @test PPL._emits_normalizer(p1)
+    d1 = PPL.entry_data(p1)
+    d2 = PPL.entry_data(p2)
+    @test poiss.builds.entry !== nothing
+    @test isempty(poiss.builds.entry.public_graphs)
+    @test poiss.builds.entry.spec.graph.version == poiss.builds.entry.version
+    b1 = build_kernel(p1)
+    b2 = build_kernel(p2)
+    @test d1 == PPL.entry_data(b1, p1)
+    @test d2 == PPL.entry_data(b2, p2)
+    @test haskey(poiss.builds.entry.public_graphs, b1.spec.graph)
+    @test length(poiss.builds.entry.public_graphs) == 2
+end

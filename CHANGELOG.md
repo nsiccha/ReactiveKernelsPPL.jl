@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.19
+## 0.2.20
 
 **Breaking:** `@generate` is removed, and a model's generated quantities come
 from its activity analysis. An author does not mark them: whether an
@@ -104,6 +104,25 @@ not ask. `prepare_generated(bound, names)` prepares only the generated
 quantities `names`: it returns those and draws only what they read, so a
 site without a draw that they do not read does not stop them.
 `prepare_prior` draws every site and refuses when it is prepared, as before.
+
+## 0.2.19
+
+- Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
+  pins from `f7d0a83d` (RK 0.2.5 / DK 0.1.32) to `c647c342` (RK 0.2.22 / DK
+  0.1.34) across `Project.toml`, `test/Project.toml` and `docs/Project.toml`,
+  and raises the `ReactiveKernels` 0.2-line compat floor to `0.2.15` (`0.1.694`
+  stays compatible on the 0.1 line).
+- On the ReactiveKernels 0.2 line, JAX export now covers per-member data
+  matrices `L[i]` with differing column counts, `transpose(z)` / `z'`, and
+  matrix products on either side of a plate-cell matrix draw (RK 0.2.7;
+  restores `MEMBER_CORRELATED` in `test_jax_matrix_cells.jl`), hoists shared
+  scalar rules such as `loggamma` behind per-entry Student-t guards (RK
+  0.2.11), keeps compact padded row sums when a cell runs a domain check (RK
+  0.2.15), and also picks up RK 0.2.6–0.2.22 and DK 0.1.33–0.1.34 (including
+  linear `prepare_query` on definition chains, nested-arm hoisting, prepared
+  kernel calls in JAX, non-allocating comprehension buffers, `cpp_data_split`,
+  C++ `cumsum` / `logsumexp`, and zero-trial `Binomial` / `BetaBinomial`
+  fast paths).
 
 ## 0.2.18
 
