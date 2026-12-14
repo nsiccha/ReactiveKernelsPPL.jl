@@ -170,7 +170,7 @@ function entry_data(plan::StructuralPlan; derived::Bool = true)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] entry_data requires a bound plan (bind_data first)"))
     derived && _emits_normalizer(plan) &&
-        return entry_data(build_kernel(plan), plan)
+        return entry_data(_build_kernel_private(plan), plan)
     inputs, computed = _cpp_boundary(plan, _query_have(plan))
     _entry_record(nothing, plan, inputs, computed, derived)
 end

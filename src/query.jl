@@ -804,6 +804,26 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
     nonallocating = _sampler_nonallocating(choice, backend, retain,
                                            native_forward_batch)
     built = _sampler_build(_binding_build(built, plan), plan)
+    return _prepare_sampler(built, plan, u0, choice, nonallocating;
+        backend, on_error, retain, warm, native_forward_batch, discrete, progress)
+end
+
+# Entry for one-call `prepare_sampler(plan, initial; …)`, whose `built` already
+# comes from `_build_kernel_private(plan)` (this plan's layout and private spec).
+function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real};
+        backend, on_error = nothing, retain::Tuple = (), warm::Bool = false,
+        native_forward_batch::Bool = false, nonallocating::Union{Bool,Symbol} = :auto,
+        discrete = nothing, progress = nothing)
+    choice = nonallocating
+    nonallocating = _sampler_nonallocating(choice, backend, retain,
+                                           native_forward_batch)
+    return _prepare_sampler(built, plan, u0, choice, nonallocating;
+        backend, on_error, retain, warm, native_forward_batch, discrete, progress)
+end
+
+function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real},
+        choice, nonallocating::Bool; backend, on_error, retain::Tuple, warm::Bool,
+        native_forward_batch::Bool, discrete, progress)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))

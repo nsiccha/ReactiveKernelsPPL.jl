@@ -466,9 +466,9 @@ assign_layout(m::_PlanSource) = assign_layout(_bound_plan(m))
 function prepare_sampler(source::Union{StructuralPlan,_PlanSource},
         initial::Union{NamedTuple,AbstractVector{<:Real}}; backend, kwargs...)
     plan = _bound_plan(source)
-    built = build_kernel(plan)
+    built = _build_kernel_private(plan)
     u0 = initial isa NamedTuple ? unconstrain(built.layout, initial) : initial
-    return prepare_sampler(built, plan, u0; backend, kwargs...)
+    return _prepare_sampler(built, plan, u0; backend, kwargs...)
 end
 
 # Every function whose second argument is the bound plan, including those an
