@@ -793,7 +793,7 @@ end
          p -> normal(p.beta) + sum(D.logpdf.(D.Normal.(p.beta[1] .+ p.beta[2] .* x, 1.0), y))),
         ("""@scan begin
                 lev[1] = 0.0
-                for t in 2:T
+                for t in 2:length(y)
                     lev[t] = 0.5 * lev[t - 1] + 0.1
                 end
             end

@@ -188,4 +188,41 @@ end
     @test result.program == baseline.program
 end
 
+# A loop over some groups reads each vector at the loop's own index, whatever
+# the vector is: a parameter, or a value the model computes from one.
+twice(x) = 2 .* x
+
+@testset "a loop over some groups reads a vector location at its own index" begin
+    y = [[0.1, 0.4], [1.0, -0.3, 0.2, 0.5], [0.7], [0.2, 0.9, -1.1]]
+    data = (; J = 4, K = 3, y, x = [0.1, 0.2, 0.3, 0.4], X = [1.0 0 0 0; 0 2 0 0; 1 0 1 0; 0 0 0 1])
+    locations = (
+        :(w = theta) => identity,
+        :(w = 2 .* theta .+ 1) => v -> 2 .* v .+ 1,
+        :(w = theta .+ theta[1]) => v -> v .+ v[1],
+        :(w = x .+ theta) => v -> data.x .+ v,
+        :(w = X * theta) => v -> data.X * v,
+        :(w = twice(theta)) => twice,
+    )
+    u = [0.3, -0.2, 0.5, 0.8]
+    for (definition, location) in locations, (range, groups) in
+            (:(2:K) => 2:3, :(1:K) => 1:3, :(2:3) => 2:3, :(K:K) => 3:3, :(1:J) => 1:4)
+        bound = bind_data(lower_rkppl(quote
+            theta[1:J] .~ Normal.(0, 1)
+            $definition
+            @plate for j in $range
+                y[j] .~ Normal.(w[j], 1)
+            end
+        end, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(bound)
+        density(v) = sum(logpdf.(Normal(), v)) +
+            sum(sum(logpdf.(Normal(location(v)[j], 1), y[j])) for j in groups)
+        sampler = prepare_sampler(built, bound, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        g = similar(u)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        @test value ≈ density(u) rtol = 1e-12
+        @test g ≈ finite_difference(density, u) rtol = 1e-6 atol = 1e-8
+    end
+end
+
 end

@@ -16,6 +16,153 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.10
+
+Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
+
+- A data input may have any name. `bind_data` took some words RKPPL uses for
+  itself as reads of an input of that name: laws and evidence kinds (`none`,
+  `normal`, `gamma`, `beta`, `censored`), keywords (`dims`) and the labels of
+  a model's statements (`Intercept`, `x_term`, `y_resp`). An unused input or a
+  whole-value input with such a name was then checked as a column with one
+  value per response row, and refused with, for example, `[none] column length
+  2 ≠ the 5 rows of y`. The same input under another name bound.
+- **Breaking:** for models whose density was wrong. A `@plate` cell that
+  reads an entry of its own output other than its own is refused wherever the
+  read stands. In
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+      loc[c] = x[1] + x[c]
+  end
+  ```
+
+  the read `x[1]` gave the cell's own `x[c]`: the density was finite and
+  wrong, and any position but 1 threw a `BoundsError` at evaluation. The same
+  held for `x[min(c, 1)]` (refused before 0.1.421), for such a read inside
+  the cell's `@scan` or an observed law's argument, and for a gather `x[g[c]]`
+  in a cell that also calls a function on `c`. The refusal names the read.
+  When computing `x` reads no other cell, read it in a later plate:
+
+  ```julia
+  @plate for c in eachindex(adm)
+      x[c] = b * adm[c]
+  end
+  @plate for c in eachindex(adm)
+      loc[c] = x[1] + x[c]
+  end
+  ```
+- A `merge` edit can add a plate and then replace an output of one of the
+  model's plates by a statement that reads it:
+
+  ```julia
+  merge(model, quote
+      @plate for j in levels(g)
+          factors[j] = tau[sg[j], :] .* L[sg[j]]
+      end
+      eachrow(c[levels(g), 1:K]) .~ MvNormalCholesky.(Ref(zeros(K)), factors)
+  end)
+  ```
+
+  The added plate goes above its first read, as `merge` documents. It stayed
+  at the end of the program, so from 0.2.0 the merged model was refused with
+  "reads `factors` before".
+- A `@plate` cell can assign a name that the model defines after the loop:
+
+  ```julia
+  @plate for i in eachindex(y)
+      t = a + x[i]
+      y[i] ~ Normal(t, s)
+  end
+  t = a * 3
+  z ~ Normal(t, s)
+  ```
+
+  Each `t` is its own value, as running the statements in order gives. From
+  0.2.0 the model was refused with "captured from the enclosing scope and is
+  assigned".
+- **Breaking:** for models whose density was wrong. A name that an inner
+  `@plate` assigns is refused where the enclosing cell defines it above the
+  loop and reads it below. Julia has one variable there and reads the inner
+  loop's last value; RKPPL used the cell's own. At model level, a name defined
+  above a loop that assigns it was already refused; the message now says
+  "single assignment" and names both lines. Give the cell's value its own
+  name.
+- Two plates may use the same cell name when the second also has a
+  `NamedTuple` field of that name (`p = (t = a, u = x[i]); t = p.t * p.u`). The
+  field was renamed with the value, and reading it failed.
+- `marginalize` of a scalar integer together with an integer array builds
+  again: `marginalize(model, :a, :z)`. From 0.2.0 it was refused with "reads
+  `_ppl_integer_elements`, which a later statement defines".
+- A query that supplies a gathered value reaches every reader of it. With
+
+  ```julia
+  zg = z[g]
+  mu1 = a .+ zg
+  mu2 = b .* zg
+  ```
+
+  a query given `zg` used it in `mu1`, while `mu2` gathered the model's own
+  `z[g]` again: a density that needs both was wrong, without an error. It
+  happened to arithmetic that reads a gather which is also read elsewhere.
+  Queries that do not supply `zg` give the same values as before.
+- **Breaking:** for models whose density was wrong. Summing an integer array
+  out (`marginalize(…, :z)`) gave a wrong density when several observations read the same element through
+  broadcasting, such as one class per row of a matrix response:
+
+  ```julia
+  z[axes(y, 1)] .~ Bernoulli(0.3)
+  y .~ Normal.(z, 1.0)              # `y` is a matrix
+  ```
+
+  Each observation was summed over a class of its own. Such a model is now
+  refused, with that reason; `prepare_gibbs` can update `z`, which it refused
+  before. The same holds for an array of one entry beside several observations,
+  and where the prior of a latent array reads `z` this way. Models with one
+  observation per element were and are correct.
+- An integer array also sums out beside an undotted number, as in
+  `y .~ Normal.(z .+ 2k, 1.0)`, which was refused. `prepare_gibbs` draws all
+  elements of such an array at once instead of one after another.
+- A comprehension over a tuple is a vector again, as in Julia:
+  `v = [b * x for x in (2.0, 3.0)]`. From 0.2.0 it was a tuple, so `X * v` was
+  refused, and `sum` of plate cells built that way threw a `MethodError`.
+- A loop over some of the groups may use a vector as its location:
+
+  ```julia
+  @plate for j in 2:K
+      y[j] .~ Normal.(theta[j], 1)
+  end
+  ```
+
+  It threw a `DimensionMismatch` when the density ran, unless the location was
+  computed in the loop.
+- `lower_rkppl(model, design; conditioned = (:y,))` again accepts a design
+  without `y` when the model reads `y`, as in `@plate for i in eachindex(y)`.
+  This is how predictions are made before there are observations. From 0.2.0 it
+  was refused with "reads `y` before its own statement defines it".
+- A matrix built from one factor per level may be multiplied again, as in
+  `F = sd[s[i], :] .* L[s[i]]; row = F * z[g[i], :]` with
+  `L[k] ~ LKJCholesky(2, 1)` in a loop over levels. From 0.2.0 it was refused,
+  because the check at binding took `L[k]` for a number.
+- A law may read data at an integer parameter again:
+  `y .~ Normal.(centers[z], s)` with `centers` as data. From 0.2.0 it was
+  refused unless the model named the value first.
+- `prepare_coordinate_conditional` reads matrix products from its cache again,
+  and a `@plate` over the groups of a response at the moved group only. Both
+  were recomputed whole for each trial value. One trial of a logistic
+  regression with 4,000 rows and 200 coefficients takes 14 µs instead of
+  62 µs, and one of a model with 1,000 groups 0.14 µs instead of 3.5 µs.
+  Results are the same up to the constant that a conditional omits.
+- `prepare_gibbs` accepts a parameter whose bounds read an integer parameter,
+  as in `k ~ Bernoulli(0.3); x ~ Uniform(0, k + 1)`. From 0.2.0 it stopped
+  with "`_ppl_int_x` is assigned twice".
+- The refusal of a call that Julia does not define no longer says "takes an
+  array here, and its argument is a number" where that is not the reason:
+  `log.(x .+ 3)` over a column of text says that an argument is text, and
+  `ifelse.(flag, x, 0.0)` over integers says that the condition must be `true`
+  or `false`.
+
 ## 0.2.9
 
 `to_wren` and `wren_source` pass a submodel's function the names its body

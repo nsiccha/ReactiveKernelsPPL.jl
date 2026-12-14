@@ -114,6 +114,7 @@ end
             fx.sampler(fx.u)
             @allocated fx.sampler(fx.u)
         end
-        @test bytes[2] < 2bytes[1]
+        # Both may allocate nothing.
+        @test bytes[2] <= 2bytes[1]
     end
 end

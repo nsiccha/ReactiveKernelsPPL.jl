@@ -494,3 +494,37 @@ end
     @test_throws "reads per index" bind_data(lower_rkppl(mismatched, design;
         conditioned = (:y,), mod = @__MODULE__), design)
 end
+
+@testset "a conditioned name is an input before it has a value" begin
+    # `eachindex(y)` reads the response that `conditioned` names, whether or not
+    # the data holds it yet.
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(subject)
+            mu[i] = a .+ x[i]
+        end
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(mu[i], 0.1)
+        end
+    end
+    design = (; subject = [1, 2], x = [[0.2, -0.1], [0.4]])
+    for plan in (lower_rkppl(model, design; conditioned = (:y,)),
+            lower_rkppl(model.ast, design; conditioned = (:y,), mod = @__MODULE__))
+        bound = bind_data(plan, design)
+        built = build_kernel(bound)
+        @test built.layout.total == 1
+        rng = Xoshiro(3)
+        @test prepare_predictive(built, bound)([0.5], Xoshiro(3)).y ==
+            [[rand(rng, Normal(0.5 + x, 0.1)) for x in row] for row in design.x]
+    end
+    # refused: an ordinary name is still read only after its definition
+    # (decision `1c6l3c5`), and so is `y` where nothing makes it an input.
+    @test_throws "reads `y` before" lower_rkppl(model.ast, design; mod = @__MODULE__)
+    @test_throws "reads `b` before" lower_rkppl(:(begin
+        mu = b .* x
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(mu[i], 0.1)
+        end
+    end), design; conditioned = (:y,))
+end

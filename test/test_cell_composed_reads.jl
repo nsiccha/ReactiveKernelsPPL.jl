@@ -319,4 +319,66 @@ end
         @test !occursin("cross-index reads need", msg)
     end
 end
+
+# Once a cell has computed `x[c]`, its other statements hold that value, and an
+# index applied to it would pick from the value: `x[1]` of one number is that
+# number. Such a read is refused wherever it stands. With `x[1]` the density
+# was finite and wrong (0.1.421 to 0.2.2 for an index computed by a call).
+@testset "a cell never reads its own entry in place of another" begin
+    adm, g = [1.0, 2.0, 3.0, 4.0], [1, 1, 2, 1]
+    y, w = [0.6, 0.7, 0.8, 0.9], [0.1, 0.2, 0.3, 0.4]
+    d = Dict{Symbol,Any}(:adm => adm, :g => g, :y => y)
+    define = :(x[c] = b * adm[c])
+    program(plates...) = Expr(:block, :(b ~ Normal(0, 1)),
+        (Expr(:macrocall, Symbol("@plate"), LineNumberNode(0),
+            Expr(:for, :(c = eachindex(adm)), Expr(:block, cells...))) for cells in plates)...,
+        :(y .~ Normal.(loc, 1)))
+    scan(read) = Expr(:macrocall, Symbol("@scan"), LineNumberNode(0), Expr(:block,
+        :(s[1] = x[c]), :(for j in 2:3; s[j] = s[j - 1] + $read; end)))
+    reads = [:(x[1]), :(x[min(c, 1)]), :(x[max(c - 1, 1)])]
+    for read in reads, cells in ((:(loc[c] = $read),), (:(loc[c] = x[c] + $read),),
+            (:(loc[c] = abs($read)),), (:(t = $read), :(loc[c] = t + x[c])),
+            (:(loc[c] = sum($read * k for k in 1:2) + max(c, 2)),),
+            (scan(read), :(loc[c] = s[3])))
+        msg = refusal(program((define, cells...)), d)
+        @test occursin("cell reads `$read`, an entry of `x` other than its own", msg)
+        @test occursin("read `$read` in a later `@plate`", msg)
+    end
+    # A position the cell's own scan computes, and a gather beside a call on
+    # the index.
+    @test occursin("cell reads `x[min(j, 1)]`",
+        refusal(program((define, scan(:(x[min(j, 1)])), :(loc[c] = s[3]))), d))
+    @test occursin("cell reads `x[g[c]]`",
+        refusal(program((define, :(loc[c] = x[g[c]] + max(c - 1, 1)))), d))
+    # An observed law's argument.
+    observed = merge(d, Dict{Symbol,Any}(:w => w))
+    msg = try
+        lower_rkppl(program((define, :(loc[c] = x[c]), :(w[c] ~ Normal(x[1], 1)))),
+            Tuple(keys(observed)); mod = @__MODULE__, conditioned = (:y, :w))
+        "lowered"
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("cell reads `x[1]`", msg)
+
+    # What a cell does read keeps the Julia loop's value: its own entry, a
+    # gather, a name a function rebinds, and any entry from a later plate.
+    b = 0.7
+    x = b .* adm
+    density(p) = begin
+        plan = bind_data(lower_rkppl(p, Tuple(keys(d)); mod = @__MODULE__,
+            conditioned = (:y,)), d)
+        Base.invokelatest(prepare_query(build_kernel(plan), plan, :sampler), [b])
+    end
+    for (p, loc) in (
+            program((define, :(loc[c] = x[c] + max(c - 1, 1)))) =>
+                [x[c] + max(c - 1, 1) for c in 1:4],
+            program((define, :(loc[c] = x[g[c]]))) => x[g],
+            program((define, :(loc[c] = x[c] + sum(x -> x[1], [[1.0], [2.0]]) + max(c, 2)))) =>
+                [x[c] + 3 + max(c, 2) for c in 1:4],
+            program((define, scan(:(x[c])), :(loc[c] = s[3]))) => 3x,
+            program((define,), (:(loc[c] = x[min(c, 1)] + x[1]),)) => fill(2x[1], 4))
+        @test density(p) ≈ logpdf(Normal(), b) + sum(logpdf.(Normal.(loc, 1), y))
+    end
+end
 end

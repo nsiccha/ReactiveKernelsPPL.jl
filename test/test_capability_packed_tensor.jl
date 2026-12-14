@@ -46,7 +46,9 @@ function _cap_packed_tensor(kind, n; selected_range=nothing)
     end
     plan = lower_rkppl(ast, keys(data); conditioned=keys(data))
     r = ReactiveKernelsPPL._with(only(plan.responses); mi_jobs=:Jobs, range=selected_range)
-    plan = ReactiveKernelsPPL._with(plan; responses=[r])
+    # The packed rows are the plan's, not the authored model's, so binding
+    # cannot check them against that model's shapes.
+    plan = ReactiveKernelsPPL._with(plan; responses=[r], draw_source=nothing)
     saved = deepcopy(data)
     bound = bind_data(plan, data)
     built = build_kernel(bound)

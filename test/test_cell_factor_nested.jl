@@ -270,7 +270,7 @@ const OPAQUE = @rkppl begin
     eta = 2 .* w
     @plate for i in eachindex(y)
         dose = sum(amount[events[i]] .* exp.(e[events[i]]))
-        loc = 0.01 * dose .* opaque_row(eta) .* amount[obs[i]]
+        loc = 0.01 * dose .* opaque_row(eta)[obs[i]] .* amount[obs[i]]
         y[i] .~ Normal.(loc, sigma)
     end
 end

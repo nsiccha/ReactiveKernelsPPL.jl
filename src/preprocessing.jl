@@ -118,7 +118,7 @@ function preprocessing_recipes(plan::StructuralPlan)
         offset_columns = Any[b.column for b in shape.blocks if b.kind === OffsetTerm]
         offset_sum = isempty(offset_columns) ? nothing :
             foldl((a, c) -> :($a .+ $c), offset_columns)
-        retain_axes = _broadcast_affine(plan, pred) ||
+        retain_axes = _broadcast_affine(plan, pred) || _gathered_location(plan, pred) ||
             _has_located_axes(plan, pred, offset_sum) ||
             (shape.width > 0 && _proven_scalar(plan, offset_sum))
         rows = isempty(scalars) || retain_axes ? 0 : _located_rows_source(plan, pred)

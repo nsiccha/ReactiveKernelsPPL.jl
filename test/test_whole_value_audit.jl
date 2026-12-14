@@ -392,7 +392,9 @@ end
     end
     for g in ([1,1,1],[1,2,1],2)
         case = _wva_replacement_case(g)
-        @test _wva_failure(case) isa (g isa Vector ? MethodError : BoundsError)
+        # Binding reports a missing method (decision `0qvzfus`); a position out
+        # of bounds shows when the value is read.
+        @test _wva_failure(case) isa (g isa Vector ? ContractValidationError : BoundsError)
         @test_throws (g isa Vector ? MethodError : BoundsError) getindex(0.7,g)
     end
     # [vector, scalar] is a nested container; a separate authored vcat
