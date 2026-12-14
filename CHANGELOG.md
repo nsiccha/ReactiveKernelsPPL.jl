@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.7
+
+`jax_source` translates a plate cell's `y[i] ~ MvNormal(mu, Sigma)` or
+`MvNormalCholesky(mu, L)` whose matrix differs in size between cells, such as
+`exp(2log_sigma) .* A[i] .+ exp(2log_tau) .* J[i]` computed from per-cell data
+matrices of sizes 3, 2 and 4. The module was emitted, but its `log_density`
+raised `ValueError: Incompatible shapes for broadcasting` at every point
+(todo `06xoazm`): such a cell holds the matrix packed, its entries in one
+vector with its two sizes, and the density read that vector as a square
+matrix. The density now reads the matrix at its sizes and gives the native
+value, `-inf` where the matrix cannot be factored. A matrix whose sizes are
+not the length of the cell's vector raises
+`DimensionMismatch: MvNormal observes a vector whose length differs from the
+sizes of its covariance` when the module runs (`factor` for
+`MvNormalCholesky`), as native evaluation throws `DimensionMismatch`.
+
 ## 0.2.6
 
 `@generate` and prior draws read the values a fitted `@plate` defines. In

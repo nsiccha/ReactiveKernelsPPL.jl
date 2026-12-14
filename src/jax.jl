@@ -981,11 +981,20 @@ end
 # a validity flag the caller checks at run time, as native execution checks
 # the covariance. `n` is the count of entries a padded (ragged) vector holds,
 # or `None`: the padding then reads as an identity block with zero residual,
-# which adds nothing to the density.
+# which adds nothing to the density. A matrix that differs in size between
+# plate cells, such as one computed from per-cell data matrices, is packed:
+# `S` is its entries in column-major order and `shape` its two sizes, which
+# the caller checked. It is read as the leading block of a k-by-k matrix.
 const _JAX_MVNORMAL = """
-def _rkppl_mvnormal_logpdf(x, mu, S, n, factor):
+def _rkppl_mvnormal_logpdf(x, mu, S, n, factor, shape=None):
     d = x - mu
     k = d.shape[0]
+    if shape is not None:
+        i = jnp.arange(k)[:, None]
+        j = jnp.arange(k)[None, :]
+        valid = (i < shape[0]) & (j < shape[1])
+        S = (jnp.where(valid, S[jnp.where(valid, i + shape[0] * j, 0)], 0) if S.shape[0]
+             else jnp.zeros((k, k), dtype=S.dtype))
     if n is not None:
         m = jnp.arange(k) < n
         d = jnp.where(m, d, 0.0)
@@ -1014,11 +1023,27 @@ function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, wha
     ctx.host === nothing || ReactiveKernels._jax_error("`", what, "` in host code",
                                                         ReactiveKernels._jax_where(ctx))
     ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
+    shape = ""
+    if ReactiveKernels._jax_packed_matrix(S)
+        # Its sizes are checked here, as `_check_observed_mvnormal` checks them
+        # natively; the helper reads its entries.
+        k = ReactiveKernels._py_atom(ReactiveKernels._jax_call(ctx, length, [x]).code)
+        rows, cols = ReactiveKernels._jax_length_pair(S.extent)
+        ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+            [ReactiveKernels._PyVal("((" * rows * " == " * k * ") & (" * cols * " == " * k * "))", Bool),
+             ReactiveKernels._PyVal(repr("DimensionMismatch: " * what *
+                                         " observes a vector whose length differs from " *
+                                         "the sizes of its " * (factor ? "factor" : "covariance")),
+                                    DimensionMismatch)])
+        shape = ", " * ReactiveKernels._py_atom(S.extent)
+        S = ReactiveKernels._PyVal(
+            ReactiveKernels._jax_row_array(ctx, ReactiveKernels._jax_packed_vector(S)).code, S.T)
+    end
     n = something(findfirst(!isempty, (x.extent, mu.extent, S.extent)), 0)
     count = n == 0 ? "None" : (x.extent, mu.extent, S.extent)[n]
     pair = ReactiveKernels._jax_bind!(ctx, :mvnormal, ReactiveKernels._PyVal(
         "_rkppl_mvnormal_logpdf(" * x.code * ", " * mu.code * ", " * S.code * ", " * count *
-        ", " * (factor ? "True" : "False") * ")", Tuple{Float64,Bool}))
+        ", " * (factor ? "True" : "False") * shape * ")", Tuple{Float64,Bool}))
     ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
         [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
          ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
