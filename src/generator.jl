@@ -102,11 +102,15 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
     def = _kernel_definition(plan, layout; validated = true)
+    program = _program_identity(def)
+    # This build generated `program` from `plan`, so the first query of the
+    # build need not generate it again to check it (`_check_built_program`).
+    _record_checked_program!(plan, program)
     if cache !== nothing
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
-        return (; spec, layout, program = _program_identity(def))
+        return (; spec, layout, program)
     end
     owner = _structural_cache(plan).model_builds
     # A package-image workload prepares its example in that image's evaluation
@@ -114,7 +118,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
         _model_build_spec(owner, def, layout) :
         _fresh_build_spec(def, layout)
-    return (; spec, layout, program = _program_identity(def))
+    return (; spec, layout, program)
 end
 
 _fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
@@ -1233,6 +1237,11 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
     return indices
 end
 
+# A name of the compiler's own: lowering's (`_generated_value_name`) or this
+# generator's (`_ppl_…`).
+_compiler_value_name(name::Symbol) =
+    _generated_value_name(name) || startswith(String(name), "_ppl_")
+
 function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
     stmts = def.args[2].args
     values = Dict{Symbol,_PointwiseValue}()
@@ -1244,8 +1253,19 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
         name isa Symbol && push!(bound_names, name)
     end
     indices = _pointwise_index_infos(plan, stmts, bound_names)
+    # Every gather statement, and those an arithmetic reader writes in place of
+    # the name. A gather the author named (`zg = z[g]`) is one value that its
+    # readers share (user decision `0fbe312`): they read `zg`, so a query that
+    # supplies `zg` reaches each of them.
+    gather_exprs = Dict{Symbol,Expr}()
     gathers = Dict{Symbol,Expr}()
     gather_stmts = Dict{Symbol,Expr}()
+    function gather!(name, rhs, st, state)
+        gather_exprs[name] = rhs
+        _compiler_value_name(name) && (gathers[name] = rhs)
+        gather_stmts[name] = st
+        values[name] = state
+    end
     columns = Dict{Tuple{Symbol,Int},Symbol}()
     for (name, value) in plan.columns
         values[name] = _PointwiseValue(_OS.value_info(value), false)
@@ -1292,17 +1312,13 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             if _pointwise_vector(state) && _pointwise_known(state)
                 # Recognition is transactional: substitute inside arithmetic
                 # only when the entire consumer lowers to a typed plate.
-                gathers[name] = rhs
-                gather_stmts[name] = st
-                values[name] = state
+                gather!(name, rhs, st, state)
                 continue
             end
         end
         column = _pointwise_column_gather(rhs, values, indices, bound_names)
         if column !== nothing
-            gathers[name] = rhs
-            gather_stmts[name] = st
-            values[name] = column
+            gather!(name, rhs, st, column)
             continue
         end
         concat = _pointwise_concat_state(rhs, values, bound_names)
@@ -1327,7 +1343,7 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
             values[name] = _pointwise_definition_state(rhs, values, bound_names)
         end
     end
-    for (name, rhs) in gathers
+    for (name, rhs) in gather_exprs
         # Read-only queries and any number of value consumers may share a view.
         # A representation-sensitive consumer retains the ordinary copied node;
         # recognized arithmetic still borrows directly from its parent.
@@ -2162,7 +2178,7 @@ function _predictor_statements(plan::StructuralPlan)
         # A value of known extent other than the rows (a one-entry declared
         # array) broadcasts to them directly: its type then does not depend
         # on `_ppl_rows`'s run-time length test.
-        if rows
+        if rows && !_gathered_location(plan, pred)
             n = _located_rows_source(plan, pred)
             if _known_row_mismatch(plan, pred, rhs)
                 rhs = Expr(:call, :.*, Expr(:call, :ones, n), rhs)
@@ -2431,6 +2447,19 @@ function _located_responses(plan::StructuralPlan, name::Symbol,
         end
     end
     return located
+end
+
+# A loop over some positions of a response (`@plate for j in 2:K`, `y[j] .~
+# Normal.(theta[j], 1)`) gathers its location at those positions, so the
+# location keeps its own entries: `theta` whole, not one entry per selected
+# row. A loop over every position reads the same entries either way.
+function _gathered_location(plan::StructuralPlan, pred::PredictorSpec)
+    located = _located_responses(plan, pred.name)
+    return !isempty(located) && all(located) do r
+        r.range isa Expr && r.response in plan.indexed_observations &&
+            !_gibbs_all_positions(_range_index_expr(r)) &&
+            !_selected_cell_value(plan, r, pred.name)
+    end
 end
 
 # Rows of the responses a predictor locates — their own observation axis,
@@ -3344,7 +3373,8 @@ _indexed_row_operands(r, plan) = _row_operands(r, () -> _location_node(r, plan))
 # observation row; `location()` names its location's value.
 function _row_operands(r, location)
     rows = Set{Symbol}()
-    if !_categorical_logit_slices(r) && r.family ∉ (CategoricalFam, MultinomialFam)
+    if !_categorical_logit_slices(r) && !_joint_matrix_means(r) &&
+            r.family ∉ (CategoricalFam, MultinomialFam)
         push!(rows, location())
         union!(rows, r.extra_predictors)
     end
@@ -5809,10 +5839,38 @@ end
 # temps) and thread as shared scalar plate inputs.
 function _mvn_cholesky_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         node::Symbol, pw::Symbol)
-    outcomes = [r.response; r.extra_responses...]
-    preds = [r.predictor; r.extra_predictors...]
-    K = length(outcomes)
     ap = _joint_factor_arrays(r, plan)
+    if _joint_matrix_means(r)
+        ap === nothing && throw(ContractValidationError(
+            "[generator] joint response $(r.label) factor pieces unresolved " *
+            "(validate_plan links them)"))
+        sc, cr = ap
+        G_sym = Symbol(:_ppl_mvn_G_, r.label)
+        ld_sym = Symbol(:_ppl_mvn_logdet_, r.label)
+        inv_call, ld_call = if r.factor_kind === :unit
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_unit))($(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_unit))($(cr.name)))
+        elseif r.factor_kind === :scalar_scale
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_scalar))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_scalar))($(sc.name), $(cr.name)))
+        elseif r.factor_kind === :col_scale
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_col))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_vec))($(sc.name), $(cr.name)))
+        else
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_row))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_vec))($(sc.name), $(cr.name)))
+        end
+        return Expr[
+            :($G_sym::Matrix{Float64} = $inv_call),
+            :($ld_sym::Float64 = $ld_call),
+            :($pw::Vector{Float64} = $(GlobalRef(@__MODULE__, :_ppl_mvn_matrix_pointwise))(
+                $(r.response), $(r.predictor), $G_sym, $ld_sym)),
+            :($node::Float64 = $(GlobalRef(@__MODULE__, :_ppl_mvn_matrix_sum))(
+                $(r.response), $(r.predictor), $G_sym, $ld_sym)),
+        ]
+    end
+    preds = [r.predictor; r.extra_predictors...]
+    K = length(preds)
     if ap === nothing
         si = findfirst(p -> p.name === r.factor_scales, plan.vector_parameters)
         ci = findfirst(p -> p.name === r.factor_corr, plan.vector_parameters)
@@ -5827,11 +5885,31 @@ function _mvn_cholesky_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         sc, cr = ap
     end
     stmts = Expr[]
-    # L[i,j] = scales[i] * L_corr[i,j] (j ≤ i), one scalar per lower entry.
+    outcomes = if r.joint_outcomes === :matrix
+        cols = Symbol[]
+        for k in 1:K
+            cname = Symbol(:_ppl_mvn_col_, r.label, :_, k)
+            push!(stmts, :($cname = $(r.response)[:, $k]))
+            push!(cols, cname)
+        end
+        cols
+    else
+        [r.response; r.extra_responses...]
+    end
+    # L[i,j] (j ≤ i), one scalar per lower entry.
     for i in 1:K, j in 1:i
-        scale = ap === nothing ? _vector_elt_name(sc.name, i) : :($(sc.name)[$i])
         corr = ap === nothing ? _rl_name(cr.name, i, j) : :($(cr.name)[$i, $j])
-        push!(stmts, :($(_mvn_L_entry(r.label, i, j))::Float64 = $scale * $corr))
+        rhs = if r.factor_kind === :unit
+            corr
+        elseif r.factor_kind === :scalar_scale
+            :($(sc.name) * $corr)
+        elseif r.factor_kind === :col_scale
+            :($(sc.name)[$j] * $corr)
+        else
+            scale = ap === nothing ? _vector_elt_name(sc.name, i) : :($(sc.name)[$i])
+            :($scale * $corr)
+        end
+        push!(stmts, :($(_mvn_L_entry(r.label, i, j))::Float64 = $rhs))
     end
     inputs = Any[outcomes...; preds...]
     yvs = [_dovar(i) for i in 1:K]

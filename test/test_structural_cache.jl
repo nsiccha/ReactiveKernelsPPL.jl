@@ -174,14 +174,14 @@ const _SCACHE_LEAVES = [
         lx = log.(x .+ 3)
         y .~ Normal.(a .+ lx, 1.0)
     end), (; x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]),
-        [(; x = ["p", "q", "r"], y = [0.1, 0.2, 0.3]) => "not numeric"]),
+        [(; x = ["p", "q", "r"], y = [0.1, 0.2, 0.3]) => "an argument is text, not a number"]),
     # An `ifelse` condition column: Bool.
     (@rkppl(begin
         a ~ Normal(0, 1)
         m = ifelse.(flag, x, 0.0)
         y .~ Normal.(a .+ m, 1.0)
     end), (; flag = [true, false, true], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]),
-        [(; flag = [1, 0, 1], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]) => "must be Bool"]),
+        [(; flag = [1, 0, 1], x = [0.1, 0.2, 0.3], y = [0.1, 0.2, 0.3]) => "the condition must be `true` or `false`"]),
     # A literal position of a declared array: inside its data-sized axis.
     (@rkppl(begin
         z[1:K] .~ Normal.(0, 1)
@@ -637,13 +637,19 @@ end
     # keeps its analyses for the build only, so nothing of it outlives the build.
     # A lookup also drops the caches of lowerings collected since the last one
     # (`_structural_cache`), so the table may shrink meanwhile but never grows.
-    registered() = lock(() -> sum(length, values(_SCACHE._STRUCTURAL_CACHES); init = 0),
-        _SCACHE._STRUCTURAL_CACHES_LOCK)
-    registered(anchor) = lock(_SCACHE._STRUCTURAL_CACHES_LOCK) do
-        any(e -> e[1].value === anchor,
-            get(_SCACHE._STRUCTURAL_CACHES, objectid(anchor), ()))
+    table = _SCACHE._STRUCTURAL_CACHES
+    registered() = lock(() -> sum(length, values(table.entries); init = 0), table.lock)
+    registered(anchor) = lock(table.lock) do
+        any(e -> e[1].value === anchor, get(table.entries, objectid(anchor), ()))
     end
     @test registered(bound.assignments)   # positive control: a binding registers
+    # A build records that its binding generates its program, so the first
+    # query of the build need not generate it again (`_check_built_program`).
+    # The record holds because the check would generate the same program.
+    own = build_kernel(bound)
+    @test ReactiveKernelsPPL._checked_program(bound, own.program)
+    @test same(ReactiveKernelsPPL._binding_program(bound, own.program), own.program)
+    @test !ReactiveKernelsPPL._checked_program(bound, deepcopy(own.program))
     copied = deepcopy(bound)
     before = registered()
     @test same(build_kernel(copied).program, reference)

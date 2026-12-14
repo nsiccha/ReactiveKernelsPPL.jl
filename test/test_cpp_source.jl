@@ -1449,10 +1449,9 @@ end
         @test occursin("vect_lp_gradient", cpp_source(build_kernel(b), b; name = :vect_lp,
             gradient = :unconstrained))
     end
-    # An argument that is not a number is refused, as `jax_source` and
-    # native evaluation refuse it.
-    vector = CPP_VECT_VECTOR(; m = 0.4) | (; y)
-    @test_throws ContractValidationError cpp_source(build_kernel(vector), vector)
+    # refused: `Normal` takes numbers, so Julia has no method for this
+    # argument. Binding reports it, before any source (decision `0qvzfus`).
+    @test_throws "Julia's `Normal` takes numbers" CPP_VECT_VECTOR(; m = 0.4) | (; y)
 
     compiler = Sys.which("c++")
     if compiler === nothing

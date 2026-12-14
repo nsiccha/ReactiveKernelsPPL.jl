@@ -166,7 +166,8 @@ function _canon(io::IO, x, depth::Int = 0, names = nothing)
     end
 end
 
-# Private selected-plate binders and their term labels are alpha-equivalent. Authored symbols,
+# Private selected-plate binders (an argument's column, or that of a local only
+# observation arguments read) and their term labels are alpha-equivalent. Authored symbols,
 # including quoted names with the same spelling, remain literal; numeric types
 # and every other plan field keep the generic serializer's representation.
 function _corpus_authored_names!(names, x)
@@ -182,7 +183,7 @@ end
 
 function _corpus_private_selected(x::Symbol, names)
     x in names.authored && return nothing
-    match_name = match(r"^(_ppl_pi_|_ppl_pv_)?(##_rkppl_selected#\d+)(_lat|_off)?$", String(x))
+    match_name = match(r"^(_ppl_pi_|_ppl_pv_)?(##_rkppl_selected(?:_local)?#\d+)(_lat|_off)?$", String(x))
     match_name === nothing && return nothing
     binder = Symbol(match_name.captures[2])
     binder in names.authored && return nothing
@@ -246,7 +247,10 @@ end
     @test isempty(plain.cell_broadcasts)
     @test !occursin("cell_broadcasts=", sprint(_canon, plain))
     @test !isempty(nested.cell_broadcasts)
-    @test occursin("cell_broadcasts={:y=>[:x]}", sprint(_canon, nested))
+    # The cell also reads the column that holds its scale at each index: a
+    # dotted cell takes every argument's value there, `sigma` too.
+    @test :x in nested.cell_broadcasts[:y]
+    @test occursin(r"cell_broadcasts=\{:y=>\[[^\]]*:x\]\}", sprint(_canon, nested))
 
     # A sampled seed or step in a plate-cell scan records its conditional
     # prior root; a plan without one keeps its golden.
@@ -318,6 +322,12 @@ end
         Symbol("_ppl_pi_##_rkppl_selected#21"))
     @test sprint(_corpus_canon, indexed, ast) ==
         "Expr(:tuple private_selected(1) private_selected_index(1))"
+    # A selected local's column is a private binder of its own.
+    with_local(a, b) = Expr(:tuple, Symbol("##_rkppl_selected#", a),
+        Symbol("_ppl_pv_##_rkppl_selected_local#", b))
+    @test sprint(_corpus_canon, with_local(21, 22), ast) ==
+        sprint(_corpus_canon, with_local(101, 101), ast) ==
+        "Expr(:tuple private_selected(1) private_selected_value(2))"
     # Term labels retain the binder's identity and the kind of term. Only
     # private names normalize: an authored binder or label stays literal.
     labels = Expr(:tuple, Symbol("##_rkppl_selected#21"),
