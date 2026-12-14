@@ -278,4 +278,76 @@ end
     @test occursin("the likelihood of `y` reads several of its elements together",
         sprint(showerror, err))
 end
+
+# Broadcasting repeats an axis of length one, so several cells read one element
+# of `z`: one class per row of a matrix, or one entry beside every row. Those
+# cells share their class. Until 0.2.5 each cell summed over a class of its own.
+@testset "cells that share an element are not summed apart" begin
+    Y = reshape(collect(1.0:12), 4, 3) ./ 6
+    y = Y[:, 1]
+    rows = @rkppl begin
+        z[axes(y, 1)] .~ Bernoulli(0.3)
+        y .~ Normal.(z, 1.0)
+    end
+    sized = @rkppl begin
+        z[1:J] .~ Bernoulli(0.3)
+        y .~ Normal.(z, 1.0)
+    end
+    prior = @rkppl begin
+        z[1:J] .~ Bernoulli(0.3)
+        t[1:4] .~ Normal.(z, 1.0)
+        y .~ Normal.(t, 1.0)
+    end
+    shared = r"cells for the [0-9]+ element\(s\) of `z`, so several cells read one element"
+    # refused: a joint sum over the cells of one element is not supported yet;
+    # `prepare_gibbs` updates such an array (below).
+    for model in (() -> rows() => Y, () -> sized(; J = 1) => y, () -> prior(; J = 1) => y)
+        declared, response = model()
+        @test_throws shared build_kernel(marginalize(declared, :z) | (; y = response))
+    end
+    # One element per cell still sums out, and that build refuses a later
+    # binding whose cells share one.
+    plan = marginalize(sized(; J = 4), :z) | (; y)
+    built = build_kernel(plan)
+    @test prepare_query(built, plan, :likelihood)(Float64[]) ≈ sum(
+        log(0.7pdf(Normal(0, 1), v) + 0.3pdf(Normal(1, 1), v)) for v in y) rtol = 1e-12
+    @test_throws shared prepare_query(built, marginalize(sized(; J = 1), :z) | (; y), :likelihood)
+
+    # Gibbs draws such elements one after another, each from all its cells.
+    for (declared, response, n, cells) in ((rows(), Y, 4, i -> Y[i, :]), (sized(; J = 1), y, 1, _ -> y))
+        gplan = declared | (; y = response)
+        problem = prepare_gibbs(build_kernel(gplan), gplan, Float64[]; discrete = (; z = zeros(Int, n)))
+        block = only(problem.integers)
+        @test !block.elementwise
+        density(z) = block.cells(Float64[], (; z))
+        for i in 1:n
+            z = zeros(Int, n)
+            z[i] = 1
+            @test density(z) - density(zeros(Int, n)) ≈ log(0.3 / 0.7) +
+                sum(logpdf(Normal(1, 1), v) - logpdf(Normal(0, 1), v) for v in cells(i)) rtol = 1e-10
+        end
+    end
+end
+
+# `2k` and `k + 1` are numbers beside the array, like `2 .* k`.
+@testset "an undotted number beside the array" begin
+    y = [0.1, 1.3, 2.2]
+    for location in (:(z .+ 2m), :(2m .+ z), :(z .+ (m + 1)), :(z .+ 2 .* m))
+        model = Core.eval(@__MODULE__, :(@rkppl begin
+            m ~ Normal(0, 1)
+            z[axes(y, 1)] .~ Bernoulli(0.3)
+            y .~ Normal.($location, 1.0)
+        end))
+        at(z, m) = Base.invokelatest(Core.eval(@__MODULE__, :((z, m) -> $location)), z, m)
+        plan = marginalize(Base.invokelatest(model), :z) | (; y)
+        @test prepare_query(build_kernel(plan), plan, :likelihood)([0.4]) ≈ sum(
+            log(0.7pdf(Normal(only(at([0], 0.4)), 1), v) + 0.3pdf(Normal(only(at([1], 0.4)), 1), v))
+            for v in y) rtol = 1e-12
+        gplan = Base.invokelatest(model) | (; y)
+        problem = prepare_gibbs(build_kernel(gplan), gplan, [0.4]; discrete = (; z = [0, 0, 0]),
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        # Each cell reads its own element, so all elements are drawn at once.
+        @test only(problem.integers).elementwise
+    end
+end
 end

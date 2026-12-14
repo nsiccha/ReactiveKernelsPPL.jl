@@ -107,6 +107,23 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
   `z[g]` again: a density that needs both was wrong, without an error. It
   happened to arithmetic that reads a gather which is also read elsewhere.
   Queries that do not supply `zg` give the same values as before.
+- **Wrong density fixed.** Summing an integer array out (`marginalize(…, :z)`)
+  gave a wrong density when several observations read the same element through
+  broadcasting, such as one class per row of a matrix response:
+
+  ```julia
+  z[axes(y, 1)] .~ Bernoulli(0.3)
+  y .~ Normal.(z, 1.0)              # `y` is a matrix
+  ```
+
+  Each observation was summed over a class of its own. Such a model is now
+  refused, with that reason; `prepare_gibbs` can update `z`, which it refused
+  before. The same holds for an array of one entry beside several observations,
+  and where the prior of a latent array reads `z` this way. Models with one
+  observation per element were and are correct.
+- An integer array also sums out beside an undotted number, as in
+  `y .~ Normal.(z .+ 2k, 1.0)`, which was refused. `prepare_gibbs` draws all
+  elements of such an array at once instead of one after another.
 - A comprehension over a tuple is a vector again, as in Julia:
   `v = [b * x for x in (2.0, 3.0)]`. From 0.2.0 it was a tuple, so `X * v` was
   refused, and `sum` of plate cells built that way threw a `MethodError`.

@@ -262,7 +262,7 @@ function _integer_cell_expr(ex, dependent, elementwise, localvalue, operand)
         return Expr(:ref, ex.args[1], scalar(ex.args[2]))
     elseif ex.head === :.
         return Expr(:call, ex.args[1], map(scalar, ex.args[2].args)...)
-    elseif _gibbs_callee(ex.args[1], :_ppl_range_values)
+    elseif _gibbs_callee(ex.args[1], :_ppl_range_values) || _gibbs_callee(ex.args[1], :_ppl_rows)
         return scalar(ex.args[2])
     end
     return Expr(:call, Symbol(chopprefix(string(ex.args[1]), ".")),
@@ -465,6 +465,10 @@ function _integer_array_marginal_program(plan, p, def)
                 " reads several of its elements together (as `sum($x)` or a recurrence " *
                 "over `$x` does), and summing those out jointly costs exponentially many " *
                 "states; keep `$x` explicit (`prepare_gibbs` updates it)")
+            _one_cell_per_element(plan, p, term) || _integer_array_fail(x,
+                _integer_array_term_label(role, term) * " has $(_term_cells(plan, term)) " *
+                "cells for the $(_declared_cells(plan, p)) element(s) of `$x`, so several " *
+                "cells read one element; keep `$x` explicit (`prepare_gibbs` updates it)")
             push!(plates[role], plate)
         end
     end
