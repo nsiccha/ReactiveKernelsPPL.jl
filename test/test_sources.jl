@@ -42,7 +42,14 @@ end
         @test tests["deps"][name] == project["deps"][name]
     end
     for (name, source) in project["sources"]
-        @test tests["sources"][name] == source
+        pin = tests["sources"][name]
+        if _exact_revision(source["rev"])
+            @test pin == source
+        else
+            # The package follows a branch; the tests pin a commit of it.
+            @test _exact_revision(pin["rev"])
+            @test _source_key(pin)[[1, 3]] == _source_key(source)[[1, 3]]
+        end
     end
     @test tests["deps"][project["name"]] == project["uuid"]
     @test normpath(joinpath(@__DIR__, tests["sources"][project["name"]]["path"])) == _SOURCES_ROOT
@@ -84,6 +91,18 @@ end
     # ReactiveKernels pins Distributions, SpecialFunctions and StatsFuns;
     # WarmupHMC pins PrecompileTools and SciMLBase.
     @test checked >= 5
+end
+
+# A consumer of this package and our Distributions fork, such as any package
+# depending on BayesianRegressionModels, reads both SpecialFunctions
+# declarations. The KB resolver stops when they differ, and a branch differs
+# from a commit of it.
+@testset "SpecialFunctions is declared as the Distributions fork declares it" begin
+    ours = TOML.parsefile(joinpath(_SOURCES_ROOT, "Project.toml"))["sources"]
+    uuid = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))["deps"]["Distributions"]
+    file = Base.locate_package(Base.PkgId(Base.UUID(uuid), "Distributions"))
+    theirs = TOML.parsefile(joinpath(dirname(dirname(file)), "Project.toml"))["sources"]
+    @test _source_key(ours["SpecialFunctions"]) == _source_key(theirs["SpecialFunctions"])
 end
 
 @testset "docs/Project.toml repeats each pin of a package it names" begin

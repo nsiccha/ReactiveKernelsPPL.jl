@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.3
+
+`Project.toml` declares SpecialFunctions at the `dogfood` branch of our fork
+instead of at commit `34ca7f6c`, as BayesianRegressionModels and
+ReactiveKernelMethods do. A package or app that depends on
+ReactiveKernelsPPL and one of those no longer has to name a SpecialFunctions
+source itself to avoid `[sources] conflict for 'SpecialFunctions'`.
+
+A fresh resolve takes the branch's current commit. That is now `51941d72`,
+which adds one repair to `34ca7f6c`: `gamma_inc(a, x)` keeps its accuracy for
+`x` close to a large `a`, and no longer raises `DomainError` there. The CDFs
+of Gamma and Poisson laws use it.
+
 ## 0.2.2
 
 A plate cell can bound its draw by a value it computes from data on
