@@ -120,6 +120,9 @@ Fixes to what `bind_data`, lowering, `merge` and `marginalize` accept.
 
   It threw a `DimensionMismatch` when the density ran, unless the location was
   computed in the loop.
+- A law may read data at an integer parameter again:
+  `y .~ Normal.(centers[z], s)` with `centers` as data. From 0.2.0 it was
+  refused unless the model named the value first.
 - `prepare_coordinate_conditional` reads matrix products from its cache again,
   and a `@plate` over the groups of a response at the moved group only. Both
   were recomputed whole for each trial value. One trial of a logistic
