@@ -929,4 +929,44 @@ end
     @test prepare_generated(p)(fitted, Xoshiro(3)) == (; effect = (; z = rand(oracle, Normal(0, 1))))
 end
 
+# A recurrence binds its own names. Where the model holds a value of one of
+# them too, the recurrence still reads the model's value: the site stays
+# fitted, and a cell's recurrence on an observation's name stays in the
+# fitted program, where lowering refuses it.
+@testset "a recurrence's own names do not hide the model's" begin
+    T = 4
+    ydata = [0.1, 0.2, 0.3, 0.4]
+    shadow = @rkppl begin
+        e ~ Normal(0, 1)
+        @scan begin
+            walk[1] = e
+            for t in 2:T
+                e ~ Normal(0, 1)
+                walk[t] = walk[t - 1] + e
+            end
+        end
+        y .~ Normal.(walk, 0.3)
+    end
+    p = plan_of(shadow(; T) | (; y = ydata))
+    @test coordinates(p) == [:e, :_ppl_scan_z_walk]
+    @test isempty(generated(p))
+    u = [0.2, -0.1, 0.4, 0.3]
+    walk = cumsum(u)
+    @test first(density_and_gradient(p, u)) ≈
+        sum(logpdf.(Normal(0, 1), u)) + sum(logpdf.(Normal.(walk, 0.3), ydata))
+    carried = @rkppl begin
+        phi ~ Normal(0, 0.7)
+        @plate for g in eachindex(n)
+            @scan begin
+                y[1] ~ Normal(0, 1)
+                for t in 2:n[g]
+                    y[t] ~ Normal(phi * y[t - 1], 1)
+                end
+            end
+        end
+    end
+    @test_throws "redefines bound data" plan_of(
+        carried(; n = [3, 2]) | (; y = [[0.1, 0.2, 0.3], [0.5, -0.5]]))
+end
+
 end
