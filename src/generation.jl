@@ -17,6 +17,10 @@
 # unreached sites marks the generated ones. The fitted program is the authored
 # one without its generated statements, so the density and its gradient
 # compute nothing of them.
+#
+# A statement's role does not depend on where it stands: a law on a name is a
+# density factor whether the statement that defines the name is above it or
+# below it, as lowering reads the two.
 
 # One top-level statement or one statement of a `@plate` cell.
 struct _ActivityStatement
@@ -44,17 +48,21 @@ function _activity_key(scope::_ActivityScope, name::Symbol)
     return name
 end
 
-function _activity_cell_locals(index::Symbol, cell::Expr)
+# `model` are the names the model itself holds (`_activity_model_names!`): a
+# law or a recurrence in a cell on one of them scores or writes the model's
+# value, not a value of the cell.
+function _activity_cell_locals(index::Symbol, cell::Expr, model::Set{Symbol})
     locals = Set{Symbol}((index,))
+    own = name -> name in model || push!(locals, name)
     for st in cell.args
         # The arrays a cell's recurrence carries are the cell's.
         scan = _scan_statement(st)
-        scan === nothing || union!(locals, scan.states)
+        scan === nothing || foreach(own, scan.states)
         st isa Expr && !_is_block_macro(st) || continue
         st = _unwrap_trivia(st)
         st isa Expr || continue
         if _is_sample(st) || _is_broadcast_sample(st)
-            st.args[2] isa Symbol && push!(locals, st.args[2])
+            st.args[2] isa Symbol && own(st.args[2])
         elseif Meta.isexpr(st, :(=), 2)
             lhs = st.args[1]
             Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
@@ -64,6 +72,40 @@ function _activity_cell_locals(index::Symbol, cell::Expr)
     end
     return locals
 end
+
+# The names the model itself holds: those a statement outside every cell
+# writes, and the arrays a cell writes by index. A cell's bare names are the
+# cell's.
+function _activity_model_names!(names::Set{Symbol}, st, cell::Bool)
+    loop = _plate_loop(st)
+    if loop !== nothing
+        foreach(s -> _activity_model_names!(names, s, true), loop.args[2].args)
+        return names
+    end
+    st isa Expr || return names
+    scan = _scan_statement(st)
+    scan === nothing || return cell ? names : union!(names, scan.states)
+    body = _is_block_macro(st) ? st : _unwrap_trivia(st)
+    body isa Expr || return names
+    if _is_sample(body) || _is_broadcast_sample(body)
+        lhs = body.args[2]
+        cell && lhs isa Symbol || _sampled_lhs_names!(names, lhs)
+    elseif Meta.isexpr(body, :(=), 2)
+        lhs = body.args[1]
+        Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+        cell && !Meta.isexpr(lhs, :ref) || _collect_lhs_binders!(names, lhs)
+    elseif !cell
+        _collect_binders!(names, body)
+    end
+    return names
+end
+
+# Whether the caller or a statement other than the one that writes `outputs`
+# gives `k` a value. `writers` counts the statements that write each name.
+_activity_given(ctx, k, outputs) = k in ctx.observed || k in ctx.inputs ||
+    get(ctx.writers, k, 0) > (k in outputs)
+# Whether `k` is a value the model samples or computes.
+_activity_moves(ctx, k) = haskey(ctx.writers, k) && !(k in ctx.observed) && !(k in ctx.inputs)
 
 # `restricted(law, lower, upper)` or its broadcast: the law and its bounds.
 function _restriction(rhs)
@@ -315,6 +357,9 @@ function _draw_scan(scan, mod, names, rng, observed)
     return carried, Expr(:let, Expr(:block), Expr(:block, lines...))
 end
 
+# Lists `st`, or the statements of its cells, in `out`. What a law or a
+# recurrence is depends on every statement of the program, so its kind and
+# its reads are decided once all are listed (`ctx.deferred`).
 function _activity_statements!(out, st, scope, ctx)
     loop = _plate_loop(st)
     if loop !== nothing
@@ -324,7 +369,7 @@ function _activity_statements!(out, st, scope, ctx)
             push!(reads, _activity_key(scope, r))
         end
         id = (ctx.plates[] += 1)
-        inner = _ActivityScope(id, _activity_cell_locals(index, loop.args[2]), reads, scope)
+        inner = _ActivityScope(id, _activity_cell_locals(index, loop.args[2], ctx.model), reads, scope)
         foreach(s -> _activity_statements!(out, s, inner, ctx), loop.args[2].args)
         return out
     end
@@ -332,6 +377,14 @@ function _activity_statements!(out, st, scope, ctx)
     body = _is_block_macro(st) ? st : _unwrap_trivia(st)
     key = n -> _activity_key(scope, n)
     domain = scope === nothing ? () : scope.domain
+    list = (kind, outputs, reads, decide = nothing) -> begin
+        for o in outputs
+            ctx.writers[o] = get(ctx.writers, o, 0) + 1
+        end
+        push!(out, _ActivityStatement(st, kind, outputs, reads))
+        decide === nothing || push!(ctx.deferred, length(out) => decide)
+        return out
+    end
     scan = _scan_statement(st)
     if scan !== nothing
         # A recurrence writes the arrays it carries and reads the names
@@ -341,22 +394,23 @@ function _activity_statements!(out, st, scope, ctx)
         own = _collect_binders!(Set{Symbol}(), st)
         sampled = _scan_sampled(scan)
         outputs = Any[key(n) for n in scan.states]
-        reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), st.args[end])
-            if !(r in own)]
-        given = n -> (k = key(n); k in ctx.observed || k in ctx.inputs || k in ctx.written)
-        moves = n -> n in own ||
-            (k = key(n); k in ctx.written && !(k in ctx.observed) && !(k in ctx.inputs))
-        moving = any(s -> _moving_restriction(s.args[3], moves), sampled)
-        term = moving || any(s -> given(_merge_stem(_stmt_lhs(s))), sampled) ||
-            any(given, scan.states)
-        term && append!(reads, outputs)
-        append!(reads, domain)
-        moving || !any(s -> _has_restriction(s.args[3]), sampled) ||
-            (ctx.normalized[st] = _with_scan_laws(_normalized_restriction, st))
-        union!(ctx.written, outputs)
-        push!(out, _ActivityStatement(st, term ? :term : isempty(sampled) ? :define : :sample,
-            outputs, reads))
-        return out
+        read = _statement_value_reads!(Set{Symbol}(), st.args[end])
+        return list(:define, outputs, Any[], () -> begin
+            given = n -> _activity_given(ctx, key(n), outputs)
+            # A name the recurrence binds is its own. Where another statement
+            # gives that name a value too, the recurrence may read that value.
+            reads = Any[key(r) for r in read
+                if !(r in own) || (!(r in scan.states) && given(r))]
+            moves = n -> n in own || _activity_moves(ctx, key(n))
+            moving = any(s -> _moving_restriction(s.args[3], moves), sampled)
+            term = moving || any(s -> given(_merge_stem(_stmt_lhs(s))), sampled) ||
+                any(given, scan.states)
+            term && append!(reads, outputs)
+            append!(reads, domain)
+            moving || !any(s -> _has_restriction(s.args[3]), sampled) ||
+                (ctx.normalized[st] = _with_scan_laws(_normalized_restriction, st))
+            return (term ? :term : isempty(sampled) ? :define : :sample), reads
+        end)
     end
     if body isa Expr && (_is_sample(body) || _is_broadcast_sample(body))
         lhs = body.args[2]
@@ -364,19 +418,18 @@ function _activity_statements!(out, st, scope, ctx)
         if !isempty(names)
             outputs = Any[key(n) for n in names]
             reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
-            # A law on an observation, on a value another statement already
-            # gives, or on an input is a term of the density, and so is a
+            # A law on an observation, on an input, or on a value another
+            # statement gives is a term of the density, and so is a
             # restriction whose mass moves. A term reads the value it scores.
-            moves = n -> (k = key(n); k in ctx.written && !(k in ctx.observed) && !(k in ctx.inputs))
-            moving = _moving_restriction(body.args[3], moves)
-            term = moving || any(k -> k in ctx.observed || k in ctx.inputs || k in ctx.written, outputs)
-            term || filter!(r -> !(r in outputs), reads)
-            moving || !_has_restriction(body.args[3]) || (ctx.normalized[st] = _with_statement(st, body,
-                Expr(body.head, body.args[1], body.args[2], _normalized_restriction(body.args[3]))))
-            append!(reads, domain)
-            union!(ctx.written, outputs)
-            push!(out, _ActivityStatement(st, term ? :term : :sample, outputs, reads))
-            return out
+            return list(:sample, outputs, reads, () -> begin
+                moving = _moving_restriction(body.args[3], n -> _activity_moves(ctx, key(n)))
+                term = moving || any(k -> _activity_given(ctx, k, outputs), outputs)
+                term || filter!(r -> !(r in outputs), reads)
+                moving || !_has_restriction(body.args[3]) || (ctx.normalized[st] = _with_statement(st, body,
+                    Expr(body.head, body.args[1], body.args[2], _normalized_restriction(body.args[3]))))
+                append!(reads, domain)
+                return (term ? :term : :sample), reads
+            end)
         end
     elseif Meta.isexpr(body, :(=), 2)
         lhs = body.args[1]
@@ -391,9 +444,11 @@ function _activity_statements!(out, st, scope, ctx)
                 k in outputs || push!(reads, k)
             end
             append!(reads, domain)
-            union!(ctx.written, outputs)
-            push!(out, _ActivityStatement(st, :define, outputs, reads))
-            return out
+            # A definition of a name the caller supplies is no definition
+            # this analysis reads: it stays, for lowering to refuse.
+            supplied = any(k -> k in ctx.observed || k in ctx.inputs, outputs)
+            supplied && append!(reads, outputs)
+            return list(supplied ? :term : :define, outputs, reads)
         end
     end
     # A statement this analysis does not read (a marginalized latent, a
@@ -403,18 +458,22 @@ function _activity_statements!(out, st, scope, ctx)
     reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
     append!(reads, outputs)
     append!(reads, domain)
-    union!(ctx.written, outputs)
-    push!(out, _ActivityStatement(st, :term, outputs, reads))
-    return out
+    return list(:term, outputs, reads)
 end
 
 # The statements of `ast` and, for each, whether it is generated. `inputs` are
 # the names the caller supplies and `observed` those it conditions on.
 function _activity_roles(ast::Expr, inputs, observed)
-    ctx = (; inputs, observed, written = Set{Any}(), plates = Ref(0),
-        normalized = IdDict{Any,Any}())
+    model = union!(Set{Symbol}(inputs), observed)
+    foreach(st -> _activity_model_names!(model, st, false), ast.args)
+    ctx = (; inputs, observed, model, writers = Dict{Any,Int}(), plates = Ref(0),
+        normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[])
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
+    for (k, decide) in ctx.deferred
+        kind, reads = decide()
+        statements[k] = _ActivityStatement(statements[k].raw, kind, statements[k].outputs, reads)
+    end
     writers = Dict{Any,Vector{Int}}()
     readers = Dict{Any,Vector{Int}}()
     for (k, s) in enumerate(statements)
@@ -422,26 +481,37 @@ function _activity_roles(ast::Expr, inputs, observed)
         foreach(r -> push!(get!(() -> Int[], readers, r), k), s.reads)
     end
     # Every statement a likelihood term reads, through any chain of values.
+    # Each name is followed once.
     fitted = falses(length(statements))
+    followed = Set{Any}()
     queue = Int[k for (k, s) in enumerate(statements) if s.kind === :term]
     while !isempty(queue)
         k = pop!(queue)
         fitted[k] && continue
         fitted[k] = true
-        for r in statements[k].reads, w in get(writers, r, ())
-            fitted[w] || push!(queue, w)
+        for r in statements[k].reads
+            r in followed && continue
+            push!(followed, r)
+            for w in get(writers, r, ())
+                fitted[w] || push!(queue, w)
+            end
         end
     end
     # The unreached sites are drawn. A definition that reads a draw, or that
     # writes a name a generated statement writes, is generated with it.
     generated = falses(length(statements))
+    empty!(followed)
     queue = Int[k for (k, s) in enumerate(statements) if s.kind === :sample && !fitted[k]]
     while !isempty(queue)
         k = pop!(queue)
         generated[k] && continue
         generated[k] = true
-        for o in statements[k].outputs, users in (get(readers, o, ()), get(writers, o, ())), j in users
-            fitted[j] || generated[j] || statements[j].kind !== :define || push!(queue, j)
+        for o in statements[k].outputs
+            o in followed && continue
+            push!(followed, o)
+            for users in (get(readers, o, ()), get(writers, o, ())), j in users
+                fitted[j] || generated[j] || statements[j].kind !== :define || push!(queue, j)
+            end
         end
     end
     return (; statements, fitted, generated, normalized = ctx.normalized)
@@ -489,6 +559,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     role = Dict{Symbol,Symbol}()
     names = (; fitted = Symbol[], generated = Symbol[], unreached = Symbol[])
     sites = Symbol[]
+    site = Set{Symbol}()
     for (k, s) in enumerate(roles.statements)
         kind = roles.generated[k] ? :generated : roles.fitted[k] ? :fitted : :unreached
         kind === :generated && push!(removed, s.raw)
@@ -496,10 +567,11 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         held = scan === nothing ? () :
             all(out -> out isa Symbol, s.outputs) ? _scan_sites(scan) : _cell_scan_sites(scan)
         append!(sites, held)
+        union!(site, held)
         for out in (s.outputs..., held...)
             out isa Symbol || continue
             kind === :generated && s.kind === :sample && scan === nothing &&
-                !(out in sites) && push!(sites, out)
+                !(out in site) && (push!(site, out); push!(sites, out))
             out in omitted || !(out in observed || out in inputs) || continue
             haskey(role, out) && continue
             role[out] = kind
@@ -510,9 +582,12 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     fitted_scopes = scopes
     if !isempty(removed)
         fitted = _map_program(st -> st in removed ? nothing : st, ast)
-        fitted_scopes = filter(s -> s.binding ∉ names.generated, scopes)
-        setdiff!(inputs, intersect(omitted, sites))
-        setdiff!(observed, intersect(omitted, sites))
+        # A call whose value is generated keeps its scope in the fit where
+        # one of its sites is fitted.
+        dropped, kept = Set{Symbol}(names.generated), Set{Symbol}(names.fitted)
+        fitted_scopes = filter(s -> !(s.binding in dropped) || any(in(kept), values(s.locals)), scopes)
+        setdiff!(inputs, intersect(omitted, site))
+        setdiff!(observed, intersect(omitted, site))
     end
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
@@ -1080,9 +1155,11 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = ()) where {R}
     end
     # Where each cell's step values start in the array a fitted `@plate`
     # recurrence's layout holds them in: the cells' step counts, summed.
+    model = union(src.inputs, src.observed)
+    isempty(offsets) || foreach(st -> _activity_model_names!(model, st, false), src.model.args)
     for (name, at) in offsets
         isdisjoint(_statement_value_reads!(Set{Symbol}(), at.scan.hi),
-            setdiff(_activity_cell_locals(at.index, at.cell), (at.index,))) ||
+            setdiff(_activity_cell_locals(at.index, at.cell, model), (at.index,))) ||
             _sfail("generation cannot count the steps of the recurrence of " *
                 "`$(first(at.scan.states))`: its bound reads a value its `@plate` cell computes")
         cell, total = gensym(at.index), gensym(:offsets)

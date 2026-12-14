@@ -1282,8 +1282,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         _cached_lowering(cache, ast, data, m.mod; submodel_scopes = scopes,
             conditioned = observed_parameters, array_entries, observing)
     end
+    # A conditioned declaration the call gives no value binds absent.
     for name in _conditioned_inputs(plan)
-        values[_conditioned_input(name)] = pop!(values, name)
+        haskey(values, name) && (values[_conditioned_input(name)] = pop!(values, name))
     end
     _structural_cache(plan).model_builds = m.builds
     return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values
@@ -2282,11 +2283,15 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
         end
     end
     law(rhs) = _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
+    # A submodel call's value has no shape until the call is expanded. A
+    # reader of it keeps its broadcast until then; the pass after expansion
+    # reads the returned expression itself.
+    calls = Set{Symbol}(st.args[2] for st in statements if _stmt_is_submodel_call(st, mod))
     # Names-only lowering has no implicit omitted-response convention. A
     # fresh bare target there declares one scalar; unknown argument values
     # are checked when bound. Known arrays retain their broadcast path.
     reads_array(ex, known = Dict{Symbol,Bool}()) = if ex isa Symbol
-        ex in arrays || (haskey(definitions, ex) &&
+        ex in arrays || ex in calls || (haskey(definitions, ex) &&
             _definition_answer!(() -> reads_array(definitions[ex], known), known, ex))
     elseif ex isa Expr
         _symbol_in(ex.head, (:vect, :vcat, :hcat)) ||

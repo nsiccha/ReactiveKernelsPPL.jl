@@ -10804,8 +10804,8 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
         true
     end
     isempty(dims) || _fail(:bind, "dims keys are not consumed: use explicit array dimensions and authored @plate ranges")
-    isempty(columns) && _has_observation_axis(plan) && throw(ContractValidationError(
-        "[bind] bind_data requires non-empty columns"))
+    # A program that reads no input binds without columns: its observations
+    # are then absent. An input the program reads is refused by name below.
     columns = _checked_columns(columns)
     # Rebinding a binding: what it left absent stays absent unless supplied.
     filter!(p -> _supplied(last(p)), columns)

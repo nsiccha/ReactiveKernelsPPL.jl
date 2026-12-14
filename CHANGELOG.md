@@ -68,6 +68,14 @@ Draws cover more programs. A `@scan`, at model level or in a `@plate` cell,
 is drawn as the loop it states, by `prepare_prior` too, which refused it
 before. A restriction whose mass is a constant draws from the truncated law.
 A `prepare_prior` program printed by `code_expr` takes `(rng, inputs)`.
+A bare name a `@plate` cell samples and that no likelihood term reads is the
+cell's own draw, one per cell (`e ~ Normal(0, 1)` then
+`yrep[i] = mu[i] + e`). A cell's bare law that a term reads, or that names a
+value the model holds, is refused as before.
+
+`bind_data` binds a program that reads no input without any column. It
+refused empty columns before. A site conditioned without a value is then an
+observation without a value.
 
 A site with an improper `Flat()` density that no observation reads lowers and
 has no draw: `prepare_generated` says so when it is asked for.

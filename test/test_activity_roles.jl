@@ -294,6 +294,27 @@ end
     small, large = cost(500), cost(4000)
     @test large < 40 * small
     @test large < 1.0
+    # Many statements on one name: each name is followed once.
+    function shared(n)
+        body = Expr(:block)
+        for k in 1:n
+            push!(body.args, :(v[$k] ~ Normal(0, 1)))
+        end
+        push!(body.args, :(y ~ Normal(sum(v), 1)))
+        return body
+    end
+    @test all(PPL._activity_roles(shared(50), Set([:y]), Set([:y])).fitted)
+    one(n) = minimum(@elapsed(PPL._activity_roles(shared(n), Set([:y]), Set([:y]))) for _ in 1:5)
+    one(100)
+    @test one(4000) < 40 * one(500)
+    # A program of draws only: nothing is observed.
+    drawn(n) = minimum(@elapsed(PPL._draw_source(chain(n), @__MODULE__, Set{Symbol}(),
+        Set{Symbol}(), PPL.SubmodelScope[])) for _ in 1:5)
+    fit, source, _ = PPL._draw_source(chain(50), @__MODULE__, Set{Symbol}(), Set{Symbol}(),
+        PPL.SubmodelScope[])
+    @test isempty(fit.args) && length(source.generated) == 102 && length(source.generated_sites) == 52
+    drawn(100)
+    @test drawn(4000) < 40 * drawn(500)
 end
 
 @testset "a generated submodel call is the record of its sampled locals" begin
@@ -707,6 +728,205 @@ end
     oracle = Xoshiro(3)
     @test prepare_generated(d)((; rate = 0.5), Xoshiro(3)).yrep ≈
         [[rand(oracle, Normal(mean, 0.3)) for mean in level] for level in levels]
+end
+
+# A submodel written with `@rkppl`, whose value is an array.
+@rkppl effects(design, ncoef, loc, scale) = begin
+    beta[1:ncoef] .~ Normal.(loc, scale)
+    return design * beta
+end
+
+# An expression lowered by name has no value to read a shape from. A `.~`
+# whose law reads a submodel call's value keeps its broadcast until the call
+# is expanded, so its draw is one value per element (BRM's prior-only models).
+@testset "a response that reads a submodel call's value is drawn elementwise" begin
+    main = quote
+        design = hcat(ones(length(x)), x)
+        population ~ effects(design, 2, 0.0, 1.0)
+        mu = population
+        sigma ~ Exponential(1.0)
+        y .~ Normal.(mu, sigma)
+    end
+    cols = Dict{Symbol,Any}(:x => x)
+    p = bind_data(lower_rkppl(main, cols; mod = @__MODULE__, conditioned = ()), cols)
+    @test assign_layout(p).total == 0
+    draw = prepare_generated(p)(Float64[], Xoshiro(1))
+    oracle = Xoshiro(1)
+    beta = [rand(oracle, Normal(0.0, 1.0)) for _ in 1:2]
+    mu = hcat(ones(length(x)), x) * beta
+    sigma = rand(oracle, Exponential(1.0))
+    @test draw.population == (; beta)
+    @test draw.mu ≈ mu
+    @test draw.sigma == sigma
+    @test draw.y ≈ [rand(oracle, Normal(m, sigma)) for m in mu]
+    # Observed, the same expression fits the call's coefficients and `sigma`.
+    observed = merge(cols, Dict{Symbol,Any}(:y => y))
+    fit = bind_data(lower_rkppl(main, observed; mod = @__MODULE__, conditioned = (:y,)), observed)
+    @test coordinates(fit) == [:sigma, Symbol("population.beta")]
+    @test isempty(generated(fit))
+end
+
+# A program that reads no input binds without any column. A site conditioned
+# without a value is then an observation without a value, and what it reads is
+# fitted (BRM's second conditioning of a prior-only model).
+@testset "a valueless observation binds a program that has no input" begin
+    broadcast = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Normal.(a, 1)
+    end
+    scalar = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y ~ Normal(a, 1)
+    end
+    for m in (broadcast, scalar), cols in (Dict{Symbol,Any}(), (;))
+        p = bind_data(lower_rkppl(m, cols; conditioned = (:y,)), cols)
+        @test coordinates(p) == [:a]
+        @test PPL._absent_observations(p) == [:y]
+        roles = authored_roles(p)
+        @test roles.observed == [:y] && roles.fitted == [:a] && isempty(roles.generated)
+        built = build_kernel(p)
+        @test Base.invokelatest(prepare_query(built, p, :prior), [0.3]) ≈ logpdf(Normal(0.0, 1.0), 0.3)
+        # Not conditioned, the same program observes nothing.
+        prior = bind_data(lower_rkppl(m, cols; conditioned = ()), cols)
+        @test assign_layout(prior).total == 0
+        @test generated(prior) == [:a, :y]
+    end
+    # An input the program reads is still required, and named.
+    reads = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Normal.(a .* x, 1)
+    end
+    err = try
+        bind_data(lower_rkppl(reads, (;); conditioned = (:y,)), (;))
+        nothing
+    catch e
+        e
+    end
+    @test err isa Exception && occursin("x", sprint(showerror, err))
+end
+
+# A submodel with one site its caller reads and one that only its value reads.
+@rkppl partial(design) = begin
+    scale ~ Exponential(1)
+    z ~ Normal(0, 1)
+    return z .* design
+end
+
+# Lowering reads a law on a name as a density factor on the value the
+# program's statement for that name gives, wherever that statement stands.
+# The analysis reads it the same way, so what the factor reads is fitted.
+@testset "a law above the statement that gives its value is a density factor" begin
+    above = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        d .~ Normal.(0, s)
+        @plate for i in eachindex(x)
+            d[i] = a * x[i]
+        end
+    end
+    below = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(x)
+            d[i] = a * x[i]
+        end
+        d .~ Normal.(0, s)
+    end
+    u = [0.3, -0.2]
+    expected = logpdf(Normal(0, 1), 0.3) + logpdf(Exponential(1), exp(-0.2)) - 0.2 +
+        sum(logpdf.(Normal(0, exp(-0.2)), 0.3 .* x))
+    for m in (above, below)
+        p = plan_of(m(; x))
+        @test coordinates(p) == [:a, :s]
+        @test isempty(generated(p))
+        @test first(density_and_gradient(p, u)) ≈ expected
+    end
+    @test density_and_gradient(plan_of(above(; x)), u) == density_and_gradient(plan_of(below(; x)), u)
+    # A read of a name above its definition outside a plate is no program.
+    forward = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        d .~ Normal.(0, s)
+        d = a .* x
+    end
+    @test_throws "reads `d` before" plan_of(forward(; x))
+    bound = @rkppl begin
+        z ~ restricted(Normal(mu, 1), 0, Inf)
+        mu ~ Normal(0, 1)
+        seen ~ Normal(z, 1)
+    end
+    @test_throws "reads `mu` before" plan_of(bound() | (; seen = 0.5))
+end
+
+# A bare name a cell samples is the cell's own value, one per cell, unless
+# the model holds a value of that name: then the law scores the model's
+# value, which a cell cannot state, whatever reads it.
+@testset "a bare law in a @plate cell" begin
+    observed = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(x)
+            y ~ Normal(s * x[i], 1)
+        end
+    end
+    @test_throws "bare per-cell sample `y ~ ...` does not lower" plan_of(observed(; x) | (; y = 0.3))
+    defined = @rkppl begin
+        a ~ Normal(0, 1)
+        h = a + 1
+        @plate for i in eachindex(x)
+            h ~ Normal(x[i], 1)
+        end
+    end
+    @test_throws "bare per-cell sample `h ~ ...` does not lower" plan_of(defined(; x))
+    # A cell's own draw that no likelihood term reads is drawn once per cell.
+    noisy = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(s * x[i], 1)
+            e ~ Normal(0, 1)
+            yrep[i] = s * x[i] + e
+        end
+    end
+    p = plan_of(noisy(; x) | (; y))
+    @test coordinates(p) == [:s]
+    @test generated(p) == [:yrep]
+    oracle = Xoshiro(2)
+    @test prepare_generated(p)((; s = 0.5), Xoshiro(2)).yrep ==
+        [0.5 * xi + rand(oracle, Normal(0, 1)) for xi in x]
+end
+
+# A name the caller supplies or conditions on is data. A definition of it
+# stays in the fitted program, where lowering refuses it.
+@testset "a definition of a conditioned name is refused" begin
+    src = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        mu = a .+ x
+        y .~ Normal.(mu, s)
+    end
+    @test_throws "mu is bound data and cannot be redefined" lower_rkppl(src, (:x, :mu);
+        conditioned = (:mu,), mod = @__MODULE__)
+    @test_throws "mu is bound data and cannot be redefined" lower_rkppl(src, (:x, :mu, :y);
+        conditioned = (:mu, :y), mod = @__MODULE__)
+end
+
+# A submodel call whose value no likelihood term reads is generated. A site
+# of the call that a term reads is still fitted, under the call's name.
+@testset "a generated call keeps the names of its fitted sites" begin
+    m = @rkppl begin
+        effect ~ partial(x)
+        y .~ Normal.(0, effect.scale)
+    end
+    p = plan_of(m(; x) | (; y))
+    @test coordinates(p) == [Symbol("effect.scale")]
+    @test generated(p) == [Symbol("effect.z"), :effect]
+    @test p.draw_source.generated_sites == [Symbol("effect.z")]
+    u = [log(0.7)]
+    @test first(density_and_gradient(p, u)) ≈
+        logpdf(Exponential(1), 0.7) + log(0.7) + sum(logpdf.(Normal(0, 0.7), y))
+    fitted = constrain(assign_layout(p), u)
+    @test fitted.effect.scale ≈ 0.7
+    oracle = Xoshiro(3)
+    @test prepare_generated(p)(fitted, Xoshiro(3)) == (; effect = (; z = rand(oracle, Normal(0, 1))))
 end
 
 end
