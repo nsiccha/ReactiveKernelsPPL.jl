@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.14
+
+Data-only definitions in `@rkppl` that return a structured or custom read-only
+`AbstractArray` / `AbstractMatrix` (for example a lazy linear operator whose
+storage is `O(n + M)` and whose `*` / `LinearAlgebra.mul!` action avoids dense
+`n × M` materialization) now keep their concrete type and storage through
+`bind_data`, `entry_data`, `frozen_values`, and `prepare_query(...; inputs=...)`
+instead of being densified to `Matrix`/`Array`:
+
+- `_bound_column_value` preserves non-dense `AbstractArray` values (and
+  wrappers over them such as `A'`) verbatim, matching caller-supplied columns
+  in `bind_data`, while still normalizing `BitArray`, `AbstractRange`, and
+  dense-`Array`-backed view/reshape/permute/reinterpret/adjoint/transpose
+  wrappers to dense `Array`s.
+- Column and cell missing-value checks (`_validate_columns`,
+  `_validate_response_cell`) short-circuit when `!(Missing <: eltype(col))`,
+  eliminating the `O(n × M)` `getindex` scan on non-`Missing`-typed bound
+  arrays (both data-only definitions and caller-supplied columns).
+- `prepare_query(...; inputs=...)` compares re-evaluated non-dense
+  `AbstractArray` values by type, size, and fields (`_same_shape` /
+  `_same_derived_value`) without calling elementwise `isequal`/`getindex`.
+
 ## 0.2.13
 
 Two reads of data at a position the program decides at run time now give

@@ -3782,7 +3782,7 @@ function _validate_columns(plan::StructuralPlan)
             name in managed || length(col) == n || length(col) == 1 ||
                 _fail(name, "column length $(length(col)) ≠ n_obs $n")
         end
-        name in labelcols || !_supplied(col) || !any(ismissing, col) ||
+        name in labelcols || !_supplied(col) || !(Missing <: eltype(col)) || !any(ismissing, col) ||
             _fail(name, "column contains missing (slice 1 has no missingness machinery)")
     end
     return nothing
@@ -7753,7 +7753,7 @@ function _validate_response_cell(plan::StructuralPlan, r::LikelihoodSpec,
         checked::LikelihoodSpec, current::StructuralPlan, cell)
     r.response in plan.nested_broadcasts && _holds_arrays(current.columns[r.response]) &&
         return _validate_cell_broadcast_data(current, checked)
-    _supplied(cell) && any(ismissing, cell) && _fail(r.label,
+    _supplied(cell) && Missing <: eltype(cell) && any(ismissing, cell) && _fail(r.label,
         "missing entries inside the arrays of `$(r.response)` are not built yet; drop them from their array")
     # Fixed actual argument values determine known broadcast axes.
     # A raw dependency of a reduction is not itself an operand;
@@ -10224,14 +10224,32 @@ function _materialize_module_data!(plan::StructuralPlan,
     return names
 end
 
-# The value a data definition binds as a column. Dense storage retains every
-# observation operand's rank and axes. An `Array` is dense already, and no step
-# writes a bound value. A sparse value keeps its axes too, and its stored
-# entries are structure a cell reads through (`L * eta`, RK's
-# `_cell_sparse_products`).
-_bound_column_value(v) = v isa _Absent || v isa Array ||
-        ReactiveKernels._cell_sparse_type(typeof(v)) ? v :
-    v isa AbstractVector ? collect(v) : v isa AbstractArray ? Array(v) : v
+# Dense storage views, ranges and bit arrays whose backing is already dense:
+# normalizing these to dense `Array` keeps `Vector`/`Matrix` downstream paths
+# (plate fusion, `design_recipe`, `cpp_source`, Enzyme's BitArray avoidance)
+# intact while leaving structured, sparse and custom `AbstractArray` values
+# (`SparseMatrixCSC`, `Diagonal`, lazy linear operators, and wrappers over
+# them such as `A'`) untouched without elementwise densification.
+_is_dense_backing(v::Array) = true
+_is_dense_backing(v::BitArray) = true
+_is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+        Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
+    _is_dense_backing(parent(v))
+_is_dense_backing(v) = false
+
+_is_normalized_dense_array(v::BitArray) = true
+_is_normalized_dense_array(v::AbstractRange) = true
+_is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+        Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
+    _is_dense_backing(parent(v))
+_is_normalized_dense_array(v) = false
+
+# The value a data definition binds as a column. Dense views/masks/ranges
+# materialize to dense `Array` storage; `Array`, `_Absent`, sparse, structured
+# and custom read-only `AbstractArray` values keep their concrete type and
+# storage verbatim, matching caller-supplied `bind_data` columns.
+_bound_column_value(v) = _is_normalized_dense_array(v) ?
+    (v isa AbstractVector ? collect(v) : Array(v)) : v
 
 # The definitions of `plan` by name, and the names of its derived (per
 # observation) ones. Once per structure (shared: callers only read them).

@@ -82,18 +82,47 @@ function _input_mismatch(name, template, v)
 end
 
 # The call may change floating-point values; everything else in a value (its
-# type, the size of a dense array, integers, Booleans, labels, ranges) is
-# what it was bound as.
+# type, the size of an array, integers, Booleans, labels, ranges, and non-float
+# fields of structured/custom `AbstractArray` values) is what it was bound as.
+# Non-dense `AbstractArray` values compare by type, size and fields instead of
+# scanning `size(a)` via elementwise `isequal`/`getindex`.
 function _same_shape(a, b)
     typeof(a) === typeof(b) || return false
-    a isa AbstractFloat && return true
+    a isa Union{AbstractFloat,Complex{<:AbstractFloat}} && return true
     if a isa Array
         size(a) == size(b) || return false
-        eltype(a) <: AbstractFloat && return true
+        eltype(a) <: Union{AbstractFloat,Complex{<:AbstractFloat}} && return true
         return all(_same_shape(x, y) for (x, y) in zip(a, b))
     end
     a isa Union{Tuple,NamedTuple} &&
         return all(_same_shape(x, y) for (x, y) in zip(a, b))
+    if a isa AbstractArray && !(a isa AbstractRange)
+        size(a) == size(b) || return false
+        n = nfields(a)
+        n > 0 && return all(i -> isdefined(a, i) == isdefined(b, i) &&
+            (!isdefined(a, i) || _same_shape(getfield(a, i), getfield(b, i))), 1:n)
+    end
+    return isequal(a, b)
+end
+
+# Whether a re-evaluated derived value reproduces what binding bound. Avoids
+# elementwise `isequal` over non-dense `AbstractArray` values (comparing type,
+# size and fields instead of scanning `size(a)` via `getindex`).
+function _same_derived_value(a, b)
+    typeof(a) === typeof(b) || return false
+    a === b && return true
+    if a isa Array
+        size(a) == size(b) || return false
+        return isequal(a, b)
+    end
+    a isa Union{Tuple,NamedTuple} &&
+        return all(_same_derived_value(x, y) for (x, y) in zip(a, b))
+    if a isa AbstractArray && !(a isa AbstractRange)
+        size(a) == size(b) || return false
+        n = nfields(a)
+        n > 0 && return all(i -> isdefined(a, i) == isdefined(b, i) &&
+            (!isdefined(a, i) || _same_derived_value(getfield(a, i), getfield(b, i))), 1:n)
+    end
     return isequal(a, b)
 end
 
@@ -304,7 +333,7 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     end
     for nm in passed
         v, bound = memo[nm], plan.columns[nm]
-        isequal(v, bound) && typeof(v) === typeof(bound) || _refuse_input(
+        _same_derived_value(v, bound) || _refuse_input(
             first(inputs), "evaluating `$nm` again from the bound values gives " *
             _value_summary(v) * ", not the bound " * _value_summary(bound) *
             ", so a call could not reproduce what binding computes from it.")
