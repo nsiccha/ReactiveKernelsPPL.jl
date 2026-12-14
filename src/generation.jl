@@ -452,6 +452,27 @@ function _draw_scan(scan, mod, names, rng, observed)
     return carried, Expr(:let, Expr(:block), Expr(:block, lines...))
 end
 
+# The value names `ex` reads, with the names the model holds that it calls or
+# takes as a law. A model value is no function and no law: lowering refuses
+# the call, as Julia would. Read, the statement that writes the name stays in
+# the fitted program beside that call. Cut, the call would name the module's
+# function of the same name instead, and lower.
+function _activity_reads(ex, scope, ctx)
+    held = n -> n in ctx.model || _activity_key(scope, n) !== n
+    return _held_call_heads!(_statement_value_reads!(Set{Symbol}(), ex), ex, held)
+end
+
+_held_call_heads!(out::Set{Symbol}, ex, held) = out
+function _held_call_heads!(out::Set{Symbol}, ex::Expr, held)
+    if (ex.head === :call && !isempty(ex.args)) ||
+            (ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple))
+        head = ex.args[1]
+        head isa Symbol && held(head) && push!(out, head)
+    end
+    foreach(a -> _held_call_heads!(out, a, held), ex.args)
+    return out
+end
+
 # Lists `st`, or the statements of its cells, in `out`. What a law or a
 # recurrence is depends on every statement of the program, so its kind and
 # its reads are decided once all are listed (`ctx.deferred`).
@@ -460,7 +481,7 @@ function _activity_statements!(out, st, scope, ctx)
     if loop !== nothing
         index, domain = loop.args[1].args
         reads = scope === nothing ? Any[] : copy(scope.domain)
-        for r in _statement_value_reads!(Set{Symbol}(), domain)
+        for r in _activity_reads(domain, scope, ctx)
             push!(reads, _activity_key(scope, r))
         end
         id = (ctx.plates[] += 1)
@@ -490,7 +511,7 @@ function _activity_statements!(out, st, scope, ctx)
         own = _collect_binders!(Set{Symbol}(), st)
         sampled = _scan_sampled(scan)
         outputs = Any[key(n) for n in scan.states]
-        read = _statement_value_reads!(Set{Symbol}(), st.args[end])
+        read = _activity_reads(st.args[end], scope, ctx)
         return list(:define, outputs, Any[], () -> begin
             given = n -> _activity_given(ctx, key(n), outputs)
             # A name the recurrence binds is its own. Where another statement
@@ -514,7 +535,7 @@ function _activity_statements!(out, st, scope, ctx)
         names = _sampled_lhs_names!(Set{Symbol}(), lhs)
         if !isempty(names)
             outputs = Any[key(n) for n in names]
-            reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
+            reads = Any[key(r) for r in _activity_reads(body, scope, ctx)]
             # A law on an observation, on an input, or on a value another
             # statement gives is a term of the density, and so are a
             # restriction whose mass moves and a law that is a density only
@@ -536,9 +557,9 @@ function _activity_statements!(out, st, scope, ctx)
         names = _collect_lhs_binders!(Set{Symbol}(), lhs)
         if !isempty(names)
             outputs = Any[key(n) for n in names]
-            reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body.args[2])]
+            reads = Any[key(r) for r in _activity_reads(body.args[2], scope, ctx)]
             # An indexed write reads its index expressions.
-            for r in _statement_value_reads!(Set{Symbol}(), lhs)
+            for r in _activity_reads(lhs, scope, ctx)
                 k = key(r)
                 k in outputs || push!(reads, k)
             end
@@ -554,7 +575,7 @@ function _activity_statements!(out, st, scope, ctx)
     # recurrence of another shape, another macro) keeps everything it writes
     # and reads.
     outputs = Any[key(n) for n in _collect_binders!(Set{Symbol}(), body)]
-    reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
+    reads = Any[key(r) for r in _activity_reads(body, scope, ctx)]
     append!(reads, outputs)
     append!(reads, domain)
     return list(:term, outputs, reads)

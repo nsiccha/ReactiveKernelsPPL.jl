@@ -67,6 +67,9 @@ ReactiveKernelsPPL.sampling_fragment(::typeof(decaying)) = decay_fragment
 end
 
 coordinates(plan) = [e.name for e in assign_layout(plan).entries]
+# This module binds a function under a name a model below samples.
+shadowed(x) = exp(x)
+
 generated(plan) = plan.draw_source.generated
 plan_of(bound) = bound isa StructuralPlan ? bound : bind_data(bound)
 
@@ -365,6 +368,39 @@ end
     q = plan_of(read() | (; y = 0.5))
     @test assign_layout(q).total == 2
     @test isempty(generated(q))
+end
+
+@testset "a call on a model value is refused though no value reads it" begin
+    # `shadowed` is a model value, and a call on it is refused. No value reads
+    # it; were it cut from the fitted program, the call would name this
+    # module's function instead, and the model would lower and fit.
+    refused = "which is a model value, not a function"
+    called = quote
+        shadowed ~ Normal(0, 1)
+        f = shadowed(0.1)
+        y ~ Normal(f, 1)
+    end
+    @test_throws refused lower_rkppl(called, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,))
+    dotted = quote
+        shadowed ~ Normal(0, 1)
+        f = shadowed.(x)
+        y .~ Normal.(f, 1)
+    end
+    @test_throws refused lower_rkppl(dotted, (; x = [0.1, 0.2], y = [0.5, 0.4]);
+        mod = @__MODULE__, conditioned = (:y,))
+    # The same for a model value taken as a law.
+    law = quote
+        shadowed ~ Normal(0, 1)
+        y ~ shadowed(0.1)
+    end
+    @test_throws refused lower_rkppl(law, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,))
+    # Without the sampled value the name is the module's function.
+    plain = quote
+        f = shadowed(0.1)
+        y ~ Normal(f, 1)
+    end
+    p = bind_data(lower_rkppl(plain, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,)), (; y = 0.5))
+    @test assign_layout(p).total == 0
 end
 
 @testset "the analysis is one pass, linear in the program" begin
