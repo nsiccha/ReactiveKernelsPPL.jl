@@ -173,6 +173,14 @@ function ReactiveKernelsPPL.sampling_distribution_graph(::Type{Distributions.Bin
     _graph_call(:_binomial_distribution,
         _graph_call(:_checked_trials, n), _graph_call(:_checked_probability, p))
 end
+# Distributions' only constructor takes all three; it requires n >= 0 and both
+# shapes positive. The object scores RK's `beta_binomial` law.
+function ReactiveKernelsPPL.sampling_distribution_graph(::Type{Distributions.BetaBinomial}, args::Tuple)
+    length(args) == 3 || return nothing
+    n, alpha, beta = args
+    Expr(:call, GlobalRef(ReactiveKernelsPPL, :_beta_binomial_distribution),
+        _graph_call(:_checked_trials, n), _checked_argument(alpha), _checked_argument(beta))
+end
 
 # ── Laws for posterior-predictive draws ──────────────────────────────────
 # Each observation's law cell (`ReactiveKernelsPPL._law_fields`) names the

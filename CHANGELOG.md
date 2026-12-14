@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.5
+## 0.2.7
 
 `to_wren` and `wren_source` pass a submodel's function the names its body
 reads from its callers. An `@rkppl` body resolves a name it neither binds nor
@@ -33,6 +33,71 @@ per plate cell. A read of a local of a call, `z.b`, is passed as that local
 (`z_parts.b`), and `col[i].b` of the calls an earlier cell made as the column
 `col_b`. A free name no caller binds is still read from the program's module.
 The source of a model whose submodels read no caller's names is unchanged.
+
+## 0.2.6
+
+`@generate` and prior draws read the values a fitted `@plate` defines. In
+
+```julia
+s ~ Exponential(1)
+@plate for i in eachindex(y)
+    mu[i] = s * x[i]
+    y[i] ~ Normal(mu[i], 1)
+end
+@generate begin
+    @plate for i in eachindex(y)
+        yrep[i] ~ Normal(mu[i], 1)
+    end
+end
+```
+
+`prepare_generated` stopped with ``generation needs a value for `mu` `` for
+every range, and so did `prepare_prior` for a model whose prior site reads
+such a value (`w[1:n] .~ Normal.(mu, 1)`). A draw that reads a column of a
+fitted plate now runs that plate's cell once for all the columns it reads,
+one entry per cell in the range's order: a generated draw computes the
+plate's definitions from the supplied parameters and reads its sampled
+columns (`z[i] ~ Normal(m[i], 1)`) from them, and a prior draw draws those in
+the cell too. Values chained through several cells, plates and definitions
+between them are each computed once. A fitted plate's sampled cell local
+(`t ~ …` without an index) has no value in a parameter draw, and a generated
+draw that needs one is refused, naming it.
+
+- A fitted plate's loop variable and its bare cell locals stay in its cell,
+  as in a Julia loop. `@generate i = …` beside a plate over `i`, or a
+  generated name equal to a cell local, was refused with "redefines a fitted
+  or input name".
+- A generated `@plate` cell that reads its own column other than as its own
+  entry, `x[1]` or the whole `x`, is refused with the reason, as a fitted
+  cell is; the refusal was "cyclic generation dependency".
+- A function argument with the name of the definition it computes,
+  `v = map(v -> v + theta, x)`, is no read of that definition; it was
+  refused as a cyclic generation dependency.
+
+## 0.2.5
+
+`Distributions.BetaBinomial(n, α, β)`, the three-argument shape form that BRM
+emits for its `BetaBinomial(trials, alpha, beta)`, now scores RK's own
+`beta_binomial` law, as `Binomial(n, p)` and the other mapped constructors
+already did. It applies wherever a model module binds the constructor:
+qualified, imported or aliased. Before, each observation called
+`Distributions.logpdf`, and native Enzyme differentiated Distributions' own
+implementation once per term (snag `rkppl-betabinomi-c242016d`). The density is
+the same: Distributions' argument checks (`n ≥ 0`, both shapes positive, each
+violation a `DomainError`) and its support (`-Inf` for a value that is not an
+integer in `0:n`, including a `Float64` count, `NaN` and `±Inf`). Generated
+draws (`prepare_generated`) still construct the Distributions law and call its
+`rand`. Other arities keep `sampling_logdensity`.
+
+**Breaking:** a model body that passes a `BetaBinomial(n, α, β)` value to a
+Distributions function other than `logpdf`, such as `cdf(BetaBinomial(n, α,
+β), k)` or `mean(BetaBinomial(n, α, β))` in a definition, now fails with a
+`MethodError`. A constructor written as a value is RK's own law (decision
+`1h2jmlk`), and this law has only a `logpdf` endpoint, as the law a
+`Binomial(n, p)` value already maps to has. Before, such a call evaluated
+Distributions' own function. `logpdf(BetaBinomial(n, α, β), k)` keeps working
+and now evaluates RK's law. Write any other quantity from the law's arguments
+(the mean is `n * α / (α + β)`).
 
 ## 0.2.4
 
