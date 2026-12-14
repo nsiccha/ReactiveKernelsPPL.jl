@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.18
+
+Inverse links written inside dotted `@plate` observations (for example
+`counts[i] .~ BetaBinomial2.(trials[i], logistic.(argeta[i]), 5.0)` or
+`y[i] .~ Normal.(mu[i], exp.(log_sd[i]))`), as well as auxiliary inverse links
+and compound `Gamma(alpha, exp(eta) / alpha)` /
+`Beta(logistic(eta) * phi, (1 - logistic(eta)) * phi)` spellings in plate
+cells, now fold into the law's link-space ports (`logit_mu`, `log_rate`,
+`log_scale`, etc.) instead of materializing the link in an opaque plate column
+(snag `per-row-logit-li-5719e8c2`). Before, dotted `@plate` cells kept
+`IdentityLink` and materialized `_ppl_logistic.(argeta[i])` into a per-row
+vector before calling the probability-space density, losing precision around
+`eta = 30`, returning `-Inf` with a wrong gradient from `eta = 36` onward, and
+allocating one vector per row on every evaluation. Julia semantics are
+preserved: an undotted scalar-only link (`logistic`, `normcdf`, `cexpexp`) on a
+non-scalar value inside a dotted cell is still refused, and undotted `exp(M[i])`
+on a matrix is left as matrix exponential.
+
+In addition, `PPLGeneratedModels._ppl_logistic(x::Real)` now uses a lazy sign
+branch instead of `exp(-log1pexp(-x))`, so Julia infers `foldable = true` and
+`nothrow = true` and `ReactiveKernels` composes materialized cell broadcasts
+such as `Normal.(logistic.(argeta[i]), 1.0)` lazily without per-row vector
+allocations, while keeping finite Enzyme Reverse gradients on both tails.
+
 ## 0.2.17
 
 `Base.merge` no longer moves an added statement above a statement that defines a

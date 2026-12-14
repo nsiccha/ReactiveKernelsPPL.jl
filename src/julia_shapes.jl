@@ -360,6 +360,7 @@ _shape_julia_arguments(args) =
 # The call as authored: Julia reaches `floor(x)` as `round(x, RoundDown)`
 # and `x ÷ y` (`÷` is `div`) as `div(x, y, RoundToZero)`.
 function _shape_authored_call(f, args)
+    f === PPLGeneratedModels._ppl_logistic && return LogExpFunctions.logistic, args
     (isempty(args) || !(last(args) isa RoundingMode)) && return f, args
     mode = last(args)
     f === round && mode === RoundDown && return floor, args[1:end-1]
@@ -368,9 +369,9 @@ function _shape_authored_call(f, args)
     return f, args[1:end-1]
 end
 
-_shape_standard(f) = f isa Function &&
+_shape_standard(f) = f === PPLGeneratedModels._ppl_logistic || (f isa Function &&
     parentmodule(f) in (Core, Base, Base.Math, Base.Broadcast, LinearAlgebra, Statistics,
-        SpecialFunctions, LogExpFunctions)
+        SpecialFunctions, LogExpFunctions))
 
 _shape_dotted(f) = Base.isoperator(nameof(f)) ? "." * string(nameof(f)) :
     string(nameof(f), ".(…)")

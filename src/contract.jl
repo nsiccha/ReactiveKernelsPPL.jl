@@ -2435,17 +2435,24 @@ end
 # Its positions must not be indexed a second time by the original indices.
 # A predictor over one such column keeps that order under any link: the link
 # is applied to each entry.
+function _selected_cell_definition(plan::StructuralPlan, r::LikelihoodSpec, name::Symbol)
+    exprs, _ = _definition_exprs(plan)
+    ex = get(exprs, name, nothing)
+    return ex !== nothing &&
+        _authored_spelling(_selected_plate_indices(ex)) == r.range.args[2]
+end
+
 function _selected_cell_value(plan::StructuralPlan, r::LikelihoodSpec, value::Symbol)
-    d = findfirst(d -> d.name === value, plan.derived)
-    d !== nothing && _authored_spelling(_selected_plate_indices(plan.derived[d].expr)) ==
-        r.range.args[2] && return true
+    _selected_cell_definition(plan, r, value) && return true
     i = findfirst(p -> p.name === value, plan.predictors)
     i === nothing && return false
     p = plan.predictors[i]
-    length(p.terms) == 1 && p.terms[1].kind === OffsetTerm || return false
-    d = findfirst(d -> d.name === only(p.terms[1].columns), plan.derived)
-    return d !== nothing && _authored_spelling(
-        _selected_plate_indices(plan.derived[d].expr)) == r.range.args[2]
+    length(p.terms) == 1 || return false
+    term = only(p.terms)
+    source = term.kind === OffsetTerm && length(term.columns) == 1 ? only(term.columns) :
+        term.kind === ComposedTerm && term.options.tree isa Symbol ? term.options.tree :
+        nothing
+    return source !== nothing && _selected_cell_definition(plan, r, source)
 end
 
 function _response_slot_column(plan, r, name, what;

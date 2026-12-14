@@ -3009,7 +3009,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         factor_decls = factor_decls,
         factor_axes = Dict{Symbol,Any}(s.lhs => s.levels for s in sample
             if s.levels !== nothing),
-        sized_decls = sized_decls)
+        sized_decls = sized_decls,
+        cell_broadcasts = cell_broadcasts)
     # Declarations own their priors and coordinates before affine analysis.
     # Sized positional declarations wait for response-specific validation.
     declarations = [s for s in sample if
@@ -7786,13 +7787,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs)
+            broadcasts, arrays, mod, names, prior_defs, scalars)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs)
+            broadcasts, arrays, mod, names, prior_defs, scalars)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -8005,12 +8006,151 @@ function _data_only_cell_observations(cells, ivar, data)
     return observed
 end
 
+# Auxiliary argument slots (scale, precision, shape, nu, zi) that lower through
+# `_lower_argument_use` and therefore recognize `_AUXILIARY_LINKS` inverse links.
+const _AUXILIARY_LINK_SLOTS = Dict{Symbol,Int}(
+    :NegativeBinomial2 => 2, :NegativeBinomial => 2,
+    :BetaBinomial2 => 3, :Weibull => 1, :Gamma => 1,
+    :HurdlePoisson => 2, :ZeroInflatedPoisson => 2,
+    :ZeroInflatedBinomial => 3, :InverseGaussian => 2,
+    :VonMises => 2, :CircularVonMises => 2, :Beta => 2)
+
+function _cell_link_names(head, k::Int, mod::Module)
+    if head isa Symbol
+        k == get(_LINK_SLOTS, head, 0) && return _link_names(head)
+        k == get(_AUXILIARY_LINK_SLOTS, head, 0) && return _AUXILIARY_LINKS
+        head === :TDist && k == 1 && return _AUXILIARY_LINKS
+    end
+    law = _location_scale_response(head, mod)
+    law !== nothing && 1 <= k <= length(law.ports) &&
+        law.ports[k] in (:scale, :nu) && return _AUXILIARY_LINKS
+    return nothing
+end
+
+function _cell_known_scalar(ex, scalars::Set{Symbol}, lnames::Set{Symbol})
+    ex isa Real && return true
+    ex isa Symbol && return ex in scalars && !(ex in lnames)
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+        ex.args[1] in (:+, :-, :*, :/) &&
+        all(a -> _cell_known_scalar(a, scalars, lnames), ex.args[2:end])
+end
+
+_cell_link_refusal(head::Symbol, ex) = _author_names(
+    "`$head` in `$ex` takes a number; write `$head.(...)` to broadcast it")
+
+function _cell_alias_link(ex, locals, mod::Module)
+    definition = ex
+    aliased = false
+    for (name, rhs) in Iterators.reverse(locals)
+        if definition === name
+            definition = rhs
+            aliased = true
+        end
+    end
+    return _inverse_link_call(definition, mod), definition, aliased
+end
+
+# Preserve a recognized inverse link in a plate cell's distribution slot so
+# response lowering binds the law's link-space port (e.g. `logit_mu`, `log_rate`,
+# `log_scale`) instead of materializing the link in an opaque plate column.
+function _cell_preserve_link(ex, link_names, broadcast::Bool, locals, lnames::Set{Symbol},
+        ivar::Symbol, scalars::Set{Symbol}, mod::Module, arg; force_dotted::Bool = false)
+    checked = _checked_distribution_argument(ex)
+    raw = checked === nothing ? ex : checked
+    link, definition, aliased = _cell_alias_link(raw, locals, mod)
+    link !== nothing && haskey(link_names, link.head) &&
+        (!aliased || allunique(first.(locals))) || return nothing
+    known_scalar = _cell_known_scalar(link.arg, scalars, lnames)
+    if !broadcast
+        (_expr_has_sym(link.arg, ivar) ||
+         !isdisjoint(_value_symbols(link.arg), lnames) ||
+         checked !== nothing) || return nothing
+        operand = checked === nothing || known_scalar ? link.arg :
+            Expr(:call, ex.args[1], link.arg, ex.args[3])
+        inner = arg(operand)
+        return force_dotted ? Expr(:., link.head, Expr(:tuple, inner)) :
+            Expr(:call, link.head, inner)
+    end
+    if link.dotted || known_scalar
+        operand = checked === nothing || known_scalar ? link.arg :
+            Expr(:call, ex.args[1], link.arg, ex.args[3])
+        return Expr(:., link.head, Expr(:tuple, arg(operand)))
+    end
+    # An undotted inverse link inside a broadcast cell takes a number in Julia.
+    # For `exp`, a matrix argument is matrix exponential (not elementwise), so
+    # keep the authored call unless the operand is a known scalar. For the
+    # scalar-only links (`logistic`, `normcdf`, `cexpexp`), move a runtime
+    # number check onto the operand so vectors are still refused.
+    link.head === :exp && return nothing
+    operand = checked === nothing ?
+        Expr(:call, GlobalRef(@__MODULE__, :_one_distribution_argument),
+            link.arg, QuoteNode(Symbol(_cell_link_refusal(link.head, definition)))) :
+        Expr(:call, ex.args[1], link.arg, ex.args[3])
+    return Expr(:., link.head, Expr(:tuple, arg(operand)))
+end
+
+# Preserve compound Gamma mean-shape (`Gamma.(alpha, exp.(eta) ./ alpha)`) and
+# Beta mean-precision (`Beta.(logistic.(eta) .* phi, (1 .- logistic.(eta)) .* phi)`)
+# spellings inside a plate cell so `_lower_gamma_args` / `_lower_beta_args` see
+# the shared auxiliary parameter and the link-space location.
+function _cell_preserve_compound(ex::Expr, vals, broadcast::Bool, locals,
+        lnames::Set{Symbol}, ivar::Symbol, scalars::Set{Symbol}, mod::Module, arg)
+    length(vals) == 2 || return nothing
+    head = ex.args[1]
+    if head === :Gamma
+        v1, v2 = vals
+        c1 = _checked_distribution_argument(v1)
+        c2 = _checked_distribution_argument(v2)
+        a1 = c1 === nothing ? v1 : c1
+        div = c2 === nothing ? v2 : c2
+        Meta.isexpr(div, :call, 3) &&
+            (broadcast ? div.args[1] === Symbol("./") : div.args[1] in (:/, Symbol("./"))) &&
+            isequal(a1, div.args[3]) || return nothing
+        num_ex = c2 === nothing ? div.args[2] : Expr(:call, v2.args[1], div.args[2], v2.args[3])
+        mean_expr = _cell_preserve_link(num_ex, Dict(:exp => LogLink), broadcast,
+            locals, lnames, ivar, scalars, mod, arg; force_dotted = true)
+        mean_expr === nothing && return nothing
+        alpha_arg = arg(v1; link_names = _AUXILIARY_LINKS)
+        scale_expr = Expr(:call, Symbol("./"), mean_expr, alpha_arg)
+        return ex.head === :call ? Expr(:call, :Gamma, alpha_arg, scale_expr) :
+            Expr(:., :Gamma, Expr(:tuple, alpha_arg, scale_expr))
+    elseif head === :Beta
+        mul_ok(op) = broadcast ? op === :.* : op in (:*, :.*)
+        sub_ok(op) = broadcast ? op === :.- : op in (:-, :.-)
+        for (v1, v2, swapped) in ((vals[1], vals[2], false), (vals[2], vals[1], true))
+            c1 = _checked_distribution_argument(v1)
+            c2 = _checked_distribution_argument(v2)
+            a1 = c1 === nothing ? v1 : c1
+            a2 = c2 === nothing ? v2 : c2
+            Meta.isexpr(a1, :call, 3) && mul_ok(a1.args[1]) &&
+                Meta.isexpr(a2, :call, 3) && mul_ok(a2.args[1]) || continue
+            comp = a2.args[2]
+            Meta.isexpr(comp, :call, 3) && sub_ok(comp.args[1]) && comp.args[2] == 1 &&
+                isequal(a1.args[2], comp.args[3]) && isequal(a1.args[3], a2.args[3]) || continue
+            mu_ex = c1 === nothing ? a1.args[2] : Expr(:call, v1.args[1], a1.args[2], v1.args[3])
+            mu_expr = _cell_preserve_link(mu_ex, _AUXILIARY_LINKS, broadcast,
+                locals, lnames, ivar, scalars, mod, arg; force_dotted = true)
+            mu_expr === nothing && continue
+            phi_ex = c1 === nothing || _cell_known_scalar(a1.args[3], scalars, lnames) ?
+                a1.args[3] : Expr(:call, v1.args[1], a1.args[3], v1.args[3])
+            phi_arg = arg(phi_ex; link_names = _AUXILIARY_LINKS)
+            p1 = Expr(:call, :.*, mu_expr, phi_arg)
+            p2 = Expr(:call, :.*, Expr(:call, :.-, 1, mu_expr), phi_arg)
+            swapped && ((p1, p2) = (p2, p1))
+            return ex.head === :call ? Expr(:call, :Beta, p1, p2) :
+                Expr(:., :Beta, Expr(:tuple, p1, p2))
+        end
+    end
+    return nothing
+end
+
 # Partial observation loops compute their arguments inside retained RK cells.
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
-        prior_defs::Set{Symbol} = Set{Symbol}())
+        prior_defs::Set{Symbol} = Set{Symbol}(),
+        scalars::Set{Symbol} = Set{Symbol}())
     indices = _plate_index_values(rkind)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
@@ -8124,50 +8264,37 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             lhs.args[1] ∉ prior_defs
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
-        function arg(ex; object=false, link_family=nothing, mixture_component=false)
+        broadcast = _is_broadcast_sample(c)
+        function arg(ex; object=false, link_names=nothing, mixture_component=false)
             # Preserve sharing within a dotted cell while lowering the
             # indexed vector through the ordinary selected-plate path.
             if _is_ref_call(ex) && _expr_has_sym(ex, ivar)
                 value = arg(ex.args[2])
-                return _is_broadcast_sample(c) ? :(Ref($value)) : value
+                return broadcast ? :(Ref($value)) : value
             end
             # An external constructor's indexed argument follows the authored
             # iterator. Retain its read in the cell, including bounds checks;
             # stripping it to a column would broadcast a singleton instead.
             !external && !observed_local && Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar &&
                 ex.args[1] isa Symbol && ex.args[1] ∉ lnames && return ex
-            # Preserve the link around its selected argument. The latter
-            # still reads precisely this row and keeps its missing-data guard.
-            if link_family !== nothing && !external && !latent && !_is_broadcast_sample(c)
-                # The cell pass checks an undotted constructor's argument as
-                # a number, `_one_distribution_argument(x, refusal)`
-                # (`_check_cell_distributions`). An inverse link gives a
-                # number for a number, and for anything else Julia's link
-                # throws or returns no number, so the check moves onto the
-                # link's argument: it refuses the same rows, and the response
-                # still sees its link.
-                checked = _checked_distribution_argument(ex)
-                definition = checked === nothing ? ex : checked
-                # Read aliases in declaration order. An index argument still
-                # belongs to the local scope in which its link was applied.
-                for (name, rhs) in Iterators.reverse(locals)
-                    definition === name && (definition = rhs)
-                end
-                link = _inverse_link_call(definition, mod)
-                if link !== nothing && haskey(_link_names(link_family), link.head) &&
-                        (_expr_has_sym(link.arg, ivar) ||
-                        !isdisjoint(_value_symbols(link.arg), lnames)) &&
-                        allunique(first.(locals))
-                    operand = checked === nothing ? link.arg :
-                        Expr(:call, ex.args[1], link.arg, ex.args[3])
-                    return Expr(:call, link.head, arg(operand))
-                end
+            # Preserve the link around its selected argument for both undotted
+            # and dotted observations. The selected argument still reads
+            # precisely this row and keeps its missing-data guard.
+            if link_names !== nothing && !external && !latent
+                preserved = _cell_preserve_link(ex, link_names, broadcast, locals,
+                    lnames, ivar, scalars, mod, arg)
+                preserved === nothing || return preserved
             end
             if ex isa Expr && (ex.head === :call || _is_dotted_call(ex)) &&
                     !isempty(ex.args) && (_cell_object_call(ex.args[1]) || object)
                 vals = ex.head === :call ? ex.args[2:end] : ex.args[2].args
-                slot = get(_LINK_SLOTS, ex.args[1], 0)
+                if !external && !latent
+                    compound = _cell_preserve_compound(ex, vals, broadcast, locals,
+                        lnames, ivar, scalars, mod, arg)
+                    compound === nothing || return compound
+                end
                 arguments = Any[]
+                pos = 0
                 for (k, v) in enumerate(vals)
                     if mixture_component && _external_rhs(ex) && Meta.isexpr(v, :parameters)
                         keywords = Any[]
@@ -8184,13 +8311,16 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                             push!(keywords, Expr(keyword.head, keyword.args[1:end-1]..., value))
                         end
                         push!(arguments, Expr(:parameters, keywords...))
+                    elseif Meta.isexpr(v, :parameters)
+                        push!(arguments, v)
                     else
+                        pos += 1
                         # Mixture component containers hold constructors,
                         # never runtime arrays of distribution objects.
-                        component = (ex.args[1] === :MixtureModel && k == 1) ||
+                        component = (ex.args[1] === :MixtureModel && pos == 1) ||
                             (mixture_component && ex.args[1] === :vcat)
                         push!(arguments, arg(v; object=component, mixture_component=component,
-                            link_family = k == slot ? ex.args[1] : nothing))
+                            link_names = _cell_link_names(ex.args[1], pos, mod)))
                     end
                 end
                 return ex.head === :call ? Expr(:call, ex.args[1], arguments...) :
@@ -15105,8 +15235,10 @@ function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
             predictors, pred_idx, coefuse)
         return ScalePredictorRef(pname, link)
     end
+    cell_operand = inner isa Symbol && haskey(ctx.cell_broadcasts, lhs) &&
+        _symbol_in(inner, ctx.cell_broadcasts[lhs])
     if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
-            !_data_only(inner, ctx.data, ctx.detmap)
+            (!_data_only(inner, ctx.data, ctx.detmap) || cell_operand)
         pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
             pred_idx, coefuse, _linked_slot(lhs, slot))
         # Scan states are direct values rather than PredictorSpec entries.
