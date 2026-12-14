@@ -15498,6 +15498,13 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     _symbol_in(core.args[1], ctx.data) &&
         all(i -> _fixed_position(i, ctx), core.args[2:end]) &&
         return _extract_summand(pname, core, sign, ctx)
+    # Data read at a parameter's positions (`centers[z]`, `z` an integer
+    # parameter) is a value too: the index decides the read when the program
+    # runs.
+    _symbol_in(core.args[1], ctx.data) && length(core.args) == 2 &&
+        (_symbol_in(core.args[2], ctx.value_arrays) ||
+            _symbol_in(core.args[2], ctx.prior_names)) &&
+        return _extract_summand(pname, core, sign, ctx)
     _symbol_in(core.args[1], ctx.data) && _data_read_in_definition(pname, core)
     length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
         "factor indexing takes `coefficients[group]` exactly, got $(repr(core))")
@@ -15514,14 +15521,6 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     idx isa Integer && return _extract_summand(pname, core, sign, ctx)
     base isa Symbol || _gather_grammar_error(pname, core, ctx,
         "factor base must be a bare coefficient vector, got $(repr(base))")
-    # Data read at a parameter's positions (`centers[z]`, `z` an integer
-    # parameter) is a value, as in Julia: the index decides the read when
-    # the program runs.
-    base in ctx.data && idx isa Symbol &&
-        (idx in ctx.value_arrays || idx in ctx.prior_names) &&
-        return _extract_summand(pname, core, sign, ctx)
-    base in ctx.data && _sfail("predictor $pname: $base is data — " *
-                               "precompute data-indexed columns")
     haskey(ctx.detmap, base) && _sfail("predictor $pname: $base is a " *
                                        "computed assignment, not a sampled " *
                                        "coefficient vector")
