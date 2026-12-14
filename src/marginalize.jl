@@ -722,12 +722,17 @@ end
 function _cell_shape_leaf(names::_MarginalNames, values, ivar, defs, outputs, drawn, observations)
     top = _toplevel_shape_leaf(names, values)
     # As for the whole program's definitions: each value's shape, and whether
-    # it aligns as an index, worked out at its first read.
+    # it aligns as an index, worked out at its first read. A name read while its
+    # own value is worked out is unknown, a local sharing an output's name too.
     known = Dict{Tuple{Symbol,Symbol},Symbol}()
+    active = Set{Symbol}()
     through(f, role::Symbol, name::Symbol, value) = begin
         haskey(known, (role, name)) && return known[(role, name)]
-        known[(role, name)] = :unknown
-        known[(role, name)] = f(value)
+        name in active && return :unknown
+        push!(active, name)
+        sh = known[(role, name)] = f(value)
+        delete!(active, name)
+        return sh
     end
     shape(ex) = _shape_of(ex, leaf)
     # A vector index supplies the filter's time axis only when it selects one
