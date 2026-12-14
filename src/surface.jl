@@ -602,7 +602,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
                     st
                 end
             else
-                _merge_plate_override!(out, raw, fixed)
+                _merge_plate_override!(out, raw, fixed, added, edits)
                 push!(added, raw)
             end
             continue
@@ -652,7 +652,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
             match = _merge_declaration_for(matches, !remove && st.head === :(=))
             _merge_check_lhs(_merge_array_lhs(lhs), match.lhs)
             if match.position == 0
-                out = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
+                _merge_remove_output!(out, nm, match.definition, added, edits)
                 if !remove
                     push!(out, raw)
                     push!(added, raw)
@@ -811,16 +811,31 @@ function _merge_declaration_for(matches, definition)
     same === nothing ? only(matches) : matches[same]
 end
 
-function _merge_remove_declarations(args, names; inplate = false, definition = nothing)
+# Removing a plate's output rebuilds the plates in `out`, and
+# `_place_merge_inputs!` finds an edit's own statements by identity. Put the
+# rebuilt plates in the edit's lists too, or a plate this edit added stays at
+# the end, below the statement that reads it.
+function _merge_remove_output!(out, name, definition, lists...)
+    rebuilt = IdDict{Any,Any}()
+    kept = _merge_remove_declarations(out, Set{Symbol}((name,)); definition, rebuilt)
+    empty!(out)
+    append!(out, kept)
+    foreach(list -> replace!(st -> get(rebuilt, st, st), list), lists)
+    return out
+end
+
+function _merge_remove_declarations(args, names; inplate = false, definition = nothing,
+        rebuilt = IdDict{Any,Any}())
     out = Any[]
     for raw in args
         loop = _plate_loop(raw)
         if loop !== nothing
             body = _merge_remove_declarations(loop.args[2].args, names;
-                inplate = true, definition)
+                inplate = true, definition, rebuilt)
             any(a -> !(a isa LineNumberNode), body) || continue
-            push!(out, Expr(:macrocall, raw.args[1:end-1]...,
-                Expr(:for, loop.args[1], Expr(:block, body...))))
+            rebuilt[raw] = Expr(:macrocall, raw.args[1:end-1]...,
+                Expr(:for, loop.args[1], Expr(:block, body...)))
+            push!(out, rebuilt[raw])
             continue
         end
         if raw isa Expr && !_is_block_macro(raw)
@@ -838,7 +853,7 @@ function _merge_remove_declarations(args, names; inplate = false, definition = n
     return out
 end
 
-function _merge_plate_override!(out, raw, fixed)
+function _merge_plate_override!(out, raw, fixed, lists...)
     declarations = _complete_plate_declarations(Any[raw])
     names = [_merge_stem(d.lhs) for d in declarations]
     roles = [(name, d.definition) for (name, d) in zip(names, declarations)]
@@ -852,9 +867,7 @@ function _merge_plate_override!(out, raw, fixed)
         match = _merge_declaration_for(matches, d.definition)
         _merge_check_lhs(lhs, match.lhs)
         if match.position == 0
-            kept = _merge_remove_declarations(out, Set{Symbol}((nm,)); definition=match.definition)
-            empty!(out)
-            append!(out, kept)
+            _merge_remove_output!(out, nm, match.definition, lists...)
         else
             deleteat!(out, match.position)
         end
