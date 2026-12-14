@@ -466,6 +466,25 @@ end
     end
 end
 
+@testset "one entry of data at a bound number's position, in a law" begin
+    # Written in the law, or named and then read beside a sampled value: the
+    # entry is Julia's value either way, also with an endpoint beside `n`.
+    for read in (:(v[n]), :(v[n - 1]), :(v[end - n + 2]), :(v[begin + n - 2]))
+        entry = julia_value(read, DATA).value
+        for (ast, shifted) in (
+                (Expr(:block, SAMPLED.t, :(y .~ Normal.($read, s))), false),
+                (Expr(:block, SAMPLED.t, :(y .~ Normal.($read .+ t, s))), true),
+                (Expr(:block, SAMPLED.t, :(loc = $read), :(y .~ Normal.(loc, s))), false),
+                (Expr(:block, SAMPLED.t, :(loc = $read), :(y .~ Normal.(loc .+ t, s))), true))
+            bound = bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+            built = build_kernel(bound)
+            u = coordinates(built.layout.total)
+            location = entry + (shifted ? only(u) : 0.0)
+            @test prepare_query(built, bound, :likelihood)(u) ≈ sum(nl.(DATA.y, location, DATA.s))
+        end
+    end
+end
+
 @testset "a floating-point literal cannot index a Julia Array ($DECISION)" begin
     @test_throws ArgumentError DATA.v[1.0]
     for position in (:definition, :array_prior, :observation)
@@ -569,13 +588,6 @@ end
     # message names the spelling that does (0qvzfus).
     message = refusal(quote y .~ Normal.(1:3, s) end)
     @test message !== nothing && occursin("r = 1:3", message)
-    # An entry at a bound number, read in the law: the message names the
-    # definition, which reads it as a value (see above).
-    for read in (:(v[n]), :(v[n - 1]))
-        message = refusal(Expr(:block, :(y .~ Normal.($read, s))))
-        @test message !== nothing &&
-            occursin("r = $(sprint(Base.show_unquoted, read))", message)
-    end
     # A slice of data, in a definition or in the law: the message names
     # binding it as data, which has Julia's value.
     for ast in (quote loc = M[1, :]; y .~ Normal.(loc, s) end, quote y .~ Normal.(M[1, :], s) end)
