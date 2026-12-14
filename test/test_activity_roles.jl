@@ -26,6 +26,23 @@ ReactiveKernelsPPL.sampling_geometry(::Type{Shift}, args, shape) =
         constrain = (u, shape, lo) -> lo + exp(only(u)),
         unconstrain = (v, shape, lo) -> [log(v - lo)],
         logjac = (u, shape, lo) -> only(u))
+# A density above `lower` whose mass, `1 / rate`, moves with `rate`. It has a
+# geometry and no draw.
+struct Decay{T,R}
+    lower::T
+    rate::R
+end
+ReactiveKernelsPPL.sampling_logdensity(d::Decay, x) = x > d.lower ? -d.rate * (x - d.lower) : -Inf
+ReactiveKernelsPPL.sampling_geometry(::Type{Decay}, args, shape) =
+    ParameterGeometry(shape, 1; support = :lower_bounded,
+        constrain = (u, shape, lo, rate) -> lo + exp(only(u)),
+        unconstrain = (v, shape, lo, rate) -> [log(v - lo)],
+        logjac = (u, shape, lo, rate) -> only(u))
+# A score for a value someone else supplies: neither a geometry nor a draw.
+struct Score{T}
+    mu::T
+end
+ReactiveKernelsPPL.sampling_logdensity(d::Score, y) = -(y - d.mu)^2 / 2
 inner(mu) = error("the fragment expands structurally")
 const fragment = RKPPLSubmodel(:inner, [:mu], quote
     b ~ Shift(mu)
@@ -39,6 +56,14 @@ const pair_fragment = RKPPLSubmodel(:pair, [:mu], quote
     return scale * z
 end, @__MODULE__)
 ReactiveKernelsPPL.sampling_fragment(::typeof(pair)) = pair_fragment
+# The same density-only law under a name the fragment's module binds.
+const bound_law = Decay
+decaying(rate) = error("the fragment expands structurally")
+const decay_fragment = RKPPLSubmodel(:decaying, [:rate], quote
+    x ~ bound_law(0.0, rate)
+    return x
+end, @__MODULE__)
+ReactiveKernelsPPL.sampling_fragment(::typeof(decaying)) = decay_fragment
 end
 
 coordinates(plan) = [e.name for e in assign_layout(plan).entries]
@@ -251,6 +276,74 @@ end
     value, gradient = density_and_gradient(p, [0.3])
     @test value ≈ logpdf(Normal(0, 1), 0.3) + logpdf(Normal(0, 2), 1.3)
     @test gradient ≈ [-0.3 - 1.3 / 4]
+end
+
+@testset "a caller-owned law without a draw is a density, and its site a parameter" begin
+    # `Decay`'s mass, `1 / r`, moves with `r`: `x` is evidence about `r` though
+    # nothing reads `x`. The law has a geometry and no draw, so it is a
+    # density only and `x` stays fitted with what its law reads, as before
+    # 0.2.14. `b`, under a built-in law, is drawn.
+    density = @rkppl begin
+        r ~ Exponential(1)
+        x ~ Fixtures.Decay(0.0, r)
+        b ~ Normal(0, 1)
+    end
+    p = plan_of(density())
+    @test coordinates(p) == [:r, :x]
+    @test generated(p) == [:b]
+    u = [0.3, -0.2]
+    r, x = exp.(u)
+    value, gradient = density_and_gradient(p, u)
+    @test value ≈ -r + u[1] - r * x + u[2]
+    @test gradient ≈ [-r + 1 - r * x, -r * x + 1]
+    # The same holds in a `@plate` cell.
+    cells = @rkppl begin
+        r ~ Exponential(1)
+        @plate for i in 1:2
+            x[i] ~ Fixtures.Decay(0.0, r)
+        end
+    end
+    @test generated(plan_of(cells())) == Symbol[]
+    # In a submodel body the law is the one the body's module binds.
+    nested = @rkppl begin
+        r ~ Exponential(1)
+        branch ~ Fixtures.decaying(r)
+    end
+    p = plan_of(nested())
+    @test assign_layout(p).total == 2
+    @test isempty(generated(p))
+
+    # A law that supplies its draw is a distribution: its unread site is drawn.
+    drawn = @rkppl begin
+        r ~ Exponential(1)
+        x ~ Fixtures.Shift(r)
+    end
+    p = plan_of(drawn())
+    @test isempty(coordinates(p))
+    @test generated(p) == [:r, :x]
+
+    # A law without a geometry is no latent's law. A response the caller
+    # leaves out under it is generated: nothing is fitted, the other draws
+    # are those of the model, and only a draw that asks for the response
+    # says what the law lacks.
+    scored = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Fixtures.Score(a)
+    end
+    p = plan_of(scored())
+    @test isempty(coordinates(p))
+    @test generated(p) == [:a, :y]
+    @test prepare_generated(p, (:a,))(Float64[], Xoshiro(2)) == (; a = rand(Xoshiro(2), Normal(0, 1)))
+    @test_throws "needs a sampling_draw method" prepare_generated(p)(Float64[], Xoshiro(2))
+    @test coordinates(plan_of(scored() | (; y = 0.4))) == [:a]
+
+    # A law the model module does not bind is refused when the model is
+    # lowered, also at a site nothing reads.
+    @test_throws SurfaceLoweringError lower_rkppl(quote
+        a ~ Normal(0, 1)
+        q ~ Nowhere(1)
+        y ~ Normal(a, 1)
+    end, (; y = 0.1); conditioned = (:y,), mod = @__MODULE__)
 end
 
 @testset "a submodel's sites follow the same rule" begin

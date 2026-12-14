@@ -195,6 +195,75 @@ function _normalized_restriction(rhs)
         Expr(:call, :truncated, r.law, r.lower, r.upper)
 end
 
+# A caller-owned law states a density (`sampling_logdensity`), and nothing says
+# that density keeps its mass when its arguments move. A law that supplies a
+# geometry (`sampling_geometry`) is one a latent can have. If it also supplies
+# its own draw (`sampling_draw`), it is a distribution by that method. If it
+# supplies none, it is a density only: a site under it is a term, as a
+# restriction whose mass moves is, and stays fitted with everything it reads.
+# A law without a geometry scores a value someone else supplies and is no
+# latent's law: an unread site under it is generated, and the draw that asks
+# for it says what the law lacks. A site whose law this pass cannot find in
+# the model module is a term too: lowering says what is wrong with it.
+# `mod === nothing` reads no module and takes every law as a distribution.
+function _density_only_law(rhs, mod, model)
+    mod === nothing && return false
+    if Meta.isexpr(rhs, :if)
+        return any(a -> _density_only_law(a, mod, model), rhs.args[2:end])
+    end
+    dotted = _is_dotted_call(rhs)
+    if Meta.isexpr(rhs, :call) || dotted
+        head = first(rhs.args)
+        args = dotted ? rhs.args[2].args : rhs.args[2:end]
+        if head isa Symbol && _builtin_rhs_head(head)
+            # A wrapper's first argument is the law it wraps.
+            return head in (:truncated, :restricted, :Ordered, :censored, :weighted) &&
+                !isempty(args) && _density_only_law(first(args), mod, model)
+        end
+        return _density_only_head(head, mod, model)
+    end
+    # A bare name is a law the module binds, or a model value that holds one
+    # of the model's own laws.
+    rhs isa Symbol && rhs in model && return false
+    (rhs isa Union{Symbol,GlobalRef} || Meta.isexpr(rhs, :., 2)) || return false
+    return _density_only_head(rhs, mod, model)
+end
+
+function _density_only_head(head, mod, model)
+    resolved = try
+        _resolve_call_head(head, mod, model, "a law")
+    catch err
+        err isa SurfaceLoweringError || rethrow()
+        return true
+    end
+    _is_constructor_head(resolved) || return false
+    law = _call_head_value(resolved)
+    _supplies_geometry(law) || return false
+    law isa Type && return !_supplies_draw(law)
+    # What a function returns is not known here. Any other value is the law.
+    return law isa Function || !_supplies_draw(typeof(law))
+end
+
+# Whether a method other than the refusing fallback gives the law this
+# constructor builds a geometry.
+function _supplies_geometry(constructor)
+    fallback = which(sampling_geometry, Tuple{Any,Any,Any})
+    return any(m -> m !== fallback,
+        methods(sampling_geometry, Tuple{Core.Typeof(constructor),Tuple,Tuple}))
+end
+
+# Whether a method of `sampling_draw` other than its refusing fallback covers
+# every law of type `law`.
+function _supplies_draw(law::Type)
+    fallback = which(sampling_draw, Tuple{Any,Any})
+    return any(methods(sampling_draw)) do m
+        m === fallback && return false
+        sig = Base.unwrap_unionall(m.sig)
+        length(sig.parameters) == 3 || return false
+        return law <: Base.rewrap_unionall(sig.parameters[3], m.sig)
+    end
+end
+
 # `raw` with its statement `body`, found below its documentation, replaced.
 _with_statement(raw, body, new) = raw === body ? new :
     Expr(raw.head, raw.args[1:end-1]..., _with_statement(raw.args[end], body, new))
@@ -415,9 +484,9 @@ function _activity_statements!(out, st, scope, ctx)
     scan = _scan_statement(st)
     if scan !== nothing
         # A recurrence writes the arrays it carries and reads the names
-        # outside it. It is a term when it scores a value it does not draw
-        # or a restriction whose mass moves, a draw when it samples, and a
-        # definition otherwise.
+        # outside it. It is a term when it scores a value it does not draw,
+        # a restriction whose mass moves or a law that is a density only, a
+        # draw when it samples, and a definition otherwise.
         own = _collect_binders!(Set{Symbol}(), st)
         sampled = _scan_sampled(scan)
         outputs = Any[key(n) for n in scan.states]
@@ -431,7 +500,8 @@ function _activity_statements!(out, st, scope, ctx)
             moves = n -> n in own || _activity_moves(ctx, key(n))
             moving = any(s -> _moving_restriction(s.args[3], moves), sampled)
             term = moving || any(s -> given(_merge_stem(_stmt_lhs(s))), sampled) ||
-                any(given, scan.states)
+                any(given, scan.states) ||
+                any(s -> _density_only_law(s.args[3], ctx.mod, ctx.model), sampled)
             term && append!(reads, outputs)
             append!(reads, domain)
             moving || !any(s -> _has_restriction(s.args[3]), sampled) ||
@@ -446,11 +516,13 @@ function _activity_statements!(out, st, scope, ctx)
             outputs = Any[key(n) for n in names]
             reads = Any[key(r) for r in _statement_value_reads!(Set{Symbol}(), body)]
             # A law on an observation, on an input, or on a value another
-            # statement gives is a term of the density, and so is a
-            # restriction whose mass moves. A term reads the value it scores.
+            # statement gives is a term of the density, and so are a
+            # restriction whose mass moves and a law that is a density only
+            # (`_density_only_law`). A term reads the value it scores.
             return list(:sample, outputs, reads, () -> begin
                 moving = _moving_restriction(body.args[3], n -> _activity_moves(ctx, key(n)))
-                term = moving || any(k -> _activity_given(ctx, k, outputs), outputs)
+                term = moving || any(k -> _activity_given(ctx, k, outputs), outputs) ||
+                    _density_only_law(body.args[3], ctx.mod, ctx.model)
                 term || filter!(r -> !(r in outputs), reads)
                 moving || !_has_restriction(body.args[3]) || (ctx.normalized[st] = _with_statement(st, body,
                     Expr(body.head, body.args[1], body.args[2], _normalized_restriction(body.args[3]))))
@@ -490,10 +562,10 @@ end
 
 # The statements of `ast` and, for each, whether it is generated. `inputs` are
 # the names the caller supplies and `observed` those it conditions on.
-function _activity_roles(ast::Expr, inputs, observed)
+function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
     model = union!(Set{Symbol}(inputs), observed)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
-    ctx = (; inputs, observed, model, writers = Dict{Any,Int}(), plates = Ref(0),
+    ctx = (; inputs, observed, model, mod, writers = Dict{Any,Int}(), plates = Ref(0),
         normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[], live = Set{Any}())
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
@@ -580,7 +652,7 @@ end
 # response is no observation. One that is generated is neither an input nor
 # an observation afterwards, and is removed from both sets.
 function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}())
-    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted))
+    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
     removed = Base.IdSet{Any}()
     # Each model name in statement order, under the first role a statement
     # gives it: one written by a fitted statement is fitted.

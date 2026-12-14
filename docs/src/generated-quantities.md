@@ -54,7 +54,11 @@ one of:
 - an observation's law;
 - a law on a name another statement defines, or on an input (a density
   factor);
-- a `restricted(...)` law whose mass moves with a sampled value.
+- a `restricted(...)` law whose mass moves with a sampled value;
+- a caller-owned law that is a density only: it supplies `sampling_geometry`
+  and no `sampling_draw`. Nothing says such a density keeps its mass when its
+  arguments move, so its site stays a parameter. With `sampling_draw` the
+  law is a distribution, and an unread site under it is drawn.
 
 A sampled site whose value reaches a likelihood term through any chain of
 values is a parameter. Every other sampled site is a generated quantity, and
@@ -112,5 +116,8 @@ q(Xoshiro(7), 4)
   `MixtureModel` or `interval_censored` response. A draw that supplies the
   site's value does not ask, and neither does `prepare_generated(bound, names)`
   when `names` read nothing of it.
+- A generated statement is checked when it is drawn, not when the model
+  lowers: a right side wider than its left side, a law argument outside its
+  domain or a name nothing defines fails that draw with Julia's error.
 - The JAX and C++ sources hold the fitted program. They draw no generated
   quantity.

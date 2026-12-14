@@ -35,6 +35,13 @@ quantity has no sampler coordinate and no density, and the density and its
 gradient compute nothing of it. The analysis is one pass over the program
 when it lowers.
 
+A caller-owned law is a distribution when it supplies `sampling_draw`. One
+that supplies `sampling_geometry` and no `sampling_draw` is a density only:
+nothing says its mass stays put when its arguments move, so a site under it
+stays a parameter and its density a likelihood term, as before this version.
+A law without a geometry is no latent's law: an unread site under it is
+generated, and only a draw that asks for it fails.
+
 What changes for an existing model:
 
 - **A response the call omits is drawn, not fitted.** `m(; x)` without `y`
