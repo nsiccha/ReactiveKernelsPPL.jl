@@ -82,7 +82,8 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
     # As `kernel_expr` does: marginalized integers are summed out of `prior`
     # and `likelihood` by one runtime plate over their joint states.
     isempty(plan.marginalized_integers) || (def = _integer_marginal_program(plan, def))
-    statements = Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return]
+    statements = _forward_statements(
+        Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return])
     terms = Any[]
     for name in (:prior, :likelihood, :log_jacobian)
         st = only(s for s in statements if _assigned_name(s) === name)
@@ -476,6 +477,21 @@ function _draw_array_block(block::GibbsArrayBlock, rng, position, values, suppor
         draw[i] = own[_integer_draw_index(rng, _gibbs_weights(logweights))]
     end
     return _gibbs_set(values, block.path, draw)
+end
+
+# The statements that compute the program from the packed coordinates. A name
+# defined again further down, as the unconstrained value `_ppl_int_x` is by its
+# inverse in `x`, serves queries that supply `x`. An update never does, and a
+# plate cell holds one definition per name.
+function _forward_statements(statements)
+    defined = Set{Symbol}()
+    return filter(statements) do st
+        names = _assigned_names(st)
+        isempty(names) && return true
+        again = all(in(defined), names)
+        union!(defined, names)
+        return !again
+    end
 end
 
 # Only split the addition tree the PPL emitter uses for density aggregates.
