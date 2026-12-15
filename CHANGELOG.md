@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.22
+
+`build_kernel` now accepts a model input named `subject` when a repeated
+submodel observes ragged arrays. When several distribution parameters
+varied by group, the generated code used `subject` for an intermediate
+result and ReactiveKernels rejected the assignment.
+
 ## 0.2.21
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
