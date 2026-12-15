@@ -4046,7 +4046,10 @@ function _mixture_component_lpdf(f::LikelihoodFamily, r::LikelihoodSpec,
     if f === GaussianFam
         s = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
         sv = _thread_ref!(inputs, s)
-        return :($sv > 0 ? normal($v, $sv).logpdf($yv) : -Inf)
+        # Promote only the Normal endpoint's inputs. Other readers of an
+        # integer location (including the state draw) keep the integer.
+        density = _family_logpdf_expr(law, (v, sv), yv)
+        return :($sv > 0 ? $density : -Inf)
     end
     aux = f === GammaLogFam ? :shape : f === BetaLogitFam ? :precision : :phi
     aux_port, aux_value = _scale_coordinate!(pre, r, plan, law, aux, r.mixture_scales[k], klab)
