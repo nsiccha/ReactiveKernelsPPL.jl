@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.22
+
+- Fixes kernel construction for a full response with a computed, identity-linked
+  scale, including Beta regression with a concentration returned by a submodel.
+  Only indexed responses check whether a plate already selected the requested rows.
+
 ## 0.2.21
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
