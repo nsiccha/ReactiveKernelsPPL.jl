@@ -702,8 +702,8 @@ _value_shape(v) = v isa Number ? :scalar :
 # The shape of one entry `v[g]` of a bound value read in a `@plate` cell.
 _entry_shape(v) = !(v isa AbstractVector) ? :unknown :
     eltype(v) <: AbstractVector{<:Number} ? :vector :
-    all(e -> e isa Number, v) ? :scalar :
-    all(e -> _value_shape(e) === :vector, v) ? :vector : :unknown
+    _untyped(all)(e -> e isa Number, v) ? :scalar :
+    _untyped(all)(e -> _value_shape(e) === :vector, v) ? :vector : :unknown
 
 # Shapes of the whole program's names: declarations, definitions, bound data.
 function _toplevel_shape_leaf(names::_MarginalNames, values)
@@ -1217,7 +1217,7 @@ function _marginalize_cell_latent(ast, p, x, marginalized, values, observing, re
     cell = copy(loop.args[2].args)
     k = _marginal_cell_scan(st, x)
     others = Any[c for (i, c) in enumerate(ast.args) if i != p]
-    indexed = Set(lhs.args[1] for seed in _observed_scan_setups(cell[k].args[end])
+    indexed = Set{Expr}(lhs.args[1] for seed in _observed_scan_setups(cell[k].args[end])
         for lhs in (_observed_scan_lhs(seed),) if Meta.isexpr(lhs, :ref, 2) &&
         Meta.isexpr(lhs.args[1], :ref, 2) && lhs.args[1].args[2] === ivar)
     for ref in indexed
@@ -1253,7 +1253,7 @@ function _marginalize_cell_latent(ast, p, x, marginalized, values, observing, re
     end
     yname = y.args[1]
     yvalue = get(values, yname, nothing)
-    yvalue isa AbstractVector && any(e -> e isa AbstractVector && Missing <: eltype(e), yvalue) &&
+    yvalue isa AbstractVector && _untyped(any)(e -> e isa AbstractVector && Missing <: eltype(e), yvalue) &&
         _marginal_fail(x, "its observation `$y` admits `missing` entries; a missing " *
             "entry in a `@plate` cell's series is not marginalized yet (at top level it " *
             "is a step that only predicts)")
@@ -1341,8 +1341,8 @@ function _cell_draws_plate(x, y, law, seed, step, head, cell, pieces, k, j, obse
     predictive = _stores_predictive(req) ? (_marginal_draw_carried(x, :predictive_location),
         _marginal_draw_carried(x, :predictive_variance)) : nothing
     scan = _cell_draws_scan(x, y, law, seed, step, carried; predictive)
-    outputs = [Expr(:(=), Expr(:ref, _marginal_name(x, r), ivar), c)
-        for (r, c) in zip(_MARGINAL_ROLES, carried)]
+    outputs = Expr[Expr(:(=), Expr(:ref, _marginal_name(x, r), ivar), carried[i])
+        for (i, r) in enumerate(_MARGINAL_ROLES)]
     loc, var = something(predictive, (nothing, nothing))
     append!(outputs, _marginal_value_defs(req, loc, var, _ -> (carried[1], carried[2]);
         define = (n, v) -> Expr(:(=), Expr(:ref, n, ivar), v)))

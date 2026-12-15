@@ -181,7 +181,7 @@ function _draw_axis_expr(ex)
     if Meta.isexpr(ex, :call, 2) && first(ex.args) === :levels
         return Expr(:call, GlobalRef(@__MODULE__, :_ppl_levels), ex.args[2])
     end
-    return Expr(ex.head, map(_draw_axis_expr, ex.args)...)
+    return Expr(ex.head, (_draw_axis_expr(a) for a in ex.args)...)
 end
 
 function _draw_site(st, name, mod, names, rng)
@@ -310,7 +310,7 @@ function _draw_plate_columns(loop; strict = true)
             push!(columns, target.args[1])
         end
     end
-    return unique!(columns)
+    return _untyped(unique!)(columns)
 end
 
 # The statements of a fitted plate that a draw runs. A sampled column whose

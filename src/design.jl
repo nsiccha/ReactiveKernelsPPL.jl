@@ -111,7 +111,7 @@ function _term_block(t::TermSpec, columns, label, pname, levelmaps, matrices)
             "(bind_data fills these)"))
         labels = Symbol[Symbol(string(col) * "_" * string(level)) for level in m.values]
         return DesignBlock(FactorTerm, col, t.addressee, length(labels), labels,
-            collect(m.values), Union{Nothing,Symbol}[],
+            collect(m.values)::Vector, Union{Nothing,Symbol}[],
             _axis_labels_expr(m.source, col, m.subset))
     elseif t.kind === MatrixTerm
         # A matrix term splices `X * view(coef, ...)` over its design

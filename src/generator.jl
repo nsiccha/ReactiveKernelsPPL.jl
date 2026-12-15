@@ -1680,7 +1680,7 @@ _bound_target_names(x::Symbol) = Symbol[x]
 function _bound_target_names(x::Expr)
     Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && return Symbol[x.args[1]]
     Meta.isexpr(x, :tuple) || return nothing
-    parts = map(_bound_target_names, x.args)
+    parts = Union{Nothing,Vector{Symbol}}[_bound_target_names(a) for a in x.args]
     any(isnothing, parts) && return nothing
     return reduce(vcat, parts; init = Symbol[])
 end
@@ -2088,7 +2088,7 @@ function _predictor_plate_addition(plan::StructuralPlan, pred::PredictorSpec,
         if _response_uses_predictor(r, pred.name)])
     length(located) == 1 || return false
     n = only(located)
-    axes = map(pred.terms) do t
+    axes = map!(Vector{Any}(undef, length(pred.terms)), pred.terms) do t
         t.kind === InterceptTerm && return Any[]
         t.kind in (OffsetTerm, FactorTerm) && length(t.columns) == 1 &&
             return _value_axes(plan, only(t.columns); data_axes = true)
@@ -2570,8 +2570,8 @@ function _response_rows_anchors(plan::StructuralPlan, r::LikelihoodSpec)
         reads = _response_reads(plan, r, perobs)
         values = r.range isa Expr ?
             _response_reads(plan, _with(r; range = nothing), perobs) : reads
-        return Any[head; [_column_anchor(plan, c)
-            for c in sort!(collect(setdiff(reads, (r.response,)))) if c in values]]
+        return Any[head, (_column_anchor(plan, c)
+            for c in sort!(collect(setdiff(reads, (r.response,)))) if c in values)...]
     end
     r.range isa Expr && return Any[_selection_anchor(plan, r)]
     r.mi_jobs === nothing && haskey(plan.columns, r.response) &&
@@ -2890,7 +2890,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         argument_node::Symbol = :_ppl_unused_observation_arguments,
         pointstmts = Expr[], pointvalue = pw, law::Union{Nothing,Symbol} = nothing,
         selection::Union{Nothing,LikelihoodSpec} = nothing)
-    k = findall(st -> Meta.isexpr(st, :(=), 2) && st.args[1] == :($node::Float64), stmts)
+    k = _untyped(findall)(st -> Meta.isexpr(st, :(=), 2) && st.args[1] == :($node::Float64), stmts)
     (length(k) == 1 && stmts[only(k)].args[2] == :(sum($pw))) ||
         throw(ContractValidationError("[generator] $what have no summed " *
             "pointwise plate to run per index"))
@@ -3500,7 +3500,7 @@ function _response_likelihood_stmts(r::LikelihoodSpec, plan::StructuralPlan)
             _response_rows(plan, r) > 0 && !_has_observed_response(plan, r)
         obs = _observation_axes(plan)
         shape = obs !== nothing && hasproperty(obs, :domains) ?
-            length.(obs.domains[r.label]) :
+            _untyped(broadcast)(length, obs.domains[r.label]) :
             r.range isa Expr ? size(_selected_response_column(plan, r)) : size(plan.columns[r.response])
         stmts = Expr[
         :($(_pw_name(r.label)) = zeros($shape)),
@@ -3897,7 +3897,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # masks, packed rows, ranges and arrays per index have no membership
     # plate, and the query refuses them by name.
     memberships = if _mixture_memberships(r, plan)
-        member_terms = threaded === nothing ? terms : map(1:K) do k
+        member_terms = threaded === nothing ? terms : map!(Vector{Expr}(undef, K), 1:K) do k
             kind = r.evidence.kind === :truncated ? :truncation_window : r.evidence.kind
             evidence = _wrap_evidence!(r, plan, pre, inputs, densities[k];
                 cdf=b -> component_tail(k, b, false),
@@ -3945,7 +3945,7 @@ function _mixture_graph_component_call(component, inputs, y)
         # Owned distribution kernels use Float64 ports, just like scalar
         # priors. Promote only at this endpoint boundary: the authored
         # inputs and caller-owned graph components retain their types.
-        ports = _float64_port.(ports)
+        ports = Any[_float64_port(p) for p in ports]
         y = _float64_port(y)
         head = component.builtin::Symbol
         family = _PARAM_FAMILIES[head]
@@ -4601,7 +4601,7 @@ function _name_plate_cell(ex::Expr, choose)
             Symbol[a for a in params.args if a isa Symbol]),
         filter(!_is_dovar, params.args))
     names = Dict{Symbol,Symbol}()
-    for (p, input) in zip(params.args, inputs)
+    for (p, input) in zip(params.args, inputs::Vector{Any})
         _is_dovar(p) || continue
         base = choose(p, input)
         base === nothing && continue
@@ -4891,8 +4891,8 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     port(value) = owned ? _float64_port(value) : value
     bindings = map(p -> first(values[p]) =>
         (p in unported ? last(values[p]) : port(last(values[p]))), law.ports)
-    object = if first.(bindings) == law.ports
-        Expr(:call, ctor, last.(bindings)...)
+    object = if map(first, bindings) == law.ports
+        Expr(:call, ctor, (last(b) for b in bindings)...)
     else
         _law_object(ctor, bindings...)
     end
@@ -6003,7 +6003,7 @@ _bind_plate_prior_arg!(stmts::Vector{Expr}, name::Symbol, v::Vector{Any}) =
 # literals) give one element per row.
 function _plate_prior_lane(rows::Vector{PopulationPrior}, field::Symbol,
         what::String)
-    vals = map(r -> getfield(r, field), rows)
+    vals = Any[getfield(r, field) for r in rows]
     all(v -> v isa Real, vals) &&
         return Float64[v for v in vals]
     all(v -> v isa Symbol, vals) && allequal(vals) &&
@@ -6133,7 +6133,7 @@ function _mixed_wide_block_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
     what = "$(b.kind) block $tag of $pname"
     loc = _plate_prior_lane(elrows, :location, what)
     sca = _plate_prior_lane(elrows, :scale, what)
-    nus = [Float64(r.nu) for r in elrows]
+    nus = Float64[r.nu for r in elrows]
     _append_coef_plate!(stmts, slice, node, pw, mut, sdt, nut, loc, sca,
         nus, fam)
     push!(terms, node)
@@ -6181,7 +6181,7 @@ function _parameter_prior_statements!(stmts, terms, plan, layout;
     for ps in (group_scalars ? _parameter_prior_groups(plan) : Vector{SampledParameter}[])
         family = first(ps).family
         _, li, si, ni = _COEF_SHAPES[family]
-        args = [collect(values(p.args)) for p in ps]
+        args = Tuple[values(p.args) for p in ps]
         loc = Float64[a[li] for a in args]
         sca = Float64[a[si] for a in args]
         nus = ni == 0 ? fill(NaN, length(ps)) : Float64[a[ni] for a in args]
@@ -6300,9 +6300,9 @@ function _prior_statements(plan::StructuralPlan, layout::LayoutTable;
         if all(==(fams[1]), fams) && fams[1] !== :flat && alllit
             # Homogeneous fast path: today's exact plate, family cell.
             nut = Symbol(:_ppl_prnu_, pred.name)
-            loc = [Float64(s.location) for s in specs]
-            sca = [Float64(s.scale) for s in specs]
-            nus = [Float64(s.nu) for s in specs]
+            loc = Float64[s.location for s in specs]
+            sca = Float64[s.scale for s in specs]
+            nus = Float64[s.nu for s in specs]
             _append_coef_plate!(stmts, block_name(pred.name), node, pw,
                 mut, sdt, nut, loc, sca, nus, fams[1])
             push!(terms, node)
@@ -6476,7 +6476,7 @@ function _vector_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         (i == 1 && x.head === :call ? a : thread(a) for (i, a) in enumerate(x.args))...) :
         _thread_ref!(inputs, x)
     threaded_support = support isa Tuple ?
-        (support[1], map(thread, support[2:end])...) : support
+        (support[1], map(thread, Base.tail(support))...) : support
     pre = Expr[]
     corr = _support_correction(family, threaded_support, argvals; pre, stem = name,
         open_bounds)
@@ -6693,7 +6693,7 @@ function _branch_prior_expr(p::SampledParameter; conditioned = false, float64_ar
     end
     (_, fallback) = last(p.arms)
     expr = density(fallback)
-    for (condition, law) in Iterators.reverse(p.arms[1:end-1])
+    for (condition, law) in Iterators.reverse(Base.front(p.arms))
         expr = Expr(:if, condition, density(law), expr)
     end
     return expr
@@ -6888,7 +6888,7 @@ _scan_where(s::ScanSpec) = "[generator] scan $(join(s.states, ", "))"
 function _scan_density!(pre::Vector{Expr}, st, translate, x, stem::Symbol)
     args = Any[translate(a) for a in st.args]
     support = st.support isa Tuple ?
-        (st.support[1], map(translate, st.support[2:end])...) : st.support
+        (st.support[1], map(translate, Base.tail(st.support))...) : st.support
     base = _family_logpdf_expr(st.family, args, x)
     corr = _support_correction(st.family, support, args; pre, stem)
     return corr === nothing ? base : :($base + $corr)

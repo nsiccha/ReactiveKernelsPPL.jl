@@ -57,7 +57,7 @@ end
 # names such a branch. Both arms are one law, so a reader of the cell's law
 # takes the link-space arm: it holds wherever the cell does, and it is the
 # cell a predictor per row has.
-_converted_cell_arguments(params, lanes) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
+_converted_cell_arguments(params::Vector, lanes::Vector) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
     if p isa Symbol && _is_converted_name(_cell_argument_name(lane)))
 _link_space_arms(ex, converted::Set{Symbol}) = ex
 function _link_space_arms(ex::Expr, converted::Set{Symbol})

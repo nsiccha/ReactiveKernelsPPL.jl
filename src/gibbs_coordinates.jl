@@ -298,10 +298,10 @@ function _planned_block_kernel(kernel, span, exemplars)
     prepared = ReactiveKernels._kernel_latest_prepared(kernel)
     planner = Base.invokelatest(ReactiveKernels.partition_plan_kernel, prepared)
     pool = ReactiveKernels._PartitionPlanPool()
-    leading = exemplars[1:(end - 2)]
-    plans = [ReactiveKernels._intern_partition_plan(pool, Base.invokelatest(planner,
+    leading = Base.front(Base.front(exemplars))
+    plans = Any[ReactiveKernels._intern_partition_plan(pool, Base.invokelatest(planner,
         leading..., first(span) + j - 1, last(exemplars), j, nothing)) for j in eachindex(span)]
-    types = unique!(Any[typeof(plan) for plan in plans])
+    types = unique!(DataType[typeof(plan) for plan in plans])
     length(types) == 1 || throw(ArgumentError(
         "coordinate conditional: the partition plans have several types: $(join(types, ", "))"))
     return _PlannedBlockKernel(kernel, Vector{only(types)}(plans))
@@ -385,10 +385,11 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
     found = [begin
         roots = Set{Symbol}(entry.second)
         reached = _gibbs_dependents(statements, roots)
-        [(term, _coordinate_term_plate(statements, term, roots, readers.plates, reached,
+        Tuple[(term, _coordinate_term_plate(statements, term, roots, readers.plates, reached,
             dependent, named, positions)) for term in terms if _gibbs_reads(term, reached)]
     end for entry in readers.ranges]
-    candidates = unique!([how for entries in found for (_, how) in entries if how !== nothing])
+    candidates = _untyped(unique!)(Tuple[how for entries in found for (_, how) in entries
+        if how !== nothing])::Vector{Tuple}
     gather_keys = unique!(Symbol[how[2] for how in candidates if how[2] isa Symbol])
     measured = Expr(:tuple, (x for entry in readers.ranges for x in entry.first)...,
         (:($(GlobalRef(@__MODULE__, :_coordinate_plate_length))($(first(how))))
@@ -410,7 +411,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
     if readers.recognized && !isempty(readers.ranges)
         values = Base.invokelatest(whole(:_ppl_cg_measured), u)
         r = 2length(readers.ranges)
-        spans = [Int(values[2i - 1]):Int(values[2i]) for i in eachindex(readers.ranges)]
+        spans = UnitRange{Int}[Int(values[2i - 1]):Int(values[2i]) for i in eachindex(readers.ranges)]
         plate_length = Dict(first(how) => Int(values[r + c]) for (c, how) in enumerate(candidates))
         key_length = Dict(key => Int(values[r + length(candidates) + c])
             for (c, key) in enumerate(gather_keys))
@@ -468,7 +469,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
     update, refresh = isempty(nodes) ? (Returns(()), Returns(())) :
         (cut(:_ppl_cg_products), whole(:_ppl_cg_products))
 
-    prepared = map(blocks) do block
+    prepared = map!(Vector{CoordinateBlock}(undef, length(blocks)), blocks) do block
         # Inside a block the moved coordinate always lies in the block's own
         # vector: its products take the column update without a branch, so
         # the update composes with its reader, and every other product is
@@ -487,18 +488,18 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         # The plates a coordinate reads at its own element's rows: a plate over
         # the vector's cells at its own cell (each element owns its cell), a
         # gathered plate at the rows its key gives the element.
-        aligned = [(; plate, rows=:($(GlobalRef(@__MODULE__, :_coordinate_cells))($n)))
+        aligned = NamedTuple[(; plate, rows=:($(GlobalRef(@__MODULE__, :_coordinate_cells))($n)))
             for plate in block.cells if plate ∉ block.direct]
-        gathered = [(; part.plate, rows=:($(GlobalRef(@__MODULE__, :_coordinate_rows))(
+        gathered = NamedTuple[(; part.plate, rows=:($(GlobalRef(@__MODULE__, :_coordinate_rows))(
             $(part.key), $n))) for part in block.parts]
         # `celled` plates are read as `plate_cell`s at the element's index (the
         # plates reading the vector directly, which a cell reads as numbers at
         # one row), the `members` as one partition labelled by that index,
         # whose row bookkeeping per label is a plan computed once per label.
         function build(celled, members, rest)
-            rows = [Symbol(block.partial, :_rows_, c) for c in eachindex(members)]
+            rows = Symbol[Symbol(block.partial, :_rows_, c) for c in eachindex(members)]
             blockspec = _eval_kernel_def(Expr(:(=), signature, Expr(:block, own...,
-                (:($name = $(member.rows)) for (name, member) in zip(rows, members))...,
+                (:($name = $(member.rows)) for (name, member) in zip(rows::Vector{Symbol}, members))...,
                 :($(block.partial)::Float64 = $(_sum_terms(rest))),
                 :(return $(block.partial)))))
             _register_packed_check!(blockspec, layout)
@@ -515,7 +516,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
                 push!(names, Symbol(block.partial, :_parts))
                 planned = (Symbol(block.partial, :_plan),)
                 cellspec = ReactiveKernels.plate_partition(cellspec,
-                    Tuple(member.plate for member in members);
+                    Tuple(Symbol[member.plate for member in members]);
                     by=Dict(member.plate => rows[c] for (c, member) in enumerate(members)),
                     index, name=last(names), locality=:error, plan=only(planned))
             end
@@ -528,15 +529,15 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
             # The block names the plates read at the element's rows: its
             # aligned plates, and the gathered ones read through the partition.
             CoordinateBlock(block.span, kernel, Tuple(block.cells),
-                Tuple(member.plate for member in members if !_symbol_in(member.plate, block.cells)))
+                Tuple(Symbol[member.plate for member in members if !_symbol_in(member.plate, block.cells)]))
         end
         # A partition that would compute a value it reads at rows whole costs
         # as much as reading the term whole: read the aligned plates as cells
         # instead, and failing that the gathered terms whole.
-        attempts = Any[(block.direct, [aligned; gathered], block.rest)]
+        attempts = Any[(block.direct, NamedTuple[aligned..., gathered...], block.rest)]
         isempty(aligned) || push!(attempts, (block.cells, gathered, block.rest))
         isempty(gathered) || push!(attempts,
-            (block.cells, NamedTuple[], Any[block.rest; [part.term for part in block.parts]]))
+            (block.cells, NamedTuple[], Any[block.rest..., (part.term for part in block.parts)...]))
         for (a, attempt) in enumerate(attempts)
             try
                 return build(attempt...)

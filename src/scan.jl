@@ -556,7 +556,7 @@ end
 
 # The statements of a scan in the shared fold-planning form
 # (`ReactiveKernels._history_statement_reads`).
-_scan_fold_statements(s::ScanSpec) = [(; writes = st.indexed ? st.target : nothing,
+_scan_fold_statements(s::ScanSpec) = NamedTuple[(; writes = st.indexed ? st.target : nothing,
     defines = st.indexed ? Set{Symbol}() : Set{Symbol}((st.target,)),
     sampled = st.kind === :sample, reads = _scan_reads(st)) for st in s.step]
 
@@ -606,7 +606,7 @@ function _resolve_scan(plan::StructuralPlan, s::ScanSpec)
         if ex.head === :generator
             inner = union(bound, Set{Symbol}(v for (v, _) in
                 first(_scan_generator_clauses(ex)) if v isa Symbol))
-            return Expr(ex.head, map(a -> resolve(a, inner), ex.args)...)
+            return Expr(ex.head, (resolve(a, inner) for a in ex.args)...)
         end
         if Meta.isexpr(ex, :call, 2) && base_sum(ex.args[1], bound)
             expanded = ReactiveKernels._history_window_sum(ex, s.states,
@@ -623,11 +623,11 @@ function _resolve_scan(plan::StructuralPlan, s::ScanSpec)
                 return Expr(:ref, ex.args[1], Expr(:call, :-, s.loopvar, Int(value)))
             end
         end
-        return Expr(ex.head, map(a -> resolve(a, bound), ex.args)...)
+        return Expr(ex.head, (resolve(a, bound) for a in ex.args)...)
     end
     resolve(ex) = resolve(ex, Set{Symbol}())
     step = [ScanStep(st.kind, st.target, st.indexed, st.family,
-        st.args === nothing ? nothing : map(resolve, st.args), resolve(st.expr),
+        st.args === nothing ? nothing : Any[resolve(a) for a in st.args], resolve(st.expr),
         st.support) for st in s.step]
     return ScanSpec(s.states, s.loopvar, s.lo, s.hi, s.setup, step, s.maxlag, s.label)
 end

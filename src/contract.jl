@@ -757,7 +757,7 @@ const SupportOverride =
 const BoundOverride = Union{SupportOverride,
     Tuple{Symbol,Union{Float64,Symbol,Expr,Array{Float64}},Union{Float64,Symbol,Expr,Array{Float64}}}}
 
-_support_args(ov) = ov isa Tuple ? ov[2:end] : ()
+_support_args(ov) = ov isa Tuple ? Base.tail(ov) : ()
 _has_interval_bounds(ov) = ov isa Tuple &&
     _symbol_in(ov[1], (:truncated, :restricted, :restricted_half))
 
@@ -1314,13 +1314,19 @@ struct StructuralPlan
         return new(_canonical_response_ranges(responses), predictors,
             population_priors, parameters, assignments, derived, columns, n_obs,
             roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
-            array_parameters, submodel_scopes, conditioned, indexed_observations,
+            array_parameters, submodel_scopes, _plan_symbols(conditioned),
+            _plan_symbols(indexed_observations),
             external_observations, cell_broadcasts, named_values, factors, cell_priors,
             frozen, cell_latents, cell_geometries, data_values, documentation,
-            marginalized_integers, nested_broadcasts, draw_source, number_arguments,
+            marginalized_integers, _plan_symbols(nested_broadcasts), draw_source, number_arguments,
             observation_names)
     end
 end
+
+# Keep new's conversion of an abstract set out of the plan constructor's
+# inferred calls to IteratorSize. Preserve the identity of already typed sets.
+_plan_symbols(s::Set{Symbol}) = s
+_plan_symbols(s) = _untyped(convert)(Set{Symbol}, s)::Set{Symbol}
 
 _observation_name(plan::StructuralPlan, name::Symbol) =
     get(plan.observation_names, name, name)
@@ -2283,7 +2289,7 @@ function _structured_observation_axes(plan::StructuralPlan)
     resps = [r.response for r in plan.responses]
     all(r -> haskey(plan.columns, r.response), plan.responses) || return nothing
     rows = Dict{Symbol,Int}(c => _column_nrows(plan.columns[c]) for c in perobs)
-    response_rows = [_structured_response_rows(plan, r) for r in plan.responses]
+    response_rows = Int[_structured_response_rows(plan, r) for r in plan.responses]
     length(unique(response_rows)) <= 1 && return nothing
     lens = join(sort!(unique(response_rows)), ", ")
     for f in fieldnames(StructuralPlan)
@@ -2472,7 +2478,7 @@ function _response_slot_column(plan, r, name, what;
     # Validate only observation lanes. Singleton operands retain ordinary
     # broadcasting; dimensions and parameter extents still use the full data.
     lanes = broadcast((v, present) -> (v, present), value, mask)
-    return first.(lanes)[last.(lanes)]
+    return _untyped(broadcast)(first, lanes)[_untyped(broadcast)(last, lanes)]
 end
 
 # ── Observed selections ──────────────────────────────────────────────
@@ -2907,7 +2913,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             rows = _response_range_indices(columns, r)
             # An empty selection supplies zero indices when no independent
             # operand sets an outer extent. The singleton is only a fallback.
-            dims = (max(isempty(shape) ? 0 : first(dims), maximum(rows; init = 0)),
+            dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(rows; init = 0)),
                 Base.tail(dims)...)
         end
         cells = _ranked_absent_cells(plan, r.response,
@@ -3048,7 +3054,7 @@ function _ranked_absent_cells(plan::StructuralPlan, name::Symbol, cells, n::Int,
     rank === nothing && (rank = _rebound_cell_ndims(plan, name))
     rank === nothing && (rank = computed())
     rank === nothing && return cells
-    cells === nothing && return fill(ntuple(_ -> 1, rank), n)
+    cells === nothing && return _untyped(fill)(ntuple(_ -> 1, rank), n)
     k = _absent_cell_rank(cells)
     declared !== nothing && k > declared && _fail(name,
         "rank-$k operands exceed the declared cell rank $declared")
@@ -3156,7 +3162,7 @@ function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict
         value = get(columns, name, nothing)
         value isa AbstractArray || continue
         Missing <: eltype(value) || continue
-        present = .!ismissing.(value)
+        present = _untyped(broadcast)(!ismissing, value)
         if !all(present)
             isempty(r.count_columns) && isempty(r.extra_responses) &&
                 r.family !== MvNormalCholeskyFam || _fail(r.label,
@@ -3232,7 +3238,7 @@ function _prepare_missing_external_observation!(plan::StructuralPlan, columns::A
                 "present entries")
             continue
         end
-        present = .!ismissing.(value)
+        present = _untyped(broadcast)(!ismissing, value)
         if !maskable
             # The law's events are not the array's entries here, so neither
             # skipping a missing entry (which changes its event) nor dropping
@@ -3305,7 +3311,7 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
             Expr(:ref, maskname, indices, r.range.args[3:end]...)
         else
             Missing <: eltype(value) || return ex
-            QuoteNode(Array((.!ismissing.(value))[rows, r.range.args[3:end]...]))
+            QuoteNode(Array(_untyped(broadcast)(!ismissing, value)[rows, r.range.args[3:end]...]))
         end
         present = present === nothing ? selected :
             Expr(:call, GlobalRef(Base, :broadcast), GlobalRef(Base, :|), present, selected)
@@ -3413,7 +3419,7 @@ function _concrete_guarded_numeric_storage(value)
         return value
     if all(v -> v isa Real, value)
         T = foldl((t, v) -> promote_type(t, typeof(v)), value; init=Union{})
-        return isconcretetype(T) ? T.(value) : value
+        return isconcretetype(T) ? _untyped(broadcast)(T, value) : value
     end
     skipped(v) = v isa Int && iszero(v)
     present = Iterators.filter(!skipped, value)
@@ -3461,7 +3467,7 @@ function _observation_axes(plan::StructuralPlan)
         valuesread = r.range isa Expr ? _response_reads(plan, _with(r; range=nothing), perobs) : rd
         if r.response in plan.indexed_observations
             domain = responseaxes
-            n = prod(length, domain; init = 1)
+            n = prod(length, domain::Tuple; init = 1)
             if n == 0
                 # An empty authored loop never indexes its other operands.
                 domains[r.label] = domain
@@ -3470,7 +3476,7 @@ function _observation_axes(plan::StructuralPlan)
             for c in rd
                 c === r.response && continue
                 operandaxes(c) == domain && continue
-                m = prod(length, operandaxes(c); init = 1)
+                m = prod(length, operandaxes(c)::Tuple; init = 1)
                 m < n && _fail(c, "indexed column length $m ≠ the $n " *
                     "rows of $(r.response); explicit `@plate` indexing " *
                     "does not stretch singleton operands")
@@ -3505,7 +3511,7 @@ function _observation_axes(plan::StructuralPlan)
         domains[r.label] = domain
     end
     several = length(unique(values(domains))) > 1
-    lens = join(sort!(unique(prod(length, a; init = 1) for a in values(domains))), ", ")
+    lens = join(sort!(unique!(Int[prod(length, a; init = 1) for a in values(domains)])), ", ")
     if several
         for f in fieldnames(StructuralPlan)
             f in _MULTI_AXIS_SLOTS && continue
@@ -3610,7 +3616,7 @@ responses use broadcast cells; structured responses retain their row contract.""
 function _response_rows(plan::StructuralPlan, r::LikelihoodSpec)::Int
     if !_uses_structured_observation_axes(plan) && haskey(plan.columns, r.response)
         obs = _observation_axes(plan)
-        obs === nothing || return prod(length, obs.domains[r.label]; init = 1)
+        obs === nothing || return prod(length, obs.domains[r.label]::Tuple; init = 1)
     end
     return _structured_response_rows(plan, r)
 end
@@ -5357,7 +5363,7 @@ function _validate_support_override(label, family::Symbol,
                 _fail(label, "restricted half support requires a zero-location Normal or Cauchy")
         end
         length(ov) == 3 || _fail(label, "truncated support takes (lo, hi)")
-        for x in ov[2:end]
+        for x in Base.tail(ov)
             x isa Symbol || x isa Expr || (x isa Real && !isnan(x)) ||
                 _fail(label, "truncation bounds must be values or declared names")
         end
@@ -6262,7 +6268,7 @@ end
 unobserved levels. Copy the result so binder-owned metadata never aliases
 caller-owned pool storage. DataAPI's plain-vector fallback sorts uniques."""
 _grouping_levels(col::AbstractVector) =
-    _bind_memo(() -> Vector(DataAPI.levels(col)), :grouping_levels, col)
+    _bind_memo(() -> Vector(_untyped(DataAPI.levels)(col)), :grouping_levels, col)
 _grouping_levels(col::AbstractArray) = _grouping_levels(vec(col))
 
 # One map per factor term, keyed (predictor, column), so a factor lookup
@@ -6356,27 +6362,27 @@ function _apply_subset(levels::Vector, m::LevelMap)
         last(s) <= K || _fail(:plan,
             "LevelMap range $(repr(s)) exceeds $K observed levels of " *
             "$(m.column)")
-        levels[s]
+        _untyped(getindex)(levels, s)
     elseif s isa Vector{Int}
         all(i -> 1 <= i <= K, s) || _fail(:plan,
             "LevelMap indices $(repr(s)) exceed $K observed levels of " *
             "$(m.column)")
-        levels[s]
+        _untyped(getindex)(levels, s)
     elseif length(s) == 3
         indices = s[1]:s[2]:K
         all(i -> 1 <= i <= K, indices) || _fail(:plan,
             "LevelMap stepped range exceeds $K levels of $(m.column)")
-        levels[indices]
+        _untyped(getindex)(levels, indices)
     else
         lo = s[1]::Int
         # An open-ended selection can be empty, e.g. a reference-coded
         # factor with only its reference level in this binding.
-        levels[lo:end]
+        _untyped(getindex)(levels, lo:K)
     end
     length(unique(vals)) == length(vals) ||
         _fail(:plan, "LevelMap selects duplicate positions of " *
                      "$(m.column) — got $(repr(vals))")
-    return collect(vals)
+    return collect(vals)::Vector
 end
 
 function _validate_levelmaps_data(plan::StructuralPlan)
@@ -7693,7 +7699,7 @@ _cell_broadcast_operand(plan::StructuralPlan, c::Symbol) =
         any(((y, reads),) -> c in reads && _holds_arrays(get(plan.columns, y, nothing)),
             plan.cell_broadcasts)
 _array_entries(col) = isempty(col) || all(isempty, col) ?
-    eltype(eltype(col))[] : identity.(collect(Iterators.flatten(col)))
+    eltype(eltype(col))[] : _untyped(broadcast)(identity, collect(Iterators.flatten(col)))
 # Arrays of one concrete element type: the same entries, filled in one pass.
 function _array_entries(col::Vector{<:AbstractArray{T}}) where {T}
     isconcretetype(T) || return invoke(_array_entries, Tuple{Any}, col)
@@ -7923,7 +7929,7 @@ _gaussian_expression_axes(plan, ex) =
 function _gaussian_dims_axes(dims)
     dims === nothing && return nothing
     all(d -> d isa Int, dims) || return nothing
-    return Tuple(Base.OneTo(d) for d in dims)
+    return Tuple(Base.OneTo{Int}[Base.OneTo(d) for d in dims])
 end
 
 # A composition's axes, once per structure and per value of the data facts
@@ -9118,7 +9124,7 @@ function _eval_plate_column(ex, lookup, label)
     if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
-        return Base.invokelatest(spec, map(lookup, names)...)
+        return Base.invokelatest(spec, (lookup(name) for name in names)...)
     end
     call, lam = ex.args
     lanes = Any[_eval_value_expr(a, lookup, label) for a in call.args[2:end]]
@@ -9134,7 +9140,7 @@ function _eval_plate_column(ex, lookup, label)
         # evaluating an otherwise inactive cell just to obtain an exemplar.
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
-        return Base.invokelatest(spec, map(lookup, names)...)
+        return Base.invokelatest(spec, (lookup(name) for name in names)...)
     end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin
@@ -9144,7 +9150,7 @@ function _eval_plate_column(ex, lookup, label)
         # package defining it for its own iterator invalidates (snag
         # downstream-workl-75f8cba4).
         cell = Dict{Symbol,Any}()
-        for (f, lane) in zip(formals, lanes)
+        for (f, lane) in zip(formals, lanes::Vector{Any})
             cell[f] = _plate_lane_value(lane, k)
         end
         read(nm) = haskey(cell, nm) ? cell[nm] : lookup(nm)
@@ -10140,7 +10146,7 @@ end
 function _collect_bound_value_inputs!(found,
         x::Union{AbstractArray,Tuple,NamedTuple,AbstractSet,AbstractDict},
         seen)
-    eltype(x) <: Union{Number,Symbol,AbstractString} && return nothing
+    _untyped(eltype)(x) <: Union{Number,Symbol,AbstractString} && return nothing
     x in seen && return nothing
     push!(seen, x)
     for v in (x isa AbstractDict ? values(x) : x)
@@ -10468,9 +10474,9 @@ end
 # One value matrix over the values `column(c)` of its data columns.
 function _value_matrix(m::DesignMatrix, column)
     n = length(column(first(c for c in m.columns if c !== nothing)))
-    parts = [c === nothing ? ones(n) : column(c) for c in m.columns]
+    parts = Any[c === nothing ? ones(n) : column(c) for c in m.columns]
     return try
-        Float64.(hcat(parts...))
+        _untyped(broadcast)(Float64, hcat(parts...))
     catch e
         throw(ContractValidationError("[bind] matrix $(m.name) = " *
             "hcat(...) failed: " * sprint(showerror, e)))
@@ -10539,7 +10545,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         f = _eval_callee(ex.args[1], label)
-        return Base.invokelatest(broadcast, f, map(ev, ex.args[2].args)...)
+        return Base.invokelatest(broadcast, f, (ev(a) for a in ex.args[2].args)...)
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
         # Geometry hooks return authored AST, before model lowering rewrites
         # property reads to calls. Preserve Julia's getproperty dispatch here
@@ -10551,11 +10557,11 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         return getindex(a, (ev(_endpoints_of(i, a, d, n))
             for (d, i) in enumerate(ex.args[2:end]))...)
     elseif h === :vect
-        return Base.vect(map(ev, ex.args)...)
+        return Base.vect((ev(a) for a in ex.args)...)
     elseif h === :tuple
         fields = _named_tuple_fields(ex)
-        fields === nothing && return Tuple(map(ev, ex.args))
-        return NamedTuple{Tuple(first.(fields))}(Tuple(ev(last(f)) for f in fields))
+        fields === nothing && return Tuple(Any[ev(a) for a in ex.args])
+        return NamedTuple{Tuple(first.(fields))}(Tuple(Any[ev(last(f)) for f in fields]))
     elseif h === :if || h === :elseif
         # Lazy, as Julia's: only the selected arm runs.
         ev(ex.args[1]) && return ev(ex.args[2])
@@ -10635,7 +10641,7 @@ end
 # lowers it to.
 function _eval_type_application(ex::Expr, ev)
     vars = TypeVar[]
-    params = map(ex.args[2:end]) do p
+    params = map!(Vector{Any}(undef, length(ex.args) - 1), ex.args[2:end]) do p
         Meta.isexpr(p, (:<:, :>:), 1) || return ev(p)
         b = ev(p.args[1])
         v = p.head === :<: ? TypeVar(:T, Union{}, b) : TypeVar(:T, b, Any)
@@ -10695,7 +10701,7 @@ function _materialize_derived_responses!(plan::StructuralPlan,
             if value isa AbstractArray && Missing <: eltype(value) &&
                     Base.nonmissingtype(eltype(value)) <: Real &&
                     !any(ismissing, value)
-                value = Base.nonmissingtype(eltype(value)).(value)
+                value = _untyped(broadcast)(Base.nonmissingtype(eltype(value)), value)
             end
             value isa Number || value isa AbstractArray ||
                 throw(ContractValidationError("[bind] derived response " *
@@ -10979,8 +10985,8 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
             frozen = frozen.values)
     _bind_response_range_indices!(plan, columns)
     maps = _eval_levelmaps(plan.levelmaps, columns)
-    map_key = map(m -> (m.predictor, m.column, _sequence_id(plan, :level_values, m.values),
-        m.source, m.subset), maps)
+    map_key = Tuple[(m.predictor, m.column, _sequence_id(plan, :level_values, m.values),
+        m.source, m.subset) for m in maps]
     maps = _interned(plan, :levelmaps, map_key, maps)
     responses2, vectors2 =
         _infer_leveled_sizes(plan.responses, plan.vector_parameters, columns,
@@ -11233,7 +11239,7 @@ function _resolve_vector_extent(p::VectorParameter, plan, columns, responses)
         reader === nothing && return p
         name = responses[reader].response
         haskey(columns,name) || _fail(p.label,"vector $(p.name) length needs bound data $name")
-        extent = length(DataAPI.levels(columns[name])) - 1
+        extent = length(_untyped(DataAPI.levels)(columns[name])) - 1
     elseif extent isa Union{Symbol,Expr}
         definitions = Dict(a.name => a.expr for a in
             (plan === nothing ? () : _definitions(plan)))
@@ -11267,7 +11273,7 @@ function _resolve_vector_extent(p::VectorParameter, plan, columns, responses)
 end
 
 function _data_threshold_extent(::Symbol, cuts, label)
-    cuts isa AbstractVector && all(x -> x isa Real, cuts) || _fail(label,
+    cuts isa AbstractVector && _untyped(all)(x -> x isa Real, cuts) || _fail(label,
         "thresholds must be a real vector; got $(summary(cuts))")
     return length(cuts)
 end
@@ -11447,7 +11453,7 @@ function _largest_observed_level(plan, r::LikelihoodSpec)
     col = get(plan.columns, r.response, nothing)
     col isa AbstractArray && _supplied(col) || return 1
     codes = _holds_arrays(col) ? Iterators.flatten(col) : col
-    return maximum(x -> x isa Integer ? Int(x) : 1, codes; init = 1)
+    return _untyped(maximum)(x -> x isa Integer ? Int(x) : 1, codes; init = 1)
 end
 
 function _infer_response_levels(r::LikelihoodSpec, columns::AbstractDict{Symbol})

@@ -62,13 +62,13 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         "prepare_gibbs updates scalar integers and integer arrays"))
     layout.total == 0 || backend !== nothing || throw(ArgumentError(
         "prepare_gibbs requires an AD backend for its continuous block"))
-    paths = [get(layout.name_paths, p.name, (p.name,)) for p in ps]
-    authored = Symbol.(_scope_path_string.(paths))
+    paths = Tuple[get(layout.name_paths, p.name, (p.name,)) for p in ps]
+    authored = Symbol[Symbol(_scope_path_string(path)) for path in paths]
     groups = blocks === nothing ? Tuple((name,) for name in authored) : Tuple(blocks)
     all(g -> g isa Tuple && !isempty(g) && all(n -> n isa Symbol, g), groups) ||
         throw(ArgumentError("blocks must contain nonempty tuples of integer parameter names"))
-    selected = [name for group in groups for name in group]
-    length(selected) == length(authored) && Set(selected) == Set(authored) ||
+    selected = Symbol[name for group in groups for name in group]
+    length(selected) == length(authored) && Set{Symbol}(selected) == Set{Symbol}(authored) ||
         throw(ArgumentError("blocks must include each free scalar integer exactly once: " *
             "$(Tuple(authored)); integer arrays are updated as their own blocks"))
 
@@ -143,8 +143,8 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
             bound=_query_bound(plan), exemplars=exemplar, on_error)
         (; names=group, paths=Tuple(paths[indices]), kernel)
     end
-    arrays = map(p -> _gibbs_array_block(plan, p, def, statements, terms, layout,
-        exemplar, on_error), array_ps)
+    arrays = GibbsArrayBlock[_gibbs_array_block(plan, p, def, statements, terms, layout,
+        exemplar, on_error) for p in array_ps]
     joint = prepare_query(built, plan, :sampler; exemplars=exemplar, on_error)
     return GibbsProblem(layout, continuous, (integers..., arrays...), joint)
 end
@@ -342,7 +342,7 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
     selected = filter(t -> _gibbs_reads(t, dependent), terms)
     positions = _gibbs_position_names(statements, plan)
     elementwise = _gibbs_elementwise(statements, p.name, dependent, positions)
-    plates = [_gibbs_elementwise_plate(statements, t, elementwise, dependent, positions)
+    plates = Any[_gibbs_elementwise_plate(statements, t, elementwise, dependent, positions)
         for t in selected]
     separable = !isempty(plates) && all(!isnothing, plates) &&
         all(t -> _one_cell_per_element(plan, p, t), selected)
@@ -526,7 +526,7 @@ end
 _gibbs_sum_terms(x) = Meta.isexpr(x, :call) && x.args[1] === :+ ?
     reduce(vcat, _gibbs_sum_terms.(x.args[2:end]); init=Any[]) : Any[x]
 _gibbs_reads(x, names) =
-    (reads = _statement_value_reads!(Set{Symbol}(), x); any(n -> _symbol_in(n, reads), names))
+    (reads = _statement_value_reads!(Set{Symbol}(), x); _untyped(any)(n -> _symbol_in(n, reads), names))
 function _gibbs_dependents(statements, roots)
     dependent = Set{Symbol}(roots)
     while true
