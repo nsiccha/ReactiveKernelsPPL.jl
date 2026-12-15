@@ -103,6 +103,8 @@ export prepare_query, prepare_sampler, SamplerQuery, sampler_value_and_gradient!
 # `adaptive_centering_problem`, and two exports of one name leave it undefined
 # in every module that loads both (snag rkppl-export-ada-38f23f30).
 @compat public adaptive_centering_problem
+# Distributions exports its own fit.
+@compat public fit, WarmupFit
 export QueryAD, prepare_query_ad, indexed_value
 export DensityFactor, DensityFactors, FactorSelection, density_factors, select_factors,
     factor_coordinates, factor_support, FactorQueryAD
@@ -197,6 +199,7 @@ include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
+include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
 include("julia_shapes.jl")

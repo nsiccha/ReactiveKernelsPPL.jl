@@ -9,6 +9,7 @@ using Test
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
     "test_centering_metadata.jl",
+    "test_warmuphmc_fit.jl",
     "test_plate_chart.jl",
     "test_covariance_cholesky.jl",
     "test_cell_dirichlet.jl",

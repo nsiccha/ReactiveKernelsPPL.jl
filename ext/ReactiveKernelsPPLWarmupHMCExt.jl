@@ -3,7 +3,33 @@ module ReactiveKernelsPPLWarmupHMCExt
 import ReactiveKernelsPPL as PPL
 import WarmupHMC as WH
 import LogDensityProblems as LDP
+using Random: AbstractRNG, Xoshiro
 using PrecompileTools: @compile_workload
+
+function _default_backend()
+    ext = Base.get_extension(PPL, :ReactiveKernelsPPLEnzymePreparationExt)
+    ext === nothing && throw(ArgumentError(
+        "load Enzyme for the default fit backend or supply `backend`"))
+    return ext._fit_backend()
+end
+
+function PPL.fit(rng::AbstractRNG, source::Union{PPL.StructuralPlan,PPL._PlanSource};
+        chains = 4, backend = _default_backend(), initial = nothing,
+        discrete = nothing, progress = nothing, kwargs...)
+    chains isa Integer && !(chains isa Bool) && chains > 0 ||
+        throw(ArgumentError("`chains` must be a positive integer"))
+    plan = PPL._bound_plan(source)
+    built = PPL.build_kernel(plan)
+    # Keep any fixed integers in the binding so subsequent queries see the
+    # same values as the sampler, even if the caller reuses their storage.
+    plan = PPL._fixed_integer_query(plan, built.layout, discrete)
+    u0 = initial === nothing ? zeros(built.layout.total) :
+         initial isa NamedTuple ? PPL.unconstrain(built.layout, initial) : initial
+    target = PPL.prepare_sampler(built, plan, u0; backend, progress, warm = true)
+    rngs = [Xoshiro(rand(rng, UInt64)) for _ in 1:chains]
+    out = WH.completion_warmup_mcmc(rngs, target; progress, kwargs...)
+    return PPL.WarmupFit(plan, built, out.results, out.completion)
+end
 
 function PPL.adaptive_centering_problem(built, plan::PPL.StructuralPlan, problem, backend;
         cells::NamedTuple = (;), u0 = nothing, on_error = nothing, discrete = nothing)

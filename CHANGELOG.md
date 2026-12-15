@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.29
+
+- `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps
+  the conditioned model with the sampler results and completion report.
+  `restore_draws(fit, (:name,))` reads parameters and definitions by name.
+  `predictive_draws(fit, rng)` simulates responses. Both preserve the
+  original chain indices and draw counts.
+
 ## 0.2.28
 
 - Lowering now reports an undefined name required by a generated statement
