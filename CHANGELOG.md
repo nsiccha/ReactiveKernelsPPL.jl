@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.25
+
+Model values accept filtered and nested comprehensions again. For example,
+`[x[i] for i in 1:n if i > 1]` skips the first entry and
+`[x[i] * x[j] for i in 1:n for j in 1:i]` returns a vector in Julia's
+iteration order. A generator passed to a function stays lazy, so the
+function can stop without evaluating the remaining entries.
+
 ## 0.2.24
 
 The C++ sampler now reads `levels(g)` from plain numeric input vectors at

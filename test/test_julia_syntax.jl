@@ -570,13 +570,67 @@ end
     @test_throws "reads `i` before line" lower_rkppl(forward, (; n = 2); mod = @__MODULE__)
 end
 
+@testset "filters and nested for clauses keep Julia's scope and evaluation order" begin
+    @test julia_class(:([x for x in z if x > 1]), :definition) === :same
+    @test julia_class(:([z[i] for i in 0:n if i > 0]), :definition) === :same
+    @test julia_class(:([z[i] * z[j] for i in 1:n for j in 1:i if i-j < k]),
+        :definition) === :same
+    @test julia_class(:([i + j for i in 1:n, j in 1:k if j < i]), :definition) === :same
+    @test julia_class(:(sum(z[i] for i in 1:n if z[i] > t)), :definition) === :same
+    @test julia_class(:(sum(z[j] for i in 1:n for j in 1:i)), :definition) === :same
+    # Data-only generators run at binding. An empty result still has the
+    # element type Julia needs for sum, and a filter can skip an invalid read.
+    @test julia_class(:(sum([v[i] for i in 1:n if i > n])), :definition) === :same
+    @test julia_class(:([v[j] for i in 1:n for j in 0:i if j > 0]), :definition) === :same
+    @test julia_class(:([logistic(x - mean(v)) for x in v if x > 0]), :definition) === :same
+    @test julia_class(:(first(v[n-i] for i in 1:n)), :definition) === :same
+    # A caller that stops early never reads z[0], even in an inner range.
+    for ex in (:(first(z[n-i] for i in 1:n)),
+               :(first(z[n-i] for i in 1:n if i > 0)),
+               :(first(z[n-j] for i in 1:n for j in 1:i)))
+        @test julia_class(ex, :definition) === :same
+    end
+end
+
+@testset "filtered and triangular comprehensions in the sampler" begin
+    # BayesianRegressionModels emits Base.collect(generator) explicitly.
+    filtered = Expr(:call, GlobalRef(Base, :collect), :((dg[i] for i in 1:n if i > cutoff)))
+    nested = Expr(:call, GlobalRef(Base, :collect), :((dg[i] * dg[j] for i in 1:n for j in 1:i)))
+    ast = quote
+        dg[1:n] .~ Normal.(0.0, 1.0)
+        t = sum($filtered)
+        s = sum($nested)
+        y ~ Normal(t + s, 1.0)
+    end
+    plan = lower_rkppl(ast, Set([:n, :cutoff, :y]); conditioned = (:y,), mod = @__MODULE__)
+    bodies = Expr[]
+    for (n, cutoff) in ((3, 1), (8, 8))
+        y = 0.5
+        bound = bind_data(plan, (; n, cutoff, y))
+        built = build_kernel(bound)
+        u = sin.(1:n) ./ 3
+        t = sum([u[i] for i in 1:n if i > cutoff])
+        s = sum([u[i] * u[j] for i in 1:n for j in 1:i])
+        @test prepare_query(built, bound, (:t,))(u) ≈ t
+        @test prepare_query(built, bound, (:s,))(u) ≈ s
+        sampler = prepare_sampler(built, bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, zeros(n), u)
+        @test value ≈ sum(nl.(u, 0, 1)) + nl(y, t + s, 1)
+        # Each coordinate occurs in the triangular sum with every other
+        # coordinate once and in its own square.
+        @test gradient ≈ -u .+ (y-t-s) .* (sum(u) .+ u .+ (1:n .> cutoff))
+        push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
+    end
+    @test bodies[1] == bodies[2]
+end
+
 # Valid Julia that RKPPL does not compute: a refusal that is true of Julia
 # and names what to write (0qvzfus).
 @testset "a refusal names Julia's spelling: $ex" for (ex, needles) in (
         (:(z[bv]), ["mask", "z[findall(bv)]"]),
         (:(exp(B)), ["matrix function", "exp.(B)", "rk_expm(collect(B))"]),
         (:(tanh(B)), ["matrix function", "tanh.(B)"]),
-        (:([x for x in z if x > 1]), ["filter"]),
         (:(let c = 2a; d = c; c + d end), ["define its names as definitions"]),
         (:((x -> begin y = 2x; y + 1 end)(t)), ["anonymous function"]),
         (:(big(1)), ["arbitrary-precision", "Float64(1)"]),
