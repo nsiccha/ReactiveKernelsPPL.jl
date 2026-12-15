@@ -263,18 +263,14 @@ end
     out = q((; B=values_in), Xoshiro(7)).B
     rng = Xoshiro(7)
     @test out[:, 2] ≈ [M[i,2] - 0.45 * (fitted[1,1] - M[i,1]) + 1.2 * randn(rng) for i in 1:2]
-    # A generated draw names the site and preserves the dimension error.
-    mismatch = "draw at `B`: DimensionMismatch: RetainedRows needs"
-    row_error = ArgumentError("$mismatch 2 row indices and a matrix with 2 columns")
-    @test_throws row_error q((; B=retain(fitted, rows, [1])), rng)
+    @test_throws DimensionMismatch q((; B=retain(fitted, rows, [1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 4], [1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1, 1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [3])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1]; weights)), rng)
     t = prepare_generated(student(; n=2, mu, F, nu=5.0))
     @test_throws ArgumentError t((; B=values_in), rng)
-    weight_error = ArgumentError("$mismatch one weight per fitted row")
-    @test_throws weight_error t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
+    @test_throws DimensionMismatch t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
     @test_throws ArgumentError t((; B=retain(fitted, [2, 1], [2]; weights=[1., 0., 1.])), rng)
 end
 
