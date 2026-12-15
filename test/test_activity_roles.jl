@@ -107,6 +107,7 @@ const y = x .+ 0.25
     @test generated(p) == [:yrep, :total]
     @test p.draw_source.generated_sites == [:yrep]
     @test isempty(generated(reference))
+    scored = prepare_generated(p, (:total,); with_logdensity=true)
     # The density and its gradient are those of the model without the draw.
     for u in ([0.3], [-1.2])
         @test density_and_gradient(p, u) == density_and_gradient(reference, u)
@@ -128,6 +129,10 @@ const y = x .+ 0.25
         @test draw.total == sum(yrep)
         u = [log(s)]
         @test q(u, Xoshiro(seed)) == q(constrain(assign_layout(p), u), Xoshiro(seed))
+        r = scored(u, Xoshiro(seed))
+        @test r.values == (; total=q(u, Xoshiro(seed)).total)
+        @test r.logdensity ≈ sum(logpdf.(Normal.(s .* x, 41.5), yrep))
+        @test scored((; s, yrep), Xoshiro(seed)).logdensity == 0
     end
     # The caller's stream is not advanced.
     stream = Xoshiro(11)
@@ -141,6 +146,20 @@ const y = x .+ 0.25
     # An empty plate has empty draws.
     none = prepare_generated(with(; x = Float64[]) | (; y = Float64[]))((; s = 1.0), Xoshiro(1))
     @test none.yrep == Float64[] && none.total == 0
+    for n in (0, 1, 41)
+        data = with(; x=ones(n)) | (; y=zeros(n))
+        query = prepare_generated(data, (:total,); with_logdensity=true)
+        @test count("_draw_records", string(code_expr(query))) == 1
+        @test length(query.inputs.cells) == 1
+        cell = only(query.inputs.cells)
+        @test count("_draw_event", string(ReactiveKernels._program_expression(cell.native))) == 1
+        r = query((; s=1.0), Xoshiro(1))
+        oracle = Xoshiro(1)
+        law = Normal(1.0, 41.5)
+        draws = Float64[rand(oracle, law) for _ in 1:n]
+        @test r.values == (; total=sum(draws))
+        @test r.logdensity ≈ sum(logpdf.(law, draws))
+    end
 end
 
 @testset "the density computes no definition that no likelihood reads" begin
@@ -952,6 +971,15 @@ end
     @test value.loc == trajectories(phi, sigma, seeds, innovations)
     @test value.y == expected_y
     @test value.yrep == expected_yrep
+    r = prepare_generated(drawn; with_logdensity=true)(Float64[], Xoshiro(2))
+    @test r.values == value
+    expected = logpdf(Normal(0, 0.7), phi) + logpdf(Exponential(1), sigma) +
+        sum(logpdf.(Normal(), seeds)) + sum(logpdf.(Normal(), innovations))
+    for g in eachindex(lengths)
+        expected += sum(logpdf.(Normal.(value.loc[g], 1), expected_y[g]))
+        expected += sum(logpdf.(Normal.(value.loc[g], 0.3), expected_yrep[g]))
+    end
+    @test r.logdensity ≈ expected
     @test unconstrain(layout, value) ≈ [phi, log(sigma), seeds..., innovations...]
     # The draw's sampled values supply the recurrences again.
     again = q((; phi, sigma, seed_site => seeds, step_site => innovations), Xoshiro(7))
@@ -1291,6 +1319,8 @@ end
     seed = Xoshiro(31)
     oracle = copy(seed)
     @test prepare_generated(free)((; a = a0), seed).y == map(d -> rand(oracle, d), Normal.(eta, 1.0))
+    r = prepare_generated(free; with_logdensity=true)((; a=a0), seed)
+    @test r.logdensity ≈ sum(logpdf.(Normal.(eta, 1.0), r.values.y))
 
     # An angle on a circle is drawn on the circle.
     circular_ast = quote
@@ -1303,6 +1333,10 @@ end
     angles = prepare_generated(free)((; a = a0), seed).y
     @test angles == map(d -> mod(rand(oracle, d), 2pi), VonMises.(eta, 1.5))
     @test all(angle -> 0 <= angle < 2pi, angles)
+    r = prepare_generated(free; with_logdensity=true)((; a=a0), seed)
+    @test r.values.y == angles
+    oracle = copy(seed)
+    @test r.logdensity ≈ sum(d -> logpdf(d, rand(oracle, d)), VonMises.(eta, 1.5))
 
     # A law with no draw refuses at its own site, when that site is drawn.
     interval_ast = quote

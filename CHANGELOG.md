@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.40
+
+- With `prepare_generated(bound; with_logdensity=true)`, each call returns
+  the usual draw under `values` and the joint log density of the choices
+  it sampled under `logdensity`. Selecting output names still counts each
+  newly drawn dependency once. The default result and fitted density stay
+  the same.
+
 ## 0.2.39
 
 `prepare_generated` and `prepare_prior` now use frozen definitions for

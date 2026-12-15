@@ -4,8 +4,8 @@ A sampled site is a parameter when its value reaches a likelihood term
 through any chain of values. A site that reaches none is a generated
 quantity, and so is a definition that reads one. Nothing marks it: the role
 follows from the program and from what the call observes. A generated
-quantity has no sampler coordinate and no density, and the density and its
-gradient compute nothing of it.
+quantity has no sampler coordinate. The fitted density and its gradient
+compute nothing of it.
 
 ```@example generated
 using ReactiveKernelsPPL, Random, Distributions
@@ -153,6 +153,37 @@ and draw number in your choice of stream to distinguish repeated draws.
 
 The lookup applies to `~` and `.~` directly inside one layer of `@plate`.
 Top-level draws, nested plates and `@scan` recurrences keep the shared stream.
+
+## Scoring a forward draw
+
+Pass `with_logdensity=true` when preparing the query. The same draw comes
+back under `values`. Its `logdensity` sums each sampled choice's log mass
+or log density on the scale of the model. The sum includes draws from
+both the shared stream and any streams chosen by `member_rng`.
+
+```@example forward
+using ReactiveKernelsPPL, Random, Distributions
+m = @rkppl begin
+    flag ~ Bernoulli(0.25)
+    offset ~ Uniform(0, 4)
+    total = 2*flag + offset
+end
+q = prepare_generated(m(); with_logdensity=true)
+r = q((;), Xoshiro(7))
+@assert r.values == prepare_generated(m())((;), Xoshiro(7))
+@assert r.logdensity ≈ log(r.values.flag ? 1/16 : 3/16)
+r
+```
+
+Even `prepare_generated(m(), (:total,); with_logdensity=true)` draws and
+scores both inputs. Computing `total` adds nothing. Its marginal density
+would combine all the ways to get that total.
+
+Supplying `flag` leaves only the offset's density. Supplying both inputs
+gives zero. With `RetainedRows`, fresh columns contribute their density
+conditional on the retained values. A weight on a fitted density leaves
+the draw law unchanged. A custom law needs `sampling_logdensity(law, value)`
+only when asked to score a draw.
 
 ## Keeping part of a correlated row
 

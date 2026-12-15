@@ -983,8 +983,25 @@ end
 # law is sampled once and checked against its declared shape.
 _draw_axis(axis) = length(axis)
 _draw_axis(axis::Integer) = axis
+
+# All streams in one invocation share the same score. A hidden dependency
+# contributes exactly when it draws, even if its value never leaves a cell.
+struct _ScoredDraw{R}
+    rng::R
+    logdensity::Base.RefValue{Float64}
+end
+_ScoredDraw(rng) = _ScoredDraw(rng, Ref(0.0))
+_draw_rng(rng) = rng
+_draw_rng(draw::_ScoredDraw) = draw.rng
+_draw_one(rng, law) = sampling_draw(rng, law)
+function _draw_one(draw::_ScoredDraw, law)
+    value = sampling_draw(draw.rng, law)
+    draw.logdensity[] += sampling_logdensity(law, value)
+    return value
+end
+
 function _draw_event(rng, law, shape::Tuple)
-    value = sampling_draw(rng, law)
+    value = _draw_one(rng, law)
     isempty(shape) || (value isa AbstractArray && size(value) == shape) ||
         throw(DimensionMismatch("generated event has size $(size(value)), expected $shape"))
     return value
@@ -992,13 +1009,13 @@ end
 
 function _draw_elements(rng, laws, shape::Tuple)
     if isempty(shape)
-        return laws isa AbstractArray ? map(law -> sampling_draw(rng, law), laws) : sampling_draw(rng, laws)
+        return laws isa AbstractArray ? map(law -> _draw_one(rng, law), laws) : _draw_one(rng, laws)
     end
     domain = CartesianIndices(shape)
-    laws isa AbstractArray || return map(_ -> sampling_draw(rng, laws), domain)
+    laws isa AbstractArray || return map(_ -> _draw_one(rng, laws), domain)
     Base.Broadcast.combine_axes(domain, laws) == axes(domain) ||
         throw(DimensionMismatch("broadcast law does not fit declared shape $shape"))
-    return broadcast((_, law) -> sampling_draw(rng, law), domain, laws)
+    return broadcast((_, law) -> _draw_one(rng, law), domain, laws)
 end
 
 # Each slice is one whole vector event. The distribution arguments can be
@@ -1098,7 +1115,7 @@ function _draw_site(st, name, mod, names, rng, retained=nothing)
     return Expr(:call, GlobalRef(@__MODULE__, draw), rng, law, shape)
 end
 
-struct _NativeDrawQuery{Role,F,D,L}
+struct _NativeDrawQuery{Role,Scored,F,D,L}
     program::F
     inputs::D
     layout::L
@@ -1354,8 +1371,10 @@ end
 _member_rng(rng, ::Nothing, site, i) = rng
 function _member_rng(rng, choose, site, i)
     stream = choose(site, i)
-    return isnothing(stream) ? rng : copy(stream)
+    return isnothing(stream) ? rng : _member_stream(rng, stream)
 end
+_member_stream(rng, stream) = copy(stream)
+_member_stream(draw::_ScoredDraw, stream) = _ScoredDraw(copy(stream), draw.logdensity)
 
 _draw_site_name(paths, n) = haskey(paths, n) ? Symbol(join(paths[n], '.')) : n
 
@@ -1469,7 +1488,8 @@ end
 # quantities. `:generated` draws the generated quantities that activity
 # analysis found (`_draw_source`) at a supplied parameter draw. It reads the
 # sites in `given` from that draw, beside the parameters, and draws the rest.
-function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (), selection = nothing) where {R}
+function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
+        selection = nothing, with_logdensity::Bool = false) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
@@ -1672,7 +1692,14 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             (Expr(:(=), first(cell), Expr(:ref, Expr(:., bundle, QuoteNode(:cells)), k))
              for (k, cell) in enumerate(cells))...)
     end
-    arguments = prior ? Expr(:tuple, rng, bundle) : Expr(:tuple, rng, bundle, params, member_rng)
+    stream = rng
+    if with_logdensity
+        stream = gensym(:stream)
+        pushfirst!(lines, Expr(:(=), rng, Expr(:call, GlobalRef(@__MODULE__, :_ScoredDraw), stream)))
+        result = Expr(:tuple, Expr(:parameters, Expr(:kw, :values, result),
+            Expr(:kw, :logdensity, Expr(:ref, Expr(:., rng, QuoteNode(:logdensity))))))
+    end
+    arguments = prior ? Expr(:tuple, stream, bundle) : Expr(:tuple, stream, bundle, params, member_rng)
     expr = Expr(:->, arguments, Expr(:block, lines..., result))
     if prior
         # A prior draw draws every site, so a site without a draw refuses now.
@@ -1682,7 +1709,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     compiled = ReactiveKernels.compile(expr)
     program = isempty(cells) ? compiled : ReactiveKernels._ArrayFunction(compiled)
     merge!(paths, layout.name_paths)
-    return _NativeDrawQuery{R,typeof(program),typeof(values),typeof(layout)}(
+    return _NativeDrawQuery{R,with_logdensity,typeof(program),typeof(values),typeof(layout)}(
         program, values, layout, paths, copy(src.generated_sites), plan,
         Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}(), ReentrantLock(),
         selection === nothing ? nothing : collect(Symbol, selection))
@@ -1703,14 +1730,14 @@ prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val
 prepare_prior(bound::RKPPLBoundModel) = prepare_prior(bind_data(bound))
 
 """
-    prepare_generated(bound)
+    prepare_generated(bound; with_logdensity=false)
 
 Prepare the model's generated quantities as a native query. A generated
 quantity is an unobserved sampled site whose value reaches no observation and
 no density factor, or a definition that reads such a site. The model's
 activity analysis finds them when it lowers: no annotation marks them. They
-add no sampler coordinate and no density, and the density and its gradient
-compute nothing of them.
+add no sampler coordinate or term to the fitted density. The fitted density
+and its gradient compute nothing of them.
 
 Call `q(u, rng)` with packed sampler coordinates, or `q(draw, rng)` with
 their constrained NamedTuple. It returns every generated quantity under its
@@ -1737,7 +1764,14 @@ effect, is reused on another this way. Use [`RetainedRows`](@ref) to supply
 selected columns of matching rows. [`authored_roles`](@ref) lists the
 generated quantities without drawing them.
 
-    prepare_generated(bound, names)
+With `with_logdensity=true`, each call returns `(; values, logdensity)`.
+`values` is the usual draw. `logdensity` sums the normalized log masses and
+log densities of the model choices made in this call, on their original
+support. A supplied value or computed definition adds nothing. With
+[`RetainedRows`](@ref), only the fresh part contributes, conditional on the
+retained part. A caller-owned law supplies [`sampling_logdensity`](@ref).
+
+    prepare_generated(bound, names; with_logdensity=false)
 
 Prepare only the generated quantities `names`: entries of
 `authored_roles(bound).generated`, or the binding of a submodel call for
@@ -1746,11 +1780,14 @@ only what they read. A site whose law has no draw, such as one with an
 improper `Flat()` density, fails the draw that asks for it; a query that
 names neither it nor a quantity reading it does not ask.
 """
-prepare_generated(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:generated))
-prepare_generated(plan::StructuralPlan, names) =
-    Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names))
-prepare_generated(bound::RKPPLBoundModel) = prepare_generated(bind_data(bound))
-prepare_generated(bound::RKPPLBoundModel, names) = prepare_generated(bind_data(bound), names)
+prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false) =
+    Base.invokelatest(_prepare_draw, plan, Val(:generated); with_logdensity)
+prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false) =
+    Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names), with_logdensity)
+prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false) =
+    prepare_generated(bind_data(bound); with_logdensity)
+prepare_generated(bound::RKPPLBoundModel, names; with_logdensity::Bool = false) =
+    prepare_generated(bind_data(bound), names; with_logdensity)
 
 _draw_values(q, flat) = isempty(q.paths) ? flat :
     _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])
@@ -1766,7 +1803,7 @@ end
     q(constrain(q.layout, u), rng; member_rng)
 _retained_count(x) = Int(x isa RetainedRows)
 _retained_count(x::NamedTuple) = sum(_retained_count, values(x); init=0)
-function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng; member_rng = nothing)
+function (q::_NativeDrawQuery{:generated,Scored})(draw::NamedTuple, rng; member_rng = nothing) where {Scored}
     given = Tuple(n for n in q.sites
         if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
     values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
@@ -1776,11 +1813,14 @@ function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng; member_rng = n
     isempty(given) && return _generated_draw(q, draw, (;), rng, member_rng)
     variant = lock(q.lock) do
         get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, partial,
-            selection = q.selection), q.variants, (given, partial))
+            selection = q.selection, with_logdensity = Scored), q.variants, (given, partial))
     end
     return _generated_draw(variant, draw, values, rng, member_rng)
 end
-_generated_draw(q, draw, given, rng, member_rng) = _draw_values(q, Base.invokelatest(q.program,
+_generated_result(q, result) = _draw_values(q, result)
+_generated_result(q::_NativeDrawQuery{:generated,true}, result) =
+    (; values = _draw_values(q, result.values), result.logdensity)
+_generated_draw(q, draw, given, rng, member_rng) = _generated_result(q, Base.invokelatest(q.program,
     copy(rng), q.inputs, merge(_flat_draw_values(q.layout, draw), given), member_rng))
 
 """
