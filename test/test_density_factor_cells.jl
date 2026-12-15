@@ -47,20 +47,28 @@ end
             sum(-0.5log(2pi) - log(nt.scale) - 0.5*((nt.z[2][i]-means[2][i])/nt.scale)^2
                 for i in eachindex(means[2]))
         end
-        _check_density_structure(built, plan, selected, u, support, reference)
+        prior = _check_density_structure(built, plan, selected, u, support, reference)
         with_jacobian = select_factors(catalogue; site = :z, entries = 2)
         _check_density_structure(built, plan, with_jacobian, u, support, reference)
+
+        # The Julia logjac receives a view of cell 3 and ignores it. Its
+        # footprint may cover the view and scale, but no unrelated cell.
         other_jacobian = select_factors(catalogue; kind = :log_jacobian, site = :z, entries = 3)
+        block = findall(n -> n in (Symbol("z.3.1"), Symbol("z.3.2"), Symbol("z.3.3")), names)
+        @test factor_coordinates(other_jacobian) == block
+        jac = _check_density_query(built, plan, other_jacobian, u, _ -> 0.0)
+        @test jac.support == factor_support(catalogue, only(other_jacobian); u0 = u)
+        scale = only(findall(==(:scale), names))
+        @test jac.support ⊆ [scale; block]
+        @test isdisjoint(jac.reads, block)
+
         different_cells = select_factors(catalogue, vcat(collect(selected), collect(other_jacobian)))
-        combined_support = sort!(unique!(vcat(support, factor_support(other_jacobian; u0 = u))))
-        # This law's Jacobian is the constant 0: its event's support names
-        # the cell's coordinates, and the query reads none of them.
-        _check_density_structure(built, plan, different_cells, u, combined_support, reference;
-            reads = support)
-        q = prepare_query(built, plan, selected; u0 = u)
-        push!(emitted, nodes(code_expr(q)))
+        mixed = _check_density_query(built, plan, different_cells, u, reference)
+        @test mixed.support == sort!(union(support, jac.support))
+        @test mixed.reads == support
+        push!(emitted, nodes(code_expr(prior.query)))
         recording = DensityStructureReads(u, Int[])
-        q(recording)
+        prior.query(recording)
         push!(reads, length(recording.reads))
         # The events are the priors and Jacobians: with the observations'
         # densities they sum to the model's density.
