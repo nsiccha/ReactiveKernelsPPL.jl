@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.27
+
+`prepare_generated` accepts `ReactiveKernelsPPL.RetainedRows` at a generated
+`eachrow` site. Keep selected columns of matching rows and draw the others
+conditionally under a multivariate normal or Student-t law. New rows get
+fresh joint draws. Partially retained Student-t rows use fitted variance
+weights.
+
 ## 0.2.26
 
 - Fixes kernel construction for a full response with a computed, identity-linked

@@ -1,5 +1,5 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL
-using LinearAlgebra: istril
+using LinearAlgebra: istril, cholesky, Symmetric
 
 module DrawFixtures
 using ReactiveKernelsPPL
@@ -182,6 +182,96 @@ end
     d = prepare_prior(fit)(seed)
     @test keys(d) == (:child,)
     @test d.child == 1.8 + randexp(copy(seed))
+end
+
+@testset "conditional draws of physical rows" begin
+    retain = ReactiveKernelsPPL.RetainedRows
+    normal = @rkppl begin
+        eachrow(B[1:n, 1:length(mu)]) .~ MvNormalCholesky(mu, F)
+    end
+    student = @rkppl begin
+        eachrow(B[1:n, 1:length(mu)]) .~ MvTDistCholesky(nu, mu, F)
+    end
+    mu = [0.2, -0.5]
+    F = [2.0 0.0; -0.9 1.2]
+    S = F * F'
+    fitted = [1.25 -2.0; 0.7 1.5; 101.0 102.0]
+    rows = [2, missing, 1]
+    weights = [0.25, 4.0, 9.0]
+    original = deepcopy((fitted, rows, weights))
+    for (model, law, w) in ((normal(; n=3, mu, F), MvNormal(mu, S), nothing),
+            (student(; n=3, mu, F, nu=5.0), MvTDist(5.0, mu, S), weights))
+        q = prepare_generated(model)
+        for (k, j) in ((1, 2), (2, 1))
+            B = retain(fitted, rows, [k]; weights=w)
+            rng = Xoshiro(42)
+            actual = q((; B), rng).B
+            native = @inferred ReactiveKernelsPPL._draw_retained_rows(copy(rng), law, (3, 2), B)
+            @test actual == native
+            @test actual == q((; B), rng).B
+            @test rand(copy(rng)) == rand(Xoshiro(42))
+            oracle = copy(rng)
+            for (i, old) in enumerate(rows)
+                if ismissing(old)
+                    @test actual[i, :] == rand(oracle, law)
+                else
+                    @test actual[i, k] === fitted[old, k]
+                    m = mu[j] + S[j,k] / S[k,k] * (fitted[old,k] - mu[k])
+                    v = S[j,j] - S[j,k]^2 / S[k,k]
+                    @test actual[i, j] ≈ m + sqrt(v * (w === nothing ? 1 : w[old])) * randn(oracle)
+                end
+            end
+        end
+        # All maps and both column selections use a single draw program.
+        full = retain(fitted, [3, 1, missing], [2, 1])
+        @test q((; B=full), Xoshiro(2)).B == vcat(fitted[[3, 1], :], rand(Xoshiro(2), law)')
+        @test q((; B=retain(fitted, rows, Int[])), Xoshiro(3)) == q((;), Xoshiro(3))
+        @test length(q.variants) == 1
+        @test q((; B=fitted), Xoshiro(3)).B === fitted
+        @test length(q.variants) == 2
+    end
+    @test isequal(original, (fitted, rows, weights))
+
+    # Neither the row count nor the map determines the number of draw calls
+    # in the emitted program. The law also handles a joint residual block.
+    factor = [1. 0 0 0; 0.5 2 0 0; 0.3 -0.8 1 0; 0.2 0.4 0.9 1]
+    covariance = factor * factor'
+    keep, free = [4, 2], [1, 3]
+    old = [0.1 2.0 1.2 0.3]
+    beta = covariance[free, keep] / covariance[keep, keep]
+    C = covariance[free, free] - beta * covariance[keep, free]
+    for n in (0, 1, 37)
+        q = prepare_generated(normal(; n, mu=zeros(4), F=factor))
+        B = retain(old, ones(Int, n), keep)
+        result = q((; B), Xoshiro(4)).B
+        @test size(result) == (n, 4)
+        @test count("_draw_retained_rows", string(code_expr(only(values(q.variants))))) == 1
+        oracle = Xoshiro(4)
+        for i in 1:n
+            @test result[i, keep] == old[1, keep]
+            @test result[i, free] ≈ beta * old[1, keep] + cholesky(Symmetric(C)).L * randn(oracle, 2)
+        end
+    end
+
+    # A broadcast law has one location per design row.
+    varying = @rkppl begin
+        eachrow(B[1:n, 1:2]) .~ MvNormalCholesky.(eachrow(M), Ref(F))
+    end
+    M = [0.2 -1.0; 0.1 2.0]
+    q = prepare_generated(varying(; n=2, M, F))
+    values_in = retain(fitted, [1, 1], [1])
+    out = q((; B=values_in), Xoshiro(7)).B
+    rng = Xoshiro(7)
+    @test out[:, 2] ≈ [M[i,2] - 0.45 * (fitted[1,1] - M[i,1]) + 1.2 * randn(rng) for i in 1:2]
+    @test_throws DimensionMismatch q((; B=retain(fitted, rows, [1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 4], [1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1, 1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [3])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1]; weights)), rng)
+    t = prepare_generated(student(; n=2, mu, F, nu=5.0))
+    @test_throws ArgumentError t((; B=values_in), rng)
+    @test_throws DimensionMismatch t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
+    @test_throws ArgumentError t((; B=retain(fitted, [2, 1], [2]; weights=[1., 0., 1.])), rng)
 end
 
 @testset "generation eligibility" begin

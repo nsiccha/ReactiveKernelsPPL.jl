@@ -69,6 +69,7 @@ export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
 export prepare_prior, prepare_generated, authored_roles, sampling_draw
+@compat public RetainedRows
 export ContractValidationError, validate_plan, validate_structure, validate_data
 export topological_order, isbound, bind_data, COLUMN_ROLES
 export FrozenValues, frozen_values, LoweringCache

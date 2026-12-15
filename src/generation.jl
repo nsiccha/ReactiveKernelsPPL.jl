@@ -846,11 +846,67 @@ end
 # shared or broadcast over the slices, just as they are in the density.
 function _draw_slices(rng, laws, shape::Tuple{Int,Int}, dim)
     draws = _draw_elements(rng, laws, (shape[dim],))
+    return _stack_slices(draws, shape, dim)
+end
+
+function _stack_slices(draws, shape, dim)
     width = shape[3 - dim]
     all(x -> x isa AbstractVector && length(x) == width, draws) ||
         throw(DimensionMismatch("generated vector does not match its declared slice width $width"))
     isempty(draws) && return Matrix{eltype(eltype(draws))}(undef, shape)
     return stack(draws; dims=dim)
+end
+
+"""
+    ReactiveKernelsPPL.RetainedRows(values, rows, columns; weights=nothing)
+
+Supply part of a generated `eachrow` matrix to [`prepare_generated`](@ref).
+For design row `i`, retain `values[rows[i], columns]` exactly and draw the
+other columns conditional on them. A `missing` row index draws a fresh joint
+row. Indices refer to the physical matrix in the original declaration.
+
+Load Distributions for multivariate normal and Student-t rows. For a partially
+retained Student-t row, supply its fitted variance multiplier in `weights`,
+indexed like the rows of `values`. A new row uses the marginal Student-t law.
+"""
+struct RetainedRows{V<:AbstractMatrix,R<:AbstractVector,C<:AbstractVector,W}
+    values::V
+    rows::R
+    columns::C
+    weights::W
+end
+RetainedRows(values, rows, columns; weights=nothing) = RetainedRows(values, rows, columns, weights)
+
+_row_drawer(law, retained, kept, fresh) = throw(ArgumentError(
+    "RetainedRows needs a conditional draw for $(typeof(law))"))
+
+function _draw_retained_rows(rng, laws, shape, r::RetainedRows)
+    n, width = shape
+    length(r.rows) == n && size(r.values, 2) == width ||
+        throw(DimensionMismatch("RetainedRows needs $n row indices and a matrix with $width columns"))
+    valid(i, limit) = i isa Integer && !(i isa Bool) && 1 <= i <= limit
+    all(i -> ismissing(i) || valid(i, size(r.values, 1)), r.rows) ||
+        throw(ArgumentError("RetainedRows row indices must name fitted rows or be missing"))
+    all(j -> valid(j, width), r.columns) && allunique(r.columns) ||
+        throw(ArgumentError("RetainedRows needs distinct column indices in 1:$width"))
+    if r.weights !== nothing
+        r.weights isa AbstractVector && length(r.weights) == size(r.values, 1) ||
+            throw(DimensionMismatch("RetainedRows needs one weight per fitted row"))
+    end
+    (isempty(r.columns) || all(ismissing, r.rows)) && return _draw_slices(rng, laws, shape, 1)
+    kept = Vector{Int}(r.columns)
+    fresh = setdiff(1:width, kept)
+    # Factor a shared law once. A broadcast law varies by slice.
+    prepare(d) = _row_drawer(d, r, kept, fresh)
+    if laws isa AbstractArray
+        Base.Broadcast.combine_axes(r.rows, laws) == axes(r.rows) ||
+            throw(DimensionMismatch("broadcast law does not fit $n rows"))
+        drawers = map(prepare, laws)
+    else
+        drawers = Ref(prepare(laws))
+    end
+    draws = broadcast((draw, i) -> draw(rng, i), drawers, r.rows)
+    return _stack_slices(draws, shape, 1)
 end
 
 # A grouping axis is the same ordered set of levels used by array layout.
@@ -862,7 +918,7 @@ function _draw_axis_expr(ex)
     return Expr(ex.head, (_draw_axis_expr(a) for a in ex.args)...)
 end
 
-function _draw_site(st, name, mod, names, rng)
+function _draw_site(st, name, mod, names, rng, retained=nothing)
     lhs, rhs = st.args[2], st.args[3]
     slice = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
     target = slice ? lhs.args[2] : lhs
@@ -874,6 +930,8 @@ function _draw_site(st, name, mod, names, rng)
     law = _generation_law(rhs, mod, names, name)
     if slice
         length(axes) == 2 || _sfail("generation at `$name` needs two declared matrix axes")
+        retained === nothing || return Expr(:call, GlobalRef(@__MODULE__, :_draw_retained_rows),
+            rng, law, shape, retained)
         dim = lhs.args[1] === :eachrow ? 1 : 2
         return Expr(:call, GlobalRef(@__MODULE__, :_draw_slices), rng, law, shape, dim)
     end
@@ -891,7 +949,7 @@ struct _NativeDrawQuery{Role,F,D,L}
     # draws the others, prepared from `plan` when it is first asked for.
     sites::Vector{Symbol}
     plan::StructuralPlan
-    variants::Dict{Tuple{Vararg{Symbol}},Any}
+    variants::Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}
     lock::ReentrantLock
     # The generated quantities a caller asked for, or `nothing` for all.
     selection::Union{Nothing,Vector{Symbol}}
@@ -1228,7 +1286,7 @@ end
 # quantities. `:generated` draws the generated quantities that activity
 # analysis found (`_draw_source`) at a supplied parameter draw. It reads the
 # sites in `given` from that draw, beside the parameters, and draws the rest.
-function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = nothing) where {R}
+function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (), selection = nothing) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
@@ -1243,7 +1301,13 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
         factors = Set(p.name for p in plan.factors))
     parameters = Set(e.name for e in layout.entries)
     drawn = Set(src.generated_sites)
-    supplied = Set{Symbol}(given)
+    supplied = setdiff(Set{Symbol}(given), partial)
+    for n in partial
+        st = fitted[n]
+        st isa Expr && _is_broadcast_sample(st) && Meta.isexpr(st.args[2], :call, 2) &&
+            st.args[2].args[1] === :eachrow || throw(ArgumentError(
+                "RetainedRows at `$n` needs a generated eachrow declaration"))
+    end
     # The sampled columns each plate's cell draws: in a prior draw every
     # unobserved one, at a parameter draw the generated ones the caller did
     # not supply. The others are read from the parameter draw.
@@ -1358,7 +1422,10 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
             total))
     end
     function valueof(n, inputs, fitted_column)
-        if haskey(plates, n)
+        if n in partial
+            retained = Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
+            _draw_site(fitted[n], n, src.mod, names, rng, retained)
+        elseif haskey(plates, n)
             plates[n]
         elseif !prior && (n in parameters || n in supplied)
             Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
@@ -1421,7 +1488,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
     merge!(paths, layout.name_paths)
     return _NativeDrawQuery{R,typeof(program),typeof(values),typeof(layout)}(
         program, values, layout, paths, copy(src.generated_sites), plan,
-        Dict{Tuple{Vararg{Symbol}},Any}(), ReentrantLock(),
+        Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}(), ReentrantLock(),
         selection === nothing ? nothing : collect(Symbol, selection))
 end
 
@@ -1457,7 +1524,8 @@ copy of the RNG. A model with nothing observed has no coordinates: call
 A `draw` that also names generated sampled sites supplies their values: the
 query reads them, draws the other sites from them and recomputes every
 generated definition. A value drawn on one binding, such as a new group's
-effect, is reused on another this way. [`authored_roles`](@ref) lists the
+effect, is reused on another this way. Use [`RetainedRows`](@ref) to supply
+selected columns of matching rows. [`authored_roles`](@ref) lists the
 generated quantities without drawing them.
 
     prepare_generated(bound, names)
@@ -1486,15 +1554,20 @@ function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
     return Base.invokelatest(map, _ -> _prior_draw(q, stream), 1:count)
 end
 (q::_NativeDrawQuery{:generated})(u::AbstractVector, rng) = q(constrain(q.layout, u), rng)
+_retained_count(x) = Int(x isa RetainedRows)
+_retained_count(x::NamedTuple) = sum(_retained_count, values(x); init=0)
 function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng)
     given = Tuple(n for n in q.sites
         if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
+    values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
+    partial = Tuple(n for n in given if values[n] isa RetainedRows)
+    length(partial) == _retained_count(draw) || throw(ArgumentError(
+        "RetainedRows must name a generated sampled site, not a fitted value or definition"))
     isempty(given) && return _generated_draw(q, draw, (;), rng)
     variant = lock(q.lock) do
-        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, selection = q.selection),
-            q.variants, given)
+        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, partial,
+            selection = q.selection), q.variants, (given, partial))
     end
-    values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
     return _generated_draw(variant, draw, values, rng)
 end
 _generated_draw(q, draw, given, rng) = _draw_values(q, Base.invokelatest(q.program, copy(rng),
