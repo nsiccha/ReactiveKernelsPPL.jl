@@ -3449,7 +3449,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         plate_parameters, assigns, derived, responses)
     _check_plate_bares(plate_ctx, data, Set{Symbol}(p.name for p in predictors),
         Set{Symbol}(d.name for d in derived), _factor_coefs(coefuse, predictors),
-        plate_names)
+        plate_names, aligned, ctx.number_arguments)
     for m in matrices
         used_axis = any(p -> any(d -> _is_axis_dim(d) && d.args[2] === m.name,
             p.dims), arrays)
@@ -10290,7 +10290,7 @@ end
 # (data, predictors, derived, factor coefs) needed `[i]`. Runs after the
 # main loop, when predictors and derived are known.
 function _check_plate_bares(ctx, data, prednames, derivedkeys, factorcoefs,
-        plate_names = Set{Symbol}())
+        plate_names, aligned, number_arguments)
     isempty(ctx) && return nothing
     # A per-cell latent VECTOR read bare in an observation cell also needs
     # `[i]` (it is a vector like data/predictors/derived).
@@ -10298,8 +10298,15 @@ function _check_plate_bares(ctx, data, prednames, derivedkeys, factorcoefs,
     for (lhs, line, bares) in ctx
         at = line > 0 ? " (line $line)" : ""
         for b in sort!(collect(bares))
-            b in vecs && _sfail("`@plate`$at: bare `$b` reads a whole " *
-                                "vector in a cell — index it (`$b[i]`)")
+            b in vecs || continue
+            refusal = "`@plate`$at: bare `$b` reads a whole vector in a cell " *
+                "— index it (`$b[i]`)"
+            # A data-only call in a broadcast (`x .- c`) can supply a
+            # number. Check its result at each binding before the dotted
+            # form of `v[i] = mu[i] + c` could silently zip a vector.
+            b in aligned || _sfail(refusal)
+            any(p -> first(p) === b, number_arguments) ||
+                push!(number_arguments, b => refusal)
         end
     end
     return nothing

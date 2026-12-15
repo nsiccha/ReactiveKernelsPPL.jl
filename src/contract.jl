@@ -1300,10 +1300,10 @@ index under that name.
 cell latent with a caller-owned joint geometry (`c[i] ~ F(…)`) to its
 `CellGeometry`; draws show it as one
 constrained value per index under the authored name.
-`number_arguments` names the data an undotted constructor under `.~` reads
-as an argument (`x[1:n] .~ Normal(m, s)` with data `m`): the constructor is
-one distribution, so each binding requires a number there and raises the
-paired message, which names the dotted constructor, for an array.
+`number_arguments` names data each binding must check for a number, paired
+with the diagnostic for an array. This includes arguments of an undotted
+constructor under `.~` (`x[1:n] .~ Normal(m, s)` with data `m`) and computed
+data read bare as a scalar in a vectorized plate cell.
 """
 struct StructuralPlan
     responses::Vector{LikelihoodSpec}
@@ -9586,14 +9586,14 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     isempty(prepared) && return prepared
 
     # Any other structural slot can require a value during binding (prior
-    # arguments, array dimensions, responses, matrices, ...). Follow its
+    # arguments, array dimensions, number checks, ...). Follow its
     # dependencies as well as those of all remaining bind-time calls, so
     # a shared helper is never evaluated both at bind and at preparation.
     free = Set{Symbol}(keys(nodes))
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
             :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names, :plate_data_locals) && continue
+            :observation_names, :plate_data_locals) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -10254,12 +10254,12 @@ function _route_bound_values!(plan::StructuralPlan,
     return columns
 end
 
-# Data an undotted constructor reads as an argument is a number at every
-# binding (`plan.number_arguments`): the constructor is one distribution,
-# whatever values the plan was lowered beside. A value lowering routed
-# through `_bound_value` is read at its input.
-function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol})
+# Check supplied values first (at their input for `_bound_value`), then
+# computed values as they become available, including frozen definitions.
+function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol},
+        computed = nothing)
     for (name, refusal) in plan.number_arguments
+        computed !== nothing && name ∉ computed && continue
         input = _bound_value_input(name)
         value = haskey(columns, input) ? columns[input] :
             haskey(columns, name) ? columns[name] : continue
@@ -10372,6 +10372,7 @@ function _materialize_module_data!(plan::StructuralPlan,
     end
     size_responses && _size_absent_responses!(plan, columns)
     foreach(materialize, deferred)
+    _check_number_arguments(plan, columns, names)
     return names
 end
 
