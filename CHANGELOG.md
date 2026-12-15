@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.21
+
+- Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
+  pins across `Project.toml`, `test/Project.toml` and `docs/Project.toml` from
+  `c647c342` (RK 0.2.22 / DK 0.1.34) to `ce6167a7e` (RK 0.2.25 / DK 0.1.35) and
+  raises the `ReactiveKernels` 0.2-line compat floor to `0.2.24` (`0.1.694`
+  stays compatible on the 0.1 line).
+- With `ReactiveKernels` 0.2.24, `prepare_sampler`'s default non-allocating
+  mode reads a read-only row slice inside an array-valued `@plate` cell in
+  place wherever copying it would allocate per cell (such as a row of
+  `transpose(...)`), while keeping the single reused cell buffer for a dense
+  matrix row read from outside the cells (zero per-cell allocation). Nested
+  cell programs are inspected via `code_expr(q.kernel; cells = true)`.
+- Updates `test/test_readonly_cell_slices.jl` (`channels`) to inspect nested
+  cell programs via `code_expr(q.kernel; cells = true)` and cover both the
+  allocating (transposed) in-place path and the dense reused-buffer path.
+
 ## 0.2.20
 
 **Breaking:** `@generate` is removed, and a model's generated quantities come

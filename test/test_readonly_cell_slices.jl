@@ -48,6 +48,10 @@ function channels(frequency, scales, amplitude, coefficients, coordinate)
     end
     transpose(frequency) * raw * amplitude / sqrt(F)
 end
+channels_writes(frequency, scales, amplitude, coefficients, coordinate) = begin
+    coefficients[1] = 0.0
+    channels(frequency, scales, amplitude, coefficients, coordinate)
+end
 first_of(v) = v[1]
 # Reads the row only through the interface, but a caught exception could hold it.
 caught(frequency, scales, amplitude, coefficients, coordinate) =
@@ -57,19 +61,20 @@ caught(frequency, scales, amplitude, coefficients, coordinate) =
         0.0 * amplitude
     end
 
-function fixture(callee; nstates = 40, blocks = 4, F = 6, D = 3,
-        read = callee === :channels ? :(first_of(field[i])) : :(field[i]))
+function fixture(callee; nstates = 40, blocks = 4, F = 6, D = 3, transposed = false,
+        read = callee in (:channels, :channels_writes) ? :(first_of(field[i])) : :(field[i]))
     width = 2F
     data = (; block = [mod1(s, blocks) for s in 1:nstates],
         coordinates = [cos.(s .* (1:D) ./ 5) for s in 1:nstates],
         frequency = reshape(sin.(1:(D * F)), D, F),
         y = sin.(1:nstates), blocks, width, dimensions = D, ncoef = blocks * width)
+    coeff_expr = transposed ? :(transpose(reshape(z, width, blocks))) : :(reshape(z, blocks, width))
     model = quote
         z[1:ncoef] .~ Normal.(0.0, 1.0)
         amplitude ~ Exponential(1.0)
         scales[1:dimensions] .~ LogNormal.(0.0, 1.0)
         sigma ~ Exponential(1.0)
-        coefficients = reshape(z, blocks, width)
+        coefficients = $coeff_expr
         @plate for s in eachindex(block)
             field[s] = $callee(frequency, scales, amplitude, coefficients[block[s], :], coordinates[s])
         end
@@ -84,7 +89,11 @@ function fixture(callee; nstates = 40, blocks = 4, F = 6, D = 3,
 end
 sampler(fix) = prepare_sampler(fix.built, fix.bound, fix.u; backend = BACKEND)
 copying(fix) = withenv(() -> sampler(fix), "RK_READONLY_SLICES" => "0")
-in_place(q) = occursin("_readonly_slice", sprint(print, code_expr(q.kernel)))
+function in_place(q)
+    shown = code_expr(q.kernel; cells = true)
+    occursin("_readonly_slice", sprint(print, shown.program)) ||
+        any(c -> occursin("_readonly_slice", sprint(print, c.program)), shown.cells)
+end
 # Values are compared bit for bit. A gradient can differ from the copy's in its
 # last bit: the view's adjoint accumulates straight into the parent's shadow,
 # where Enzyme's contracted derivative arithmetic (the dogfood default, `nsz` and
@@ -93,9 +102,13 @@ in_place(q) = occursin("_readonly_slice", sprint(print, code_expr(q.kernel)))
 # A callee that keeps its copy runs the same program, so its gradient is exact.
 same_gradient(a, b) = isapprox(a, b; rtol = 1e-13)
 
-@testset "a field row an opaque function only reads is read in place: $callee" for callee in
-        (:wave, :mixes, :channels)
-    fix = fixture(callee)
+# Under `prepare_nonallocating`, a plate whose cells return arrays (`channels`)
+# reads a row in place wherever copying it would allocate in every cell (such as
+# a row of `transpose(...)`, ReactiveKernels 0.2.24); its cell program is
+# inspected via `code_expr(k; cells = true)`.
+@testset "a field row an opaque function only reads is read in place: $callee" for (callee, transposed) in
+        ((:wave, false), (:mixes, false), (:channels, true))
+    fix = fixture(callee; transposed)
     q, reference = sampler(fix), copying(fix)
     @test in_place(q)
     @test !in_place(reference)
@@ -120,6 +133,42 @@ same_gradient(a, b) = isapprox(a, b; rtol = 1e-13)
     bytes(s, gradient) = (sampler_value_and_gradient!(s, gradient, fix.u);
         minimum(@allocated(sampler_value_and_gradient!(s, gradient, fix.u)) for _ in 1:3))
     @test bytes(reference, g_reference) - bytes(q, g) >= 40 * 12 * 8
+end
+
+# For a dense matrix read from outside an array-valued plate's cells,
+# `prepare_nonallocating` copies the row into one buffer the cells reuse, which
+# allocates nothing per cell and keeps dense multi-read performance (ReactiveKernels
+# 0.2.24). `RK_READONLY_SLICES=0` runs that same reused-buffer program, while an
+# ordinary `PreparedKernel` (`nonallocating = false`) reads the dense row in place.
+@testset "a vector-valued cell reading a dense row reuses its buffer without per-cell copies" begin
+    fix = fixture(:channels)
+    q, reference = sampler(fix), copying(fix)
+    @test !in_place(q)
+    @test !in_place(reference)
+    u = copy(fix.u)
+    @test q(fix.u) == reference(fix.u)
+    g, g_reference = zero(u), zero(u)
+    value, _ = sampler_value_and_gradient!(q, g, fix.u)
+    value_reference, _ = sampler_value_and_gradient!(reference, g_reference, fix.u)
+    @test value == value_reference
+    @test g == g_reference
+    @test fix.u == u
+    ordinary(f) = prepare_sampler(f.built, f.bound, f.u; backend = BACKEND, nonallocating = false)
+    ord = ordinary(fix)
+    ord_copy = withenv(() -> ordinary(fix), "RK_READONLY_SLICES" => "0")
+    @test in_place(ord)
+    @test !in_place(ord_copy)
+    g_ord, g_ord_copy = zero(u), zero(u)
+    val_ord, _ = sampler_value_and_gradient!(ord, g_ord, fix.u)
+    val_ord_copy, _ = sampler_value_and_gradient!(ord_copy, g_ord_copy, fix.u)
+    @test val_ord == value
+    @test val_ord_copy == value
+    @test same_gradient(g, g_ord)
+    @test same_gradient(g, g_ord_copy)
+    bytes(s, gradient) = (sampler_value_and_gradient!(s, gradient, fix.u);
+        minimum(@allocated(sampler_value_and_gradient!(s, gradient, fix.u)) for _ in 1:3))
+    @test bytes(ord_copy, g_ord_copy) - bytes(q, g) >= 40 * 12 * 8
+    @test bytes(ord_copy, g_ord_copy) - bytes(ord, g_ord) >= 40 * 12 * 8
 end
 
 # The path SVI runs: one unit's gradient, over a shared coefficient row.
@@ -211,8 +260,9 @@ end
     @test isempty(logs)
 end
 
-@testset "$callee keeps its copy and its value" for callee in (:writes, :branches)
-    fix = fixture(callee)
+@testset "$callee keeps its copy and its value" for (callee, transposed) in
+        ((:writes, false), (:branches, false), (:channels_writes, true))
+    fix = fixture(callee; transposed)
     q, reference = sampler(fix), copying(fix)
     @test !in_place(q)
     u = copy(fix.u)
