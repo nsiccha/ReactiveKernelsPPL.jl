@@ -135,9 +135,10 @@ and calls to other submodels. Scope access is static:
   `@scan` carried state, step local or loop variable, a `do`-block argument
   — receives a private identifier; its author path is retained separately.
   `z.b` reads local `b` of call `z`. Index expressions keep their shape;
-- each argument is replaced by the call's argument expression; a body may
-  observe (`~` / `.~`) an argument bound to a data column, and binding an
-  argument name any other way fails;
+- each argument is replaced by the call's argument expression. A body can
+  observe a response argument with `~` or `.~`. Omit the response column
+  to generate it when no likelihood term reads it. A body cannot assign
+  to an argument or declare a fitted parameter through it;
 - function names, keyword names and every name the body does not bind are
   left as written: a free name resolves in the caller, as a Julia closure
   reads the scopes around it. In a nested call that is the enclosing call's
@@ -1440,7 +1441,8 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     union!(observing, unsupplied)
     ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
     scoped_values = Dict{Symbol,ColumnData}()
-    ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true,
+    response_args = _ResponseArguments()
+    ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true, response_args,
         rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation,
         scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number), broadcasts)
     merge!(values, scoped_values)
@@ -1460,7 +1462,8 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
-    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes; omitted = unsupplied)
+    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
+        omitted = unsupplied, response_args)
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
@@ -1902,7 +1905,8 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     setdiff!(data, primitive)
     union!(data, _conditioned_without_value(ast, observing, data, primitive))
     ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), mod)
-    ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation,
+    response_args = _ResponseArguments()
+    ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation, response_args,
         scalar_data = values === nothing ? scalars : union(scalars,
             Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)), broadcasts)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
@@ -1910,7 +1914,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         arrays = values === nothing ? Set{Symbol}() :
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
-    ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes)
+    ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes; response_args)
     ast = _named_scan_bounds(ast, union(data, observing))
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
@@ -11352,9 +11356,9 @@ end
 #     (`_collect_binders!`). Index expressions keep their shape; names inside
 #     them follow the same substitution. Author paths are separate metadata.
 #   • Each argument is replaced by the call's argument expression (the
-#     language is pure, so this has value semantics). A body may observe an
-#     argument bound to a DATA column (`y .~ Normal.(mu, s)` with `y` passed
-#     in); any other statement binding an argument name fails closed.
+#     language is pure, so this has value semantics). A response argument
+#     keeps its column name. Whether an omitted response is generated is
+#     decided by activity analysis after expansion. Assignments still fail.
 #   • Call heads, dotted function names, keyword names and macro names are
 #     never renamed; every other name is left as written. A free name
 #     resolves in the caller: a nested call's body reads the arguments and
@@ -11698,6 +11702,11 @@ function _broadcast_submodel_rewrite(raw, mod, before, broadcasts; data, observe
     return _broadcast_submodel_plate(found..., s, broadcasts)
 end
 
+# A sampled argument with no supplied column may be a generated response.
+# Remember its caller name and the callee and formal for diagnostics until
+# activity analysis has seen the entire expanded program.
+const _ResponseArguments = Dict{Symbol,Tuple{Symbol,Symbol}}
+
 mutable struct _ScopeExpansion
     scopes::Vector{SubmodelScope}
     by_binding::Dict{Symbol,SubmodelScope}
@@ -11711,11 +11720,12 @@ mutable struct _ScopeExpansion
     scalar_data::Set{Symbol}
     # Submodel broadcasts by plate index variable (`_broadcast_submodel_plate`).
     broadcasts::Dict{Symbol,Any}
+    response_args::Union{Nothing,_ResponseArguments}
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,
         Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), nothing, Set{Symbol}(),
-        RKPPLDocumentation[], Set{Symbol}(), Dict{Symbol,Any}())
+        RKPPLDocumentation[], Set{Symbol}(), Dict{Symbol,Any}(), nothing)
 
 function _instantiate_documentation!(ctx::_ScopeExpansion, scope, sm)
     for (i, d) in pairs(ctx.documentation)
@@ -11814,7 +11824,7 @@ end
 function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
         with_scopes::Bool = false, rewrites = Expr[], fixes = Dict(), bound_values = nothing,
         documentation = RKPPLDocumentation[], scalar_data = Set{Symbol}(),
-        broadcasts = Dict{Symbol,Any}())
+        broadcasts = Dict{Symbol,Any}(), response_args = nothing)
     if !any(_stmt_is_submodel_call(a, mod) || _plate_has_submodel_cell(a, mod) for a in ast.args)
         isempty(rewrites) && isempty(fixes) || _sfail("merge scoped target matches no submodel declaration")
         return with_scopes ? (ast, SubmodelScope[]) : ast
@@ -11842,6 +11852,7 @@ function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
     ctx.rewrites = Tuple{Expr,Module}[(edit, mod) for edit in rewrites]
     ctx.fixes = Dict{Symbol,ColumnData}(fixes)
     ctx.bound_values = bound_values
+    ctx.response_args = response_args
     ctx.documentation = documentation
     union!(ctx.scalar_data, scalar_data)
     merge!(ctx.broadcasts, broadcasts)
@@ -12431,9 +12442,8 @@ function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel)
 end
 
 # The substitution for one use site: arguments → call expressions, body
-# binders → `ns(name)` (except names `keep` maps itself). Fails closed when a
-# binder is an argument name, except a `~` / `.~` observation of an argument
-# bound to a data column.
+# binders → `ns(name)` (except names `keep` maps itself). A response argument
+# keeps the caller's column name even when the caller omits its values.
 function _submodel_substitution(sm::RKPPLSubmodel, stmts, ret, callargs,
         data::Set{Symbol}, ns, keep::AbstractDict)
     argnames = _submodel_args(sm)
@@ -12451,15 +12461,16 @@ function _submodel_substitution(sm::RKPPLSubmodel, stmts, ret, callargs,
     for nm in sort!(collect(binders); by = string)
         if nm in argset
             v = submap[nm]
-            observed = !(nm in defined)
-            indexed_data = ns.indexed !== nothing && Meta.isexpr(v, :ref, 2) &&
-                _symbol_in(v.args[1], data) && v.args[2] === ns.indexed
-            (observed && (_symbol_in(v, data) || indexed_data)) || _sfail(
-                "submodel `$(sm.name)`: `$nm` is both an argument and a " *
-                "local — rename the local" *
-                (observed ? " (a body may observe an argument with `~`/`.~` " *
-                    "only when it is bound to a data column; `$nm` is bound " *
-                    "to $(repr(v)))" : ""))
+            nm in defined && _sfail("submodel `$(sm.name)`: `$nm` is both an argument " *
+                "and a local — rename the local")
+            column = ns.indexed !== nothing && Meta.isexpr(v, :ref, 2) &&
+                v.args[2] === ns.indexed ? v.args[1] : v
+            _symbol_in(column, data) && continue
+            pending = ns.context.response_args
+            column isa Symbol && pending !== nothing || _sfail(
+                "submodel `$(sm.name)`: response argument `$nm` needs a column " *
+                "or its entry at the cell index, got $(repr(v))")
+            pending[column] = (sm.name, nm)
             continue
         end
         submap[nm] = get(keep, nm, nothing) === nothing ? ns(nm) : keep[nm]
@@ -12543,9 +12554,8 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     union!(bodynames, _submodel_args(sm))
     functions = Dict(k => v for (k, v) in submap if v isa GlobalRef &&
         getglobal(v.mod, v.name) isa Function)
-    # Observations: arguments bound to data columns, and an observed slot.
-    observes = Set{Symbol}(a for a in _submodel_args(sm)
-        if get(submap, a, nothing) isa Symbol && _symbol_in(submap[a], data))
+    # Resolve response laws in the defining module even for omitted columns.
+    observes = Set{Symbol}(_submodel_args(sm))
     observed && ret isa Symbol && push!(observes, ret)
     out = Any[_hsubst_scoped(_resolve_submodel_stmt(_hsubst(
         _module_observation_laws(st, observes, sm.mod), functions),
@@ -12784,7 +12794,10 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     # that value binds the definition directly to `col[i]`; the factor
     # scores the same value after substitution.
     slot = nothing
-    if ret isa Symbol
+    # A sampled argument already binds its caller's column. A non-data
+    # return needs a separate assignment to the cell's return value.
+    argset = Set{Symbol}(_submodel_args(sm))
+    if ret isa Symbol && (col in data || ret ∉ argset)
         hits = Int[i for i in eachindex(lines) if _stmt_lhs(lines[i]) === ret]
         definitions = filter(i -> Meta.isexpr(lines[i], :(=), 2), hits)
         isempty(definitions) || (hits = definitions)
@@ -12806,7 +12819,6 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
             ", so use a non-data LHS.")
     end
     latent_stream = col ∉ data && slot !== nothing && _is_dotted_obj(lines[slot])
-    argset = Set{Symbol}(_submodel_args(sm))
     # A scan's loop variable and step locals live inside that scan.
     scoped = Set{Symbol}()
     foreach(s -> _scan_scoped_names!(scoped, s), scans)
