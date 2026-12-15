@@ -83,7 +83,7 @@ function _shape_point(n::Integer)
     # A data-only model still needs the broadcast check. Mapping over an
     # empty range can give Any[], which constrain cannot read.
     iszero(n) && return Float64[]
-    x = 0x243f6a8885a308d3
+    x::UInt64 = 0x243f6a8885a308d3
     return map(1:n) do _
         x += 0x9e3779b97f4a7c15
         z = x
@@ -149,7 +149,7 @@ function _shape_data_reads(ex, calls)
     return Expr(ex.head, (_shape_data_reads(a, calls) for a in ex.args)...)
 end
 
-function _shape_walk!(env::Dict{Symbol,Any}, stmts, lookup, mod, names, source = stmts)
+function _shape_walk!(env::Dict{Symbol,Any}, stmts::Vector, lookup, mod, names, source = stmts)
     line = nothing
     for (st, authored) in zip(stmts, source)
         st isa LineNumberNode && (line = st; continue)
@@ -1306,7 +1306,7 @@ function _shape_authored_call(f, args)
 end
 
 _shape_standard(f) = f === PPLGeneratedModels._ppl_logistic || (f isa Function &&
-    parentmodule(f) in (Core, Base, Base.Math, Base.Broadcast, LinearAlgebra, Statistics,
+    (_untyped(parentmodule)(f)::Module) in (Core, Base, Base.Math, Base.Broadcast, LinearAlgebra, Statistics,
         SpecialFunctions, LogExpFunctions))
 
 _shape_dotted(f) = Base.isoperator(nameof(f)) ? "." * string(nameof(f)) :

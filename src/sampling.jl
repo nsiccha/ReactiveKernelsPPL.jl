@@ -511,9 +511,9 @@ function _sampling_graph_arguments(spec, arguments, keywords)
         # compose, including keyword ports independent of call-site order.
         length(positional) == length(arguments) || return nothing
         all(k -> Meta.isexpr(k, :kw, 2) && k.args[1] isa Symbol, keywords) || return nothing
-        supplied = Dict(k.args[1] => k.args[2] for k in keywords)
+        supplied = Dict{Symbol,Any}(k.args[1] => k.args[2] for k in keywords)
         length(supplied) == length(keywords) || return nothing
-        Set(keys(supplied)) == Set(named) || return nothing
+        Set{Symbol}(keys(supplied)) == Set{Symbol}(named) || return nothing
         append!(ordered, (supplied[name] for name in named))
     else
         isempty(keywords) || return nothing
@@ -581,7 +581,7 @@ function _external_host_cells(e, edge, values, args; kwargs...)
     cells isa AbstractVector && length(cells) == e.size ||
         throw(ContractValidationError("[layout] external plate $(e.name) arguments have incompatible axes"))
     # An empty plate keeps the input's number type rather than `Any`.
-    return isempty(cells) ? Vector{_host_eltype(values)}() : _host_real.(cells)
+    return isempty(cells) ? Vector{_host_eltype(values)}() : _untyped(broadcast)(_host_real, cells)
 end
 function _external_cells_expr(e, edge)
     inputs = Any[_external_u(e)]

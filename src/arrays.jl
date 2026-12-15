@@ -189,7 +189,7 @@ function _array_literal_size(a::Expr)
     all(x -> x isa Real, _array_literal_entries(a)) || return nothing
     a.head in (:hcat, :row) && return (1, length(a.args))
     all(isrow, a.args) || return any(isrow, a.args) ? nothing : (length(a.args),)
-    widths = unique!([length(r.args) for r in a.args])
+    widths = unique!(Int[length(r.args) for r in a.args])
     return length(widths) == 1 ? (length(a.args), only(widths)) : nothing
 end
 
@@ -838,7 +838,7 @@ end
 # The linear axis of an array with axes `axs`, where their lengths are known.
 function _linear_extent(axs)
     all(a -> a isa Base.OneTo, axs) || return nothing
-    return Base.OneTo(prod(length, axs; init = 1))
+    return Base.OneTo(prod(length, axs::Tuple; init = 1))
 end
 
 # The rank of the arrays a dotted cell's response holds per index, inferred
@@ -1184,7 +1184,7 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
                 length(idx) == 1 ? _linear_extent(axs) : axs[k]) :
             _position_metadata(i)
         return _metadata_result(_OS.infer_call(getindex,
-            _OS.ValueInfo[base; [position(k, i) for (k, i) in enumerate(idx)]]),
+            _OS.ValueInfo[base, (position(k, i) for (k, i) in enumerate(idx))...]),
             ex, throw_conflicts)
     end
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
@@ -1200,8 +1200,8 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
         return _OS.ValueInfo()
     positions = _OS.array_info(Int, map(_array_info_dim, rows)...)
-    return _metadata_result(_OS.infer_call(getindex, _OS.ValueInfo[base;
-        [i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx)]]),
+    return _metadata_result(_OS.infer_call(getindex, _OS.ValueInfo[base,
+        (i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx))...]),
         ex, throw_conflicts)
 end
 
@@ -1213,9 +1213,9 @@ end
 function _declared_broadcast(r::_OS.CallInfo, args, ex, throw_conflicts::Bool;
         runtime_axes::Bool = false)
     if runtime_axes
-        axs = [_OS.value_axes(a) for a in args]
+        axs = Union{Nothing,Tuple}[_OS.value_axes(a) for a in args]
         any(isnothing, axs) && return _OS.ValueInfo()
-        for i in 1:maximum(length, axs; init = 0)
+        for i in 1:_untyped(maximum)(length, axs; init = 0)
             dimensions = [a[i] for a in axs if i <= length(a) && a[i] != Base.OneTo(1)]
             # Distinct runtime axes may stretch a singleton or disagree.
             # The declaration fallback below cannot choose one as their size.
@@ -1241,7 +1241,7 @@ function _declared_broadcast(r::_OS.CallInfo, args, ex, throw_conflicts::Bool;
     end
     out == collect(Any, rax) && return result
     r.status === :supported && return _OS.array_info(_OS.element_type(result),
-        map(_array_info_dim, out)...; container_type = _OS.type_bound(result))
+        (_array_info_dim(a) for a in out)...; container_type = _OS.type_bound(result))
     return _OS.ValueInfo(; type_bound = _OS.type_bound(result),
         element_type = _OS.element_type(result), axes = Tuple(out))
 end
@@ -1795,7 +1795,7 @@ end
 # Function barriers: one dispatch on the column's type, not one per test.
 _holds_integers(col::AbstractArray{T}) where {T} = T <: Integer && T !== Bool
 _within_positions(col::AbstractArray, K::Union{Int,Nothing}) =
-    all(i -> i >= 1 && (K === nothing || i <= K), col)
+    _untyped(all)(i -> i >= 1 && (K === nothing || i <= K), col)
 
 # Array-valued expressions (`sd .* z`, `L[:, 1]`, `phi[1] * 2`): every
 # leaf is a literal, a scalar name or an array parameter (never a
@@ -2416,7 +2416,7 @@ function _lkj_stack_constrain(e::LayoutEntry, seg)
     out = Array{T,3}(undef, K, K, S)
     for k in 1:S
         L = lkj_chol_constrain(U[:, k], K)
-        out[:, :, k] = _is_upper_lkj(e.transform) ? permutedims(L) : L
+        out[:, :, k] = _is_upper_lkj(e.transform) ? _untyped(permutedims)(L) : L
     end
     return out
 end
@@ -3054,7 +3054,7 @@ function _array_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         support = p.support_override
         # A bound with axes holds one bound per element, which may be infinite.
         open_bounds = _has_interval_bounds(support) && any(b -> !(b isa Real) &&
-            _value_axes(context, b; data_axes = true) != Any[], support[2:end])
+            _value_axes(context, b; data_axes = true) != Any[], Base.tail(support))
         _vector_prior_stmts!(stmts, terms, p.name, p.family,
             NamedTuple{Tuple(arg_names)}(Tuple(arg_values)),
             support; conditioned = p.name in context.conditioned, open_bounds,

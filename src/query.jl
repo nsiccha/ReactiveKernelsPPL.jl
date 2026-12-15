@@ -133,7 +133,7 @@ end
 
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
-    return merge(NamedTuple{Tuple(names)}(Tuple(plan.columns[k] for k in names)),
+    return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),
         _frozen_graph_values(plan))
 end
 

@@ -636,7 +636,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
         (_is_sample(st) || _is_broadcast_sample(st)) && _refuse_vector_target(st)
         members = _joint_statement_members(st)::Union{Nothing,Vector{Symbol}}
         if members !== nothing
-            matches = findall(out) do a
+            matches = _untyped(findall)(out) do a
                 a isa Expr && !_is_block_macro(a) || return false
                 return _joint_statement_members(_unwrap_trivia(a)) == members
             end
@@ -989,7 +989,7 @@ function _complete_plate_declarations(args, name = nothing, domains = Pair{Symbo
             spec, body = loop.args
             Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol || continue
             append!(found, _complete_plate_declarations(body.args, name,
-                [domains; spec.args[1] => spec.args[2]]))
+                Pair{Symbol,Any}[domains..., spec.args[1] => spec.args[2]]))
             continue
         end
         isempty(domains) && continue
@@ -1078,7 +1078,7 @@ end
 function _merge_plate_override!(out, raw, fixed, lists...)
     declarations = _complete_plate_declarations(Any[raw])
     names = [_merge_stem(d.lhs) for d in declarations]
-    roles = [(name, d.definition) for (name, d) in zip(names, declarations)]
+    roles = Tuple[(name, d.definition) for (name, d) in zip(names, declarations)]
     length(unique(roles)) == length(roles) ||
         _sfail("merge plate override repeats an output statement of the same kind")
     for d in declarations
@@ -1419,9 +1419,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
     observing = _observing_names(conditioned)
     scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if occursin('.', String(k)) && !_symbol_in(k, observing))
+        if _untyped(occursin)('.', String(k)) && !_symbol_in(k, observing))
     scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if occursin('.', String(k)) && _symbol_in(k, observing))
+        if _untyped(occursin)('.', String(k)) && _symbol_in(k, observing))
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
@@ -1449,7 +1449,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     ctx = _ScopeExpansion(scopes, Dict(s.binding => s for s in scopes),
         _scope_name_paths(scopes), used)
     for (path, value) in scoped_observed
-        parts = Symbol.(split(String(path), '.'))
+        parts = Symbol[Symbol(s) for s in _untyped(split)(String(path), '.')]
         nm = _resolve_scope_properties(foldl((a,b) -> Expr(:., a, QuoteNode(b)), parts), ctx)
         nm isa Symbol || _sfail("condition `$path` matches no scoped statement")
         values[nm] = value
@@ -2058,7 +2058,7 @@ function _separate_plate_locals(ast::Expr, data)
     defined = Set{Symbol}()
     foreach(st -> union!(defined, _statement_definitions(st, assigned)), ast.args)
     taken = union!(_expr_names(ast), data)
-    statements = map(ast.args) do st
+    statements = map!(similar(ast.args), ast.args) do st
         own = filter(in(defined), first.(_plate_cell_assignments(st)))
         setdiff!(own, _statement_definitions(st, assigned))
         isempty(own) && return st
@@ -2089,7 +2089,9 @@ function _check_forward_cell_read(ex, name, ivar, scanned)
             ex.args[2] !== ivar && _expr_has_sym(ex.args[2], ivar)
         _cell_read_error(ex, ivar, (name,); scanned)
     end
-    foreach(a -> _check_forward_cell_read(a, name, ivar, scanned), ex.args)
+    for a in ex.args
+        _check_forward_cell_read(a, name, ivar, scanned)
+    end
 end
 
 _order_where(l::LineNumberNode) = "line $(l.line)"
@@ -2178,7 +2180,7 @@ _lhs_index_reads!(reads, lhs) = Meta.isexpr(lhs, :ref) &&
      _lhs_index_reads!(reads, lhs.args[1]))
 
 function _for_variables(head)
-    Meta.isexpr(head, :block) && return reduce(vcat, map(_for_variables, head.args); init = Symbol[])
+    Meta.isexpr(head, :block) && return reduce(vcat, (_for_variables(a) for a in head.args); init = Symbol[])
     Meta.isexpr(head, :(=), 2) || return Symbol[]
     v = head.args[1]
     v isa Symbol && return [v]
@@ -2187,7 +2189,7 @@ function _for_variables(head)
 end
 
 function _for_ranges(head)
-    Meta.isexpr(head, :block) && return reduce(vcat, map(_for_ranges, head.args); init = Any[])
+    Meta.isexpr(head, :block) && return reduce(vcat, (_for_ranges(a) for a in head.args); init = Any[])
     Meta.isexpr(head, :(=), 2) || return Any[]
     return Any[head.args[2]]
 end
@@ -2636,7 +2638,7 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
     replace(ex) = haskey(replacements, ex) ? replacements[ex] :
         ex isa Expr && ex.head === :macrocall && !_is_block_macro(ex) ?
             Expr(ex.head, ex.args[1:end-1]..., replace(ex.args[end])) : ex
-    return Expr(:block, map(replace, ast.args)...)
+    return Expr(:block, (replace(a) for a in ast.args)...)
 end
 
 function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
@@ -4570,8 +4572,8 @@ function _standard_binding(v, fn::Symbol)
     for m in _STANDARD_NAME_MODULES
         isdefined(m, fn) && getglobal(m, fn) === v && return true
     end
-    v isa Function && nameof(v) === fn || return false
-    return nameof(parentmodule(v)) in (:StatsFuns, :LogExpFunctions, :SpecialFunctions)
+    v isa Function && _untyped(nameof)(v) === fn || return false
+    return nameof(_untyped(parentmodule)(v)::Module) in (:StatsFuns, :LogExpFunctions, :SpecialFunctions)
 end
 
 # The module's own binding of standard name `fn`, or `nothing` where the
@@ -4627,8 +4629,8 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
         lifted = _julia_scope_form(ex)
         lifted === nothing || return _julia_surface_forms(lifted; in_scan)
     end
-    operands = ex.head === :call ? Any[ex.args[1]; map(_value_block, ex.args[2:end])] :
-        _is_dotted_call(ex) ? Any[ex.args[1], Expr(:tuple, map(_value_block, ex.args[2].args)...)] :
+    operands = ex.head === :call ? Any[ex.args[1], (_value_block(a) for a in ex.args[2:end])...] :
+        _is_dotted_call(ex) ? Any[ex.args[1], Expr(:tuple, (_value_block(a) for a in ex.args[2].args)...)] :
         ex.args
     args = Any[_julia_surface_forms(a; in_scan) for a in operands]
     ex.head === :comparison && return _comparison_chain(args)
@@ -5925,7 +5927,7 @@ function _reads_values_any(ex, names::Set{Symbol}, detmap,
     return false
 end
 _without_shape_reads(ex) = !(ex isa Expr) ? ex : _is_shape_read(ex) ? 0 :
-    Expr(ex.head, map(_without_shape_reads, ex.args)...)
+    Expr(ex.head, (_without_shape_reads(a) for a in ex.args)...)
 
 # A retained column's explicit dependencies include its iterator's shape
 # inputs. Inspect the quoted cell to distinguish `eachindex(y)` from `y[i]`.
@@ -9017,7 +9019,7 @@ function _plate_column_call(ivar, locals, rhs, axis; indices=nothing, reads=())
         _cell_free_syms!(deps, v)
     end
     _cell_free_syms!(deps, rhs)
-    setdiff!(deps, Set{Symbol}(first.(locals)))
+    setdiff!(deps, Set{Symbol}(first(p) for p in locals))
     union!(deps, reads)
     delete!(deps, ivar)
     spec = Expr(:tuple, QuoteNode(ivar), QuoteNode(body), QuoteNode(rhs))
@@ -9101,7 +9103,7 @@ function _plate_range_kind(R)
     if R.args[1] === :(:)
         # Fold only authored literals. Data-derived endpoints keep their
         # expressions for binding and the retained runtime iteration.
-        lo, hi = length(R.args) == 3 ? _static_count.(R.args[2:3]) : (nothing, nothing)
+        lo, hi = length(R.args) == 3 ? (_static_count(R.args[2]), _static_count(R.args[3])) : (nothing, nothing)
         return (:coloncall, lo isa Integer && hi isa Integer ?
             Expr(:call, :(:), lo, hi) : R)
     end
@@ -9630,9 +9632,9 @@ function _undot_cell_object(ex::Expr)
     if ex.head === :. && length(ex.args) == 2 && ex.args[1] isa Symbol &&
             _cell_object_call(ex.args[1]) && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
-        return Expr(:call, ex.args[1], map(_undot_cell_object, ex.args[2].args)...)
+        return Expr(:call, ex.args[1], (_undot_cell_object(a) for a in ex.args[2].args)...)
     end
-    return Expr(ex.head, map(_undot_cell_object, ex.args)...)
+    return Expr(ex.head, (_undot_cell_object(a) for a in ex.args)...)
 end
 
 # The per-cell latent's size follows the plate range: a literal `1:N` rides as
@@ -11127,7 +11129,7 @@ function _lower_levels_subset(col::Symbol, gcol::Symbol, s)
                    "1-based positions, got $(repr(s))")
         !isempty(s.args) ||
             _sfail("coefficient $col: level index list is empty")
-        return Int.(s.args)
+        return Int[a for a in s.args]
     end
     return _sfail("coefficient $col: level subsets are `[2:end]`, " *
                   "`[a:b]`, or `[[i, j]]`, got $(repr(s))")
@@ -11756,7 +11758,7 @@ function _scope_private_name!(ctx::_ScopeExpansion, scope::SubmodelScope,
     spelling = join(string.(path), '.')
     identifier = Symbol(spelling)
     suffix = 1
-    while any(nm -> occursin(string(identifier), string(nm)), ctx.used)
+    while any(nm -> _untyped(occursin)(string(identifier), string(nm)), ctx.used)
         suffix += 1
         identifier = Symbol(spelling, '#', suffix)
     end
@@ -11954,7 +11956,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         haskey(ctx.fixes, path) || (ctx.fixes[path] = value)
     end
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
-        path[1:end-1] === scope.path
+        Base.front(path) === scope.path
     # Apply the edits together so a replacement can read a new local.
     # The return binding stays after every statement of the body.
     program = RKPPLModel(Expr(:block, gen[1:end-returns]...), sm.mod)
@@ -12773,7 +12775,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     end
     scans = filter(_is_cell_scan_block, stmts)
     plate_scoped = Set{Symbol}()
-    stmts = [_scope_cell_plate(st, used.used, plate_scoped) for st in stmts]
+    stmts = Any[_scope_cell_plate(st, used.used, plate_scoped) for st in stmts]
     lines = filter(st -> !_is_cell_scan_block(st) && _plate_loop(st) === nothing, stmts)
     # A returned carried array of a body `@scan` is the cell's per-index
     # array `col[i]`, written `col[i][t]` as in the hand-written cell scan:
@@ -12784,7 +12786,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     # scores the same value after substitution.
     slot = nothing
     if ret isa Symbol
-        hits = findall(st -> _stmt_lhs(st) === ret, lines)
+        hits = Int[i for i in eachindex(lines) if _stmt_lhs(lines[i]) === ret]
         definitions = filter(i -> Meta.isexpr(lines[i], :(=), 2), hits)
         isempty(definitions) || (hits = definitions)
         length(hits) > 1 && _sfail("submodel `$(sm.name)`: return `$ret` names " *
@@ -12867,7 +12869,7 @@ end
 # turn, 2 for a cell `x.u[k]` of a plate in the body of call `x`.
 function _scope_cell_position(ctx::_ScopeExpansion, scope::SubmodelScope)
     for k in 1:length(scope.path)
-        prefix = scope.path[1:k]
+        prefix = ntuple(i -> scope.path[i], k)
         any(s -> s.per_cell && s.path === prefix, ctx.scopes) && return k
     end
     return length(scope.path)
@@ -13011,7 +13013,7 @@ function _unmatched_scoped_edit(ctx::_ScopeExpansion)
         lhs = _merge_edit_lhs(edit)
         target = _merge_scope_target(lhs)
         target === nothing && continue
-        k = scope_of(target.path[1:end-1])
+        k = scope_of(Base.front(target.path))
         k === nothing && continue
         scope = ctx.scopes[k]
         position = scope.per_cell ? _scope_cell_position(ctx, scope) : nothing
@@ -13030,7 +13032,7 @@ function _unmatched_scoped_edit(ctx::_ScopeExpansion)
     end
     for (key, value) in ctx.fixes
         path = Tuple(Symbol.(split(String(key), '.')))
-        k = scope_of(path[1:end-1])
+        k = scope_of(Base.front(path))
         (k !== nothing && ctx.scopes[k].per_cell) || continue
         position = _scope_cell_position(ctx, ctx.scopes[k])
         cell_path = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
@@ -13287,8 +13289,9 @@ function _lower_response(lhs, rhs, range, ctx, predictors, pred_idx, coefuse;
         return _lower_leveled_response(lhs, call, range, weights, evidence,
             ctx, predictors, pred_idx, coefuse; count_columns)
     end
-    family, lik_link, pred_link, loc, scale_raw, trials, nu_raw, zi_raw,
-    interval_raw, extra_args... = _lower_response_base(lhs, call, ctx)
+    lowered = _lower_response_base(lhs, call, ctx)
+    family, lik_link, pred_link, loc, scale_raw, trials, nu_raw, zi_raw, interval_raw = lowered
+    extra_args = Iterators.drop(lowered, 9)
     # Prob-space families retain a sampled scalar or a fixed value
     # predictor. Every other family
     # routes through `_lower_location`, which admits a value location
@@ -13790,7 +13793,7 @@ function _lower_mixture_weights(lhs, wraw)
             "weight $j is not a numeric literal (got $(repr(e))) — " *
             "sampled weights spell `[s, 1.0 - s]` over one parameter")
     end
-    return Float64.(wraw.args)
+    return Float64[a for a in wraw.args]
 end
 
 # `[s, 1-s]` / `[1-s, s]` with `s` a Symbol, else `nothing`. The minus is
@@ -16529,7 +16532,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
     # spelling.
     op isa GlobalRef && return _composed_scalar_leaf!(pname, node, ctx, scalars)
     op isa Symbol || return _sfail("$where has an anonymous call node")
-    args = [a for a in node.args[2:end] if !(a isa LineNumberNode)]
+    args = Any[a for a in node.args[2:end] if !(a isa LineNumberNode)]
     if op === :.* || op === :.+ || op ===:.-
         if (op === :.+ || op === :.*) && length(args) == 1
             return _extract_composed_tree(pname, only(args), ctx, subs,
@@ -17082,7 +17085,7 @@ _is_scan_product(core) =
 function _classify_scan(pname, core::Expr, sign::Int, ctx)
     factors = core.args[2:end]
     length(factors) == 2 || return _extract_summand(pname, core, sign, ctx)
-    stripped = [_strip_sign(f) for f in factors]
+    stripped = Tuple[_strip_sign(f) for f in factors]
     inner = sign * prod(first, stripped)
     states = [g for (_, g) in stripped if g isa Symbol && g in ctx.scan_states]
     others = [g for (_, g) in stripped if !(g isa Symbol && g in ctx.scan_states)]
@@ -17682,7 +17685,7 @@ function _coefficient_matrix_prior(name, rhs, pname, K,
     npos == 0 || all(v -> v isa Real, vecs[npos]) || _sfail(
         "coefficient $name of predictor $pname: the `$head` nu " *
         "hyperparameter must be a literal")
-    nus = npos == 0 ? fill(NaN, K) : Float64.(vecs[npos])
+    nus = npos == 0 ? fill(NaN, K) : _untyped(broadcast)(Float64, vecs[npos])
     return fam, vecs[lipos], vecs[spos], nus
 end
 
@@ -17706,7 +17709,7 @@ function _matrix_prior_arg(name, a, pname, K, role, hyper_names::Set{Symbol})
             "elements for $K columns — one per column")
         return Any[elt(x) for x in a.args]
     end
-    return fill(elt(a), K)
+    return _untyped(fill)(elt(a), K)
 end
 
 function _lower_factor_prior(pred, t, name, sign, stated, levelmaps,
@@ -19066,7 +19069,7 @@ function _lower_dirichlet(lhs, rhs)
     args = _plain_args(rhs, "`Dirichlet`")
     a = _mv_slice_args(Val(:Dirichlet), "parameter $lhs", args).arg1
     alpha = if a isa Expr && a.head === :vect && all(x -> x isa Real, a.args)
-        Float64.(a.args)
+        Float64[v for v in a.args]
     elseif _is_fill_call(a) && a.args[2] isa Real
         fill(Float64(a.args[2]), a.args[3])
     else
@@ -19262,7 +19265,8 @@ function _lower_law(lhs, rhs, who, arg, bound, unknown)
     branches = _law_branches(rhs, who)
     branches === nothing && return _parse_prior(lhs, rhs, who, arg, bound, unknown)
     conditions, laws = branches
-    arms = map(enumerate(laws)) do (i, law)
+    arms = map!(Vector{Tuple}(undef, length(laws)), eachindex(laws)) do i
+        law = laws[i]
         condition = i <= length(conditions) ? arg(conditions[i]) : true
         condition isa Real && !(condition isa Bool) && _sfail("$who: the condition " *
             "`$(conditions[i])` is a number; a condition is a `Bool`")

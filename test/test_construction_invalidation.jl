@@ -1,5 +1,89 @@
 using ReactiveKernelsPPL, Test
 
+# Adding Base methods for unrelated types discarded most of lowering and
+# binding (snag rkppl-constructi-7e06bc2a). Use a separate process so the
+# other probes cannot hide a dependency by invalidating it first.
+@testset "downstream methods preserve model construction" begin
+    fixture = raw"""
+        using ReactiveKernelsPPL, ReactiveKernels
+        model = @rkppl begin
+            a ~ Normal(0, 3)
+            b ~ Normal(0, 1)
+            sigma ~ Exponential(1)
+            y .~ Normal.(a .+ b .* x, sigma)
+        end
+        build_kernel(model(; x = [0.0, 1.0, 2.0]) | (; y = [0.2, 1.1, 1.9]))
+
+        # Positive control in the same module as the methods we count.
+        @eval ReactiveKernelsPPL _guard_call(f, xs::Vector{Any}) = f(first(xs))
+        predicate(x::Int) = x > 0
+        ReactiveKernelsPPL._guard_call(predicate, Any[1])
+
+        # Watch the construction methods that reached Base here. Counting
+        # every caller would also count invalidations inherited from older
+        # ReactiveKernels versions and broadcasts in numerical transforms.
+        const watched = (:_guard_call,
+            :_name_plate_cell, :_converted_cell_arguments, :_shape_walk!, :_integer_cell_expr,
+            :_marginalize_cell_latent, :_gibbs_reads, :_observation_rows_compatible,
+            :_sampling_graph_arguments, :StructuralPlan,
+            :_support_args, :_lower_law, :_scan_density!, :_observed_scan_law_density,
+            :_eval_value_expr, :_eval_plate_column, :_eval_type_application, :_query_bound,
+            :_array_literal_size, :_scope_namedtuple, :_complete_plate_declarations,
+            :_integer_ref_access, :_apply_subset, :_plate_column_call, :_value_matrix,
+            :_concrete_guarded_numeric_storage, :_prepare_missing_responses!,
+            :_lower_mixture_weights, :_materialize_derived_responses!,
+            :_standard_binding, :_shape_standard,
+            :_linear_extent, :_response_rows, :_observation_axes, :_largest_observed_level)
+        construction(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
+            mi.def.module === ReactiveKernelsPPL && mi.def.name in watched
+        function probe(name, ex)
+            log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+            try
+                Core.eval(Main, ex)
+            finally
+                ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+            end
+            methods = unique(mi.def.name for mi in log if construction(mi))
+            println(name, " ", isempty(methods) ? "ok" : join(methods, ", "))
+        end
+
+        struct GuardSet end
+        struct GuardSorted <: AbstractSet{Int} end
+        struct GuardDict{K,V} <: AbstractDict{K,V} end
+        struct GuardLevel{T} end
+        struct GuardArray{T,N} <: AbstractArray{T,N} end
+        struct GuardComponent <: Function end
+        probe(:control, :(predicate(::GuardSet) = false))
+        # DataStructures
+        probe(:zip, :(Base.zip(a::GuardSet, s::GuardSet...; kwargs...) = a))
+        probe(:iterate, :(Base.iterate(v::Union{Base.KeySet{<:Any,<:GuardDict},
+            Base.ValueIterator{<:GuardDict}}, state = 0) = nothing))
+        probe(:iterator_size, :(Base.IteratorSize(::Type{GuardSorted}) = Base.SizeUnknown()))
+        # CategoricalArrays
+        probe(:similar, :(Base.similar(A::Vector, ::Type{GuardLevel{T}},
+            dims::NTuple{N,Int} = size(A)) where {T,N} = Array{GuardLevel{T},N}(undef, dims)))
+        probe(:similar_type, :(Base.similar(::Type{A}, dims::Dims) where
+            {T,A<:Array{GuardLevel{T}}} = Array{GuardLevel{T}}(undef, dims)))
+        # FillArrays
+        probe(:broadcasted, :(Base.Broadcast.broadcasted(
+            ::Base.Broadcast.DefaultArrayStyle{N}, op, r::GuardArray{T,N}) where {T,N} = r))
+        # BayesianRegressionModels
+        probe(:nameof, :(Base.nameof(::GuardComponent) = :component))
+        probe(:parentmodule, :(Base.parentmodule(::GuardComponent) = Main))
+        # StaticArrays
+        probe(:prod, :(Base.prod(f, ::GuardArray; init = 1) = init))
+        probe(:maximum, :(Base.maximum(f, ::GuardArray; init = 0) = init))
+        """
+    out = read(`$(Base.julia_cmd()) --startup-file=no
+               --project=$(Base.active_project()) -e $fixture`, String)
+    rows = split(chomp(out), '\n')
+    @test length(rows) == 11
+    @test first(rows) == "control _guard_call"
+    for row in rows[2:end]
+        @test endswith(row, " ok")
+    end
+end
+
 # A package loaded after RK/RKPPL that adds a method to a Base function RK's
 # construction code calls on a value inference cannot type invalidates the
 # construction code RK's and RKPPL's images hold, so a fresh process
