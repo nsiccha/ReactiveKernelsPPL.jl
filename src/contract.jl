@@ -1192,9 +1192,23 @@ mutable struct _BindingData
     const cache_owner::ReactiveKernels._GraphBindingOwner
     const response_cell_ranks::Dict{Symbol,Int}
 end
-_BindingData(ranks = Dict{Symbol,Int}()) =
-    _BindingData(ReentrantLock(), Dict{Symbol,Any}(), WeakKeyDict{Graph,WeakRef}(),
+_BindingData(ranks = Dict{Symbol,Int}(), values = Dict{Symbol,Any}()) =
+    _BindingData(ReentrantLock(), values, WeakKeyDict{Graph,WeakRef}(),
         ReactiveKernels._GraphBindingOwner(), ranks)
+
+# Only named values and response shapes belong to the copy. Query preparation
+# registers its graphs with a fresh owner. Copying either weak table directly
+# can leave untracked WeakRefs behind after their targets are collected.
+function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
+    haskey(stackdict, data) && return stackdict[data]
+    values = lock(data.lock) do
+        Base.deepcopy_internal(data.values, stackdict)
+    end
+    # A value referring back to the binding may already have registered it.
+    get!(stackdict, data) do
+        _BindingData(Base.deepcopy_internal(data.response_cell_ranks, stackdict), values)
+    end
+end
 
 # The expanded author program is used only by native random queries. Density
 # planning, row counts and the numerical build cache do not read this field.

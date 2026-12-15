@@ -314,7 +314,7 @@ end
 
 @testset "copied graphs rebuild binding cache identities" begin
     graph = Graph()
-    owner = ReactiveKernelsPPL._BindingData()
+    owner = ReactiveKernelsPPL._BindingData(Dict(:y => 1))
     owner.values[:authored] = [1.0, 2.0]
     original = ReactiveKernels._graph_binding_cache(Dict{Any,Any}, graph, owner.cache_owner)
     original[:temporary] = [3.0, 4.0]
@@ -328,8 +328,44 @@ end
         @test ReactiveKernels._graph_binding_cache(Dict{Any,Any}, copy_graph, copy_owner.cache_owner) === cache
         @test copy_owner.values[:authored] == owner.values[:authored]
         @test copy_owner.values[:authored] !== owner.values[:authored]
+        @test copy_owner.response_cell_ranks == owner.response_cell_ranks
+        @test copy_owner.response_cell_ranks !== owner.response_cell_ranks
     end
     @test original[:temporary] == [3.0, 4.0]
+end
+
+@testset "a prepared binding can be copied again after collection" begin
+    model = @rkppl begin
+        s = support(x_fit)
+        a ~ Normal(0, 1)
+        mu = prediction(x, a, s)
+        y .~ Normal.(mu, 1)
+    end
+    calls[] = 0
+    bound = model(; x = [0.5, 1.0], x_fit = [0.2, 0.4]) | (; y = [0.1, 0.3])
+    built = build_kernel(bound)
+    u = [0.25]
+    score(plan) = Base.invokelatest(prepare_query(built, plan, :sampler), u)
+    expected = score(bound)
+    data = bound.data_values
+    @test !isempty(data.graphs)
+    @test !isempty(data.cache_owner.entries)
+
+    worker, shared = deepcopy((bound, data))
+    @test worker.data_values === shared
+    @test shared.lock !== data.lock
+    @test shared.cache_owner !== data.cache_owner
+    @test isempty(shared.graphs)
+    @test isempty(shared.cache_owner.entries)
+    GC.gc(true)
+    next_worker = deepcopy(worker)
+    @test next_worker.data_values !== shared
+    for plan in (worker, next_worker)
+        @test plan.data_values.values[:s] == data.values[:s]
+        @test score(plan) == expected
+        @test !isempty(plan.data_values.graphs)
+    end
+    @test calls[] == 1
 end
 
 @testset "discarded catalogues release graphs while live queries retain their values" begin
