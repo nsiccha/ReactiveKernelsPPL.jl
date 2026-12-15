@@ -10,6 +10,7 @@ using Test
 const _PPL_TEST_FILES = (
     "test_plate_law_shapes.jl",
     "test_centering_metadata.jl",
+    "test_warmuphmc_fit.jl",
     "test_plate_chart.jl",
     "test_covariance_cholesky.jl",
     "test_cell_dirichlet.jl",

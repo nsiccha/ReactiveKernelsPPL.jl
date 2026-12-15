@@ -1,0 +1,87 @@
+"""
+    ReactiveKernelsPPL.fit(rng, plan; chains=4, backend, initial=nothing,
+                           discrete=nothing, progress=nothing, kwargs...) -> WarmupFit
+
+Run WarmupHMC on a bound model or plan. Load WarmupHMC and, for the default
+reverse-mode backend, Enzyme. An explicit `backend` is passed to
+[`prepare_sampler`](@ref). As with a prepared query, keep the bound data
+unchanged while using the fit.
+
+`initial` is the example point for sampler preparation. Supply a packed
+vector or a complete named tuple on the model scale, as for
+[`unconstrain`](@ref). The default is a zero vector of the binding's packed
+dimension. `discrete` fixes integer parameters for the whole fit. Include
+them also in a named `initial`. WarmupHMC chooses its own starting points
+unless given `init`.
+
+Each requested chain gets a separate Xoshiro generator seeded from `rng`
+in slot order. Other keywords, including `n_draws`, `min_completed` and
+`init`, go to `WarmupHMC.completion_warmup_mcmc`. By default all chains
+must finish. A Treebars `progress` node covers preparation and sampling.
+"""
+function fit end
+
+"""
+    ReactiveKernelsPPL.WarmupFit
+
+The conditioned model and WarmupHMC output from [`fit`](@ref). `f.results`
+holds the original retained chains with their positions and diagnostics.
+`f.completion` reports on all requested slots, including omitted chains.
+Use [`restore_draws`](@ref) and [`predictive_draws`](@ref) to read draws.
+"""
+struct WarmupFit{P,B,R,C}
+    plan::P
+    built::B
+    results::R
+    completion::C
+end
+
+function Base.show(io::IO, f::WarmupFit)
+    print(io, "WarmupFit(", length(f.results), "/", f.completion.n_requested,
+        " chains, ", f.completion.n_samples, " draws)")
+end
+
+# The prepared graph may have been built in the same function as the fit.
+# Cross the world-age boundary once per chain, keeping its actual draw axis.
+function _chain_values(finish, f::WarmupFit, query)
+    reader = Base.invokelatest(ReactiveKernels.vectorize, query; batched = :unconstrained)
+    return map(f.results) do chain
+        batch = Base.invokelatest(reader, chain.posterior_position)
+        (; chain.chain_index, values = finish(batch, chain.n_samples))
+    end
+end
+
+"""
+    restore_draws(f::WarmupFit, names::Tuple{Vararg{Symbol}})
+
+Read parameters on their model supports and definitions by name, as in
+[`prepare_query`](@ref). Return one `(; chain_index, values)` per retained
+chain in `f.results` order, with the original chain index. The last axis of
+each array indexes draws. Even a single name stays keyed, so
+`restore_draws(f, (:mu,))[1].values.mu` reads the first retained chain.
+"""
+function restore_draws(f::WarmupFit, names::Tuple{Vararg{Symbol}})
+    allunique(names) || throw(ArgumentError("draw names must be distinct"))
+    query = prepare_query(f.built, f.plan, names)
+    return _chain_values(f, query) do batch, _
+        NamedTuple{names}(length(names) == 1 ? (batch,) : batch)
+    end
+end
+
+"""
+    predictive_draws(f::WarmupFit, rng)
+
+Simulate all responses once per retained draw, in `f.results` order and
+then column order, consuming one continuous stream from `rng`. Return one
+`(; chain_index, values)` per retained chain. For a response `y`,
+`values.y` has the response shape followed by a draw axis. The laws and
+restrictions are those of [`prepare_predictive`](@ref).
+"""
+function predictive_draws(f::WarmupFit, rng)
+    q = prepare_predictive(f.built, f.plan)
+    return _chain_values(f, q.kernel) do batch, n
+        draws = [predictive_draws(batch, q.targets, rng; position = k) for k in 1:n]
+        names = keys(q.targets)
+        NamedTuple{names}(map(name -> stack(draw -> draw[name], draws), names))
+    end
+end

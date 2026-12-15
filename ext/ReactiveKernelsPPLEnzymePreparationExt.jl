@@ -6,11 +6,13 @@ using DifferentiationInterface: AutoEnzyme
 using Enzyme: Reverse
 using PrecompileTools: @compile_workload
 
+_fit_backend() = AutoEnzyme(; mode = Reverse)
+
 # Include the triggers of DI's Enzyme extension and RK's Enzyme and
 # MutatingFunctions extensions so they are available during image generation.
 function _prepare_workload()
     y = [0.2, -0.1, 0.4]
-    backend = AutoEnzyme(; mode = Reverse)
+    backend = _fit_backend()
     mixture = @rkppl begin
         m ~ Normal(0, 3)
         z[axes(y, 1)] .~ Bernoulli(0.3)
