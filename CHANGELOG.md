@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.23
+
+- Mixtures of `Normal` components now promote integer and `Float32`
+  locations, scales and observations at the density call. A marginalized
+  integer can supply a component's location while retaining its integer
+  type in posterior states and draws.
+
 ## 0.2.22
 
 `build_kernel` now accepts a model input named `subject` when a repeated

@@ -10,6 +10,30 @@ struct IntegerOffsetLaw end
 end
 ReactiveKernelsPPL.sampling_distribution_graph(::Type{IntegerOffsetLaw}, args::Tuple) = integer_offset_density
 
+@testset "all-Normal mixtures promote the location, scale and observation" begin
+    model = @rkppl begin
+        s ~ Normal(0, 1)
+        y .~ MixtureModel.(vcat.(Normal.(m, scale), Normal.(0, s)), Ref([0.4, 0.6]))
+    end
+    m, scale, y = [0, 1, -1], 1.25f0, Float32[0.25, 1.5, -0.5]
+    bound = model(; m, scale) | (; y)
+    built = build_kernel(bound)
+    score = prepare_query(built, bound, :likelihood)
+    latents = prepare_discrete_latents(built, bound)
+    s = 0.8
+    weights = hcat(0.4 .* D.pdf.(D.Normal.(m, Float64(scale)), y),
+                   0.6 .* D.pdf.(D.Normal(0, s), y))
+    totals = sum(weights; dims=2)
+    probabilities = weights ./ totals
+    @test score([s]) ≈ sum(log, totals)
+    @test latents([s]).y.probabilities ≈ probabilities
+    sampler = prepare_sampler(built, bound, [s]; backend=AutoEnzyme(; mode=Enzyme.Reverse))
+    _, gradient = sampler_value_and_gradient!(sampler, zeros(1), [s])
+    @test only(gradient) ≈ -s + sum(probabilities[:, 2] .* ((y ./ s).^2 .- 1)) / s
+    @test score([-s]) == -Inf
+    @test all(isnan, latents([-s]).y.probabilities)
+end
+
 @testset "builtin mixture endpoints promote numeric ports without changing caller inputs" begin
     for family in (:Normal, :Cauchy, :StudentT)
         component = family === :StudentT ? :(StudentT.(df, a, scale)) :
