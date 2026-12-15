@@ -213,10 +213,8 @@ end
 # anything is still read element by element.
 @testset "plain-data buffers are judged by their element type" begin
     PPL = ReactiveKernelsPPL
-    scan() = PPL._FailureScan(PPL._numerical_failure_free_roots(), Base.IdSet{Any}(),
-                              Ref{Any}(nothing))
     cells = [zeros(3) for _ in 1:2048]
-    s = scan()
+    s = PPL._FailureScan(PPL._numerical_failure_free_roots())
     @test PPL._failure_free(s, cells)
     # The outer vector alone: no cell was read.
     @test length(s.seen) == 1
@@ -245,22 +243,65 @@ end
     helper = getglobal(PPL.PPLGeneratedModels, name)
     body = RGFs.RuntimeGeneratedFunction(caller, caller,
         :(x -> $(GlobalRef(PPL.PPLGeneratedModels, name))(x)))
-    @test PPL._numerical_failure_witness(body) === nothing
-    # Kept for this world: the body and the model function it calls.
-    @test haskey(PPL._BODY_ANSWERS, typeof(body))
-    @test haskey(PPL._METHOD_ANSWERS, typeof(helper))
+    wrapped = Tuple{typeof(body)}
+    @test PPL._numerical_failure_witness(wrapped) === nothing
+    # Kept for this world: the enclosing type, body and model function it calls.
+    @test haskey(PPL._TYPE_ANSWERS, wrapped)
+    @test haskey(PPL._TYPE_ANSWERS, typeof(body))
+    @test haskey(PPL._TYPE_ANSWERS, typeof(helper))
     @test PPL._numerical_failure_witness(body) === nothing
     Core.eval(PPL.PPLGeneratedModels,
         :($name(x::Int) = $(GlobalRef(caller, :_world_caller_helper))(x)))
-    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(body)))
+    witness = PPL._numerical_failure_witness(wrapped)
+    @test occursin("_world_caller_helper", repr(witness))
+    @test PPL._numerical_failure_witness(wrapped) === witness
+    @test PPL._numerical_failure_witness(body) === witness
     @test PPL._numerical_failure_possible(body)
     @test PPL._numerical_failure_possible((helper,))
-    # A body that reads a constant container is not kept.
+    # A body that reads a constant container makes its enclosing type volatile too.
     reader = RGFs.RuntimeGeneratedFunction(caller, caller, :(x -> _world_table[1](x)))
-    @test PPL._numerical_failure_witness(reader) === nothing
-    @test !haskey(PPL._BODY_ANSWERS, typeof(reader))
+    readers = Tuple{typeof(reader)}
+    @test PPL._numerical_failure_witness(readers) === nothing
+    @test !haskey(PPL._TYPE_ANSWERS, typeof(reader))
+    @test !haskey(PPL._TYPE_ANSWERS, readers)
     caller._world_table[1] = caller._world_caller_helper
+    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(readers)))
     @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(reader)))
+end
+
+@testset "type answers depend on the scan's roots and fallible entries" begin
+    PPL = ReactiveKernelsPPL
+    roots = PPL._current_failure_free_roots()
+    entries = PPL._fallible_entries()
+    T = Tuple{typeof(exp)}
+    @test PPL._failure_free_type(PPL._FailureScan(roots, entries), T)
+    # Tuple itself is in Core, but its parameter is in Base.
+    core_only = Base.IdSet{Module}((Core,))
+    @test !PPL._failure_free_type(PPL._FailureScan(core_only, entries), T)
+    @test PPL._failure_free_type(PPL._FailureScan(roots, entries), T)
+    other = PPL._FallibleEntries(Base.IdSet{Any}((typeof(exp),)), Set{Symbol}())
+    @test !PPL._failure_free_type(PPL._FailureScan(roots, other), T)
+    @test PPL._failure_free_type(PPL._FailureScan(roots, entries), T)
+end
+
+@testset "a recursive method cannot publish a partial type answer" begin
+    PPL = ReactiveKernelsPPL
+    # f calls through a tuple containing f before it reaches a fallible entry.
+    # The tuple must not remember a successful check of the unfinished f.
+    name, table = gensym(:recursive_helper), gensym(:recursive_table)
+    Core.eval(PPL.PPLGeneratedModels, quote
+        function $name(x)
+            x > 0 && return $table[1](x - 1)
+            return $(GlobalRef(ReactiveKernels, first(PPL._ODE_NAMES)))(x)
+        end
+        const $table = ($name,)
+    end)
+    helper = getglobal(PPL.PPLGeneratedModels, name)
+    wrapped = Tuple{typeof(helper)}
+    witness = PPL._numerical_failure_witness(helper)
+    @test witness === GlobalRef(ReactiveKernels, first(PPL._ODE_NAMES))
+    @test !haskey(PPL._TYPE_ANSWERS, wrapped)
+    @test PPL._numerical_failure_witness(wrapped) === witness
 end
 
 end
