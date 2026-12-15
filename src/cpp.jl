@@ -611,6 +611,14 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ordered_constrain_ker
     ReactiveKernels._CppValue(y, Vector{Float64}, true)
 end
 
+# A plain numeric C++ input has neither missing values nor a level pool.
+# DataAPI.levels therefore sorts the distinct labels. The recorded body of
+# _ppl_unique already gives first-occurrence order through RK's unique.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_levels), args)
+    labels = ReactiveKernels._cpp_call(ctx, unique, args)
+    ReactiveKernels._cpp_call(ctx, sort, Any[labels])
+end
+
 # A bound copy is its value (`_bound_value(_rkppl_value_s)` reads `s`).
 ReactiveKernels._cpp_external_call(ctx,
         ::Union{typeof(_bound_value),typeof(_bound_array_value)}, args) =

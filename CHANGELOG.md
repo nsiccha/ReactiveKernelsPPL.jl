@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.20
+
+The C++ sampler now reads `levels(g)` from plain numeric input vectors at
+run time. A grouped effect such as `z[1:length(levels(g))]` can use
+the same entry when the labels or the number of groups change.
+
 ## 0.2.19
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
