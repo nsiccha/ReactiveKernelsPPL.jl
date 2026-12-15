@@ -892,6 +892,8 @@ end
 
 # ── Plate shape-check scaling and soundness ───────────────────────────
 _plate_val_shaped(x) = x > 0 ? [1.0, 2.0] : [1.0]
+const _plate_row_calls = Ref(0)
+_plate_rows(x) = (_plate_row_calls[] += 1; fill(x, 3))
 
 function _plate_schedule_mode(bound)
     src = bound.draw_source
@@ -1120,6 +1122,20 @@ end
     @test err_br isa ContractValidationError
     @test err_br !== nothing && occursin("exp.(", sprint(showerror, err_br))
 
+    # Scheduling an invariant branch cannot run a helper in the unused arm.
+    lazy_ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            mu = use_x ? x[clamp(i, 1, 3)] : _plate_rows(a)[i]
+            y[i] ~ Normal(a + mu, 1.0)
+        end
+    end
+    d_lazy = (; use_x = true, x = [0.1, 0.2, 0.3], y = [0.0, 0.1, 0.2])
+    p_lazy = lower_rkppl(lazy_ast, d_lazy; conditioned = (:y,), mod = @__MODULE__)
+    _plate_row_calls[] = 0
+    @test _plate_schedule_mode(bind_data(p_lazy, d_lazy)) === :full
+    @test _plate_row_calls[] == 0
+
     # 2. Value-dependent `ifelse(flag[i], scalar, vector)` falls back to `:full` and refuses interior row.
     ifelse_ast = quote
         a ~ Normal(0, 1)
@@ -1133,18 +1149,28 @@ end
     @test _plate_schedule_mode(bind_data(p_if, d_br_ok)) === :full
     @test_throws ContractValidationError bind_data(p_if, merge(d_br_ok, (; flag = [true, false, true])))
 
-    # 3. Value-dependent size (`zeros(k[i])`) falls back to `:full` and catches interior mismatch.
-    zeros_ast = quote
-        a ~ Normal(0, 1)
-        @plate for i in eachindex(k)
-            r[i] = zeros(k[i]) .+ a
-            yy[i] .~ Normal.(r[i], 1.0)
+    # 3. The law must fit its left side at every row (decision 0ydpxx9).
+    # Only the middle value changes. The types and axes of all inputs stay the same.
+    @testset "value-dependent size in $expr" for (expr, v, good, bad) in (
+            (:(zeros(k[i])), nothing, 1, 3),
+            (:(first(v, k[i])), [1., 2.], 1, 2),
+            (:(last(v, k[i])), [1., 2.], 1, 2),
+            (:(diag(v, k[i])), [1. 2.; 3. 4.], 1, 0),
+            (:(vec(sum(permutedims(v, k[i]); dims = 1))), ones(2, 1), [1, 2], [2, 1]),
+            (:(min(v, k[i])), [1., 2.], [0.], [3.]))
+        ast = quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(k)
+                r[i] = $expr .+ a
+                yy[i] .~ Normal.(r[i], 1.0)
+            end
         end
+        data = (; k = fill(good, 3), yy = [[0.1], [0.2], [0.3]])
+        v === nothing || (data = merge(data, (; v)))
+        plan = lower_rkppl(ast, data; conditioned = (:yy,), mod = @__MODULE__)
+        @test _plate_schedule_mode(bind_data(plan, data)) === :full
+        @test_throws "larger than its left side" bind_data(plan, merge(data, (; k = [good, bad, good])))
     end
-    d_z_ok = (; k = [1, 1, 1], yy = [[0.1], [0.2], [0.3]])
-    p_z = lower_rkppl(zeros_ast, d_z_ok; conditioned = (:yy,), mod = @__MODULE__)
-    @test _plate_schedule_mode(bind_data(p_z, d_z_ok)) === :full
-    @test_throws "larger than its left side" bind_data(p_z, merge(d_z_ok, (; k = [1, 3, 1])))
 
     # 4. Module function whose output shape depends on value falls back to `:full` and catches interior mismatch.
     modfn_ast = quote

@@ -438,12 +438,16 @@ end
 # on the types and shapes (never numerical values) of their positional operands
 # when keyword arguments are loop-invariant. Functions with value-dependent
 # output shapes or types (zeros, ones, fill, reshape, repeat, :, range, findall,
-# filter, unique, eigen/eigvals, map, user functions) are deliberately excluded;
-# `^`, `ifelse`, `hvcat` and `getproperty` have dedicated argument checks.
+# filter, unique, eigen/eigvals, map, user functions) are deliberately excluded.
+# A function must qualify for every overload we accept here. Counts in
+# first/last, the diagonal offset and the permutation in permutedims can all
+# change axes. Selection and sorting can also change the shape of the chosen
+# element (e.g. min of two different-length vectors). Keep these out of both
+# tables, including when used as a mapping function or broadcast.
 const _SHAPE_PURE_FUNCTIONS = Set{Any}(vcat(
     Any[
         +, -, *, /, \, div, rem, mod, fld, cld, fld1, mod1,
-        min, max, minmax, clamp, hypot, copysign, flipsign, fma, muladd,
+        hypot, copysign, flipsign, fma, muladd,
         ==, !=, <, <=, >, >=, isequal, isless, !, ~, &, |, xor,
         abs, abs2, sign, signbit, inv, sqrt, cbrt, exp, exp2, exp10, expm1,
         log, log2, log10, log1p, sin, cos, tan, csc, sec, cot,
@@ -455,18 +459,18 @@ const _SHAPE_PURE_FUNCTIONS = Set{Any}(vcat(
         isnan, isinf, isfinite, iszero, isone, iseven, isodd,
         zero, one, oneunit, float, real, imag, conj, angle, complex,
         Float64, Float32, Float16, Int, Int64, Int32, Int16, Int8, UInt, Bool,
-        sum, prod, minimum, maximum, extrema, any, all, count,
-        vec, permutedims, vcat, hcat, cat, stack,
-        length, size, ndims, eltype, first, last, only, copy, collect,
-        eachrow, eachcol, reverse, sort, cumsum, cumprod, diff, Ref, identity, tuple,
+        sum, prod, any, all, count,
+        vec, vcat, hcat, cat, stack,
+        length, size, ndims, eltype, only, copy,
+        eachrow, eachcol, reverse, cumsum, cumprod, diff, Ref, identity, tuple,
     ],
     _shape_module_funcs(LinearAlgebra, (
-        :dot, :norm, :normalize, :det, :logdet, :logabsdet, :tr, :diag,
+        :dot, :norm, :normalize, :det, :logdet, :logabsdet, :tr,
         :adjoint, :transpose, :pinv, :cholesky, :svd, :qr, :lu, :kron, :cross,
         :triu, :tril, :Symmetric, :Hermitian, :LowerTriangular, :UpperTriangular,
         :UnitLowerTriangular, :UnitUpperTriangular, :Diagonal,
     )),
-    _shape_module_funcs(Statistics, (:mean, :var, :std, :median, :cor, :cov)),
+    _shape_module_funcs(Statistics, (:mean, :var, :std, :cor, :cov)),
     _shape_module_funcs(LogExpFunctions, (
         :logistic, :logit, :log1pexp, :log1mexp, :logexpm1, :logaddexp, :logsubexp,
         :softplus, :invsoftplus, :logsumexp, :softmax, :logsoftmax,
@@ -487,8 +491,8 @@ const _SHAPE_PURE_FUNCTIONS = Set{Any}(vcat(
 
 # Reductions that accept an optional mapping function as their first argument.
 const _SHAPE_REDUCTION_FUNCTIONS = Set{Any}(Any[
-    sum, prod, minimum, maximum, extrema, any, all, count,
-    Statistics.mean, Statistics.var, Statistics.std, Statistics.median,
+    sum, prod, any, all, count,
+    Statistics.mean, Statistics.var, Statistics.std,
 ])
 
 const _SHAPE_INT_ARITH_FUNCTIONS = Set{Any}(Any[
@@ -673,9 +677,10 @@ function _shape_slice_endpoint_spec(ex, index::Symbol, index_is_int::Bool,
         v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) && return v
         return _SHAPE_EVAL_FAILED
     end
-    # Fall back to invariant integer expression (outside plate locals).
-    if all(s -> s !== index && !haskey(local_class, s), _expr_value_symbols(ex))
-        v = _shape_eval_invariant(ex, outer_lookup)
+    # Scheduling visits both arms of a lazy branch. An invariant call at
+    # either endpoint must still wait for the cell to select that arm.
+    if ex isa Symbol && ex !== index && !haskey(local_class, ex)
+        v = _shape_read(outer_lookup, ex)
         v isa Integer && !(v isa Bool) && return Int(v)
     end
     return _SHAPE_EVAL_FAILED
@@ -736,11 +741,10 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
             c_base === :invariant || return :value_dependent
             idx_inv = all(a -> a === :(:) || analyze_expr(a; endpoints = true) === :invariant, idxs)
             idx_inv && return :invariant
-            # Base must resolve purely in the outer scope (never a shadowing plate local).
-            any(s -> haskey(local_class, s) || s in extra_ints || s === index,
-                _expr_value_symbols(base)) && return :value_dependent
-            val_base = _shape_eval_invariant(base, outer_lookup)
-            val_base === _SHAPE_EVAL_FAILED && return :value_dependent
+            # Inspect an outer value without executing a computed base such
+            # as f(x)[i]. The enclosing branch may never select that call.
+            base isa Symbol && !haskey(local_class, base) || return :value_dependent
+            val_base = _shape_read(outer_lookup, base)
             val_base === _SHAPE_UNKNOWN && return :invariant
             if _shape_is_uniform_array(val_base)
                 cls = :shape_fixed
@@ -840,6 +844,10 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
                 elseif f === Base.hvcat
                     return length(pos) >= 1 && analyze_expr(pos[1]; endpoints) === :invariant ?
                         cls : :value_dependent
+                elseif f === min || f === max || f === clamp
+                    # Preserve the fast path for scalar integer index calculations.
+                    return _shape_is_scalar_int_expr(ex, index, index_is_int, outer_lookup,
+                        local_class, int_locals, extra_ints) ? cls : :value_dependent
                 end
             else
                 if f === Base.:^
@@ -900,7 +908,8 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
             cls = :invariant
             for a in ex.args[2:end]
                 cls = _shape_join_class(cls, analyze_expr(a; endpoints))
-                cls === :value_dependent && return :value_dependent
+                # Extracting a key would read rows in the unselected arm.
+                cls in (:keyed, :value_dependent) && return :value_dependent
             end
             return cls
         end
