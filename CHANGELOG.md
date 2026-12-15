@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.29
+
+- Fixed a binding error for dotted observations such as
+  `y[i] .~ LogDensity.(score, mu[i], scale)` inside a `@plate`. Shape checks
+  preserve the constructor's module and still check each argument against
+  the observation's axes.
+
 ## 0.2.28
 
 - Lowering now reports an undefined name required by a generated statement

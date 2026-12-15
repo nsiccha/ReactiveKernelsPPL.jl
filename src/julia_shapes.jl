@@ -273,7 +273,9 @@ struct _ShapeExpr
 end
 
 struct _ShapeLawArgNode
-    head::Symbol
+    # Keep the call head intact, including GlobalRefs and qualified expressions.
+    # Only a bare built-in spelling selects its probability argument checks.
+    head::Any
     items::Vector{Any}
 end
 
