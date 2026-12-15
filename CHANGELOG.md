@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.34
+
+- `frozen_values(bound, :X)` now saves a named matrix built at binding
+  from `X = hcat(a, b)`. Rebinding can omit columns used only to build
+  `X`. A column also read directly still takes its current value, including
+  when passed to a prepared query at each call.
+
 ## 0.2.33
 
 - `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps

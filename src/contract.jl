@@ -9590,6 +9590,19 @@ _bound_module_data_names(plan::StructuralPlan) =
         Set{Symbol}(n for n in _module_data_names(plan) if haskey(plan.columns, n))
     end
 
+# Named definitions for dependency analysis. A value matrix's recipe lives
+# in the matrix table. It reads its operands whole, and an intercept adds
+# no input. This describes reads only: _value_matrix builds the actual value.
+function _binding_dependencies(plan::StructuralPlan, value_matrices)
+    defs = Pair{Symbol,Any}[d.name => d.expr for d in _definitions(plan)]
+    for m in plan.matrices
+        m.name in value_matrices || continue
+        push!(defs, m.name => Expr(:call, GlobalRef(Base, :hcat),
+            (c for c in m.columns if c !== nothing)...))
+    end
+    return defs
+end
+
 """Model-level data inputs of `plan`: raw columns of `raw` read only as
 whole values. A read is whole inside an argument of an undotted module
 call (`f(gx)`, at any depth) or of a built-in reduction (`mean(gx)`, as
@@ -9621,18 +9634,8 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
             :number_arguments, :observation_names) && continue
         _drop_held_names!(unused, getfield(plan, f))
     end
-    defs = Pair{Symbol,Any}[a.name => a.expr for a in plan.assignments]
-    append!(defs, Pair{Symbol,Any}[d.name => d.expr for d in plan.derived])
-    # A value matrix is a data-only definition, even when its hcat recipe
-    # lives in the matrix table. Its consumers determine its observation
-    # axis; construction reads the source columns whole. Keep this edge in
-    # the same dependency analysis as ordinary data-only definitions.
     value_matrices = _value_design_matrix_names(plan)
-    for m in plan.matrices
-        m.name in value_matrices || continue
-        push!(defs, m.name => Expr(:call, GlobalRef(Base, :hcat),
-            (c for c in m.columns if c !== nothing)...))
-    end
+    defs = _binding_dependencies(plan, value_matrices)
     # Scalar, declared-array and latent-plate prior arguments are model values.
     # Propagate that context through their definitions just as for a
     # module-call argument; their raw data have no observation axis.
@@ -10489,6 +10492,10 @@ function _materialize_value_matrices!(plan::StructuralPlan,
         haskey(columns, m.name) && throw(ContractValidationError(
             "[bind] column $(m.name) is computed by the model " *
             "(`$(m.name) = hcat(...)`) — drop it from bind_data"))
+        if haskey(plan.frozen.values, m.name)
+            columns[m.name] = plan.frozen.values[m.name]
+            continue
+        end
         datacols = Symbol[c for c in m.columns if c !== nothing]
         isempty(datacols) && throw(ContractValidationError(
             "[bind] matrix $(m.name) has no data column to size its " *
@@ -10501,7 +10508,18 @@ function _materialize_value_matrices!(plan::StructuralPlan,
                 "[bind] matrix $(m.name): column $c must be a vector, got " *
                 "$(summary(columns[c]))"))
         end
-        columns[m.name] = _value_matrix(m, c -> columns[c])
+        # A definition downstream of this matrix can itself be frozen.
+        # Its exclusive inputs have shapes only, so keep the matrix's shape
+        # without asking hcat to read any of their elements.
+        absent = findfirst(c -> columns[c] isa _Absent, datacols)
+        if absent === nothing
+            columns[m.name] = _value_matrix(m, c -> columns[c])
+        else
+            source = columns[datacols[absent]]
+            width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
+            columns[m.name] = _absent_like(_absent_source(source), Float64,
+                (size(source, 1), width))
+        end
     end
     return names
 end
