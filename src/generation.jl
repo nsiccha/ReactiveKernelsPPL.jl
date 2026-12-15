@@ -1336,6 +1336,16 @@ function _draw_records(cell, captures, indices)
     collect(T, Base.Generator(ReactiveKernels._PackedComprehensionElement(cell, captures), indices))
 end
 
+# Resolve a stream once for the whole site, before its law draws any elements.
+# The sequential stream is already private to this invocation of the query.
+_member_rng(rng, ::Nothing, site, i) = rng
+function _member_rng(rng, choose, site, i)
+    stream = choose(site, i)
+    return isnothing(stream) ? rng : copy(stream)
+end
+
+_draw_site_name(paths, n) = haskey(paths, n) ? Symbol(join(paths[n], '.')) : n
+
 # Draw a record in one invocation of the cell. Only columns read outside
 # this plate leave the cell. Selecting another local projects that same row.
 function _draw_plate_values(defs, declaration_order, outputs, mod, names, rng, cells)
@@ -1357,7 +1367,7 @@ end
 # The record cell of one plate that returns the columns `exports`: its body,
 # the enclosing names it reads, and the indices it runs over. A nested
 # plate's cell is added to `cells`.
-function _draw_plate_cell(plate, exports, mod, names, rng, cells)
+function _draw_plate_cell(plate, exports, mod, names, rng, cells; member_rng = nothing, paths = nothing)
     loop = _plate_loop(plate)
     index, domain = loop.args[1].args
     columns = _draw_plate_columns(loop)
@@ -1394,14 +1404,25 @@ function _draw_plate_cell(plate, exports, mod, names, rng, cells)
             part == 2 && push!(flatten, site)
         end
     end
+    # Only ordinary sampled columns directly in this plate have one member
+    # index. Recover their authored names before emitting the cell's locals.
+    columns_by_local = member_rng === nothing ? nothing : Dict(v => k for (k, v) in locals)
     lines = _draw_lines(projected, union(keys(cell_defs), keys(nested), keys(scans)); order) do n
         haskey(nested, n) && return nested[n]
         haskey(scans, n) && return scans[n]
-        _draw_rhs(cell_defs[n], n, mod, cell_names, rng)
+        st = cell_defs[n]
+        stream = rng
+        if member_rng !== nothing && haskey(columns_by_local, n) && !Meta.isexpr(st, :(=))
+            site = _draw_site_name(paths, columns_by_local[n])
+            stream = Expr(:call, GlobalRef(@__MODULE__, :_member_rng), rng, member_rng, QuoteNode(site), index)
+        end
+        _draw_rhs(st, n, mod, cell_names, stream)
     end
     body = Expr(:block, lines..., Expr(:tuple, projected...))
     reads = _closure_reads(Expr(:->, index, body))
-    captures = sort!(collect(intersect(reads, union(names, (rng,), first.(cells)))); by=string)
+    available = union(names, (rng,), first.(cells))
+    member_rng === nothing || push!(available, member_rng)
+    captures = sort!(collect(intersect(reads, available)); by=string)
     indices = _resolve_module_calls(_draw_axis_expr(domain), mod, names, :plate)
     return (; index, body, captures, indices, flatten)
 end
@@ -1491,7 +1512,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         # what the outputs read, so a quantity that is not asked for, and that
         # none asked for reads, is neither drawn nor computed.
         author = n -> get(paths, n, (n,))
-        dotted = n -> Symbol(join(author(n), '.'))
+        dotted = n -> _draw_site_name(paths, n)
         listed = Set{Symbol}(outputs)
         for n in src.generated
             haskey(paths, n) || !_internal_name(n) || continue
@@ -1517,6 +1538,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     quantities = union(Set{Symbol}(src.generated), drawn)
     prior || foreach(n -> _draw_label!(labels, n, (n,), quantities, paths), src.generated)
     rng = gensym(:rng)
+    member_rng = prior ? nothing : gensym(:member_rng)
     data = gensym(:inputs)
     params = gensym(:parameters)
     inputs = Symbol[]
@@ -1614,7 +1636,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         columns = filter(n -> n in needed && fitted_plates[n] === plate,
             _draw_plate_columns(_plate_loop(plate)))
         isempty(columns) && continue
-        cell = _draw_plate_cell(plate, columns, src.mod, names, rng, cells)
+        cell = _draw_plate_cell(plate, columns, src.mod, names, rng, cells; member_rng, paths)
         rows = _draw_plate_records!(plates, cell, columns, cells)
         # One label for every cell: an error is not caught per cell.
         prior || _draw_label!(labels, rows, columns, quantities, paths)
@@ -1635,7 +1657,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             (Expr(:(=), first(cell), Expr(:ref, Expr(:., bundle, QuoteNode(:cells)), k))
              for (k, cell) in enumerate(cells))...)
     end
-    arguments = prior ? Expr(:tuple, rng, bundle) : Expr(:tuple, rng, bundle, params)
+    arguments = prior ? Expr(:tuple, rng, bundle) : Expr(:tuple, rng, bundle, params, member_rng)
     expr = Expr(:->, arguments, Expr(:block, lines..., result))
     if prior
         # A prior draw draws every site, so a site without a draw refuses now.
@@ -1680,6 +1702,14 @@ authored name, drawn in dependency order and once per `@plate` cell, using a
 copy of the RNG. A model with nothing observed has no coordinates: call
 `q(Float64[], rng)`, or use [`prepare_prior`](@ref).
 
+Pass `member_rng = choose` to either call to give each member of a plate
+its own stream. For each required `~` or `.~` site directly inside a single
+`@plate`, the query calls `choose(site, i)` once per member. `site` is the
+symbol from `authored_roles`, including a repeated submodel's dotted path,
+and `i` is the plate index. Return a generator to draw the whole value from
+a copy of it, or `nothing` to continue on the shared stream. Draws outside
+the plate, nested plates and recurrences use the shared stream.
+
 A `draw` that also names generated sampled sites supplies their values: the
 query reads them, draws the other sites from them and recomputes every
 generated definition. A value drawn on one binding, such as a new group's
@@ -1712,25 +1742,26 @@ function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
     stream = copy(rng)
     return Base.invokelatest(map, _ -> _prior_draw(q, stream), 1:count)
 end
-(q::_NativeDrawQuery{:generated})(u::AbstractVector, rng) = q(constrain(q.layout, u), rng)
+(q::_NativeDrawQuery{:generated})(u::AbstractVector, rng; member_rng = nothing) =
+    q(constrain(q.layout, u), rng; member_rng)
 _retained_count(x) = Int(x isa RetainedRows)
 _retained_count(x::NamedTuple) = sum(_retained_count, values(x); init=0)
-function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng)
+function (q::_NativeDrawQuery{:generated})(draw::NamedTuple, rng; member_rng = nothing)
     given = Tuple(n for n in q.sites
         if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
     values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
     partial = Tuple(n for n in given if values[n] isa RetainedRows)
     length(partial) == _retained_count(draw) || throw(ArgumentError(
         "RetainedRows must name a generated sampled site, not a fitted value or definition"))
-    isempty(given) && return _generated_draw(q, draw, (;), rng)
+    isempty(given) && return _generated_draw(q, draw, (;), rng, member_rng)
     variant = lock(q.lock) do
         get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, partial,
             selection = q.selection), q.variants, (given, partial))
     end
-    return _generated_draw(variant, draw, values, rng)
+    return _generated_draw(variant, draw, values, rng, member_rng)
 end
-_generated_draw(q, draw, given, rng) = _draw_values(q, Base.invokelatest(q.program, copy(rng),
-    q.inputs, merge(_flat_draw_values(q.layout, draw), given)))
+_generated_draw(q, draw, given, rng, member_rng) = _draw_values(q, Base.invokelatest(q.program,
+    copy(rng), q.inputs, merge(_flat_draw_values(q.layout, draw), given), member_rng))
 
 """
     authored_roles(source) -> (; observed, fitted, generated, unreached)
@@ -1760,7 +1791,7 @@ function authored_roles(plan::StructuralPlan)
     paths = _scope_name_paths(src.scopes)
     order = _authored_names!(Symbol[], Dict{Symbol,Any}(), src.model.args)
     pick(names) = (set = Set{Symbol}(names);
-        Symbol[haskey(paths, n) ? Symbol(join(paths[n], '.')) : n
+        Symbol[_draw_site_name(paths, n)
             for n in order if n in set && (haskey(paths, n) || !_internal_name(n))])
     return (; observed = pick(src.observed), fitted = pick(src.fitted),
         generated = pick(src.generated), unreached = pick(src.unreached))

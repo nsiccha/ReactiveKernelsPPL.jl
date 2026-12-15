@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.29
+
+Queries from `prepare_generated` accept
+`member_rng = (site, i) -> streams[site][i]`. Giving each plate member its
+own stream keeps its draws reproducible when another member's array changes
+length. Omit the keyword or return `nothing` to use the shared stream.
+
 ## 0.2.28
 
 - Lowering now reports an undefined name required by a generated statement

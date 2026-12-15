@@ -115,6 +115,45 @@ draws from the unweighted law. A `restricted(...)` whose mass is a constant
 draws from the truncated law too. One whose mass moves with a sampled value
 is a likelihood term, so what it reads is fitted.
 
+## Independent streams for plate members
+
+By default, every draw advances the same private copy of `rng`. If one
+member needs a longer array, the next member starts later in that stream.
+To reproduce the second member's draws across designs, give each member
+its own generator.
+
+```@example generated
+effects = @rkppl begin
+    @plate for i in eachindex(mu)
+        z[i] .~ Normal.(mu[i], 1)
+    end
+end
+streams = Dict(:z => [Xoshiro(11), Xoshiro(23)])
+function redraw(n)
+    bound = effects(; mu = [zeros(n), zeros(3)])
+    q = prepare_generated(bound, (:z,))
+    q((;), Xoshiro(17); member_rng = (site, i) -> streams[site][i]).z
+end
+long, short = redraw(4), redraw(0)
+@assert long[2] == short[2]
+(long, short)
+```
+
+Both `q(draw, rng; member_rng = choose)` and `q(u, rng; member_rng = choose)`
+call `choose(site, i)` once per required sampled site and member, even for
+an empty array. The query draws the whole value from a copy of the returned
+generator. Return `nothing` to use the shared stream for that draw. Supplied
+values and sites the query never reads skip the lookup.
+
+`site` is the symbol listed by `authored_roles`, including a repeated
+submodel's dotted name such as `Symbol("sensors.group.z")`. The index `i`
+is the value of the plate loop variable. If members can change order, use
+`i` to look up a stable member identifier. Include the site, identifier
+and draw number in your choice of stream to distinguish repeated draws.
+
+The lookup applies to `~` and `.~` directly inside one layer of `@plate`.
+Top-level draws, nested plates and `@scan` recurrences keep the shared stream.
+
 ## Keeping part of a correlated row
 
 Suppose a fit has one pair of effects per level A, B and D. The design
