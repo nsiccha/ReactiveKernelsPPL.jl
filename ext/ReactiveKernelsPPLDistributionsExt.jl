@@ -3,6 +3,7 @@ module ReactiveKernelsPPLDistributionsExt
 import Distributions
 import ReactiveKernelsPPL
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
+using LinearAlgebra: LowerTriangular, Symmetric, cholesky
 using LogExpFunctions: logistic
 using PrecompileTools: @compile_workload
 
@@ -92,6 +93,48 @@ function _mvt_cholesky(nu, mu, L)
     return Distributions.MvTDist(nu, mu, L * L')
 end
 ReactiveKernelsPPL._generation_constructor(::Val{:MvTDistCholesky}) = _mvt_cholesky
+
+# Order the retained margins first. In this Cholesky factor, the leading
+# block recovers their standardized values, the lower left block shifts the
+# conditional mean and the trailing block colors the independent residual.
+function ReactiveKernelsPPL._row_drawer(d::Union{Distributions.MvNormal,Distributions.GenericMvTDist},
+        r, kept, fresh)
+    length(d) == size(r.values, 2) ||
+        throw(DimensionMismatch("row law and RetainedRows have different widths"))
+    student = d isa Distributions.GenericMvTDist
+    student || r.weights === nothing ||
+        throw(ArgumentError("RetainedRows weights apply only to Student-t rows"))
+    mu = Distributions.mode(d)
+    S = student ? Distributions.scale(d) : Distributions.cov(d)
+    order = vcat(kept, fresh)
+    L = cholesky(Symmetric(S[order, order])).L
+    a, b = 1:length(kept), length(kept)+1:length(d)
+    regression = L[b, a] / LowerTriangular(L[a, a])
+    residual = LowerTriangular(L[b, b])
+    center, offset = mu[kept], mu[fresh]
+    function draw(rng, i)
+        T = promote_type(eltype(d), eltype(r.values))
+        ismissing(i) && return Vector{T}(ReactiveKernelsPPL.sampling_draw(rng, d))
+        value = Vector{T}(undef, length(d))
+        value[kept] = r.values[i, kept]
+        isempty(fresh) && return value
+        # A fitted t mixture scales the covariance of the whole row. The
+        # common multiplier cancels from the regression, but not the noise.
+        scale = if d isa Distributions.GenericMvTDist
+            r.weights === nothing && throw(ArgumentError(
+                "partially retained Student-t rows need fitted variance weights"))
+            w = r.weights[i]
+            w isa Real && isfinite(w) && w > 0 ||
+                throw(ArgumentError("RetainedRows weight at row $i must be finite and positive"))
+            sqrt(w)
+        else
+            one(eltype(d))
+        end
+        location = offset + regression * (value[kept] - center)
+        value[fresh] = location + scale * (residual * randn(rng, eltype(d), length(fresh)))
+        return value
+    end
+end
 
 # Structural mappings consume authored arguments without evaluating them.
 # Defaults and Gamma's scale parameter follow the resolved Julia constructor.

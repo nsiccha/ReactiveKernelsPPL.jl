@@ -51,6 +51,7 @@ Modules = [ReactiveKernelsPPL]
 Public = false
 Private = true
 Filter = f -> f === Main.ReactiveKernelsPPL.adaptive_centering_problem ||
+    f === Main.ReactiveKernelsPPL.RetainedRows ||
     f === Main.ReactiveKernelsPPL.LinkFunction
 ```
 

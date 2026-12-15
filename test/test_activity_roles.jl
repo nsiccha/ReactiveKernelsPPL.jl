@@ -592,6 +592,65 @@ end
     @test_throws ArgumentError prepare_generated(plan_of(unbounded() | (; y = 0.1)))(Float64[], Xoshiro(1))
 end
 
+@rkppl joint_effects(g, K, eta) = begin
+    tau[1:K] .~ Exponential.(1)
+    L ~ LKJCholesky(K, eta)
+    eachrow(b[1:length(levels(g)), 1:K]) .~ MvNormalCholesky(zeros(K), tau .* L)
+    return b
+end
+
+@testset "retain physical effects when a design replaces one level" begin
+    fit_model = @rkppl begin
+        tau[1:2] .~ Exponential.(1)
+        L ~ LKJCholesky(2, 2.0)
+        z[1:n, 1:2] .~ Normal.(0, 1)
+        b = z * transpose(tau .* L)
+        y ~ Normal(sum(b), 1)
+    end
+    fit = plan_of(fit_model(; n=3) | (; y=0.1))
+    built = build_kernel(fit)
+    u = fill(0.13, built.layout.total)
+    point = constrain(built.layout, u)
+    bfit = Base.invokelatest(prepare_query(built, fit, (:b,)), u)
+    @test bfit ≈ point.z * transpose(point.tau .* point.L)
+    before = density_and_gradient(fit, u)
+    original = deepcopy((u, point, bfit))
+    @test isempty(authored_roles(fit).generated)
+
+    # Fitted levels A,B,D. Prediction uses A,B,C. Only the second margin
+    # is redrawn at matches, and both occurrences of C read the same row.
+    model = @rkppl begin
+        block ~ joint_effects(g, 2, 2.0)
+        a = block[ia, 1]
+        b = block[ib, 2]
+        alpha ~ Normal(0, 1)
+        mu = alpha .+ b
+        y .~ Normal.(mu, 1)
+    end
+    design = model(; g=["A","B","C"], ia=[1,1,2,2], ib=[2,3,3])
+    q = prepare_generated(design, (:block, :a, :b, :mu))
+    b = PPL.RetainedRows(bfit, [1, 2, missing], [1])
+    hyper = (; point.tau, point.L)
+    supplied = (; block=(; hyper..., b), alpha=3.0)
+    draw = q(supplied, Xoshiro(311))
+    @test draw.block.tau == point.tau && draw.block.L == point.L
+    @test draw.a == bfit[[1,1,2,2], 1]
+    @test draw.b == draw.block.b[[2,3,3], 2]
+    @test draw.mu == 3.0 .+ draw.b
+    @test draw.b[2] == draw.b[3]
+    @test prepare_generated(design, (:block,))(supplied, Xoshiro(311)).block == draw.block
+    # Omitting the site redraws every row, even the matched ones.
+    fresh = q((; block=hyper, alpha=3.0), Xoshiro(311))
+    F = point.tau .* point.L
+    rng = Xoshiro(311)
+    @test fresh.block.b == stack([rand(rng, MvNormal(zeros(2), F * F')) for _ in 1:3]; dims=1)
+    @test_throws ArgumentError q((; block=hyper, alpha=b), rng)
+    @test_throws ArgumentError q((; block=hyper, alpha=2.0, mu=b), rng)
+    @test_throws ArgumentError prepare_generated(fit)((; point..., b), rng)
+    @test (u, point, bfit) == original
+    @test density_and_gradient(fit, u) == before
+end
+
 @testset "a draw that names a generated site supplies its value" begin
     m = @rkppl begin
         tau ~ Exponential(1)

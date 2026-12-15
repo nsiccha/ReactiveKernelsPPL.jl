@@ -111,6 +111,46 @@ draws from the unweighted law. A `restricted(...)` whose mass is a constant
 draws from the truncated law too. One whose mass moves with a sampled value
 is a likelihood term, so what it reads is fitted.
 
+## Keeping part of a correlated row
+
+Suppose a fit has one pair of effects per level A, B and D. The design
+uses A, B and C. The matrices have the same size, but copying the fitted
+matrix would assign D's effects to C.
+
+Use the physical row law on a design with the responses unconditioned.
+Supply the fitted scales and correlation factor. Give each design row its
+fitted row index or `missing` for a new level. Here we retain the first
+effect for A and B and draw their second effects given the first.
+
+```@example retained
+using ReactiveKernelsPPL, Distributions, Random
+effects = @rkppl begin
+    tau[1:2] .~ Exponential.(1)
+    L ~ LKJCholesky(2, 2.0)
+    eachrow(b[1:n, 1:2]) .~ MvNormalCholesky(zeros(2), tau .* L)
+    second = b[index, 2]
+end
+q = prepare_generated(effects(; n=3, index=[2, 3, 3]), (:b, :second))
+bfit = [0.4 -0.5; -1.0 0.3; 1.2 0.8]
+b = ReactiveKernelsPPL.RetainedRows(bfit, [1, 2, missing], [1])
+draw = q((; tau=[1.0, 2.0], L=[1.0 0.0; 0.6 0.8], b), Xoshiro(311))
+@assert draw.b[1:2, 1] == bfit[1:2, 1]
+@assert draw.second == draw.b[[2, 3, 3], 2]
+draw
+```
+
+Both reads of C use the same fresh joint row. Omit `b` to redraw every
+level, including A and B. For a non-centred fit, query its computed `b`
+at the fitted point with `prepare_query`. Apply the map to this physical
+matrix where the design samples `b`. The fitted model's standardized
+coordinates have different conditional laws.
+
+For `MvTDistCholesky(nu, mu, F)`, pass `weights=wfit` to `RetainedRows`.
+Each partially retained row uses its fitted variance multiplier from
+`wfit` in fitted row order. Given that weight, the row is Gaussian with
+mean `mu` and covariance `wfit[i] * F * F'`. A new row draws jointly from
+the Student-t law with one fresh multiplier shared by all columns.
+
 ## Prior draws
 
 `prepare_prior(bound)` draws every unobserved sampled site of a bound model
