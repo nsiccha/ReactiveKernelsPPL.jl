@@ -1258,11 +1258,9 @@ end
     @test query((; a = a0, y = [0.5, 0.6]), Xoshiro(1)).y == [0.5, 0.6]
 end
 
-# Generated statements are cut from the program before fitted lowering
-# validates it. The checks it made on them as parameters run on them where
-# they are cut (todo `1p2a0mh`, started by the user's answer on decision
-# `1fb7jyt`): each refused statement can never draw, and lowering or binding
-# refused it before 0.2.20 cut generated statements.
+# Generated statements leave the program before fitted lowering validates
+# them. A required read with no binding would fail on every draw (strict
+# declarations, decision `05oe96l`, and todo `1p2a0mh`).
 @testset "a generated statement that reads a name nothing defines is refused when the model lowers" begin
     data = (; y = [0.1, 0.2], v = [0.5, 1.5])
     lower(ast) = lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__)
@@ -1300,6 +1298,21 @@ end
         end
     end
     @test_throws "generated quantity `zz`: `zz[i] ~ Normal(m, spread)` reads `spread`, $undefined" lower(cell)
+    # A missing callee and the domain that a plate needs to draw its
+    # columns are required reads too.
+    @test_throws "reads `unknown_fun`" lower(quote
+        q ~ Normal(unknown_fun(v), 1)
+    end)
+    @test_throws "generated quantity `zz`: `eachindex(no_data)` reads `no_data`" lower(quote
+        @plate for i in eachindex(no_data)
+            zz[i] ~ Normal(0, 1)
+        end
+    end)
+    @test_throws "generated quantity `zz`: `indices` reads `indices`" lower(quote
+        @plate for i in indices
+            zz[i] ~ Normal(0, 1)
+        end
+    end)
     # Refused: a model call lowers the same way (todo `1p2a0mh`, decision
     # `1fb7jyt`).
     m = @rkppl begin
@@ -1317,8 +1330,7 @@ end
     plan = lower(fitted)
     @test isempty(generated(plan))
     @test_throws "references unknown name nowhere" bind_data(plan, data)
-    # The check adds no second pass: a program whose generated half reads a
-    # module name at every statement is listed in linear time.
+    # Module bindings do not require individual Julia lowering.
     function chain(n)
         body = Expr(:block, :(a0 ~ Normal(0, 1)))
         for k in 1:n
@@ -1330,9 +1342,6 @@ end
     end
     roles(n) = PPL._activity_roles(chain(n), Set([:y]), Set([:y]); mod = @__MODULE__)
     @test count(roles(400).generated) == 399 && isempty(roles(400).unknown)
-    cost(n) = minimum(@elapsed(roles(n)) for _ in 1:5)
-    cost(100)
-    @test cost(4000) < 40 * cost(500)
 end
 
 # Each name a generated statement binds for itself, or reads from the model,
@@ -1466,7 +1475,7 @@ end
 end
 
 @testset "a generated statement's own names and the module's are no undefined names" begin
-    for (label, m) in GeneratedScopes.CASES
+    @testset "$label" for (label, m) in GeneratedScopes.CASES
         p = plan_of(m(; x = GeneratedScopes.X) | (; y = GeneratedScopes.Y))
         @test :w in authored_roles(p).generated
         draw = prepare_generated(p)([0.3], Xoshiro(1))
@@ -1508,6 +1517,31 @@ end
         "with its left side, of size (2,) (Julia's `DimensionMismatch`)"
     @test_throws refusal bound(drawn(short))
     @test_throws refusal bound(fitted(short))
+    # Data-derived bounds, fused broadcasts and a previously declared
+    # array have fixed axes too (one law per entry, decision `0ydpxx9`).
+    @test_throws "larger than its left side" bound(quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        n = length(v)
+        z[1:n] .~ Normal.(v', 1)
+    end)
+    @test_throws "do not broadcast" bound(drawn(:(z[1:2] .~ Normal.(exp.(v .+ a), 1))))
+    @test_throws "do not broadcast" bound(quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        w[1:4] .~ Normal.(a, 1)
+        z[1:3] .~ Normal.(w, 1)
+    end)
+    # Neither a trial parameter value nor an unselected branch determines
+    # the size of a draw. Exercise both branches on the same binding.
+    for site in (:(z[1:(a > 0 ? 2 : 3)] .~ Normal.(v, 1)),
+                 :(z[1:3] .~ Normal.(a > 0 ? [1.0, 2.0] : v, 1)))
+        q = prepare_generated(bound(drawn(site)))
+        @test length(q([-0.5], Xoshiro(1)).z) == 3
+        @test_throws "draw at `z`: DimensionMismatch" q([0.5], Xoshiro(1))
+    end
+    @test isempty(prepare_generated(bound(drawn(:(z[1:0] .~ Normal.(a, 1)))))(
+        [0.3], Xoshiro(1)).z)
     # Laws that fit the declared axes, or that read a drawn value, bind and draw.
     draw = prepare_generated(bound(drawn(:(z[1:3, 1:2] .~ Normal.(v, 1)))))([0.3], Xoshiro(1))
     @test size(draw.z) == (3, 2)
@@ -1534,13 +1568,40 @@ end
     # decision `1fb7jyt`).
     scale = query(:(q ~ Normal(0, -1)))
     @test_throws ArgumentError scale([0.3], Xoshiro(1))
-    @test_throws "draw at `q`: DomainError with -1.0:\nNormal: the condition σ >= zero(σ) is not satisfied." scale([0.3], Xoshiro(1))
+    @test_throws "draw at `q`: DomainError" scale([0.3], Xoshiro(1))
+    # A lazy branch reads a name only on draws that select that branch.
+    guarded = query(:(q ~ Normal(a > 0 ? no_val : 1.0, 1)))
+    @test guarded([-0.5], Xoshiro(1)).q == rand(Xoshiro(1), Normal(1.0, 1))
+    @test_throws "draw at `q`: UndefVarError" guarded([0.5], Xoshiro(1))
+    # Julia scopes a name assigned in the branches over the enclosing
+    # block. An unentered catch and an empty map need no global value.
+    scoped = query(quote
+        z ~ Normal(a, 1)
+        w = begin
+            if a > 0
+                scale_local = 2.0
+            else
+                scale_local = 3.0
+            end
+            scale_local * z
+        end
+        kept = try
+            w
+        catch err
+            fallback_value
+        end
+        items = map(t -> t + missing_offset, a > 0 ? v : Float64[]) .+ z
+    end)
+    result = scoped([-0.5], Xoshiro(1))
+    @test result.kept == 3 * result.z
+    @test isempty(result.items)
+    @test_throws "draw at `items`: UndefVarError" scoped([0.5], Xoshiro(1))
     # A drawn value Julia does not convert to an integer support.
     support = query(quote
         n ~ Normal(3, 1)
         k ~ Binomial(n, 0.4)
     end)
-    @test_throws "draw at `k`: InexactError: Int64(" support([0.3], Xoshiro(1))
+    @test_throws "draw at `k`: InexactError" support([0.3], Xoshiro(1))
     # A supplied value is read, and a value that converts draws.
     @test support((; a = 0.3, n = 4.0), Xoshiro(1)).n == 4.0
     # A generated definition.

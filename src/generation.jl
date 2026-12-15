@@ -458,7 +458,12 @@ end
 # the fitted program beside that call. Cut, the call would name the module's
 # function of the same name instead, and lower.
 function _activity_reads(ex, scope, ctx)
-    held = n -> n in ctx.model || _activity_key(scope, n) !== n
+    # Keep unresolved calls too. Their heads have to resolve when preparing
+    # the draw, even though a named function is not a value dependency.
+    held = n -> n in ctx.model || _activity_key(scope, n) !== n ||
+        (ctx.mod !== nothing && !isdefined(ctx.mod, n) && !isdefined(ReactiveKernels, n) &&
+         !_builtin_value_head(n) && !_builtin_dotted_head(n) && !_builtin_rhs_head(n) &&
+         n !== :levels)
     return _held_call_heads!(_statement_value_reads!(Set{Symbol}(), ex), ex, held)
 end
 
@@ -489,7 +494,10 @@ function _activity_statements!(out, st, scope, ctx)
         for name in inner.locals
             push!(get!(() -> Any[], ctx.cell_locals, name), (id, name))
         end
+        start = length(out) + 1
         foreach(s -> _activity_statements!(out, s, inner, ctx), loop.args[2].args)
+        # A cell reads its domain too, but its own syntax omits that read.
+        push!(ctx.domains, (start:length(out), domain))
         return out
     end
     st isa Expr || return out
@@ -591,7 +599,7 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
     ctx = (; inputs, observed, model, mod, writers = Dict{Any,Int}(), plates = Ref(0),
         normalized = IdDict{Any,Any}(), deferred = Pair{Int,Any}[], live = Set{Any}(),
-        cell_locals = Dict{Symbol,Vector{Any}}())
+        cell_locals = Dict{Symbol,Vector{Any}}(), domains = Tuple{UnitRange{Int},Any}[])
     statements = _ActivityStatement[]
     foreach(st -> _activity_statements!(statements, st, nothing, ctx), ast.args)
     _activity_live!(ctx.live, statements, ctx)
@@ -653,17 +661,26 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
     # or of the module a draw program runs in (`ReactiveKernels.compile`).
     # Fitted lowering refuses such a read; a generated statement is cut before
     # it, so `_draw_source` refuses it instead (todo `1p2a0mh`).
-    unknown = Pair{Int,Vector{Symbol}}[]
+    unknown = Tuple{Int,Any,Set{Symbol}}[]
     if mod !== nothing
         for (k, s) in enumerate(statements)
             generated[k] || continue
-            names = Symbol[]
+            names = nothing
             for r in s.reads
-                r isa Symbol && !(r in model) && !haskey(ctx.cell_locals, r) &&
-                    !isdefined(mod, r) && !isdefined(ReactiveKernels, r) && !(r in names) &&
-                    push!(names, r)
+                r isa Symbol && !(r in model) && !isdefined(mod, r) &&
+                    !isdefined(ReactiveKernels, r) || continue
+                names === nothing && (names = Set{Symbol}())
+                push!(names, r)
             end
-            isempty(names) || push!(unknown, k => names)
+            names === nothing || push!(unknown, (k, s.raw, names))
+        end
+        if !isempty(unknown) && !isempty(ctx.domains)
+            # Confirm a domain once, at its first generated statement.
+            candidates = Dict(k => names for (k, _, names) in unknown)
+            for (indices, domain) in ctx.domains
+                k = findfirst(i -> haskey(candidates, i), indices)
+                k === nothing || push!(unknown, (indices[k], domain, candidates[indices[k]]))
+            end
         end
     end
     return (; statements, fitted, generated, normalized = ctx.normalized, unknown)
@@ -676,16 +693,16 @@ end
 # as Julia code in the model module, the statement reads it as a global.
 function _refuse_undefined_reads(roles, mod::Module, scopes)
     paths = _scope_name_paths(scopes)
-    for (k, candidates) in roles.unknown
+    for (k, raw, candidates) in roles.unknown
         s = roles.statements[k]
-        st = _is_block_macro(s.raw) ? s.raw : _unwrap_trivia(s.raw)
+        st = raw isa Expr && !_is_block_macro(raw) ? _unwrap_trivia(raw) : raw
         free = _julia_global_reads(_is_block_macro(st) ? st.args[end] : st, mod, candidates)
         isempty(free) && continue
         output = first(s.outputs)
         site = output isa Symbol ? output : last(output)
         site = Symbol(join(get(paths, site, (site,)), '.'))
         read = join(("`$r`" for r in free), ", ", " and ")
-        shown = sprint(Base.show_unquoted, _applied_form(Base.remove_linenums!(deepcopy(st))))
+        shown = sprint(Base.show_unquoted, _applied_form(st isa Expr ? Base.remove_linenums!(deepcopy(st)) : st))
         _sfail("generated quantity `$site`: `$shown` reads $read, " *
             "which neither the model, its inputs nor module `$(nameof(mod))` " *
             (length(free) == 1 ? "defines" : "define") * ": in Julia this is an " *
@@ -705,19 +722,43 @@ function _applied_form(ex)
     return Expr(ex.head, args...)
 end
 
-# The names of `names` that `ex`, lowered as Julia code in a scope of its own
-# in `mod`, reads as globals: lowered code holds a local as a slot and a
-# global as its name. A statement Julia does not lower confirms none.
-function _julia_global_reads(ex, mod::Module, names)
-    lowered = try
-        Meta.lower(mod, Expr(:let, Expr(:block), Expr(:block, ex)))
-    catch
-        return Symbol[]
+# A branch need not run, a loop can be empty, and a callback need never
+# be invoked. A lowered `let`, on the other hand, calls its lambda directly.
+# Collect possible eager reads without rewriting the code Julia scopes:
+# a local assigned in a branch may be read after the branch.
+function _required_reads!(out, ex)
+    if ex isa Symbol
+        push!(out, ex)
+    elseif ex isa Expr
+        if _is_lazy_value(ex) || ex.head in (:for, :while)
+            _required_reads!(out, first(ex.args))
+        elseif Meta.isexpr(ex, :call) && first(ex.args) == GlobalRef(@__MODULE__, :_apply_anonymous) &&
+                Meta.isexpr(ex.args[2], :->, 2)
+            _required_reads!(out, ex.args[2].args[2])
+            foreach(a -> _required_reads!(out, a), ex.args[3:end])
+        elseif !(ex.head in (:quote, :try, :->, :function))
+            foreach(a -> _required_reads!(out, a), ex.args)
+        end
     end
+    return out
+end
+
+# Ask Julia to distinguish local slots from global reads. This is only
+# needed when the activity pass found a possible unbound name.
+function _julia_global_reads(ex, mod::Module, names)
+    required = intersect!(_required_reads!(Set{Symbol}(), ex), names)
+    isempty(required) && return Symbol[]
+    lowered = Meta.lower(mod, Expr(:let, Expr(:block), Expr(:block, ex)))
     found = Symbol[]
     function walk(x)
         if x isa Symbol
-            x in names && !(x in found) && push!(found, x)
+            x in required && push!(found, x)
+        elseif x isa GlobalRef && x.mod === mod
+            walk(x.name)
+        elseif x isa Core.ReturnNode && isdefined(x, :val)
+            walk(x.val)
+        elseif x isa Core.GotoIfNot
+            walk(x.cond)
         elseif x isa Expr
             foreach(walk, x.args)
         elseif x isa Core.CodeInfo
@@ -725,7 +766,7 @@ function _julia_global_reads(ex, mod::Module, names)
         end
     end
     walk(lowered)
-    return [n for n in names if n in found]
+    return unique!(found)
 end
 
 # The program with each statement, those of its plates' cells included, passed
