@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.33
+
+`prepare_generated` and `prepare_prior` now use frozen definitions for
+distribution arguments and array dimensions. A saved fit can omit training
+inputs used only by those definitions, even when selecting a single site
+inside a submodel. Binding checks broadcast dimensions against the same
+frozen values when replacement data is present.
+
 ## 0.2.32
 
 Binding preserves the observation axis of a data-only broadcast nested in
