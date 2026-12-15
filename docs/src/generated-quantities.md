@@ -72,11 +72,11 @@ the program. `authored_roles(bound)` lists each authored name once under
 author path (`Symbol("z.x")`), without building anything.
 
 The analysis runs once, when the model lowers. The program the sampler fits
-is the authored program without its generated statements. Two checks of a
-parameter's statement apply to a generated one too. One that reads a name
-neither the model, its inputs nor its module defines is refused when the
-model lowers. A `.~` whose laws are wider than its declared left side, or
-do not broadcast with it, is refused when the data is bound.
+is the authored program without its generated statements. Lowering still
+checks the names a generated statement needs. For example, if nothing
+defines `spread` in `q ~ Normal(a, spread)`, the error names both `q` and
+`spread`. When you bind data, RKPPL checks that the known axes of a `.~`
+broadcast fit the declared left side.
 
 `marginalize` follows the same rule. A latent it names that reaches no
 likelihood term is a generated quantity: its sum is 1, so there is nothing to
@@ -147,8 +147,7 @@ q(Xoshiro(7), 4)
   `MixtureModel` or `interval_censored` response. A draw that supplies the
   site's value does not ask, and neither does `prepare_generated(bound, names)`
   when `names` read nothing of it.
-- A value is checked when it is drawn: a law argument outside its domain,
-  or a drawn value an integer support does not take, fails that draw. The
-  error names the quantity, ``draw at `q`: …``, and keeps Julia's message.
+- A scale, length or branch can depend on the draw. If the draw fails,
+  `prepare_generated` reports the quantity's name and Julia's error message.
 - The JAX and C++ sources hold the fitted program. They draw no generated
   quantity.
