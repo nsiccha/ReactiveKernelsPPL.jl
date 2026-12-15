@@ -1090,14 +1090,12 @@ end
 """
     DesignMatrix(name, columns, label)
 
-One user-bound design matrix (`X = hcat(ones(length(x1)), x1, x2)`): `columns` in hcat
-order, `nothing` marking intercept-ones positions. Data/derived columns
-only (length-n by bind/construction); latent, scan, parameter, and
-nested-matrix names are rejected — the SB `me` mirror stays affine and
-nested `hcat` stays a follow-up. The generator emits each matrix once
-(`X = Float64.(hcat(...))`); `MatrixTerm`s reference it by name
-and splice `X * view(coef, ...)` matvecs. Width is static
-(`length(columns)`); the surface sizes coefficient vectors from it.
+One user-bound design matrix (`X = hcat(ones(length(x)), x, A)`).
+`columns` records the operands in order, with `nothing` for an intercept.
+A vector contributes one column and a data matrix contributes its entire
+second axis. `intercept_anchors` records the names in `ones(length(x))`
+so binding can check their lengths before using the common row count.
+The generator keeps each operand intact in the `hcat` used by a `MatrixTerm`.
 
 A matrix no matrix term reads is a VALUE matrix (the
 program reads `X` as a matrix: `var.(eachcol(X))`, `X * v` over an array):
@@ -1109,6 +1107,19 @@ struct DesignMatrix
     name::Symbol
     columns::Vector{Union{Nothing,Symbol}}
     label::Symbol
+    intercept_anchors::Vector{Symbol}
+end
+DesignMatrix(name, columns, label) = DesignMatrix(name, columns, label, Symbol[])
+
+# A design used directly in a predictor need not be materialized at binding.
+# Count its columns from the same operands for layout and for emitted reads.
+function _matrix_width(m::DesignMatrix, columns, width = (_, block) -> size(block, 2))
+    n = 0
+    for c in m.columns
+        block = c === nothing ? nothing : get(columns, c, nothing)
+        n = _read_add(n, block isa AbstractMatrix ? width(c, block) : 1)
+    end
+    return n
 end
 
 """A lexical submodel call: its authored path, return-value binding, and
@@ -10483,8 +10494,15 @@ end
 function _materialize_value_matrices!(plan::StructuralPlan,
         columns::Dict{Symbol,ColumnData})
     names = _value_design_matrix_names(plan)
-    isempty(names) && return names
     for m in plan.matrices
+        # Both routes use the common row count for a ones column. Julia's
+        # length(A) can differ from it even when A itself has the right rows.
+        for a in m.intercept_anchors
+            A = get(columns, a, nothing)
+            A isa AbstractMatrix && length(A) != size(A, 1) &&
+                throw(ContractValidationError("[bind] matrix $(m.name): " *
+                    "ones(length($a)) has $(length(A)) rows but $a has $(size(A, 1))"))
+        end
         m.name in names || continue
         haskey(columns, m.name) && throw(ContractValidationError(
             "[bind] column $(m.name) is computed by the model " *
@@ -10497,8 +10515,8 @@ function _materialize_value_matrices!(plan::StructuralPlan,
             haskey(columns, c) || throw(ContractValidationError(
                 "[bind] matrix $(m.name) reads column $c, which is not " *
                 "bound"))
-            columns[c] isa AbstractVector || throw(ContractValidationError(
-                "[bind] matrix $(m.name): column $c must be a vector, got " *
+            columns[c] isa Union{AbstractVector,AbstractMatrix} || throw(ContractValidationError(
+                "[bind] matrix $(m.name): column $c must be a vector or matrix, got " *
                 "$(summary(columns[c]))"))
         end
         columns[m.name] = _value_matrix(m, c -> columns[c])
@@ -10508,7 +10526,7 @@ end
 
 # One value matrix over the values `column(c)` of its data columns.
 function _value_matrix(m::DesignMatrix, column)
-    n = length(column(first(c for c in m.columns if c !== nothing)))
+    n = _column_nrows(column(first(c for c in m.columns if c !== nothing)))
     parts = Any[c === nothing ? ones(n) : column(c) for c in m.columns]
     return try
         _untyped(broadcast)(Float64, hcat(parts...))

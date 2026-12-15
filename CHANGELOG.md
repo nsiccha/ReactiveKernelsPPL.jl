@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.34
+
+- A named design such as `X = hcat(A, x)` accepts data matrices alongside
+  vectors, including when a submodel reads `X`. Each matrix contributes
+  all its columns in order. Rebinding with a different width updates
+  coefficients sized by `axes(X, 2)`.
+
 ## 0.2.33
 
 - `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps

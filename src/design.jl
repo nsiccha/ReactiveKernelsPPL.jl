@@ -16,9 +16,9 @@ offsets and beta-free summands). `levels` is meaningful for factors only
 (the map's evaluated values). `column` is the data column except for
 spline/hsgp summands (the basis id), monotonic blocks (the increments
 key naming the contrast recipe), and matrix blocks (the matrix name).
-`elements` is meaningful for matrix blocks only (the matrix columns in
-order, `nothing` at intercept positions — per-element prior addresses
-and intercept flags for consumers that fan out). `axis` is meaningful
+`elements` is meaningful for matrix blocks only (the authored operands in
+order, `nothing` at intercept positions). A matrix operand supplies several
+columns of a declared coefficient vector. `axis` is meaningful
 for factors only: the data-only graph expression of the map's labels
 (`_axis_labels_expr`), which the contrast reads instead of a literal.
 """
@@ -126,8 +126,16 @@ function _term_block(t::TermSpec, columns, label, pname, levelmaps, matrices)
             "has no DesignMatrix (validate_predictors should have caught " *
             "this)"))
         m = matrices[i]
-        labels = Symbol[e === nothing ? :Intercept : e for e in m.columns]
-        return DesignBlock(MatrixTerm, m.name, t.addressee, length(m.columns),
+        labels = Symbol[]
+        for e in m.columns
+            col = e === nothing ? nothing : get(columns, e, nothing)
+            if _parameter_term(t) && col isa AbstractMatrix
+                append!(labels, (Symbol(e, ".", j) for j in axes(col, 2)))
+            else
+                push!(labels, e === nothing ? :Intercept : e)
+            end
+        end
+        return DesignBlock(MatrixTerm, m.name, t.addressee, length(labels),
             labels, [], copy(m.columns))
     elseif t.kind === ComposedTerm
         # A composed term evaluates an elementwise combination tree over

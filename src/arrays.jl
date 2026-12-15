@@ -139,11 +139,11 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
     _is_bound_extent_dim(d) && return _sampling_extent(plan, d, name;
         what = "array $name axis $(repr(d))")
     fn, M, k = d.args[1], d.args[2], d.args[3]
-    m = _find_matrix(plan, M)
-    if m !== nothing
-        return k == 2 ? length(m.columns) : _value_rows(plan, M)
-    end
     if !_symbol_haskey(plan.columns, M)
+        m = _find_matrix(plan, M)
+        if m !== nothing
+            return k == 2 ? _matrix_width(m, plan.columns) : _value_rows(plan, M)
+        end
         # Sizing a declared axis needs the shape: a proved conflict in the
         # definition of M is Julia's dimension error, not a missing matrix.
         # The walk marks the names it is inside in a set of its own: `active`
