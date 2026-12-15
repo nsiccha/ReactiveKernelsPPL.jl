@@ -4,6 +4,7 @@ using LinearAlgebra: istril, cholesky, Symmetric
 module DrawFixtures
 using ReactiveKernelsPPL
 using Random
+using Distributions: Normal
 shift_location(a) = a + 1
 
 struct Shift{T}
@@ -27,6 +28,15 @@ ReactiveKernelsPPL.sampling_fragment(::typeof(foreign)) = fragment
 @rkppl wrapped(mu) = begin
     inner ~ foreign(mu)
     return inner
+end
+
+@rkppl effect(mu) = begin
+    z .~ Normal.(mu, 1)
+    return z
+end
+@rkppl member(mu) = begin
+    group ~ effect(mu)
+    return group
 end
 
 end
@@ -263,14 +273,18 @@ end
     out = q((; B=values_in), Xoshiro(7)).B
     rng = Xoshiro(7)
     @test out[:, 2] ≈ [M[i,2] - 0.45 * (fitted[1,1] - M[i,1]) + 1.2 * randn(rng) for i in 1:2]
-    @test_throws DimensionMismatch q((; B=retain(fitted, rows, [1])), rng)
+    # A generated draw names the site and preserves the underlying shape error.
+    shape_error(msg) = ArgumentError("draw at `B`: " * sprint(showerror, DimensionMismatch(msg)))
+    bad_rows = shape_error("RetainedRows needs 2 row indices and a matrix with 2 columns")
+    @test_throws bad_rows q((; B=retain(fitted, rows, [1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 4], [1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1, 1])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [3])), rng)
     @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1]; weights)), rng)
     t = prepare_generated(student(; n=2, mu, F, nu=5.0))
     @test_throws ArgumentError t((; B=values_in), rng)
-    @test_throws DimensionMismatch t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
+    bad_weights = shape_error("RetainedRows needs one weight per fitted row")
+    @test_throws bad_weights t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
     @test_throws ArgumentError t((; B=retain(fitted, [2, 1], [2]; weights=[1., 0., 1.])), rng)
 end
 
@@ -352,6 +366,94 @@ end
         @test (draw.a, draw.b) == (a, b)
         @test draw.w ≈ [rand(oracle, Normal(r, 1)) for r in rate ./ sum(rate)]
     end
+end
+
+@testset "one stream per generated plate site and member" begin
+    model = @rkppl begin
+        @plate for i in eachindex(mu)
+            z[i] .~ Normal.(mu[i], 1)
+        end
+    end
+    query(mu) = prepare_generated(model(; mu), (:z,))
+    rng = Xoshiro(17)
+    streams = [Xoshiro(11), Xoshiro(23)]
+    calls = Tuple{Symbol,Int}[]
+    function choose(site, i)
+        push!(calls, (site, i))
+        return streams[i]
+    end
+    for n in (4, 1, 0)
+        mu = [zeros(n), zeros(3)]
+        q = query(mu)
+        oracle = copy(rng)
+        @test q((;), rng).z == [[rand(oracle, Normal(m, 1)) for m in row] for row in mu]
+        empty!(calls)
+        draw = q((;), rng; member_rng = choose)
+        @test calls == [(:z, 1), (:z, 2)]
+        @test draw.z == map(mu, [11, 23]) do row, seed
+            r = Xoshiro(seed)
+            [rand(r, Normal(m, 1)) for m in row]
+        end
+        @test draw.z isa Vector{Vector{Float64}}
+        @test rng == Xoshiro(17) && streams == [Xoshiro(11), Xoshiro(23)]
+    end
+    empty!(calls)
+    none = query(Vector{Float64}[])(Float64[], rng; member_rng = choose)
+    @test isempty(calls) && isempty(none.z) && eltype(none.z) == Vector{Float64}
+    missing_stream = (site, i) -> error("no stream for member $i")
+    @test_throws "draw at `z`: no stream for member 1" query([zeros(1)])((;), rng; member_rng = missing_stream)
+end
+
+@testset "generated dependencies, supplied sites and sequential fallback" begin
+    model = @rkppl begin
+        @plate for i in eachindex(x)
+            z[i] ~ Normal(x[i], 1)
+            w[i] ~ Normal(z[i], 1)
+            total[i] = w[i] + z[i]
+            unused[i] ~ Normal(0, 1)
+        end
+        extra ~ Normal(0, 1)
+    end
+    x = [0.5, 1.0]
+    q = prepare_generated(model(; x), (:total, :extra))
+    calls = Tuple{Symbol,Int}[]
+    function choose(site, i)
+        push!(calls, (site, i))
+        return site === :z ? Xoshiro(i) : nothing
+    end
+    z = [rand(Xoshiro(i), Normal(x[i], 1)) for i in eachindex(x)]
+    oracle = Xoshiro(9)
+    total = [v + rand(oracle, Normal(v, 1)) for v in z]
+    extra = rand(oracle, Normal(0, 1))
+    @test q(Float64[], Xoshiro(9); member_rng = choose) == (; total, extra)
+    @test calls == [(:z, 1), (:w, 1), (:z, 2), (:w, 2)]
+    empty!(calls)
+    @test q((; z), Xoshiro(9); member_rng = choose) == (; total, extra)
+    @test calls == [(:w, 1), (:w, 2)]
+    # A cached variant also takes the lookup from the current invocation.
+    seeded = q((; z), Xoshiro(9); member_rng = (site, i) -> Xoshiro(10 + i))
+    @test seeded.total == [z[i] + rand(Xoshiro(10 + i), Normal(z[i], 1)) for i in eachindex(z)]
+    @test seeded.extra == rand(Xoshiro(9), Normal(0, 1))
+end
+
+@testset "a repeated submodel identifies its site by authored path" begin
+    model = @rkppl begin
+        @plate for i in eachindex(mu)
+            sensors[i] ~ DrawFixtures.member(mu[i])
+        end
+    end
+    path = Symbol("sensors.group.z")
+    function effects(mu, ids, position)
+        bound = model(; mu)
+        @test path in authored_roles(bound).generated
+        q = prepare_generated(bound, (path,))
+        streams = Dict(path => [Xoshiro(100id + position) for id in ids])
+        draw = q((;), Xoshiro(9); member_rng = (site, i) -> streams[site][i])
+        return draw.sensors.group.z
+    end
+    first_draw = effects([zeros(4), ones(3)], [1, 2], 7)
+    @test effects([ones(3), zeros(0)], [2, 1], 7)[1] == first_draw[2]
+    @test effects([zeros(1), ones(3)], [1, 2], 8)[2] != first_draw[2]
 end
 
 # `@generate` was removed: generated quantities are what activity analysis
