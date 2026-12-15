@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.48
+
+When a model defines `rate = exp.(eta)` and observes
+`count .~ Poisson.(rate[group])`, the likelihood now reads `eta[group]`
+on the log scale. A log rate of −800 keeps its finite contribution for a
+positive count. Overflow of the rate or a positive infinite log rate gives
+a log density of `-Inf`. Queries for `rate` still return the exponentiated
+values. The same indexing rule applies to other supported elementwise
+inverse links, including `logistic.(eta)` for Bernoulli probabilities.
+
 ## 0.2.47
 
 - With `prepare_generated(bound; with_logdensity=true)`, each call returns
