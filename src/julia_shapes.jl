@@ -28,6 +28,12 @@
 struct _ShapeUnknown end
 const _SHAPE_UNKNOWN = _ShapeUnknown()
 
+struct _ShapeOOB end
+const _SHAPE_OOB = _ShapeOOB()
+
+struct _ShapeEvalFailed end
+const _SHAPE_EVAL_FAILED = _ShapeEvalFailed()
+
 # Raised inside the walk with the refusal it reports.
 struct _ShapeRefusal <: Exception
     msg::String
@@ -201,6 +207,15 @@ function _shape_shared_probabilities(law, st, line, lookup, mod, names)
     return nothing
 end
 
+function _shape_check_scalar_arg(f, position, v, st, line)
+    _shape_known(v) && !(v isa Number) || return nothing
+    throw(_ShapeRefusal("$(_shape_where(st, line)) passes a $(summary(v)) " *
+        "as argument $position of `$f`: Julia's `$f` takes numbers " *
+        "(`MethodError`). " * (v isa AbstractArray ? "Score each entry against " *
+        "its own law with `.~` and `$f.(…)`, or reduce the argument to a number" :
+        "Pass the number it holds") * " (decision `0qvzfus`)"))
+end
+
 # A `~` with one law constructs it from its arguments, as Julia does: each is
 # evaluated, and a scalar family's argument is a number. A wrapper
 # (`truncated(Normal(m, s), lo, hi)`) constructs the law it wraps.
@@ -217,24 +232,746 @@ function _shape_one_law(law, st, line, lookup, mod, names)
     f in _SHAPE_SCALAR_LAWS || return nothing
     for (position, a) in enumerate(args)
         v = _shape_value(a, st, line, lookup, mod, names)
-        _shape_known(v) && !(v isa Number) || continue
-        throw(_ShapeRefusal("$(_shape_where(st, line)) passes a $(summary(v)) " *
-            "as argument $position of `$f`: Julia's `$f` takes numbers " *
-            "(`MethodError`). " * (v isa AbstractArray ? "Score each entry against " *
-            "its own law with `.~` and `$f.(…)`, or reduce the argument to a number" :
-            "Pass the number it holds") * " (decision `0qvzfus`)"))
+        _shape_check_scalar_arg(f, position, v, st, line)
     end
     return nothing
 end
 
-# An indexed definition r[i] is local to this cell. Give its same-index
-# reads the same local, as in a native draw. A read of r as a whole or at
-# another index cannot use that value. Keep the source for diagnostics.
-function _shape_plate!(env, loop, line, lookup, mod, names)
-    index, domain = loop.args[1].args
-    cells = _shape_value(_draw_axis_expr(domain), loop, line, lookup, mod, names)
-    _shape_known(cells) && cells isa AbstractVector && !isempty(cells) || return nothing
-    source = loop.args[2]
+# ── Plate preparation and cell-equivalence schedule ───────────────────────
+#
+# Resolve a `@plate` body once outside the cell loop, and walk only one cell
+# per distinct input-shape class whenever the body's operations are proved
+# shape-determined from their operands. Dense plates (`x[i]`,
+# `probabilities[:, i]`, `z[group[i], 1]`) walk a single cell (O(1) in plate
+# length); ragged plates (`mm[i]`, `x[starts[i]:ends[i]]`) walk one cell per
+# distinct shape while catching a mismatch confined to any interior row;
+# value-dependent bodies (index-varying branches, size-creating calls, module
+# functions) walk every cell using the pre-resolved body.
+
+struct _ShapeExpr
+    resolved::Any
+    symbols::Vector{Symbol}
+    varies::Bool
+end
+
+struct _ShapeLawArgNode
+    head::Symbol
+    items::Vector{Any}
+end
+
+struct _ShapePreparedPlate
+    loop::Expr
+    line::Any
+end
+
+struct _ShapePreparedAssign
+    name::Symbol
+    rhs::_ShapeExpr
+    authored::Any
+    line::Any
+end
+
+struct _ShapePreparedBroadcast
+    lhs::_ShapeExpr
+    dotted::Bool
+    shared_prob::Union{Nothing,Tuple{Symbol,_ShapeExpr}}
+    law_args::Union{Nothing,_ShapeLawArgNode}
+    authored::Any
+    line::Any
+end
+
+struct _ShapePreparedSample
+    kind::Symbol
+    law_head::Symbol
+    args::Vector{_ShapeExpr}
+    binders::Vector{Symbol}
+    authored::Any
+    line::Any
+end
+
+struct _ShapePreparedBinders
+    binders::Vector{Symbol}
+end
+
+mutable struct _ShapeCellLookup{L}
+    index::Symbol
+    value::Any
+    locals::Dict{Symbol,Any}
+    outer::L
+end
+
+@inline (c::_ShapeCellLookup)(n::Symbol) =
+    n === c.index ? c.value : haskey(c.locals, n) ? c.locals[n] : c.outer(n)
+
+abstract type _ShapeCellKey end
+
+struct _ShapeDirectKey{A} <: _ShapeCellKey
+    arr::A
+end
+
+struct _ShapeIndirectKey{A,I} <: _ShapeCellKey
+    arr::A
+    idx::I
+end
+
+struct _ShapeSliceRangeKey{AX,L,H} <: _ShapeCellKey
+    ax::AX
+    lo::L
+    hi::H
+end
+
+_shape_same_key_spec(a::_ShapeDirectKey, b::_ShapeDirectKey) = a.arr === b.arr
+_shape_same_key_spec(a::_ShapeIndirectKey, b::_ShapeIndirectKey) =
+    a.arr === b.arr && a.idx === b.idx
+_shape_same_key_spec(a::_ShapeSliceRangeKey, b::_ShapeSliceRangeKey) =
+    a.ax == b.ax && a.lo === b.lo && a.hi === b.hi
+_shape_same_key_spec(::_ShapeCellKey, ::_ShapeCellKey) = false
+
+function _shape_push_key!(keys::Vector{_ShapeCellKey}, spec::_ShapeCellKey)
+    any(k -> _shape_same_key_spec(k, spec), keys) || push!(keys, spec)
+    return nothing
+end
+
+_shape_is_uniform_array(v) =
+    v isa AbstractArray && isconcretetype(eltype(v)) && eltype(v) <: Number
+
+_shape_is_concrete_int_type(T) = isconcretetype(T) && T <: Integer && T !== Bool
+
+_shape_inbounds(arr::AbstractArray, i) = checkbounds(Bool, arr, i)
+_shape_inbounds(t::Tuple, i::Integer) = 1 <= i <= length(t)
+_shape_inbounds(_, _) = false
+
+function _shape_value_key(v)
+    v === _SHAPE_UNKNOWN && return _SHAPE_UNKNOWN
+    if v isa Union{Number,Missing,Nothing,AbstractString,AbstractChar,Symbol}
+        return typeof(v)
+    elseif _shape_is_uniform_array(v)
+        return (typeof(v), axes(v))
+    elseif v isa Base.RefValue
+        inner = _shape_value_key(v[])
+        inner === nothing && return nothing
+        return (typeof(v), inner)
+    elseif v isa AbstractArray
+        length(v) > 64 && return nothing
+        elems = Vector{Any}(undef, length(v))
+        for (k, x) in enumerate(v)
+            ek = _shape_value_key(x)
+            ek === nothing && return nothing
+            elems[k] = ek
+        end
+        return (typeof(v), axes(v), elems)
+    elseif v isa Union{Tuple,NamedTuple}
+        elems = Vector{Any}(undef, length(v))
+        for (k, x) in enumerate(values(v))
+            ek = _shape_value_key(x)
+            ek === nothing && return nothing
+            elems[k] = ek
+        end
+        return (typeof(v), elems)
+    end
+    return nothing
+end
+
+_shape_key_eltype(::_ShapeCellKey) = Any
+function _shape_key_eltype(::_ShapeDirectKey{<:AbstractArray{Array{T,N}}}) where {T<:Number,N}
+    return isconcretetype(T) ? NTuple{N,Int} : Any
+end
+function _shape_key_eltype(::_ShapeIndirectKey{<:AbstractArray{Array{T,N}}}) where {T<:Number,N}
+    return isconcretetype(T) ? NTuple{N,Int} : Any
+end
+_shape_key_eltype(::_ShapeSliceRangeKey) = Int
+
+@inline function _shape_extract_key(k::_ShapeDirectKey{<:AbstractArray{Array{T,N}}}, i) where {T<:Number,N}
+    isconcretetype(T) || return _shape_extract_key_general(k.arr, i)
+    checkbounds(Bool, k.arr, i) || return ntuple(_ -> -1, Val(N))
+    return size(k.arr[i])
+end
+
+@inline _shape_extract_key(k::_ShapeDirectKey, i) = _shape_extract_key_general(k.arr, i)
+
+function _shape_extract_key_general(arr, i)
+    _shape_inbounds(arr, i) || return _SHAPE_OOB
+    return _shape_value_key(arr[i])
+end
+
+@inline function _shape_extract_key(k::_ShapeIndirectKey{<:AbstractArray{Array{T,N}}}, i) where {T<:Number,N}
+    isconcretetype(T) || return _shape_extract_key_indirect_general(k.arr, k.idx, i)
+    _shape_inbounds(k.idx, i) || return ntuple(_ -> -1, Val(N))
+    j = k.idx[i]
+    checkbounds(Bool, k.arr, j) || return ntuple(_ -> -1, Val(N))
+    return size(k.arr[j])
+end
+
+@inline _shape_extract_key(k::_ShapeIndirectKey, i) =
+    _shape_extract_key_indirect_general(k.arr, k.idx, i)
+
+function _shape_extract_key_indirect_general(arr, idx, i)
+    _shape_inbounds(idx, i) || return _SHAPE_OOB
+    j = idx[i]
+    _shape_inbounds(arr, j) || return _SHAPE_OOB
+    return _shape_value_key(arr[j])
+end
+
+@inline _shape_slice_bound(x::Int, i) = x
+@inline _shape_slice_bound(::Nothing, i) = Int(i)
+@inline _shape_slice_bound(v::AbstractArray, i) =
+    checkbounds(Bool, v, i) ? Int(v[i]) : nothing
+
+function _shape_extract_key(k::_ShapeSliceRangeKey, i)
+    lo = _shape_slice_bound(k.lo, i)
+    hi = _shape_slice_bound(k.hi, i)
+    (lo === nothing || hi === nothing) && return -1
+    r = lo:hi
+    (isempty(r) || (first(r) >= first(k.ax) && last(r) <= last(k.ax))) || return -1
+    return length(r)
+end
+
+function _shape_module_funcs(mod::Module, names::Tuple)
+    out = Any[]
+    for n in names
+        isdefined(mod, n) && push!(out, getglobal(mod, n))
+    end
+    return out
+end
+
+# Functions whose output type/shape and shape-refusal behavior depend strictly
+# on the types and shapes (never numerical values) of their positional operands
+# when keyword arguments are loop-invariant. Functions with value-dependent
+# output shapes or types (zeros, ones, fill, reshape, repeat, :, range, findall,
+# filter, unique, eigen/eigvals, map, user functions) are deliberately excluded;
+# `^`, `ifelse`, `hvcat` and `getproperty` have dedicated argument checks.
+const _SHAPE_PURE_FUNCTIONS = Set{Any}(vcat(
+    Any[
+        +, -, *, /, \, div, rem, mod, fld, cld, fld1, mod1,
+        min, max, minmax, clamp, hypot, copysign, flipsign, fma, muladd,
+        ==, !=, <, <=, >, >=, isequal, isless, !, ~, &, |, xor,
+        abs, abs2, sign, signbit, inv, sqrt, cbrt, exp, exp2, exp10, expm1,
+        log, log2, log10, log1p, sin, cos, tan, csc, sec, cot,
+        asin, acos, atan, acsc, asec, acot,
+        sinh, cosh, tanh, csch, sech, coth,
+        asinh, acosh, atanh, acsch, asech, acoth,
+        sinpi, cospi, sincos, sinc, cosc, deg2rad, rad2deg,
+        floor, ceil, round, trunc,
+        isnan, isinf, isfinite, iszero, isone, iseven, isodd,
+        zero, one, oneunit, float, real, imag, conj, angle, complex,
+        Float64, Float32, Float16, Int, Int64, Int32, Int16, Int8, UInt, Bool,
+        sum, prod, minimum, maximum, extrema, any, all, count,
+        vec, permutedims, vcat, hcat, cat, stack,
+        length, size, ndims, eltype, first, last, only, copy, collect,
+        eachrow, eachcol, reverse, sort, cumsum, cumprod, diff, Ref, identity, tuple,
+    ],
+    _shape_module_funcs(LinearAlgebra, (
+        :dot, :norm, :normalize, :det, :logdet, :logabsdet, :tr, :diag,
+        :adjoint, :transpose, :pinv, :cholesky, :svd, :qr, :lu, :kron, :cross,
+        :triu, :tril, :Symmetric, :Hermitian, :LowerTriangular, :UpperTriangular,
+        :UnitLowerTriangular, :UnitUpperTriangular, :Diagonal,
+    )),
+    _shape_module_funcs(Statistics, (:mean, :var, :std, :median, :cor, :cov)),
+    _shape_module_funcs(LogExpFunctions, (
+        :logistic, :logit, :log1pexp, :log1mexp, :logexpm1, :logaddexp, :logsubexp,
+        :softplus, :invsoftplus, :logsumexp, :softmax, :logsoftmax,
+        :xlogx, :xlogy, :xlog1py, :log1pmx, :logmxp1, :cexpexp, :logcosh,
+    )),
+    _shape_module_funcs(SpecialFunctions, (
+        :gamma, :loggamma, :lgamma, :logabsgamma, :digamma, :trigamma, :polygamma,
+        :beta, :logbeta, :lbeta, :logabsbeta, :erf, :erfc, :erfinv, :erfcinv,
+        :erfcx, :erfi, :dawson, :besselj, :bessely, :besseli, :besselk,
+        :besselj0, :besselj1, :bessely0, :bessely1, :besselix, :besselkx,
+        :logfactorial, :eta, :zeta,
+    )),
+    _shape_module_funcs(PPLGeneratedModels, (:_ppl_logistic, :_ppl_normcdf)),
+    _shape_module_funcs(ReactiveKernels, (
+        :rk_expm, :rk_cholesky_lower, :rk_symmetric_eigvals, :rk_symmetric_eigvecs,
+    )),
+))
+
+# Reductions that accept an optional mapping function as their first argument.
+const _SHAPE_REDUCTION_FUNCTIONS = Set{Any}(Any[
+    sum, prod, minimum, maximum, extrema, any, all, count,
+    Statistics.mean, Statistics.var, Statistics.std, Statistics.median,
+])
+
+const _SHAPE_INT_ARITH_FUNCTIONS = Set{Any}(Any[
+    +, -, *, div, fld, cld, rem, mod, fld1, mod1, min, max, clamp,
+])
+
+function _shape_try_callee(fn)
+    if fn isa GlobalRef
+        return isdefined(fn.mod, fn.name) ? getglobal(fn.mod, fn.name) : nothing
+    elseif fn isa Symbol
+        s = string(fn)
+        if startswith(s, ".") && length(s) > 1 && fn !== :.
+            op = Symbol(s[2:end])
+            return isdefined(PPLGeneratedModels, op) ? getglobal(PPLGeneratedModels, op) : nothing
+        end
+        fn === :logistic && return PPLGeneratedModels._ppl_logistic
+        return isdefined(PPLGeneratedModels, fn) ? getglobal(PPLGeneratedModels, fn) : nothing
+    end
+    return nothing
+end
+
+function _shape_is_dotted_op(fn)
+    fn isa Symbol || return false
+    s = string(fn)
+    return startswith(s, ".") && length(s) > 1 && fn !== :.
+end
+
+function _shape_prepare_expr(ex, mod, names, varying::Set{Symbol})
+    resolved = try
+        _resolve_module_calls(ex, mod, names, :shape)
+    catch
+        return _ShapeExpr(_SHAPE_UNKNOWN, Symbol[], false)
+    end
+    syms = collect(_expr_value_symbols(resolved))
+    varies = any(s -> s in varying, syms)
+    return _ShapeExpr(resolved, syms, varies)
+end
+
+function _shape_prepare_law_args(rhs, mod, names, varying::Set{Symbol})
+    f = first(rhs.args)
+    items = Any[]
+    for (i, a) in enumerate(rhs.args[2].args)
+        components = f === :MixtureModel && i == 1 &&
+            _is_dotted_call(a) && first(a.args) === :vcat
+        if components || (_is_dotted_call(a) &&
+                (f === :vcat || _builtin_rhs_head(first(a.args))))
+            push!(items, _shape_prepare_law_args(a, mod, names, varying))
+        else
+            push!(items, _shape_prepare_expr(a, mod, names, varying))
+        end
+    end
+    return _ShapeLawArgNode(f, items)
+end
+
+function _shape_prepare_one_law(law, mod, names, varying::Set{Symbol})
+    while true
+        Meta.isexpr(law, :call) && !isempty(law.args) && law.args[1] isa Symbol ||
+            return (:none, :none, _ShapeExpr[])
+        f = law.args[1]
+        args = Any[a for a in law.args[2:end] if !Meta.isexpr(a, (:parameters, :kw))]
+        if _symbol_in(f, _DOT_WRAPPERS) || f === :restricted
+            isempty(args) && return (:none, :none, _ShapeExpr[])
+            law = first(args)
+            continue
+        end
+        if _shape_probability_law(f, length(args))
+            if _shape_probability_law(f, length(law.args) - 1)
+                return (:probability, f, [_shape_prepare_expr(last(law.args), mod, names, varying)])
+            end
+            return (:none, :none, _ShapeExpr[])
+        end
+        f in _SHAPE_SCALAR_LAWS || return (:none, :none, _ShapeExpr[])
+        return (:scalar, f, [_shape_prepare_expr(a, mod, names, varying) for a in args])
+    end
+end
+
+function _shape_prepare_stmts(stmts, source, mod, names, index::Symbol)
+    varying = Set{Symbol}((index,))
+    out = Any[]
+    line = nothing
+    for (st, authored) in zip(stmts, source)
+        if st isa LineNumberNode
+            line = st
+            continue
+        end
+        loop = _plate_loop(st)
+        if loop !== nothing
+            push!(out, _ShapePreparedPlate(loop, line))
+        elseif st isa Expr && Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+            name = st.args[1]
+            rhs = _shape_prepare_expr(st.args[2], mod, names, varying)
+            rhs.varies ? push!(varying, name) : delete!(varying, name)
+            push!(out, _ShapePreparedAssign(name, rhs, authored, line))
+        elseif st isa Expr && _is_broadcast_sample(st)
+            lhs = _shape_prepare_expr(st.args[2], mod, names, varying)
+            rhs = st.args[3]
+            if _is_dotted_call(rhs)
+                law_args = _shape_prepare_law_args(rhs, mod, names, varying)
+                push!(out, _ShapePreparedBroadcast(lhs, true, nothing, law_args, authored, line))
+            else
+                law = _is_ref_call(rhs) ? rhs.args[2] : rhs
+                shared_prob = if Meta.isexpr(law, :call) && !isempty(law.args) &&
+                        _shape_probability_law(first(law.args), length(law.args) - 1)
+                    (first(law.args), _shape_prepare_expr(last(law.args), mod, names, varying))
+                else
+                    nothing
+                end
+                push!(out, _ShapePreparedBroadcast(lhs, false, shared_prob, nothing, authored, line))
+            end
+        elseif st isa Expr
+            binders = collect(_collect_binders!(Set{Symbol}(), st))
+            if _is_sample(st)
+                kind, head, args = _shape_prepare_one_law(st.args[3], mod, names, varying)
+                if kind !== :none || !isempty(binders)
+                    push!(out, _ShapePreparedSample(kind, head, args, binders, authored, line))
+                end
+            elseif !isempty(binders)
+                push!(out, _ShapePreparedBinders(binders))
+            end
+        end
+    end
+    return out
+end
+
+function _shape_join_class(a::Symbol, b::Symbol)
+    (a === :value_dependent || b === :value_dependent) && return :value_dependent
+    (a === :keyed || b === :keyed) && return :keyed
+    (a === :shape_fixed || b === :shape_fixed) && return :shape_fixed
+    return :invariant
+end
+
+function _shape_eval_invariant(ex, outer_lookup)
+    ex === _SHAPE_UNKNOWN && return _SHAPE_UNKNOWN
+    for n in _expr_value_symbols(ex)
+        _shape_known(_shape_read(outer_lookup, n)) || return _SHAPE_UNKNOWN
+    end
+    try
+        return _eval_value_expr(ex, outer_lookup, "shape")
+    catch
+        return _SHAPE_EVAL_FAILED
+    end
+end
+
+function _shape_is_scalar_int_expr(ex, index::Symbol, index_is_int::Bool,
+        outer_lookup, local_class::Dict{Symbol,Symbol},
+        int_locals::Set{Symbol}, extra_ints::Set{Symbol})
+    ex isa Integer && !(ex isa Bool) && return true
+    if ex isa Symbol
+        ex === index && return index_is_int
+        (ex in int_locals || ex in extra_ints) && return true
+        haskey(local_class, ex) && return false
+        v = _shape_read(outer_lookup, ex)
+        return v isa Integer && !(v isa Bool)
+    end
+    if Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
+            !haskey(local_class, ex.args[1]) && !(ex.args[1] in extra_ints) &&
+            ex.args[1] !== index
+        v = _shape_read(outer_lookup, ex.args[1])
+        v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) || return false
+        return all(a -> _shape_is_scalar_int_expr(a, index, index_is_int,
+            outer_lookup, local_class, int_locals, extra_ints), ex.args[2:end])
+    end
+    if Meta.isexpr(ex, :call) && length(ex.args) >= 2
+        f = _shape_try_callee(ex.args[1])
+        f in _SHAPE_INT_ARITH_FUNCTIONS || return false
+        return all(a -> !Meta.isexpr(a, (:kw, :parameters)) &&
+            _shape_is_scalar_int_expr(a, index, index_is_int,
+                outer_lookup, local_class, int_locals, extra_ints), ex.args[2:end])
+    end
+    return false
+end
+
+function _shape_slice_endpoint_spec(ex, index::Symbol, index_is_int::Bool,
+        outer_lookup, local_class::Dict{Symbol,Symbol}, ax::AbstractUnitRange)
+    ex === :begin && return Int(first(ax))
+    ex === :end && return Int(last(ax))
+    ex isa Integer && !(ex isa Bool) && return Int(ex)
+    ex === index && return index_is_int ? nothing : _SHAPE_EVAL_FAILED
+    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol && ex.args[2] === index &&
+            index_is_int && !haskey(local_class, ex.args[1]) && ex.args[1] !== index
+        v = _shape_read(outer_lookup, ex.args[1])
+        v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) && return v
+        return _SHAPE_EVAL_FAILED
+    end
+    # Fall back to invariant integer expression (outside plate locals).
+    if all(s -> s !== index && !haskey(local_class, s), _expr_value_symbols(ex))
+        v = _shape_eval_invariant(ex, outer_lookup)
+        v isa Integer && !(v isa Bool) && return Int(v)
+    end
+    return _SHAPE_EVAL_FAILED
+end
+
+function _shape_prepared_mentions_any(stmts, targets::AbstractSet{Symbol})
+    isempty(targets) && return false
+    check_expr(pe::_ShapeExpr) = any(s -> s in targets, pe.symbols)
+    function check_law(node::_ShapeLawArgNode)
+        return any(item -> item isa _ShapeLawArgNode ? check_law(item) : check_expr(item),
+            node.items)
+    end
+    for st in stmts
+        if st isa _ShapePreparedAssign
+            check_expr(st.rhs) && return true
+        elseif st isa _ShapePreparedBroadcast
+            check_expr(st.lhs) && return true
+            st.shared_prob !== nothing && check_expr(st.shared_prob[2]) && return true
+            st.law_args !== nothing && check_law(st.law_args) && return true
+        elseif st isa _ShapePreparedSample
+            any(check_expr, st.args) && return true
+        elseif st isa _ShapePreparedPlate
+            return true
+        end
+    end
+    return false
+end
+
+function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
+        outer_lookup, mod::Module, cellnames::Set{Symbol};
+        extra_ints::Set{Symbol} = Set{Symbol}())
+    index_is_int = _shape_is_concrete_int_type(eltype(cells))
+    index_is_num = isconcretetype(eltype(cells)) && eltype(cells) <: Number
+    local_class = Dict{Symbol,Symbol}()
+    int_locals = Set{Symbol}()
+    key_specs = _ShapeCellKey[]
+
+    function analyze_expr(ex; endpoints::Bool = false)::Symbol
+        ex === _SHAPE_UNKNOWN && return :invariant
+        ex isa Union{Number,String,Char,AbstractArray,QuoteNode,GlobalRef} && return :invariant
+        ex === :(:) && return :invariant
+        if ex isa Symbol
+            endpoints && (ex === :begin || ex === :end) && return :invariant
+            ex === index && return index_is_num ? :shape_fixed : :value_dependent
+            ex in extra_ints && return :shape_fixed
+            haskey(local_class, ex) && return local_class[ex]
+            return :invariant
+        end
+        ex isa Expr || return :value_dependent
+        _is_plate_column_expr(ex) &&
+            return all(s -> s !== index && !(s in extra_ints) && !haskey(local_class, s),
+                _expr_value_symbols(ex)) ? :invariant : :value_dependent
+        h = ex.head
+        if h === :ref && !isempty(ex.args)
+            base = ex.args[1]
+            idxs = ex.args[2:end]
+            c_base = analyze_expr(base; endpoints = false)
+            c_base === :invariant || return :value_dependent
+            idx_inv = all(a -> a === :(:) || analyze_expr(a; endpoints = true) === :invariant, idxs)
+            idx_inv && return :invariant
+            # Base must resolve purely in the outer scope (never a shadowing plate local).
+            any(s -> haskey(local_class, s) || s in extra_ints || s === index,
+                _expr_value_symbols(base)) && return :value_dependent
+            val_base = _shape_eval_invariant(base, outer_lookup)
+            val_base === _SHAPE_EVAL_FAILED && return :value_dependent
+            val_base === _SHAPE_UNKNOWN && return :invariant
+            if _shape_is_uniform_array(val_base)
+                cls = :shape_fixed
+                nidx = length(idxs)
+                for (d, idx) in enumerate(idxs)
+                    idx === :(:) && continue
+                    analyze_expr(idx; endpoints = true) === :invariant && continue
+                    if _shape_is_scalar_int_expr(idx, index, index_is_int,
+                            outer_lookup, local_class, int_locals, extra_ints)
+                        continue
+                    end
+                    # Range slice `lo:hi` into a uniform numeric array.
+                    if Meta.isexpr(idx, :call, 3) && _shape_try_callee(idx.args[1]) === Base.:(:) &&
+                            isempty(extra_ints)
+                        ax = nidx == 1 ? eachindex(IndexLinear(), val_base) :
+                            (d <= ndims(val_base) ? axes(val_base, d) : nothing)
+                        ax === nothing && return :value_dependent
+                        lo = _shape_slice_endpoint_spec(idx.args[2], index, index_is_int,
+                            outer_lookup, local_class, ax)
+                        hi = _shape_slice_endpoint_spec(idx.args[3], index, index_is_int,
+                            outer_lookup, local_class, ax)
+                        (lo === _SHAPE_EVAL_FAILED || hi === _SHAPE_EVAL_FAILED) &&
+                            return :value_dependent
+                        _shape_push_key!(key_specs, _ShapeSliceRangeKey(ax, lo, hi))
+                        cls = :keyed
+                        continue
+                    end
+                    # Integer-vector gather `z[left[i]]` (never a Bool mask).
+                    if Meta.isexpr(idx, :ref, 2) && idx.args[1] isa Symbol &&
+                            idx.args[2] === index && index_is_int &&
+                            !haskey(local_class, idx.args[1]) && idx.args[1] !== index &&
+                            isempty(extra_ints)
+                        val_g = _shape_read(outer_lookup, idx.args[1])
+                        if val_g isa AbstractArray &&
+                                eltype(val_g) <: AbstractArray &&
+                                _shape_is_concrete_int_type(eltype(eltype(val_g)))
+                            _shape_push_key!(key_specs, _ShapeDirectKey(val_g))
+                            cls = :keyed
+                            continue
+                        end
+                    end
+                    return :value_dependent
+                end
+                return cls
+            elseif val_base isa Union{AbstractArray,Tuple} && length(idxs) == 1 &&
+                    index_is_int && isempty(extra_ints)
+                idx = idxs[1]
+                if idx === index
+                    _shape_push_key!(key_specs, _ShapeDirectKey(val_base))
+                    return :keyed
+                elseif Meta.isexpr(idx, :ref, 2) && idx.args[1] isa Symbol &&
+                        idx.args[2] === index && !haskey(local_class, idx.args[1]) &&
+                        idx.args[1] !== index
+                    val_g = _shape_read(outer_lookup, idx.args[1])
+                    if val_g isa AbstractArray && _shape_is_concrete_int_type(eltype(val_g))
+                        _shape_push_key!(key_specs, _ShapeIndirectKey(val_base, val_g))
+                        return :keyed
+                    end
+                end
+            end
+            return :value_dependent
+        elseif h === :call && !isempty(ex.args)
+            callee = ex.args[1]
+            pos = Any[]
+            for a in ex.args[2:end]
+                if Meta.isexpr(a, :parameters)
+                    for p in a.args
+                        v = Meta.isexpr(p, :kw, 2) ? p.args[2] : p isa Symbol ? p : nothing
+                        (v !== nothing && analyze_expr(v; endpoints) === :invariant) ||
+                            return :value_dependent
+                    end
+                elseif Meta.isexpr(a, :kw, 2)
+                    analyze_expr(a.args[2]; endpoints) === :invariant ||
+                        return :value_dependent
+                else
+                    push!(pos, a)
+                end
+            end
+            cls = :invariant
+            for a in pos
+                cls = _shape_join_class(cls, analyze_expr(a; endpoints))
+                cls === :value_dependent && return :value_dependent
+            end
+            cls === :invariant && return :invariant
+            _literal_power(ex) && return cls
+            f = _shape_try_callee(callee)
+            f === nothing && return :value_dependent
+            if !_shape_is_dotted_op(callee)
+                if f === Base.getproperty
+                    return length(pos) == 2 && pos[2] isa QuoteNode ? cls : :value_dependent
+                elseif f === Base.:^
+                    return length(pos) == 2 && analyze_expr(pos[2]; endpoints) === :invariant ?
+                        cls : :value_dependent
+                elseif f === Base.ifelse
+                    return length(pos) == 3 && analyze_expr(pos[1]; endpoints) === :invariant ?
+                        cls : :value_dependent
+                elseif f === Base.hvcat
+                    return length(pos) >= 1 && analyze_expr(pos[1]; endpoints) === :invariant ?
+                        cls : :value_dependent
+                end
+            else
+                if f === Base.:^
+                    return length(pos) == 2 && analyze_expr(pos[2]; endpoints) === :invariant ?
+                        cls : :value_dependent
+                end
+            end
+            if f in _SHAPE_REDUCTION_FUNCTIONS
+                length(pos) == 1 && return cls
+                return length(pos) >= 2 && _shape_try_callee(pos[1]) in _SHAPE_PURE_FUNCTIONS ?
+                    cls : :value_dependent
+            end
+            return f in _SHAPE_PURE_FUNCTIONS ? cls : :value_dependent
+        elseif h === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+            callee = ex.args[1]
+            args = ex.args[2].args
+            cls = :invariant
+            for a in args
+                cls = _shape_join_class(cls, analyze_expr(a; endpoints))
+                cls === :value_dependent && return :value_dependent
+            end
+            cls === :invariant && return :invariant
+            f = _shape_try_callee(callee)
+            f === nothing && return :value_dependent
+            if f === Base.:^
+                return length(args) == 2 && analyze_expr(args[2]; endpoints) === :invariant ?
+                    cls : :value_dependent
+            end
+            if f in _SHAPE_REDUCTION_FUNCTIONS
+                length(args) == 1 && return cls
+                return length(args) >= 2 && _shape_try_callee(args[1]) in _SHAPE_PURE_FUNCTIONS ?
+                    cls : :value_dependent
+            end
+            return f in _SHAPE_PURE_FUNCTIONS ? cls : :value_dependent
+        elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+            return analyze_expr(ex.args[1]; endpoints)
+        elseif h === Symbol("'") && length(ex.args) == 1
+            return analyze_expr(ex.args[1]; endpoints)
+        elseif h === :vect
+            cls = :invariant
+            for a in ex.args
+                cls = _shape_join_class(cls, analyze_expr(a; endpoints))
+                cls === :value_dependent && return :value_dependent
+            end
+            return cls
+        elseif h === :tuple
+            fields = _named_tuple_fields(ex)
+            vals = fields !== nothing ? (last(f) for f in fields) : ex.args
+            cls = :invariant
+            for a in vals
+                cls = _shape_join_class(cls, analyze_expr(a; endpoints))
+                cls === :value_dependent && return :value_dependent
+            end
+            return cls
+        elseif h === :if || h === :elseif || h === :&& || h === :||
+            isempty(ex.args) && return :value_dependent
+            analyze_expr(ex.args[1]; endpoints) === :invariant || return :value_dependent
+            cls = :invariant
+            for a in ex.args[2:end]
+                cls = _shape_join_class(cls, analyze_expr(a; endpoints))
+                cls === :value_dependent && return :value_dependent
+            end
+            return cls
+        end
+        return all(s -> s !== index && !(s in extra_ints) && !haskey(local_class, s),
+            _expr_value_symbols(ex)) ? :invariant : :value_dependent
+    end
+
+    function analyze_law_node(node::_ShapeLawArgNode)::Symbol
+        cls = :invariant
+        for item in node.items
+            c = item isa _ShapeLawArgNode ? analyze_law_node(item) : analyze_expr(item.resolved)
+            cls = _shape_join_class(cls, c)
+            cls === :value_dependent && return :value_dependent
+        end
+        return cls
+    end
+
+    for st in stmts
+        if st isa _ShapePreparedAssign
+            c = analyze_expr(st.rhs.resolved)
+            c === :value_dependent && return (:full, key_specs)
+            is_int = _shape_is_scalar_int_expr(st.rhs.resolved, index, index_is_int,
+                outer_lookup, local_class, int_locals, extra_ints)
+            local_class[st.name] = c
+            is_int ? push!(int_locals, st.name) : delete!(int_locals, st.name)
+        elseif st isa _ShapePreparedBroadcast
+            analyze_expr(st.lhs.resolved) === :value_dependent && return (:full, key_specs)
+            if st.shared_prob !== nothing
+                analyze_expr(st.shared_prob[2].resolved) === :value_dependent &&
+                    return (:full, key_specs)
+            end
+            if st.law_args !== nothing
+                analyze_law_node(st.law_args) === :value_dependent && return (:full, key_specs)
+            end
+        elseif st isa _ShapePreparedSample
+            for a in st.args
+                analyze_expr(a.resolved) === :value_dependent && return (:full, key_specs)
+            end
+        elseif st isa _ShapePreparedPlate
+            # A nested plate whose domain is invariant and whose body reads only
+            # uniform arrays in the outer index keeps the outer plate uniform.
+            isempty(extra_ints) || return (:full, key_specs)
+            inner_index, inner_domain = st.loop.args[1].args
+            inner_dom_ex = _shape_prepare_expr(_draw_axis_expr(inner_domain), mod, cellnames,
+                Set{Symbol}((index,)))
+            analyze_expr(inner_dom_ex.resolved) === :invariant || return (:full, key_specs)
+            any(s -> haskey(local_class, s), inner_dom_ex.symbols) && return (:full, key_specs)
+            inner_cells = _shape_eval_invariant(inner_dom_ex.resolved, outer_lookup)
+            (inner_cells === _SHAPE_EVAL_FAILED || inner_cells === _SHAPE_UNKNOWN ||
+                !(inner_cells isa AbstractVector)) && return (:full, key_specs)
+            isempty(inner_cells) && continue
+            _shape_is_concrete_int_type(eltype(inner_cells)) || return (:full, key_specs)
+            inner_source = st.loop.args[2]
+            inner_cols = _shape_plate_columns(inner_source, inner_index)
+            inner_body = isempty(inner_cols) ? inner_source :
+                _draw_cell_refs(inner_source, inner_index, inner_cols)
+            inner_names = union(cellnames, (inner_index,), values(inner_cols))
+            inner_stmts = _shape_prepare_stmts(inner_body.args, inner_source.args,
+                mod, inner_names, inner_index)
+            _shape_prepared_mentions_any(inner_stmts, keys(local_class)) &&
+                return (:full, key_specs)
+            inner_mode, _ = _shape_plate_schedule(inner_stmts, index, cells,
+                outer_lookup, mod, inner_names;
+                extra_ints = Set{Symbol}((inner_index,)))
+            inner_mode === :uniform || return (:full, key_specs)
+        end
+    end
+    return isempty(key_specs) ? (:uniform, key_specs) : (:keyed, key_specs)
+end
+
+function _shape_plate_columns(source, index::Symbol)
     columns = Dict{Symbol,Symbol}()
     for st in source.args
         Meta.isexpr(st, :(=), 2) || continue
@@ -243,20 +980,200 @@ function _shape_plate!(env, loop, line, lookup, mod, names)
             continue
         columns[lhs.args[1]] = gensym(lhs.args[1])
     end
+    return columns
+end
+
+function _shape_eval_prepared(pe::_ShapeExpr, st, line, lookup, complete::Ref{Bool})
+    pe.resolved === _SHAPE_UNKNOWN && return _SHAPE_UNKNOWN
+    return _shape_eval_resolved(pe.resolved, pe.symbols, st, line, lookup, complete, pe.varies)
+end
+
+function _shape_eval_law_args(node::_ShapeLawArgNode, st, line, lookup, complete::Ref{Bool})
+    out = Any[]
+    for item in node.items
+        if item isa _ShapeLawArgNode
+            inner = _shape_eval_law_args(item, st, line, lookup, complete)
+            inner === nothing && return nothing
+            append!(out, inner)
+        else
+            v = _shape_eval_prepared(item, st, line, lookup, complete)
+            _shape_known(v) || return nothing
+            push!(out, v)
+        end
+    end
+    if _shape_probability_law(node.head, length(out)) &&
+            last(out) isa Base.RefValue{<:AbstractMatrix}
+        any(isempty, _shape_combined(out)) || _shape_matrix_probabilities(node.head, st, line)
+    end
+    return out
+end
+
+function _shape_walk_prepared!(env::Dict{Symbol,Any}, stmts, lookup, mod, names,
+        complete::Ref{Bool})
+    for st in stmts
+        if st isa _ShapePreparedAssign
+            env[st.name] = _shape_eval_prepared(st.rhs, st.authored, st.line, lookup, complete)
+        elseif st isa _ShapePreparedBroadcast
+            target = _shape_eval_prepared(st.lhs, st.authored, st.line, lookup, complete)
+            _shape_known(target) || continue
+            arguments = if st.dotted
+                _shape_eval_law_args(st.law_args, st.authored, st.line, lookup, complete)
+            else
+                if st.shared_prob !== nothing
+                    f, arg = st.shared_prob
+                    p = _shape_eval_prepared(arg, st.authored, st.line, lookup, complete)
+                    p isa AbstractMatrix && _shape_matrix_probabilities(f, st.authored, st.line)
+                end
+                Any[]
+            end
+            arguments === nothing && continue
+            _shape_check_broadcast_axes(target, arguments, st.authored, st.line)
+        elseif st isa _ShapePreparedSample
+            if st.kind === :probability
+                p = _shape_eval_prepared(st.args[1], st.authored, st.line, lookup, complete)
+                p isa AbstractMatrix &&
+                    _shape_matrix_probabilities(st.law_head, st.authored, st.line)
+            elseif st.kind === :scalar
+                for (position, a) in enumerate(st.args)
+                    v = _shape_eval_prepared(a, st.authored, st.line, lookup, complete)
+                    _shape_check_scalar_arg(st.law_head, position, v, st.authored, st.line)
+                end
+            end
+            for n in st.binders
+                haskey(env, n) || _shape_known(_shape_read(lookup, n)) ||
+                    (env[n] = _SHAPE_UNKNOWN)
+            end
+        elseif st isa _ShapePreparedBinders
+            for n in st.binders
+                haskey(env, n) || _shape_known(_shape_read(lookup, n)) ||
+                    (env[n] = _SHAPE_UNKNOWN)
+            end
+        elseif st isa _ShapePreparedPlate
+            _shape_plate!(env, st.loop, st.line, lookup, mod, names, complete)
+        end
+    end
+    return env
+end
+
+function _shape_walk_keyed_tuple!(keys::Tuple, cells, locals, cell, prepared,
+        mod, cellnames, complete)
+    K = Tuple{map(_shape_key_eltype, keys)...}
+    can_be_unkeyable = any(k -> _shape_key_eltype(k) === Any, keys)
+    verified = Set{K}()
+    all_complete = true
+    for i in cells
+        key = map(k -> _shape_extract_key(k, i), keys)
+        keyable = !can_be_unkeyable || !any(isnothing, key)
+        if keyable && key in verified
+            continue
+        end
+        empty!(locals)
+        cell.value = i
+        cell_complete = Ref(true)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        if cell_complete[]
+            keyable && push!(verified, key)
+        else
+            all_complete = false
+        end
+    end
+    complete !== nothing && !all_complete && (complete[] = false)
+    return nothing
+end
+
+function _shape_walk_keyed_vec!(keys::Vector{_ShapeCellKey}, cells, locals, cell, prepared,
+        mod, cellnames, complete)
+    verified = Set{Vector{Any}}()
+    all_complete = true
+    nkeys = length(keys)
+    for i in cells
+        key = Vector{Any}(undef, nkeys)
+        keyable = true
+        for j in 1:nkeys
+            kv = _shape_extract_key(keys[j], i)
+            if kv === nothing
+                keyable = false
+                break
+            end
+            key[j] = kv
+        end
+        if keyable && key in verified
+            continue
+        end
+        empty!(locals)
+        cell.value = i
+        cell_complete = Ref(true)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        if cell_complete[]
+            keyable && push!(verified, key)
+        else
+            all_complete = false
+        end
+    end
+    complete !== nothing && !all_complete && (complete[] = false)
+    return nothing
+end
+
+# An indexed definition r[i] is local to this cell. Give its same-index
+# reads the same local, as in a native draw. A read of r as a whole or at
+# another index cannot use that value. Keep the source for diagnostics.
+function _shape_plate!(env, loop, line, lookup, mod, names, complete = nothing)
+    index, domain = loop.args[1].args
+    cells = _shape_value(_draw_axis_expr(domain), loop, line, lookup, mod, names,
+        complete, complete !== nothing)
+    _shape_known(cells) && cells isa AbstractVector && !isempty(cells) || return nothing
+    source = loop.args[2]
+    columns = _shape_plate_columns(source, index)
     body = isempty(columns) ? source : _draw_cell_refs(source, index, columns)
     cellnames = union(names, (index,), values(columns))
-    # The lengths of ragged inputs can differ in any interior cell.
-    for i in cells
-        locals = Dict{Symbol,Any}()
-        cell(n::Symbol) = n === index ? i : haskey(locals, n) ? locals[n] : lookup(n)
-        _shape_walk!(locals, body.args, cell, mod, cellnames, source.args)
+    prepared = _shape_prepare_stmts(body.args, source.args, mod, cellnames, index)
+    isempty(prepared) && return nothing
+    locals = Dict{Symbol,Any}()
+    cell = _ShapeCellLookup(index, first(cells), locals, lookup)
+    if length(cells) == 1
+        cell_complete = Ref(true)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        complete !== nothing && !cell_complete[] && (complete[] = false)
+        return nothing
+    end
+    mode, key_specs = _shape_plate_schedule(prepared, index, cells, lookup, mod, cellnames)
+    if mode === :uniform
+        any_complete = false
+        for i in cells
+            empty!(locals)
+            cell.value = i
+            cell_complete = Ref(true)
+            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+            if cell_complete[]
+                any_complete = true
+                break
+            end
+        end
+        complete !== nothing && !any_complete && (complete[] = false)
+    elseif mode === :keyed
+        if length(key_specs) <= 4
+            _shape_walk_keyed_tuple!(Tuple(key_specs), cells, locals, cell, prepared,
+                mod, cellnames, complete)
+        else
+            _shape_walk_keyed_vec!(key_specs, cells, locals, cell, prepared,
+                mod, cellnames, complete)
+        end
+    else
+        for i in cells
+            empty!(locals)
+            cell.value = i
+            cell_complete = Ref(true)
+            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+            complete !== nothing && !cell_complete[] && (complete[] = false)
+        end
     end
     return nothing
 end
 
 # A value as Julia computes it, `_SHAPE_UNKNOWN` where the walk has no value
 # for a name it reads or no evaluation for its form.
-function _shape_value(ex, st, line, lookup, mod, names)
+function _shape_value(ex, st, line, lookup, mod, names,
+        complete = nothing, varies::Bool = false)
     resolved = try
         _resolve_module_calls(ex, mod, names, :shape)
     catch
@@ -267,8 +1184,15 @@ function _shape_value(ex, st, line, lookup, mod, names)
     end
     # A lambda parameter in map(x -> x^2, z) is local. Only the free
     # names, here z, need a value in the model environment.
-    all(n -> _shape_known(_shape_read(lookup, n)), _expr_value_symbols(resolved)) ||
-        return _SHAPE_UNKNOWN
+    return _shape_eval_resolved(resolved, _expr_value_symbols(resolved),
+        st, line, lookup, complete, varies)
+end
+
+function _shape_eval_resolved(resolved, syms, st, line, lookup,
+        complete, varies::Bool)
+    for n in syms
+        _shape_known(_shape_read(lookup, n)) || return _SHAPE_UNKNOWN
+    end
     try
         return _eval_value_expr(resolved, lookup, "shape")
     catch e
@@ -284,6 +1208,9 @@ function _shape_value(ex, st, line, lookup, mod, names)
         end
         _shape_matrix_argument(e, resolved, lookup, st, line)
         _shape_rejected(e, st, line)
+        if complete !== nothing && varies && !(e isa ContractValidationError)
+            complete[] = false
+        end
         return _SHAPE_UNKNOWN
     end
 end
@@ -400,6 +1327,10 @@ function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
     end
     arguments = _shape_law_arguments(rhs, st, line, lookup, mod, names)
     arguments === nothing && return nothing
+    return _shape_check_broadcast_axes(target, arguments, st, line)
+end
+
+function _shape_check_broadcast_axes(target, arguments, st, line)
     shape = try
         # Julia's broadcast reads each argument through `broadcastable`,
         # which refuses a NamedTuple or a Dict.

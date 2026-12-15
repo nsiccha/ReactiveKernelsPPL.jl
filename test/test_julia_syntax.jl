@@ -890,4 +890,298 @@ end
     @test lower_rkppl(ordered, data; conditioned = (:y,), mod = @__MODULE__) isa Any
 end
 
+# ── Plate shape-check scaling and soundness ───────────────────────────
+_plate_val_shaped(x) = x > 0 ? [1.0, 2.0] : [1.0]
+
+function _plate_schedule_mode(bound)
+    src = bound.draw_source
+    standins = ReactiveKernelsPPL._shape_stand_ins(bound)
+    env = Dict{Symbol,Any}(pairs(standins))
+    names = ReactiveKernelsPPL._collect_binders!(union(src.inputs, keys(env)), src.model)
+    outer = ReactiveKernelsPPL._ShapeLookup(env, bound)
+    line = nothing
+    for st in src.model.args
+        st isa LineNumberNode && (line = st; continue)
+        loop = ReactiveKernelsPPL._plate_loop(st)
+        if loop !== nothing
+            index, domain = loop.args[1].args
+            cells = ReactiveKernelsPPL._shape_value(
+                ReactiveKernelsPPL._draw_axis_expr(domain), loop, line, outer, src.mod, names)
+            source = loop.args[2]
+            cols = ReactiveKernelsPPL._shape_plate_columns(source, index)
+            body = isempty(cols) ? source : ReactiveKernelsPPL._draw_cell_refs(source, index, cols)
+            cellnames = union(names, (index,), values(cols))
+            prepared = ReactiveKernelsPPL._shape_prepare_stmts(
+                body.args, source.args, src.mod, cellnames, index)
+            mode, _ = ReactiveKernelsPPL._shape_plate_schedule(
+                prepared, index, cells, outer, src.mod, cellnames)
+            return mode
+        end
+        ReactiveKernelsPPL._shape_statement!(env, st, st, line, outer, src.mod, names)
+    end
+    error("no @plate in bound plan")
+end
+
+@testset "plate shape check stays O(1) for dense plates and catches interior ragged mismatches" begin
+    # 1. Dense scalar plate: uniform schedule, agrees with broadcast control, O(1) in n.
+    loop_model = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            y[i] ~ Normal(a + b * x[i], 1.0)
+        end
+    end
+    small_x = sin.(1.0:10); small_y = cos.(1.0:10)
+    small_plan = loop_model(; x = small_x) | (; y = small_y)
+    @test _plate_schedule_mode(small_plan) === :uniform
+    built_small = build_kernel(small_plan)
+    @test Base.invokelatest(prepare_query(built_small, small_plan, :likelihood), [0.3, -0.2]) ≈
+        sum(nl.(small_y, 0.3 .- 0.2 .* small_x, 1.0))
+
+    big_n = 20_000
+    big_x = sin.(1.0:big_n); big_y = cos.(1.0:big_n)
+    big_plan = loop_model(; x = big_x) | (; y = big_y)
+    @test _plate_schedule_mode(big_plan) === :uniform
+    @test ReactiveKernelsPPL._check_julia_shapes(big_plan) === nothing
+
+    # 2. Dense matrix column slice (`Categorical(P[:, i])` shape, as in Wren MNIST).
+    cat_model = @rkppl begin
+        W[1:3, 1:4] .~ Normal.(0, 1)
+        logits = vcat(zeros(1, size(X, 1)), W * X')
+        P = LogExpFunctions.softmax(logits; dims = 1)
+        @plate for i in 1:size(X, 1)
+            y[i] ~ Categorical(P[:, i])
+        end
+    end
+    X_cat = reshape(sin.(1.0:(200 * 4)), 200, 4)
+    y_cat = [mod1(i, 4) for i in 1:200]
+    cat_plan = cat_model(; X = X_cat) | (; y = y_cat)
+    @test _plate_schedule_mode(cat_plan) === :uniform
+
+    # Passing a whole matrix or a 2D slice of a 3D array is still refused at binding.
+    bad_cat_whole = @rkppl begin
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(P)
+        end
+    end
+    @test_throws ContractValidationError (bad_cat_whole(; P = fill(0.25, 2, 2)) | (; y = [1, 2]))
+    bad_cat_3d = @rkppl begin
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(P[:, :, i])
+        end
+    end
+    @test_throws ContractValidationError (bad_cat_3d(; P = fill(0.25, 2, 2, 3)) | (; y = [1, 2, 1]))
+
+    # 3. Indirect dense gather and loop-invariant branch condition stay `:uniform`.
+    gather_model = @rkppl begin
+        a ~ Normal(0, 1)
+        z[1:4, 1:2] .~ Normal.(0, 1)
+        @plate for i in eachindex(y)
+            mu = a > 0 ? z[group[i], 1] : z[group[i], 2]
+            y[i] ~ Normal(mu, 1.0)
+        end
+    end
+    g_plan = gather_model(; group = [mod1(i, 4) for i in 1:500]) | (; y = zeros(500))
+    @test _plate_schedule_mode(g_plan) === :uniform
+
+    # 4. Dense nested `@plate` stays `:uniform`.
+    nested_dense = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        @plate for i in 1:N
+            @plate for j in 1:M
+                y[i][j] ~ Normal(a + b * X[i, j], 1.0)
+            end
+        end
+    end
+    nd_plan = nested_dense(; N = 40, M = 30, X = reshape(sin.(1.0:1200), 40, 30)) |
+        (; y = [collect(cos.(1.0:30)) for _ in 1:40])
+    @test _plate_schedule_mode(nd_plan) === :uniform
+
+    # 5. Large ragged plate: `:keyed` catches an interior mismatch at row 2_500 of 5_000.
+    ragged_model = @rkppl begin
+        x ~ Normal(0, 1)
+        @plate for i in eachindex(mm)
+            r[i] = mm[i] .* mm[i] .+ x
+            yy[i] .~ Normal.(r[i], 0.8)
+        end
+    end
+    n_rag = 5_000
+    lens = (2, 1, 3)
+    mm_ok = [collect(range(1.0; length = lens[mod1(i, 3)])) for i in 1:n_rag]
+    yy_ok = [collect(range(0.1; length = lens[mod1(i, 3)])) for i in 1:n_rag]
+    rag_plan = ragged_model(; mm = mm_ok) | (; yy = yy_ok)
+    @test _plate_schedule_mode(rag_plan) === :keyed
+
+    mm_bad = copy(mm_ok)
+    mm_bad[2_500] = [1.0, 2.0, 3.0, 4.0]
+    @test_throws "do not broadcast with its left side" (ragged_model(; mm = mm_bad) | (; yy = yy_ok))
+    mm_bad_wide = copy(mm_ok)
+    mm_bad_wide[2_501] = [1.0, 2.0, 3.0]
+    @test_throws "larger than its left side" (ragged_model(; mm = mm_bad_wide) | (; yy = yy_ok))
+
+    # 6. Indirect ragged gather (`mm[group[i]]`) catches interior mismatch.
+    ind_rag_model = @rkppl begin
+        x ~ Normal(0, 1)
+        @plate for i in eachindex(group)
+            r[i] = mm[group[i]] .+ x
+            yy[i] .~ Normal.(r[i], 0.8)
+        end
+    end
+    ind_mm = [[1.0, 2.0], [3.0, 4.0, 5.0]]
+    ind_yy = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]
+    ind_plan = ind_rag_model(; mm = ind_mm, group = [1, 1, 1]) | (; yy = ind_yy)
+    @test _plate_schedule_mode(ind_plan) === :keyed
+    @test_throws "do not broadcast with its left side" (
+        ind_rag_model(; mm = ind_mm, group = [1, 2, 1]) | (; yy = ind_yy))
+
+    # 7. Ragged slice of a flat dense vector (`x[starts[i]:ends[i]]`) catches interior mismatch.
+    slice_model = @rkppl begin
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(starts)
+            r[i] = x[starts[i]:ends[i]] .* b
+            yy[i] .~ Normal.(r[i], 1.0)
+        end
+    end
+    slice_ok = (; x = collect(1.0:6.0), starts = [1, 3, 4], ends = [2, 3, 6])
+    slice_yy = [[0.1, 0.2], [0.3], [0.4, 0.5, 0.6]]
+    slice_plan = slice_model(; slice_ok...) | (; yy = slice_yy)
+    @test _plate_schedule_mode(slice_plan) === :keyed
+    slice_bad = merge(slice_ok, (; ends = [2, 4, 6]))
+    @test_throws "larger than its left side" (slice_model(; slice_bad...) | (; yy = slice_yy))
+
+    # 8. Integer-vector gather (`z[left[i]]`) catches interior mismatch.
+    iv_gather_model = @rkppl begin
+        z[1:4] .~ Normal.(0, 1)
+        @plate for i in eachindex(left)
+            yy[i] .~ Normal.(z[left[i]], 1.0)
+        end
+    end
+    iv_ok = (; left = [[1, 2], [3], [2, 3, 4]])
+    iv_yy = [[0.1, 0.2], [0.3], [0.4, 0.5, 0.6]]
+    iv_plan = iv_gather_model(; iv_ok...) | (; yy = iv_yy)
+    @test _plate_schedule_mode(iv_plan) === :keyed
+    @test_throws "larger than its left side" (
+        iv_gather_model(; left = [[1, 2], [1, 3], [2, 3, 4]]) | (; yy = iv_yy))
+
+    # 9. Heterogeneous `Vector{Any}` (scalar on row 1, vector/matrix on interior row) refused.
+    het_scalar = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(a + x[i], 1.0)
+        end
+    end
+    @test_throws ContractValidationError (
+        het_scalar(; x = Any[1.0, [1.0, 2.0], 3.0]) | (; y = [0.1, 0.2, 0.3]))
+
+    het_cat = @rkppl begin
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(ps[i])
+        end
+    end
+    @test_throws ContractValidationError (
+        het_cat(; ps = Any[[0.5, 0.5], [0.5 0.5; 0.5 0.5], [0.5, 0.5]]) | (; y = [1, 1, 2]))
+
+    # 10. Vector of NamedTuples with interior field-length mismatch refused.
+    recs_ok = [(; x = [1.0, 2.0]), (; x = [3.0])]
+    nt_plan = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(recs)
+            yy[i] .~ Normal.(recs[i].x .+ a, 1.0)
+        end
+    end, (; recs = recs_ok, yy = [[0.1, 0.2], [0.3]]); conditioned = (:yy,), mod = @__MODULE__)
+    nt_bound = bind_data(nt_plan, (; recs = recs_ok, yy = [[0.1, 0.2], [0.3]]))
+    @test _plate_schedule_mode(nt_bound) === :keyed
+    recs_bad = [(; x = [1.0, 2.0]), (; x = [3.0, 4.0])]
+    @test_throws "larger than its left side" bind_data(
+        nt_plan, (; recs = recs_bad, yy = [[0.1, 0.2], [0.3]]))
+end
+
+@testset "plate shape check stays sound on value-dependent bodies and early-cell runtime errors" begin
+    # 1. Index-varying branch condition (`flag[i] ? ... : ...`) falls back to `:full` and refuses interior arm.
+    branch_ast = quote
+        a ~ Normal(0, 1)
+        z[1:3] .~ Normal.(0, 1)
+        @plate for i in eachindex(y)
+            mu = flag[i] ? a + x[i] : exp(z)
+            y[i] ~ Normal(mu, 1.0)
+        end
+    end
+    d_br_ok = (; flag = [true, true, true], x = [0.1, 0.2, 0.3], y = [0.0, 0.1, 0.2])
+    p_br = lower_rkppl(branch_ast, d_br_ok; conditioned = (:y,), mod = @__MODULE__)
+    b_br = bind_data(p_br, d_br_ok)
+    @test _plate_schedule_mode(b_br) === :full
+    err_br = try
+        bind_data(p_br, merge(d_br_ok, (; flag = [true, false, true])))
+        nothing
+    catch e
+        e
+    end
+    @test err_br isa ContractValidationError
+    @test err_br !== nothing && occursin("exp.(", sprint(showerror, err_br))
+
+    # 2. Value-dependent `ifelse(flag[i], scalar, vector)` falls back to `:full` and refuses interior row.
+    ifelse_ast = quote
+        a ~ Normal(0, 1)
+        z[1:3] .~ Normal.(0, 1)
+        @plate for i in eachindex(y)
+            mu = ifelse(flag[i], a, z)
+            y[i] ~ Normal(mu, 1.0)
+        end
+    end
+    p_if = lower_rkppl(ifelse_ast, d_br_ok; conditioned = (:y,), mod = @__MODULE__)
+    @test _plate_schedule_mode(bind_data(p_if, d_br_ok)) === :full
+    @test_throws ContractValidationError bind_data(p_if, merge(d_br_ok, (; flag = [true, false, true])))
+
+    # 3. Value-dependent size (`zeros(k[i])`) falls back to `:full` and catches interior mismatch.
+    zeros_ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(k)
+            r[i] = zeros(k[i]) .+ a
+            yy[i] .~ Normal.(r[i], 1.0)
+        end
+    end
+    d_z_ok = (; k = [1, 1, 1], yy = [[0.1], [0.2], [0.3]])
+    p_z = lower_rkppl(zeros_ast, d_z_ok; conditioned = (:yy,), mod = @__MODULE__)
+    @test _plate_schedule_mode(bind_data(p_z, d_z_ok)) === :full
+    @test_throws "larger than its left side" bind_data(p_z, merge(d_z_ok, (; k = [1, 3, 1])))
+
+    # 4. Module function whose output shape depends on value falls back to `:full` and catches interior mismatch.
+    modfn_ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            r[i] = _plate_val_shaped(x[i]) .+ a
+            yy[i] .~ Normal.(r[i], 1.0)
+        end
+    end
+    d_mf_ok = (; x = [-1.0, -2.0, -3.0], yy = [[0.1], [0.2], [0.3]])
+    p_mf = lower_rkppl(modfn_ast, d_mf_ok; conditioned = (:yy,), mod = @__MODULE__)
+    @test _plate_schedule_mode(bind_data(p_mf, d_mf_ok)) === :full
+    @test_throws "larger than its left side" bind_data(p_mf, merge(d_mf_ok, (; x = [-1.0, 2.0, -3.0])))
+
+    # 5. Early-cell DomainError does not certify a uniform plate; cell 2 still refuses.
+    dom_ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            u = log(x[i])
+            y[i] ~ Normal(u + v, 1.0)
+        end
+    end
+    d_dom = (; x = [-1.0, 2.0, 3.0], v = [1.0, 2.0], y = [0.1, 0.2, 0.3])
+    @test_throws ContractValidationError bind_data(
+        lower_rkppl(dom_ast, d_dom; conditioned = (:y,), mod = @__MODULE__), d_dom)
+
+    # 6. Early-cell BoundsError does not certify a uniform plate; cell 2 still refuses.
+    oob_ast = quote
+        z[1:2] .~ Normal.(0, 1)
+        @plate for i in eachindex(group)
+            u = z[group[i]]
+            y[i] ~ Normal(u + v, 1.0)
+        end
+    end
+    d_oob = (; group = [99, 1, 2], v = [1.0, 2.0], y = [0.1, 0.2, 0.3])
+    @test_throws ContractValidationError bind_data(
+        lower_rkppl(oob_ast, d_oob; conditioned = (:y,), mod = @__MODULE__), d_oob)
+end
+
 end
