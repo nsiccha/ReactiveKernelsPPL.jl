@@ -17552,27 +17552,23 @@ function _classify_product(pname, core::Expr, sign::Int, ctx)
         Symbol(col, "_term")), (coef, col, inner)
 end
 
-# A fixed position: `2`, `end`, `end - 1`, a bound number `n`, `n - 1`.
-_literal_position(i) = i isa Integer || i === :end || i === :begin ||
-    _is_bound_value_call(i) ||
-    (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
-        all(_literal_position, i.args[2:end]))
-# The same position through a number that stayed named because folding would
-# repeat it (`_fold_repeats`), or through a bound number's name (`n`), whose
-# value binding checks as a position (`_value_position_check`). Another
-# computed value is no fixed position.
-function _fixed_position(i, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+# One data position can use literals, endpoints and bound numbers, even
+# when folding keeps a definition named. A linear index can also read a
+# scalar parameter (`centers[k + 1]`). `_check_gather_index` checks that
+# parameter's integer type, and Julia checks bounds when the program runs.
+function _data_position(i, ctx, linear, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+    (i isa Integer || _is_endpoint(i) || _is_bound_value_call(i)) && return true
+    linear && _bare_slot_name(i, ctx) && return true
     if i isa Symbol && haskey(ctx.detmap, i)
         d = ctx.detmap[i]
         _is_bound_value_call(d) && return !_is_bound_array_value_call(d)
         i ∉ ctx.declaration_data && !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
             return _definition_answer!(known, i) do
-                _fixed_position(d, ctx, known)
+                _data_position(d, ctx, linear, known)
             end
     end
-    return _literal_position(i) ||
-        (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
-            all(a -> _fixed_position(a, ctx, known), i.args[2:end]))
+    return Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
+        all(a -> _data_position(a, ctx, linear, known), i.args[2:end])
 end
 
 # A read of data that the predictor analysis has no column for: a slice
@@ -17641,19 +17637,17 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
-    # One entry of data at fixed positions (`M[2, 3]`, `M[end, end]`,
-    # `v[n - 1]` for a bound number `n`) is a value, as in Julia.
-    _symbol_in(core.args[1], ctx.data) &&
-        all(i -> _fixed_position(i, ctx), core.args[2:end]) &&
-        return _extract_summand(pname, core, sign, ctx)
-    # Data read at a parameter's positions (`centers[z]`, `z` an integer
-    # parameter) is a value too: the index decides the read when the program
-    # runs.
-    _symbol_in(core.args[1], ctx.data) && length(core.args) == 2 &&
-        (_symbol_in(core.args[2], ctx.value_arrays) ||
-            _symbol_in(core.args[2], ctx.prior_names)) &&
-        return _extract_summand(pname, core, sign, ctx)
-    _symbol_in(core.args[1], ctx.data) && _data_read_in_definition(pname, core)
+    # A single data entry (`M[1, end]`, `v[n - 1]`, `centers[k + 1]`)
+    # and a gather at a parameter's positions (`centers[z]`) are values.
+    if _symbol_in(core.args[1], ctx.data)
+        linear = length(core.args) == 2
+        parameter = linear && (_symbol_in(core.args[2], ctx.value_arrays) ||
+            _symbol_in(core.args[2], ctx.prior_names))
+        if parameter || all(i -> _data_position(i, ctx, linear), core.args[2:end])
+            return _extract_summand(pname, core, sign, ctx)
+        end
+        _data_read_in_definition(pname, core)
+    end
     length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
         "factor indexing takes `coefficients[group]` exactly, got $(repr(core))")
     base, idx = core.args
