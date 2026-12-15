@@ -314,8 +314,9 @@ Base.:*(A::_CountedColumns, x::AbstractVector) =
     @test_throws DomainError _cat_q(build_kernel(negative_bound), negative_bound,
         :likelihood, [0.1])
     # refused: `P * W[:, j]` needs one weight per column of `P`, as in Julia.
+    # Binding evaluates the product on the bound data and reports Julia's
+    # error there (decision `0qvzfus`).
     short = (; P=_CountedColumns(mixed), W=ones(1, 2), doc=[1], w=[1], seen=0.5)
-    short_bound = bind_data(lower_rkppl(fixed, short; conditioned=(:w, :seen)), short)
-    @test_throws DimensionMismatch _cat_q(build_kernel(short_bound), short_bound,
-        :likelihood, [0.1])
+    @test_throws "throws Julia's `DimensionMismatch`" bind_data(
+        lower_rkppl(fixed, short; conditioned=(:w, :seen)), short)
 end
