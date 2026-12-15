@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.22
+
+- Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
+  pins across `Project.toml`, `test/Project.toml` and `docs/Project.toml` from
+  `ce6167a7e` (RK 0.2.25 / DK 0.1.35) to `1a1d12b4d` (RK 0.2.30 / DK 0.1.36) and
+  raises the `ReactiveKernels` 0.2-line compat floor to `0.2.27` (`0.1.694`
+  stays compatible on the 0.1 line).
+- With `ReactiveKernels` 0.2.27, `prepare_sampler` with default bound
+  least-squares statistics keeps the authored product for lazy or custom
+  `AbstractMatrix` designs (and their adjoints) without calling `getindex` or
+  densifying, while array-backed designs keep least-squares statistics.
+- Also brings in `ReactiveKernels` 0.2.26 (eliding proved-safe JAX domain
+  checks through copies and products under scale guards), 0.2.28 (construction
+  and gradient-preparation invalidation immunity when packages add `Base`
+  methods) and 0.2.29–0.2.30 / `ReactiveKernelsDistributionKernels` 0.1.36
+  (C++ `sign(x)`, Normal log-scale far tail and `enumerate`/`get!`
+  first-position dictionaries).
+- Updates `test/test_custom_bound_arrays.jl` to exercise linear-Gaussian
+  `prepare_sampler` with default statistics enabled for both a zero-`getindex`
+  custom operator and a tall linear adjoint, checking zero scalar reads and
+  agreement of values and Enzyme reverse gradients against dense references.
+
 ## 0.2.21
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
