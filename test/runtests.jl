@@ -227,6 +227,7 @@ const _PPL_TEST_FILES = (
     "test_mixture_builtin_numeric_ports.jl",
     "test_gaussian_constructor_domains.jl",
     "test_repeated_observed_arguments.jl",
+    "test_omitted_submodel_responses.jl",
     "test_nested_broadcast_replanning.jl",
     "test_scoped_submodels.jl",
     "test_submodel_return_values.jl",

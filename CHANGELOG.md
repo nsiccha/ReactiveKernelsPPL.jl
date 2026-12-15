@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.29
+
+- A submodel may sample an omitted, unconditioned response argument with
+  `~` or `.~`. For example, with `members[i] ~ sensor(x[i], y[i])`,
+  `prepare_generated(bound, (Symbol("members.z"),))` can draw a local `z`
+  without `y` when its dependencies are available. Conditioning on `y`
+  still retains the fitted parameters.
+
 ## 0.2.28
 
 - Lowering now reports an undefined name required by a generated statement
