@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.29
+
+Binding preserves the observation axis of a data-only broadcast nested in
+a parameter-dependent column. For example, `m = v[1] .* hypot.(loc, x)`
+now computes the inner broadcast once per binding and uses it for each draw.
+
 ## 0.2.28
 
 - Lowering now reports an undefined name required by a generated statement
