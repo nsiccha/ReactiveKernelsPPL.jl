@@ -58,14 +58,18 @@ one of:
 - a caller-owned law that is a density only: it supplies `sampling_geometry`
   and no `sampling_draw`. Nothing says such a density keeps its mass when its
   arguments move, so its site stays a parameter. With `sampling_draw` the
-  law is a distribution, and an unread site under it is drawn.
+  law is a distribution, and an unread site under it is drawn. With neither
+  method it is no latent's law: an unread site under it is generated, and
+  only a draw that asks for it fails.
 
 A sampled site whose value reaches a likelihood term through any chain of
 values is a parameter. Every other sampled site is a generated quantity, and
 so is a definition that reads one. A definition that no likelihood term reads
 and that reads no draw is listed as `unreached`: a query computes it when it
 is asked for. The role of a statement does not depend on where it stands in
-the program.
+the program. `authored_roles(bound)` lists each authored name once under
+`observed`, `fitted`, `generated` or `unreached`, a submodel's site by its
+author path (`Symbol("z.x")`), without building anything.
 
 The analysis runs once, when the model lowers. The program the sampler fits
 is the authored program without its generated statements.
@@ -94,13 +98,32 @@ model with its response observed.
 
 A `draw` that also names generated sampled sites supplies them. The query
 reads those values, draws the others and recomputes the definitions. This
-carries one draw of a new group's effect to another design.
+carries one draw of a new group's effect to another design. For a `@plate`
+recurrence a draw supplies all of its arrays or none.
+
+An omitted response is drawn from the law its density states: the
+location-scale laws, `Poisson`, `NegativeBinomial`, `NegativeBinomial2`,
+`BetaBinomial2`, `ZeroInflatedPoisson`, `ZeroInflatedBinomial`,
+`HurdlePoisson`, `InverseGaussian`, `VonMises`, `CircularVonMises` and the
+fused heads such as `PoissonLog` and `BernoulliLogit`. `truncated` draws
+from the truncated law, `censored` gives the clamped value and `weighted`
+draws from the unweighted law. A `restricted(...)` whose mass is a constant
+draws from the truncated law too. One whose mass moves with a sampled value
+is a likelihood term, so what it reads is fitted.
 
 ## Prior draws
 
 `prepare_prior(bound)` draws every unobserved sampled site of a bound model
 jointly from its prior, parameters and generated quantities alike, each child
-from its parents' drawn values.
+from its parents' drawn values. It reads what a fitted `@plate` defines and
+draws the cell's sampled columns, and it draws a `@scan`, at model level or
+in a cell, as the loop it states. `unconstrain(layout, draws[k])` packs one
+draw into the coordinates of a compatible target.
+
+Each site needs a proper law with a draw. Half-normal, Dirichlet, ordered
+and LKJ laws draw on their constrained support, and a caller-owned law
+supplies `sampling_draw(rng, law)`. An improper flat prior, a density-only
+restriction and a factor on a derived value have no draw.
 
 ```@example prior_generation
 using ReactiveKernelsPPL, Random, Distributions
