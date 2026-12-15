@@ -3,6 +3,11 @@ import Enzyme
 
 module DataDefinitionCutModels
 using ReactiveKernels
+using Statistics: mean
+
+center_of(X) = mean(X)
+row_totals(X) = vec(sum(X; dims = 2))
+
 const LEVEL_CALLS = Ref(0)
 const OTHER_CALLS = Ref(0)
 struct UnreadableVector <: AbstractVector{Float64}
@@ -31,6 +36,36 @@ end
 const _DGC = DataDefinitionCutModels
 _dgc_call(f, args...) = Base.invokelatest(f, args...)
 _dgc_nodes(x) = x isa Expr ? 1 + sum(_dgc_nodes, x.args; init = 0) : 1
+
+@testset "data definitions: a broadcast operand reads a named matrix" begin
+    data = (; a = [1., 3.], b = [2., 4.], x = [0., 1.], y = [1., 2.])
+    for (call, expected) in ((:(center_of(X)), 2.5), (:(row_totals(X)), [3., 7.]))
+        # This call is the only use of X. Its result can be a scalar or
+        # one value per observation, but it always reads the whole matrix.
+        src = quote
+            X = hcat(a, b)
+            center = $call
+            beta ~ Normal(0, 1)
+            mu = center .+ beta .* x
+            y .~ Normal.(mu, 1)
+        end
+        plan = lower_rkppl(src, data; mod = _DGC, conditioned = (:y,))
+        bound = bind_data(plan, data)
+        @test bound.columns[:X] == hcat(data.a, data.b)
+        @test bound.columns[:center] == expected
+        u = [0.25]
+        built = build_kernel(bound)
+        mu = expected .+ only(u) .* data.x
+        @test _dgc_call(prepare_query(built, bound, (:mu,)), u) ≈ mu
+        density = prepare_query(built, bound, :sampler)
+        ad = prepare_ad(density, AutoEnzyme(; mode = Enzyme.Reverse), u;
+            active = :unconstrained)
+        value, gradient = _dgc_call(ad_value_and_gradient!, ad, similar(u), u)
+        residual = data.y .- mu
+        @test value ≈ -((1 + length(data.y)) * log(2pi) + only(u)^2 + sum(abs2, residual)) / 2
+        @test only(gradient) ≈ sum(residual .* data.x) - only(u)
+    end
+end
 
 @testset "data definitions: minimal cuts of the built model" begin
     src = quote
