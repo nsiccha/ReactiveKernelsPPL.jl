@@ -648,7 +648,84 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
             end
         end
     end
-    return (; statements, fitted, generated, normalized = ctx.normalized)
+    # The names a generated statement reads that nothing gives a value: no
+    # model name or input, no cell's local, and no binding of the model module
+    # or of the module a draw program runs in (`ReactiveKernels.compile`).
+    # Fitted lowering refuses such a read; a generated statement is cut before
+    # it, so `_draw_source` refuses it instead (todo `1p2a0mh`).
+    unknown = Pair{Int,Vector{Symbol}}[]
+    if mod !== nothing
+        for (k, s) in enumerate(statements)
+            generated[k] || continue
+            names = Symbol[]
+            for r in s.reads
+                r isa Symbol && !(r in model) && !haskey(ctx.cell_locals, r) &&
+                    !isdefined(mod, r) && !isdefined(ReactiveKernels, r) && !(r in names) &&
+                    push!(names, r)
+            end
+            isempty(names) || push!(unknown, k => names)
+        end
+    end
+    return (; statements, fitted, generated, normalized = ctx.normalized, unknown)
+end
+
+# The first generated statement that reads a name nothing defines, refused by
+# that name and the quantity's. The listed reads over-approximate what a
+# statement leaves free (a `let` or a loop of a definition binds its own
+# names), so each one is confirmed by Julia's own scope resolution: lowered
+# as Julia code in the model module, the statement reads it as a global.
+function _refuse_undefined_reads(roles, mod::Module, scopes)
+    paths = _scope_name_paths(scopes)
+    for (k, candidates) in roles.unknown
+        s = roles.statements[k]
+        st = _is_block_macro(s.raw) ? s.raw : _unwrap_trivia(s.raw)
+        free = _julia_global_reads(_is_block_macro(st) ? st.args[end] : st, mod, candidates)
+        isempty(free) && continue
+        output = first(s.outputs)
+        site = output isa Symbol ? output : last(output)
+        site = Symbol(join(get(paths, site, (site,)), '.'))
+        read = join(("`$r`" for r in free), ", ", " and ")
+        shown = sprint(Base.show_unquoted, _applied_form(Base.remove_linenums!(deepcopy(st))))
+        _sfail("generated quantity `$site`: `$shown` reads $read, " *
+            "which neither the model, its inputs nor module `$(nameof(mod))` " *
+            (length(free) == 1 ? "defines" : "define") * ": in Julia this is an " *
+            "`UndefVarError`. Define " * (length(free) == 1 ? "it" : "them") *
+            ", bind " * (length(free) == 1 ? "it" : "them") * " as data, or fix the name")
+    end
+    return nothing
+end
+
+# `ex` with each call `_julia_scope_form` made of a `let` or an applied
+# anonymous function written as that function's call, for a message.
+function _applied_form(ex)
+    ex isa Expr || return ex
+    args = Any[_applied_form(a) for a in ex.args]
+    Meta.isexpr(ex, :call) && length(args) >= 2 &&
+        args[1] == GlobalRef(@__MODULE__, :_apply_anonymous) && return Expr(:call, args[2:end]...)
+    return Expr(ex.head, args...)
+end
+
+# The names of `names` that `ex`, lowered as Julia code in a scope of its own
+# in `mod`, reads as globals: lowered code holds a local as a slot and a
+# global as its name. A statement Julia does not lower confirms none.
+function _julia_global_reads(ex, mod::Module, names)
+    lowered = try
+        Meta.lower(mod, Expr(:let, Expr(:block), Expr(:block, ex)))
+    catch
+        return Symbol[]
+    end
+    found = Symbol[]
+    function walk(x)
+        if x isa Symbol
+            x in names && !(x in found) && push!(found, x)
+        elseif x isa Expr
+            foreach(walk, x.args)
+        elseif x isa Core.CodeInfo
+            foreach(walk, x.code)
+        end
+    end
+    walk(lowered)
+    return [n for n in names if n in found]
 end
 
 # The program with each statement, those of its plates' cells included, passed
@@ -687,6 +764,7 @@ end
 # an observation afterwards, and is removed from both sets.
 function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}())
     roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
+    isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
     # Each model name in statement order, under the first role a statement
     # gives it: one written by a fitted statement is fitted.
@@ -749,6 +827,35 @@ _generation_constructor(::Val) = nothing
 _refuse_draw(reason::String) = throw(ArgumentError(reason))
 _draw_refusal(site, reason) = Expr(:call, GlobalRef(@__MODULE__, :_refuse_draw),
     "draw at `$site`: $reason")
+# What a value of the drawn program throws, a law's argument outside its
+# domain or a value Julia does not convert, depends on the drawn values, so it
+# stays an error of the draw. Thrown while a generated quantity's statement is
+# drawn, it names that quantity in the same form, `draw at `site`: …`, and
+# keeps Julia's message; Julia's error is its cause (todo `1p2a0mh`). The try
+# encloses one statement of the draw, or every cell of one `@plate` at once.
+function _draw_named(line::Expr, labels)
+    site = get(labels, first(line.args), nothing)
+    site === nothing && return line
+    err = gensym(:err)
+    return Expr(:(=), first(line.args), Expr(:try, Expr(:block, last(line.args)), err,
+        Expr(:block, Expr(:call, GlobalRef(@__MODULE__, :_draw_failed), site, err))))
+end
+
+# Labels the draw line `line` by the generated quantities among the `names`
+# it draws, each by its author path, or leaves it unlabelled.
+function _draw_label!(labels, line::Symbol, names, quantities, paths)
+    shown = ["`" * join(get(paths, n, (n,)), '.') * "`" for n in names if n in quantities]
+    isempty(shown) || (labels[line] = join(shown, ", "))
+    return labels
+end
+
+@noinline function _draw_failed(site::String, err)
+    # A site's own refusal already names it (`_refuse_draw`).
+    err isa InterruptException && rethrow()
+    err isa ArgumentError && startswith(err.msg, "draw at `") && rethrow()
+    throw(ArgumentError("draw at $site: " * sprint(showerror, err)))
+end
+
 function _first_draw_refusal(ex)
     ex isa Expr || return nothing
     if Meta.isexpr(ex, :call, 2) && ex.args[1] isa GlobalRef &&
@@ -1202,6 +1309,7 @@ end
 
 # The expression drawing a cell's records, and each exported column of it.
 # The cell's program is compiled with the others once the query is complete.
+# Returns the name the records are drawn under.
 function _draw_plate_records!(expressions, cell, exports, cells)
     # The ordinary RK comprehension cell gives empty domains their
     # inferred element type. Pack the captures just as wide RK cells do.
@@ -1220,7 +1328,7 @@ function _draw_plate_records!(expressions, cell, exports, cells)
         expressions[n] = n in cell.flatten ?
             Expr(:call, GlobalRef(@__MODULE__, :_scan_flatten), column) : column
     end
-    return expressions
+    return rows
 end
 
 # A native draw of the authored program. `:prior` draws every unobserved
@@ -1297,6 +1405,12 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
     for n in (prior ? sites : drawn)
         haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
     end
+    # At a parameter draw, the line that computes a generated quantity, and
+    # the recurrence or the `@plate` cells that draw one, name it when they
+    # fail (`_draw_failed`): by author path, as `authored_roles` lists it.
+    labels = Dict{Symbol,String}()
+    quantities = union(Set{Symbol}(src.generated), drawn)
+    prior || foreach(n -> _draw_label!(labels, n, (n,), quantities, paths), src.generated)
     rng = gensym(:rng)
     data = gensym(:inputs)
     params = gensym(:parameters)
@@ -1328,6 +1442,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
             src.mod, names, rng, observed)
         handle = gensym(:scan)
         scans[handle] = value
+        prior || _draw_label!(labels, handle, scan.states, quantities, paths)
         entry(k) = Expr(:call, GlobalRef(Base, :getindex), handle, k)
         for (k, n) in enumerate(carried)
             get(fitted, n, nothing) === st && (scans[n] = entry(k))
@@ -1392,11 +1507,14 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), selection = n
             _draw_plate_columns(_plate_loop(plate)))
         isempty(columns) && continue
         cell = _draw_plate_cell(plate, columns, src.mod, names, rng, cells)
-        _draw_plate_records!(plates, cell, columns, cells)
+        rows = _draw_plate_records!(plates, cell, columns, cells)
+        # One label for every cell: an error is not caught per cell.
+        prior || _draw_label!(labels, rows, columns, quantities, paths)
     end
     lines = _draw_lines(outputs, union(names, keys(plates), keys(scans))) do n
         valueof(n, inputs, n -> error("internal: plate column `$n` has no cell"))
     end
+    isempty(labels) || (lines = Expr[_draw_named(line, labels) for line in lines])
     result = Expr(:tuple, Expr(:parameters, (Expr(:kw, n, n) for n in outputs)...))
     values = NamedTuple{Tuple(inputs)}(Tuple(_draw_input(plan, n) for n in inputs))
     bundle = data

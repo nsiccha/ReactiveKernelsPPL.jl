@@ -108,6 +108,9 @@ struct _ShapeLookup
     bound::StructuralPlan
     data::Set{Symbol}
     calls::Dict{Expr,Symbol}
+    # The generated sampled sites, which have no stand-in
+    # (`_shape_declared_target`).
+    generated::Set{Symbol}
 end
 
 function _ShapeLookup(env, bound)
@@ -128,7 +131,7 @@ function _ShapeLookup(env, bound)
         env[d.name] = _supplied(v) ? v : _SHAPE_UNKNOWN
         Meta.isexpr(d.expr, (:call, :ref, :.)) && (calls[d.expr] = d.name)
     end
-    return _ShapeLookup(env, bound, data, calls)
+    return _ShapeLookup(env, bound, data, calls, Set{Symbol}(bound.draw_source.generated_sites))
 end
 
 (outer::_ShapeLookup)(n::Symbol) =
@@ -388,6 +391,7 @@ _shape_source(st) = sprint(Base.show_unquoted, st)
 function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
     lhs, rhs = sample.args[2], sample.args[3]
     target = _shape_value(lhs, st, line, lookup, mod, names)
+    _shape_known(target) || (target = _shape_declared_target(lhs, st, line, lookup, mod, names))
     _shape_known(target) || return nothing
     # A packed mi() response stores only the rows selected by Jobs. The
     # laws broadcast on the full response axis before that selection.
@@ -422,6 +426,37 @@ function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
         "$(_shape_axes_text(axes(target))). `.~` scores each entry of the left side " *
         "against one law, so the right side may broadcast only to the left side's " *
         "shape, its scalars and singleton axes expanding (decision `0ydpxx9`)"))
+end
+
+# A generated site has no stand-in, and its `.~` draws the entries its left
+# side declares (`_draw_site`): its declared axes, or one entry per row or
+# column of a slice declaration. The same check then applies to it as to a
+# parameter, as when lowering refused it before generated statements were cut
+# (todo `1p2a0mh`). Unknown for any other site and for a left side that
+# declares no axes.
+function _shape_declared_target(lhs, st, line, lookup, mod, names)
+    lookup isa _ShapeLookup || return _SHAPE_UNKNOWN
+    slice = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
+    target = slice ? lhs.args[2] : lhs
+    Meta.isexpr(target, :ref) && target.args[1] isa Symbol &&
+        target.args[1] in lookup.generated || return _SHAPE_UNKNOWN
+    lengths = Int[]
+    for a in target.args[2:end]
+        v = _shape_value(_draw_axis_expr(a), st, line, lookup, mod, names)
+        _shape_known(v) || return _SHAPE_UNKNOWN
+        n = try
+            _draw_axis(v)
+        catch
+            return _SHAPE_UNKNOWN
+        end
+        n isa Integer || return _SHAPE_UNKNOWN
+        push!(lengths, n)
+    end
+    if slice
+        length(lengths) == 2 || return _SHAPE_UNKNOWN
+        lengths = [lengths[lhs.args[1] === :eachrow ? 1 : 2]]
+    end
+    return CartesianIndices(Tuple(lengths))
 end
 
 _shape_combined(arguments) = try

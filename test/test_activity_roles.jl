@@ -1258,4 +1258,341 @@ end
     @test query((; a = a0, y = [0.5, 0.6]), Xoshiro(1)).y == [0.5, 0.6]
 end
 
+# Generated statements are cut from the program before fitted lowering
+# validates it. The checks it made on them as parameters run on them where
+# they are cut (todo `1p2a0mh`, started by the user's answer on decision
+# `1fb7jyt`): each refused statement can never draw, and lowering or binding
+# refused it before 0.2.20 cut generated statements.
+@testset "a generated statement that reads a name nothing defines is refused when the model lowers" begin
+    data = (; y = [0.1, 0.2], v = [0.5, 1.5])
+    lower(ast) = lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__)
+    undefined = "which neither the model, its inputs nor module `ActivityRoleTests` defines: " *
+        "in Julia this is an `UndefVarError`"
+    # Refused: a law argument that names nothing (todo `1p2a0mh`, decision `1fb7jyt`).
+    law = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        q ~ Normal(nowhere, 1)
+    end
+    @test_throws SurfaceLoweringError lower(law)
+    @test_throws "generated quantity `q`: `q ~ Normal(nowhere, 1)` reads `nowhere`, $undefined" lower(law)
+    # Refused: a generated definition that reads such a name (todo `1p2a0mh`,
+    # decision `1fb7jyt`).
+    definition = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        z[1:2] .~ Normal.(a, 1)
+        w = let t = sum(z)
+            t + off1 * off2
+        end
+    end
+    @test_throws "generated quantity `w`: `w = ((t->t + off1 * off2))(sum(z))` reads" lower(definition)
+    @test_throws "reads `off1` and `off2`, which neither the model, its inputs nor module " *
+        "`ActivityRoleTests` define: in Julia this is an `UndefVarError`" lower(definition)
+    # Refused: a statement of a `@plate` cell, named by the array the cell
+    # draws (todo `1p2a0mh`, decision `1fb7jyt`).
+    cell = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        @plate for i in eachindex(v)
+            m = a + v[i]
+            zz[i] ~ Normal(m, spread)
+        end
+    end
+    @test_throws "generated quantity `zz`: `zz[i] ~ Normal(m, spread)` reads `spread`, $undefined" lower(cell)
+    # Refused: a model call lowers the same way (todo `1p2a0mh`, decision
+    # `1fb7jyt`).
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        q ~ Normal(nowhere, 1)
+    end
+    @test_throws "generated quantity `q`: `q ~ Normal(nowhere, 1)` reads `nowhere`" m() | (; y = [0.1, 0.2])
+    # As a parameter, the same read lowers and binding refuses it, as before.
+    fitted = quote
+        a ~ Normal(0, 1)
+        q ~ Normal(nowhere, 1)
+        y .~ Normal.(a + q, 1)
+    end
+    plan = lower(fitted)
+    @test isempty(generated(plan))
+    @test_throws "references unknown name nowhere" bind_data(plan, data)
+    # The check adds no second pass: a program whose generated half reads a
+    # module name at every statement is listed in linear time.
+    function chain(n)
+        body = Expr(:block, :(a0 ~ Normal(0, 1)))
+        for k in 1:n
+            push!(body.args, :($(Symbol(:d, k)) = $(Symbol(:a, k - 1)) + pi))
+            push!(body.args, :($(Symbol(:a, k)) ~ Normal($(Symbol(:d, k)), 1)))
+        end
+        push!(body.args, :(y ~ Normal($(Symbol(:a, n ÷ 2)), 1)))
+        return body
+    end
+    roles(n) = PPL._activity_roles(chain(n), Set([:y]), Set([:y]); mod = @__MODULE__)
+    @test count(roles(400).generated) == 399 && isempty(roles(400).unknown)
+    cost(n) = minimum(@elapsed(roles(n)) for _ in 1:5)
+    cost(100)
+    @test cost(4000) < 40 * cost(500)
+end
+
+# Each name a generated statement binds for itself, or reads from the model,
+# its inputs or the model module, is no name nothing defines: these programs
+# lower and draw as they did before the check (todo `1p2a0mh`, decision
+# `1fb7jyt`).
+module GeneratedScopes
+using ReactiveKernelsPPL, Distributions, Random, Statistics
+using LinearAlgebra: dot
+double(t) = 2t
+@rkppl local_values(mu) = begin
+    b ~ Normal(mu, 1)
+    c = let t = 2b
+        t + 1
+    end
+    d = map(v -> v + b, [1.0, 2.0])
+    return c
+end
+const X = [0.5, 1.5, 4.0]
+const Y = X .+ 0.25
+const CASES = Pair{String,Any}[]
+push!(CASES, "comprehension" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = [zi^2 for zi in z]
+end)
+push!(CASES, "generator" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = sum(zi^2 for zi in z)
+end)
+push!(CASES, "let" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = let t = 2 * sum(z)
+        t + 1
+    end
+end)
+push!(CASES, "do block" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = map(z) do zi
+        zi + 1
+    end
+end)
+push!(CASES, "lambda" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = map(zi -> zi + a, z)
+end)
+push!(CASES, "inner function" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = map(function (t)
+            u = 2t
+            u + a
+        end, z)
+end)
+push!(CASES, "block locals and a loop" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = begin
+        s = 0.0
+        for zi in z
+            s += zi
+        end
+        s
+    end
+end)
+push!(CASES, "keyword, field and property names, quoted symbols" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = (; total = round(sum(z); digits = 2), first = z[1]).total +
+        getfield((; last = z[end]), :last) - z[begin]
+end)
+push!(CASES, "interpolated values" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = $(abs)(sum(z)) * $(3.0)
+end)
+push!(CASES, "module, Base and package names" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    z[1:3] .~ Normal.(a, 1)
+    w = double(sum(z)) + pi + Statistics.mean(z) + dot(z, z) +
+        sum(map(double, z)) + sum(map(logistic, z))
+end)
+push!(CASES, "@plate index and cell locals" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    @plate for i in eachindex(x)
+        m = a + x[i] * i
+        zz[i] ~ Normal(m, 1)
+    end
+    w = sum(zz)
+end)
+push!(CASES, "@scan index and locals" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    @scan begin
+        h[1] ~ Normal(0, 1)
+        for t in 2:3
+            step ~ Normal(0, 1)
+            half = 0.5 * h[t - 1]
+            h[t] = half + step
+        end
+    end
+    w = sum(h)
+end)
+push!(CASES, "submodel body" => @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a, 1)
+    k ~ local_values(a)
+    w = k + 1
+end)
+# A response the call omits is no input, and a definition may read it.
+const OMITTED = @rkppl begin
+    a ~ Normal(0, 1)
+    y .~ Normal.(a .+ x, 1)
+    total = sum(y)
+end
+end
+
+@testset "a generated statement's own names and the module's are no undefined names" begin
+    for (label, m) in GeneratedScopes.CASES
+        p = plan_of(m(; x = GeneratedScopes.X) | (; y = GeneratedScopes.Y))
+        @test :w in authored_roles(p).generated
+        draw = prepare_generated(p)([0.3], Xoshiro(1))
+        @test haskey(draw, :w)
+    end
+    p = plan_of(GeneratedScopes.OMITTED(; x = GeneratedScopes.X))
+    @test authored_roles(p).generated == [:a, :y, :total]
+    draw = prepare_generated(p)(Float64[], Xoshiro(1))
+    @test draw.total == sum(draw.y)
+end
+
+@testset "a generated `.~` wider than its declared left side is refused when the data is bound" begin
+    v = [0.5, 1.5, 2.5]
+    data = (; v, y = [0.1, 0.2])
+    bound(ast) = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+    drawn(site) = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        $site
+    end
+    fitted(site) = quote
+        a ~ Normal(0, 1)
+        $site
+        y .~ Normal.(a + sum(z), 1)
+    end
+    # Refused: laws broadcast to more entries than the left side declares,
+    # as for a parameter (todo `1p2a0mh`, decision `1fb7jyt`;
+    # decision `0ydpxx9` for a parameter).
+    wide = :(z[1:4] .~ Normal.(v', 1))
+    refusal = "`z[1:4] .~ Normal.(v', 1)`: its laws broadcast to size (4, 3), " *
+        "larger than its left side, of size (4,)"
+    @test_throws ContractValidationError bound(drawn(wide))
+    @test_throws refusal bound(drawn(wide))
+    @test_throws refusal bound(fitted(wide))
+    # Refused: laws of another length, as for a parameter (todo `1p2a0mh`,
+    # decision `1fb7jyt`).
+    short = :(z[1:2] .~ Normal.(v, 1))
+    refusal = "`z[1:2] .~ Normal.(v, 1)`: its laws, of size (3,), do not broadcast " *
+        "with its left side, of size (2,) (Julia's `DimensionMismatch`)"
+    @test_throws refusal bound(drawn(short))
+    @test_throws refusal bound(fitted(short))
+    # Laws that fit the declared axes, or that read a drawn value, bind and draw.
+    draw = prepare_generated(bound(drawn(:(z[1:3, 1:2] .~ Normal.(v, 1)))))([0.3], Xoshiro(1))
+    @test size(draw.z) == (3, 2)
+    p = bound(quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        w[1:3] .~ Normal.(0, 1)
+        z[1:3] .~ Normal.(w, 1)
+    end)
+    @test length(prepare_generated(p)([0.3], Xoshiro(1)).z) == 3
+end
+
+@testset "an error drawing a generated quantity names it" begin
+    v = [0.5, 1.5]
+    data = (; v, y = [0.1, 0.2])
+    function query(body)
+        ast = Expr(:block, :(a ~ Normal(0, 1)), :(y .~ Normal.(a, 1)),
+            (Meta.isexpr(body, :block) ? body.args : Any[body])...)
+        return prepare_generated(bind_data(lower_rkppl(ast, data; conditioned = (:y,),
+            mod = @__MODULE__), data))
+    end
+    # A law argument outside its domain is an error of the draw that reads
+    # it. It names the quantity and keeps Julia's message (todo `1p2a0mh`,
+    # decision `1fb7jyt`).
+    scale = query(:(q ~ Normal(0, -1)))
+    @test_throws ArgumentError scale([0.3], Xoshiro(1))
+    @test_throws "draw at `q`: DomainError with -1.0:\nNormal: the condition σ >= zero(σ) is not satisfied." scale([0.3], Xoshiro(1))
+    # A drawn value Julia does not convert to an integer support.
+    support = query(quote
+        n ~ Normal(3, 1)
+        k ~ Binomial(n, 0.4)
+    end)
+    @test_throws "draw at `k`: InexactError: Int64(" support([0.3], Xoshiro(1))
+    # A supplied value is read, and a value that converts draws.
+    @test support((; a = 0.3, n = 4.0), Xoshiro(1)).n == 4.0
+    # A generated definition.
+    root = query(quote
+        z[1:2] .~ Normal.(a, 1)
+        w = sqrt(-sum(abs, z) - 1)
+    end)
+    @test_throws "draw at `w`: DomainError with " root([0.3], Xoshiro(1))
+    # A `@plate`'s cells are drawn at once, and the error names the arrays
+    # they draw.
+    plate = query(quote
+        @plate for i in eachindex(v)
+            zz[i] ~ Normal(a, -v[i])
+        end
+    end)
+    @test_throws "draw at `zz`: DomainError with -0.5" plate([0.3], Xoshiro(1))
+    # A recurrence names the array it carries.
+    scan = query(quote
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:3
+                step ~ Normal(0, -1)
+                h[t] = h[t - 1] + step
+            end
+        end
+    end)
+    @test_throws "draw at `h`: DomainError with -1.0" scan([0.3], Xoshiro(1))
+    # A site whose law has no draw names itself once.
+    flat = query(:(f ~ Flat()))
+    @test_throws "draw at `f`: an improper flat density has no normalized conditional generator" flat([0.3], Xoshiro(1))
+end
+
+@testset "a model with nothing generated is lowered as before" begin
+    # The checks of generated statements find none, and the fitted program,
+    # its density and the parameter's refusals are those of the program
+    # without the checks (todo `1p2a0mh`: they apply to generated statements
+    # only).
+    data = (; v = [0.5, 1.5, 2.5], y = [0.1, 0.2])
+    ast = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        z[1:3] .~ Normal.(a, s)
+        y .~ Normal.(a + sum(z), 1)
+    end
+    roles = PPL._activity_roles(ast, Set([:y, :v]), Set([:y]); mod = @__MODULE__)
+    @test !any(roles.generated) && isempty(roles.unknown)
+    # The program lowering continues with is the authored one itself.
+    fit, source, _ = PPL._draw_source(ast, @__MODULE__, Set([:y, :v]), Set([:y]), PPL.SubmodelScope[])
+    @test fit === ast && isempty(source.generated)
+    plan = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+    @test isempty(authored_roles(plan).generated)
+    @test coordinates(plan) == [:a, :s, :z]
+end
+
 end
