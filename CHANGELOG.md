@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.20
+
+- A statement that reads a name before the model assigns it is refused again
+  when `conditioned` names it, as Julia's `UndefVarError` would be (decision
+  `1c6l3c5`): `ys ~ LogDensity(f, m)` above `ys = log.(raw)` with
+  `conditioned = (:ys,)` fails with "reads `ys` before line … defines it".
+  From 0.2.10 to 0.2.19 that model lowered and observed `log.(raw)`, as if the
+  assignment came first. A conditioned name that the model only declares with
+  `~` or `.~` is still an input before it has a value, as in
+  `@plate for i in eachindex(y)` with `y[i] .~ …` (0.2.10).
+
 ## 0.2.19
 
 - Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
