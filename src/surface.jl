@@ -1460,7 +1460,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
-    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes)
+    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes; omitted = unsupplied)
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
@@ -1471,6 +1471,8 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # A recurrence a submodel holds is named by its author path (`z.x`) and
     # lowers under the local's private identifier.
     marginalized = Symbol[_marginalized_identifier(x, ctx) for x in m.marginalized]
+    # A latent that reaches no likelihood term is drawn, not integrated out.
+    setdiff!(marginalized, draw_source.generated)
     integer_marginals = _integer_marginal_names(ast, marginalized)
     marginalized = setdiff(marginalized, integer_marginals)
     # Filter values a `marginalize` call names (`predictive`, `filtered`).
@@ -1501,8 +1503,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         _cached_lowering(cache, ast, data, m.mod; submodel_scopes = scopes,
             conditioned = observed_parameters, array_entries, observing)
     end
+    # A conditioned declaration the call gives no value binds absent.
     for name in _conditioned_inputs(plan)
-        values[_conditioned_input(name)] = pop!(values, name)
+        haskey(values, name) && (values[_conditioned_input(name)] = pop!(values, name))
     end
     _structural_cache(plan).model_builds = m.builds
     return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values
@@ -2588,11 +2591,15 @@ function _normalize_scalar_sampling(ast::Expr, data::Set{Symbol}, mod::Module;
         end
     end
     law(rhs) = _sampling_scalar_law(rhs, scalars, arrays, definitions, data, mod)
+    # A submodel call's value has no shape until the call is expanded. A
+    # reader of it keeps its broadcast until then; the pass after expansion
+    # reads the returned expression itself.
+    calls = Set{Symbol}(st.args[2] for st in statements if _stmt_is_submodel_call(st, mod))
     # Names-only lowering has no implicit omitted-response convention. A
     # fresh bare target there declares one scalar; unknown argument values
     # are checked when bound. Known arrays retain their broadcast path.
     reads_array(ex, known = Dict{Symbol,Bool}()) = if ex isa Symbol
-        ex in arrays || (haskey(definitions, ex) &&
+        ex in arrays || ex in calls || (haskey(definitions, ex) &&
             _definition_answer!(() -> reads_array(definitions[ex], known), known, ex))
     elseif ex isa Expr
         _symbol_in(ex.head, (:vect, :vcat, :hcat)) ||
@@ -6161,6 +6168,10 @@ function _is_retired_panel_sample(st::Expr)
     return Meta.isexpr(call, :call) && !isempty(call.args) && first(call.args) === :plate
 end
 
+# Refused whatever the statement's role: a retired form is not a draw either.
+_refuse_retired_panel_sample(st) = st isa Expr && _is_retired_panel_sample(st) &&
+    _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
+
 function _partition_statements(ast::Expr, data::Set{Symbol};
         array_entries::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
     sample = SampleStmt[]
@@ -6244,9 +6255,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                 "use BRM-owned statistical preparation and an ordinary " *
                 "`BayesianRegressionModels.rkppl_model` body with explicit priors")
         end
-        if _is_retired_panel_sample(st)
-            _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
-        end
+        _refuse_retired_panel_sample(st)
 
         if st isa Expr && st.head === :call && !isempty(st.args) &&
                 first(st.args) === :r2d2
@@ -6968,18 +6977,6 @@ function _split_plate_list(args, data::Set{Symbol}, taken::Set{Symbol})
     changed = false
     out = Any[]
     for st in args
-        if _is_generate(st) && length(st.args) == 3
-            body = st.args[3]
-            inner = Meta.isexpr(body, :block) ? body.args : Any[body]
-            split_inner = _split_plate_list(inner, data, taken)
-            if split_inner !== inner
-                changed = true
-                push!(out, Expr(st.head, st.args[1:2]..., Expr(:block, split_inner...)))
-            else
-                push!(out, st)
-            end
-            continue
-        end
         parts = _split_one_plate(st, data, taken)
         if length(parts) == 1 && parts[1] === st
             push!(out, st)
@@ -11332,6 +11329,9 @@ function _unwrap_trivia(st::Expr)
         m === Symbol("@.") && _sfail("explicit broadcast (`@.`) does not " *
                                      "lower — write the dots out " *
                                      "(`mu = a .+ b .* x`)")
+        m === Symbol("@generate") && _sfail("`@generate` was removed: nothing marks a " *
+            "generated quantity. A sampled site that reaches no likelihood term is " *
+            "one, and `prepare_generated` draws it. Remove the annotation")
         _symbol_in(m, (Symbol("@views"), Symbol("@inbounds"), Symbol("@simd"),
             Symbol("@fastmath"))) || _sfail("cannot expand macro $m at " *
                                             "lowering (user-macro transparency is a planned gap)")
@@ -11485,7 +11485,7 @@ end
 # `@plate` / `@scan` block statements: kept raw (never trivia-unwrapped) on
 # every submodel path — their own desugar owns them.
 _is_block_macro(st) = st isa Expr && st.head === :macrocall &&
-    !isempty(st.args) && _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@scan"), Symbol("@generate")))
+    !isempty(st.args) && _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@scan")))
 
 # ── Elementwise submodel broadcasts (`y .~ sm.(x, s)`) ───────────────────
 # A dotted call of a submodel is Julia's broadcast of the call: submodel
@@ -11701,25 +11701,16 @@ function _broadcast_submodel_plate(st::Expr, call::Expr, s::_BroadcastShapes,
         Expr(:for, Expr(:(=), ivar, Expr(:call, :eachindex, axis)), Expr(:block, cell)))
 end
 
-# Rewrite every model-scope `lhs .~ f.(args...)` (also in `@generate`) into
-# its plate. `observed`: data and conditioned names; `scalar_data`: data
-# bound to numbers. Returns the program and its broadcasts by index variable.
+# Rewrite every model-scope `lhs .~ f.(args...)` into its plate. `observed`:
+# data and conditioned names; `scalar_data`: data bound to numbers. Returns
+# the program and its broadcasts by index variable.
 function _broadcast_submodel_calls(ast::Expr, mod::Module; data, observed, scalar_data)
     broadcasts = Dict{Symbol,Any}()
-    any(a -> _has_dotted_submodel(a, mod), ast.args) || return ast, broadcasts
+    any(a -> _dotted_submodel_stmt(a, mod) !== nothing, ast.args) || return ast, broadcasts
     out = Any[]
-    rewrite(raw, before) = _broadcast_submodel_rewrite(raw, mod, before, broadcasts;
-        data, observed, scalar_data)
     for raw in ast.args
-        if _is_generate(raw)
-            body = Any[]
-            for child in _generated_statements(raw)
-                push!(body, rewrite(child, [out; body]))
-            end
-            push!(out, Expr(:macrocall, Symbol("@generate"), raw.args[2], Expr(:block, body...)))
-        else
-            push!(out, rewrite(raw, out))
-        end
+        push!(out, _broadcast_submodel_rewrite(raw, mod, out, broadcasts;
+            data, observed, scalar_data))
     end
     return Expr(:block, out...), broadcasts
 end
@@ -11730,10 +11721,6 @@ function _broadcast_submodel_rewrite(raw, mod, before, broadcasts; data, observe
     s = _broadcast_shapes(before; data, observed, scalar_data)
     return _broadcast_submodel_plate(found..., s, broadcasts)
 end
-
-_has_dotted_submodel(raw, mod) = _is_generate(raw) ?
-    any(c -> _dotted_submodel_stmt(c, mod) !== nothing, _generated_statements(raw)) :
-    _dotted_submodel_stmt(raw, mod) !== nothing
 
 mutable struct _ScopeExpansion
     scopes::Vector{SubmodelScope}
@@ -11852,7 +11839,7 @@ function _expand_submodels(ast::Expr, data::Set{Symbol}, mod::Module;
         with_scopes::Bool = false, rewrites = Expr[], fixes = Dict(), bound_values = nothing,
         documentation = RKPPLDocumentation[], scalar_data = Set{Symbol}(),
         broadcasts = Dict{Symbol,Any}())
-    if !any(_is_generate(a) || _stmt_is_submodel_call(a, mod) || _plate_has_submodel_cell(a, mod) for a in ast.args)
+    if !any(_stmt_is_submodel_call(a, mod) || _plate_has_submodel_cell(a, mod) for a in ast.args)
         isempty(rewrites) && isempty(fixes) || _sfail("merge scoped target matches no submodel declaration")
         return with_scopes ? (ast, SubmodelScope[]) : ast
     end
@@ -11901,23 +11888,16 @@ end
 # body reads it for its free names (§12, `_caller_reads`).
 function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
         used::_ScopeExpansion,
-        chain::Vector{RKPPLSubmodel}; generated=false,
+        chain::Vector{RKPPLSubmodel};
         enclosing::AbstractDict = Dict{Symbol,Any}())
-    if _is_generate(arg)
-        body = Any[]
-        for child in _generated_statements(arg)
-            _expand_submodel_stmt!(body, child, mod, data, used, chain; generated=true,
-                enclosing)
-        end
-        push!(out, Expr(:macrocall, Symbol("@generate"), arg.args[2], Expr(:block, body...)))
-    elseif (found = _dotted_submodel_stmt(arg, mod)) !== nothing
+    if (found = _dotted_submodel_stmt(arg, mod)) !== nothing
         # A body's dotted call (model-scope ones are rewritten before
         # expansion), shaped by the statements expanded so far.
         shapes = _broadcast_shapes(out; data, observed = data,
             scalar_data = used.scalar_data)
         _expand_submodel_stmt!(out, _broadcast_submodel_plate(found..., shapes,
             used.broadcasts), mod,
-            data, used, chain; generated, enclosing)
+            data, used, chain; enclosing)
     elseif _stmt_is_submodel_call(arg, mod)
         st = _unwrap_trivia(arg)
         sm, gen, returns, visible = _expand_one_submodel(st.args[2], st.args[3], mod,
@@ -11925,11 +11905,11 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
         inner = RKPPLSubmodel[chain; sm]
         gen = _scope_program_edits(sm, gen, st, used, data, returns; enclosing)
         for g in gen
-            _expand_submodel_stmt!(out, g, sm.mod, data, used, inner; generated,
+            _expand_submodel_stmt!(out, g, sm.mod, data, used, inner;
                 enclosing = visible)
         end
     elseif _plate_has_submodel_cell(arg, mod)
-        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain; generated,
+        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain;
             enclosing))
     else
         push!(out, arg)
@@ -12608,25 +12588,20 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
 end
 
 function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
-        observes::Set{Symbol} = Set{Symbol}(), generated::Bool = false)
+        observes::Set{Symbol} = Set{Symbol}())
     st isa Expr || return st
     # Plate cell definitions execute in the submodel's defining module too.
     # Visit statement positions only: sampling heads and loop binders retain
     # their DSL spelling until the ordinary surface passes lower them.
     if st.head === :block
-        return Expr(:block, (_resolve_submodel_stmt(a, sm, names; observes, generated)
+        return Expr(:block, (_resolve_submodel_stmt(a, sm, names; observes)
             for a in st.args)...)
     elseif st.head === :macrocall && !isempty(st.args) &&
-            _symbol_in(st.args[1], (Symbol("@plate"), Symbol("@generate")))
+            _symbol_in(st.args[1], (Symbol("@plate"),))
         return Expr(:macrocall, st.args[1:end-1]...,
-            _resolve_submodel_stmt(st.args[end], sm, names; observes, generated))
+            _resolve_submodel_stmt(st.args[end], sm, names; observes))
     elseif st.head === :for && length(st.args) == 2
-        spec = st.args[1]
-        if generated && Meta.isexpr(spec, :(=), 2)
-            domain = _resolve_module_calls(spec.args[2], sm.mod, names, "submodel plate domain"; values=false)
-            spec = Expr(:(=), spec.args[1], domain)
-        end
-        return Expr(:for, spec, _resolve_submodel_stmt(st.args[2], sm, names; observes, generated))
+        return Expr(:for, st.args[1], _resolve_submodel_stmt(st.args[2], sm, names; observes))
     end
     if (_is_sample(st) || _is_broadcast_sample(st)) && _external_rhs(last(st.args)) &&
             _sampled_submodel(last(st.args), sm.mod) === nothing
@@ -12640,7 +12615,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
     end
     if (_is_sample(st) || _is_broadcast_sample(st)) &&
             !_external_rhs(st.args[3]) &&
-            (generated || any(in(observes), _sampled_lhs_names!(Set{Symbol}(), st.args[2])))
+            any(in(observes), _sampled_lhs_names!(Set{Symbol}(), st.args[2]))
         # Resolve helper calls before substituting the caller's arguments.
         where = "submodel `$(sm.name)` sampling RHS `$(repr(st.args[3]))`"
         rhs = _map_rhs_values(st.args[3]) do value
@@ -12714,7 +12689,7 @@ end
 # Rewrite a `@plate` block, replacing each per-cell submodel-call cell with the
 # submodel's inlined `i`-indexed cell statements; other cells pass through.
 function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
-        used::_ScopeExpansion, chain; generated,
+        used::_ScopeExpansion, chain;
         enclosing::AbstractDict = Dict{Symbol,Any}())
     loop = pl.args[end]::Expr
     asg = loop.args[1]::Expr
@@ -12722,7 +12697,7 @@ function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
     body = loop.args[2]::Expr
     cells = Any[]
     for c in body.args
-        _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; generated, enclosing)
+        _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; enclosing)
     end
     newloop = Expr(:for, asg, Expr(:block, cells...))
     return Expr(:macrocall, pl.args[1:end-1]..., newloop)
@@ -12731,17 +12706,17 @@ end
 # Expand one plate cell into `cells`, recursively (a per-cell body may call a
 # per-cell submodel in turn; it resolves in the enclosing submodel's module).
 function _expand_cell_stmt!(cells, c, ivar::Symbol, mod::Module,
-        data::Set{Symbol}, used::_ScopeExpansion, chain; generated,
+        data::Set{Symbol}, used::_ScopeExpansion, chain;
         enclosing::AbstractDict = Dict{Symbol,Any}())
     call = _cell_submodel_call(c, ivar, mod)
     if call === nothing
         push!(cells, c)
     else
         sm, gen, visible = _expand_cell_submodel(call[1], call[2], ivar, mod, data,
-            used, chain; generated, enclosing)
+            used, chain; enclosing)
         inner = RKPPLSubmodel[chain; sm]
         for g in gen
-            _expand_cell_stmt!(cells, g, ivar, sm.mod, data, used, inner; generated,
+            _expand_cell_stmt!(cells, g, ivar, sm.mod, data, used, inner;
                 enclosing = visible)
         end
     end
@@ -12780,7 +12755,7 @@ end
 # desugar the inlined statements flow through.
 function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
                                mod::Module, data::Set{Symbol},
-                               used::_ScopeExpansion, chain; generated,
+                               used::_ScopeExpansion, chain;
                                enclosing::AbstractDict = Dict{Symbol,Any}())
     col = colref.args[1]::Symbol
     sm = _resolve_submodel(callexpr, mod)::RKPPLSubmodel
@@ -12898,17 +12873,15 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     body_names = union(argset, Set{Symbol}(keys(submap)))
     out = Any[]
     for st in stmts
-        if generated || _plate_loop(st) !== nothing
-            st = _resolve_submodel_stmt(st, sm, body_names; observes=argset, generated)
+        if _plate_loop(st) !== nothing
+            st = _resolve_submodel_stmt(st, sm, body_names; observes=argset)
         end
         push!(out, _hsubst_scoped(st, submap, reads))
     end
     out = _cell_program_edits(sm, out, scope, ivar, used, callargs; enclosing)
     # Compound-return latent: bind `col[i]` to the substituted return value.
     if (slot === nothing || latent_stream) && !scan_return
-        value = generated ? _resolve_module_calls(ret, sm.mod, body_names,
-            "submodel `$(sm.name)` return"; values=false) : ret
-        push!(out, Expr(:(=), colref, _hsubst_scoped(value, submap, reads)))
+        push!(out, Expr(:(=), colref, _hsubst_scoped(ret, submap, reads)))
     end
     # A call the body makes reads these as its callers' names.
     return sm, out, merge(enclosing, submap)

@@ -25,14 +25,18 @@ const EDIT = quote
         block.d[group, 1:K] = block.z[group, :]
     end
 end
+# The observation `seen` reads the block's `a` in each program below, so `a`
+# is a parameter beside the rows.
 const BASE = @rkppl begin
     block ~ row_block(g, K)
     y .~ Normal.(vec(sum(block; dims=2)), 1)
+    seen ~ Normal(block.a, 1)
 end
 const DIRECT = merge(BASE, EDIT)
 const NESTED = merge(@rkppl(begin
     outer ~ outer_block(g, K)
     y .~ Normal.(vec(sum(outer; dims=2)), 1)
+    seen ~ Normal(outer.inner.a, 1)
 end), quote
     outer.inner.z[levels(g), 1:K] .~ Normal.(0, 1)
     @plate for group in levels(g)
@@ -52,23 +56,28 @@ end)
 const REUSABLE = @rkppl begin
     outer ~ VARIANT(labels, width)
     y .~ Normal.(vec(sum(outer; dims=2)), 1)
+    seen ~ Normal(outer.inner.a, 1)
 end
 
 nodes(ex) = ex isa Expr ? 1 + sum(nodes, ex.args; init=0) : 1
 function check(model, G, K)
     g = ["g" * string(j) for j in 1:G]
     y = cos.(1.0:G)
-    plan = model === REUSABLE ? model(; labels=g, width=K) | (; y) :
-        model(; g, K) | (; y)
+    seen = 0.5
+    plan = model === REUSABLE ? model(; labels=g, width=K) | (; y, seen) :
+        model(; g, K) | (; y, seen)
     built = build_kernel(plan)
     names = coordinate_names(built.layout)
     @test built.layout.total == 1 + G*K
     @test all(n -> !occursin(r"\.(c|d)\.", string(n)), names)
     zi = findall(n -> occursin(".z.", string(n)), names)
     @test length(zi) == G*K
+    # The coordinate outside the rows is the block's `a`.
+    ai = only(setdiff(eachindex(names), zi))
     u = 0.1 .* sin.(collect(1:built.layout.total))
     mu = 3vec(sum(reshape(u[zi], G, K); dims=2))
-    expected = sum(logpdf.(Normal(), u)) + sum(logpdf.(Normal.(mu, 1), y))
+    expected = sum(logpdf.(Normal(), u)) + sum(logpdf.(Normal.(mu, 1), y)) +
+        logpdf(Normal(u[ai], 1), seen)
     query = prepare_query(built, plan, :sampler)
     @test query(u) ≈ expected
     sampler = prepare_sampler(built, plan, u; backend=AD)
@@ -77,6 +86,7 @@ function check(model, G, K)
     @test value ≈ expected
     expected_gradient = -u
     expected_gradient[zi] += vec(repeat(3 .* (y - mu), 1, K))
+    expected_gradient[ai] += seen - u[ai]
     @test gradient ≈ expected_gradient rtol=2e-14 atol=2e-14
     @test g == ["g" * string(j) for j in 1:G]
     @test y == cos.(1.0:G)
@@ -233,6 +243,7 @@ end
 const DIRECT = merge(@rkppl(begin
     block ~ row_block(g, K)
     y .~ Normal.(vec(sum(block; dims=2)), 1)
+    seen ~ Normal(block.a, 1)
 end), quote
     block.z[levels(g), 1:K] .~ Normal.(0, 1)
     @plate for group in levels(g)
@@ -244,6 +255,7 @@ end)
 const NESTED = merge(@rkppl(begin
     outer ~ outer_block(g, K)
     y .~ Normal.(vec(sum(outer; dims=2)), 1)
+    seen ~ Normal(outer.inner.a, 1)
 end), quote
     outer.inner.z[levels(g), 1:K] .~ Normal.(0, 1)
     @plate for group in levels(g)

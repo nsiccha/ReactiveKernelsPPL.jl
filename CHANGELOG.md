@@ -16,16 +16,122 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.20
+## 0.2.22
 
 - A statement that reads a name before the model assigns it is refused again
   when `conditioned` names it, as Julia's `UndefVarError` would be (decision
   `1c6l3c5`): `ys ~ LogDensity(f, m)` above `ys = log.(raw)` with
   `conditioned = (:ys,)` fails with "reads `ys` before line … defines it".
-  From 0.2.10 to 0.2.19 that model lowered and observed `log.(raw)`, as if the
+  From 0.2.10 to 0.2.21 that model lowered and observed `log.(raw)`, as if the
   assignment came first. A conditioned name that the model only declares with
   `~` or `.~` is still an input before it has a value, as in
   `@plate for i in eachindex(y)` with `y[i] .~ …` (0.2.10).
+
+## 0.2.21
+
+- Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
+  pins across `Project.toml`, `test/Project.toml` and `docs/Project.toml` from
+  `c647c342` (RK 0.2.22 / DK 0.1.34) to `ce6167a7e` (RK 0.2.25 / DK 0.1.35) and
+  raises the `ReactiveKernels` 0.2-line compat floor to `0.2.24` (`0.1.694`
+  stays compatible on the 0.1 line).
+- With `ReactiveKernels` 0.2.24, `prepare_sampler`'s default non-allocating
+  mode reads a read-only row slice inside an array-valued `@plate` cell in
+  place wherever copying it would allocate per cell (such as a row of
+  `transpose(...)`), while keeping the single reused cell buffer for a dense
+  matrix row read from outside the cells (zero per-cell allocation). Nested
+  cell programs are inspected via `code_expr(q.kernel; cells = true)`.
+- Updates `test/test_readonly_cell_slices.jl` (`channels`) to inspect nested
+  cell programs via `code_expr(q.kernel; cells = true)` and cover both the
+  allocating (transposed) in-place path and the dense reused-buffer path.
+
+## 0.2.20
+
+**Breaking:** `@generate` is removed, and a model's generated quantities come
+from its activity analysis. An author does not mark them: whether an
+unobserved sampled site is a parameter or a generated quantity follows from
+the program, never from an annotation. `@generate` was added in 0.1.265
+without that design being approved. A model that still contains `@generate`
+fails when it lowers.
+
+The rule is StanBlocks'. An observation is a sampled site the caller
+conditions on. A likelihood term is an observation's law, a law on a value
+another statement gives (a density factor), or a `restricted(...)` whose mass
+moves with a value the model samples. A site whose value reaches a likelihood
+term through any chain of values is a parameter. A site that reaches none is
+a generated quantity, and so is a definition that reads one. A generated
+quantity has no sampler coordinate and no density, and the density and its
+gradient compute nothing of it. The analysis is one pass over the program
+when it lowers.
+
+A caller-owned law is a distribution when it supplies `sampling_draw`. One
+that supplies `sampling_geometry` and no `sampling_draw` is a density only:
+nothing says its mass stays put when its arguments move, so a site under it
+stays a parameter and its density a likelihood term, as before this version.
+A law without a geometry is no latent's law: an unread site under it is
+generated, and only a draw that asks for it fails.
+
+What changes for an existing model:
+
+- **A response the call omits is drawn, not fitted.** `m(; x)` without `y`
+  kept the parameters `y` reads as coordinates, with an absent observation.
+  Now nothing reaches a likelihood term through an unobserved `y`. With
+  nothing observed the model has zero coordinates and `prepare_generated`
+  draws everything (StanBlocks' fixed-parameter case). To keep the
+  coordinates of a fit without the response's values, condition on the
+  response without a value (`conditioned = (:y,)`).
+- **An unobserved site that no observation reads leaves the sampler.** A
+  replicate `yrep .~ Normal.(mu, sigma)` or a new group's effect was a
+  parameter with its prior as density. `prepare_generated` now draws it at
+  each parameter draw, and `coordinate_names`, the layout and the sampler's
+  dimension no longer hold it.
+- **A latent `marginalize` names that reaches no likelihood term is drawn,
+  not summed out.** Its sum is 1, so the density is the same, and
+  `prepare_generated` draws the latent. `marginalize` then has nothing to do
+  for that name and says nothing.
+
+`prepare_generated(bound)` prepares the generated quantities. `q(u, rng)`,
+or `q(draw, rng)` with a constrained NamedTuple, returns each one under its
+authored name at that parameter draw, drawn in dependency order and once per
+`@plate` cell. Sampled sites are named as a layout names them: a submodel
+call is the record of its sampled locals, and a recurrence's sampled values
+stand under the layout's array names. A generated draw therefore packs into
+the layout of the same model with its response observed
+(`unconstrain(layout, draw)`). A `draw` that also names generated sampled
+sites supplies them: the query reads them, draws the others and recomputes
+every generated definition, which carries a draw to another design.
+
+`authored_roles(bound)` is new. It returns `(; observed, fitted, generated,
+unreached)`, each authored name once, without building anything.
+
+Draws cover more programs. A `@scan`, at model level or in a `@plate` cell,
+is drawn as the loop it states, by `prepare_prior` too, which refused it
+before. A restriction whose mass is a constant draws from the truncated law.
+A `prepare_prior` program printed by `code_expr` takes `(rng, inputs)`.
+A bare name a `@plate` cell samples and that no likelihood term reads is the
+cell's own draw, one per cell (`e ~ Normal(0, 1)` then
+`yrep[i] = mu[i] + e`). A cell's bare law that a term reads, or that names a
+value the model holds, is refused as before.
+
+`bind_data` binds a program that reads no input without any column. It
+refused empty columns before. A site conditioned without a value is then an
+observation without a value.
+
+An omitted response is drawn from the law its density states. The count laws
+(`Poisson`, `NegativeBinomial`, `NegativeBinomial2`, `BetaBinomial2`,
+`ZeroInflatedPoisson`, `ZeroInflatedBinomial`, `HurdlePoisson`),
+`InverseGaussian`, `VonMises`, `CircularVonMises` and the fused heads
+(`PoissonLog`, `BernoulliLogit`, `BinomialLogit`, `NegativeBinomial2Log`,
+`GammaLog`, `BetaLogit`) now have a draw. A `censored` response draws the
+clamped value, and a weight changes no draw.
+
+A site whose law has no draw lowers, and the draw that asks for it fails with
+the site's name: an improper `Flat()` or `ICAR` law, and a `CategoricalLogit`,
+`OrderedLogistic`, `Ordinal`, `Multinomial`, `MixtureModel` or
+`interval_censored` response. A `draw` that supplies the site's value does
+not ask. `prepare_generated(bound, names)` prepares only the generated
+quantities `names`: it returns those and draws only what they read, so a
+site without a draw that they do not read does not stop them.
+`prepare_prior` draws every site and refuses when it is prepared, as before.
 
 ## 0.2.19
 

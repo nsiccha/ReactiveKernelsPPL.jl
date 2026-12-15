@@ -1642,9 +1642,11 @@ end
     # the op had 32 inputs or more (snag `rkppl-module-cal-79cad594`): the
     # op's entry call splatted its arguments, and past 32 that splat stays a
     # dynamic call holding the constant data next to active parameters.
+    # The observation `seen` reads `a` and `c`, so both are parameters
+    # whichever argument the call takes.
     cols = Dict{Symbol,ColumnData}(
         :age => [0.0, 0.1, 0.2], :oi => [1, 2, 3, 3],
-        :y => [0.1, 0.2, 0.3, 0.4])
+        :y => [0.1, 0.2, 0.3, 0.4], :seen => 0.5)
     names = _FV.WIDE_NAMES
     priors = [:($b ~ Normal(0.0, 1.0)) for b in names]
     for argument in (:age, :(c .* age), :(a .+ c .* age))
@@ -1652,7 +1654,8 @@ end
             :(sigma ~ Exponential(1.0)), :(a ~ Normal(0.0, 1.0)),
             :(c ~ Normal(0.0, 1.0)), priors...,
             :(reads = wide_reads($argument, $(names...))),
-            :(y .~ Normal.(reads[oi], sigma)))
+            :(y .~ Normal.(reads[oi], sigma)),
+            :(seen ~ Normal(a + c, 1.0)))
         _, bound, built = _fv_build(ast, cols)
         kern = prepare_query(built, bound, :sampler)
         n = length(coordinate_names(built.layout))

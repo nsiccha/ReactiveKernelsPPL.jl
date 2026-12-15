@@ -3,7 +3,7 @@
 # `y .~ sm.(x, s)` is `y[i] ~ sm(x[i], s)` for every `i`, so it lowers as the
 # explicit plate-cell spelling and its density is the hand-inlined model's.
 module SubmodelBroadcastTests
-using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels,
+using DifferentiationInterface, Distributions, Enzyme, Random, ReactiveKernels,
     ReactiveKernelsPPL, Test
 
 @rkppl row(m, sc) = begin
@@ -138,17 +138,30 @@ end
 @testset "numbers, Ref and keywords are shared by every call" begin
     x, y = [0.5, -1.0, 1.5], [1.0, 2.0, 1.5]
     fixed(sd) = u -> sum(logpdf.(Normal.(x, sd), y))
+    # `t` gives each model one coordinate; the observation `seen` reads it, so
+    # it is a parameter.
+    seen = 0.5
+    filler(u) = logpdf(Normal(0, 1), u[1]) + logpdf(Normal(u[1], 1), seen)
     # Scalar data and a literal are numbers: one value for every call.
-    check_density(bound(:(begin y .~ row.(x, sd0); t ~ Normal(0, 1) end),
-        (; x, sd0 = 0.7), (; y)), u -> fixed(0.7)(u) + logpdf(Normal(0, 1), u[1]), point(1))
+    check_density(bound(:(begin
+            y .~ row.(x, sd0)
+            t ~ Normal(0, 1)
+            seen ~ Normal(t, 1)
+        end), (; x, sd0 = 0.7), (; y, seen)), u -> fixed(0.7)(u) + filler(u), point(1))
     # Julia broadcasts no keyword argument.
-    check_density(bound(:(begin y .~ keyword_row.(x; sc = 0.7); t ~ Normal(0, 1) end),
-        (; x), (; y)), u -> fixed(0.7)(u) + logpdf(Normal(0, 1), u[1]), point(1))
+    check_density(bound(:(begin
+            y .~ keyword_row.(x; sc = 0.7)
+            t ~ Normal(0, 1)
+            seen ~ Normal(t, 1)
+        end), (; x), (; y, seen)), u -> fixed(0.7)(u) + filler(u), point(1))
     # `Ref(w)` passes the whole vector to every call.
     w = [0.25, -0.5]
-    check_density(bound(:(begin y .~ shifted_row.(x, Ref(w)); t ~ Normal(0, 1) end),
-        (; x, w), (; y)),
-        u -> sum(logpdf.(Normal.(x .+ sum(w), 1), y)) + logpdf(Normal(0, 1), u[1]),
+    check_density(bound(:(begin
+            y .~ shifted_row.(x, Ref(w))
+            t ~ Normal(0, 1)
+            seen ~ Normal(t, 1)
+        end), (; x, w), (; y, seen)),
+        u -> sum(logpdf.(Normal.(x .+ sum(w), 1), y)) + filler(u),
         point(1))
     # With no array argument a latent broadcast is one call.
     one = bound(:(begin z .~ effect.(1.5); y .~ Normal.(z, 1) end), (;), (; y))
@@ -178,7 +191,7 @@ end
     @test ReactiveKernelsPPL._same_program(programs[3], programs[11])
 end
 
-@testset "dotted calls inside a body and in @generate" begin
+@testset "dotted calls inside a body and at a generated site" begin
     x, y = [0.5, -1.0, 1.5], [1.0, 2.0, 1.5]
     reference(u) = let s = exp(u[1])
         logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal.(x, s), y))
@@ -188,14 +201,19 @@ end
     built = check_density(nested, u -> sum(logpdf.(Normal(0, 1), u)) +
         sum(logpdf.(Normal.(u .* x, 1), y)), point(3))
     @test coordinate_names(built.layout) == Symbol.("z.w.b." .* string.(1:3))
+    # No observation reads `replicate`: its calls are generated quantities,
+    # and the density holds nothing of them.
     generated = bound(:(begin
         s ~ Exponential(1)
         y .~ row.(x, s)
-        @generate begin
-            replicate .~ row.(x, s)
-        end
+        replicate .~ row.(x, s)
     end), (; x), (; y))
-    check_density(generated, reference, point(1))
+    built = check_density(generated, reference, point(1))
+    @test coordinate_names(built.layout) == [:s]
+    @test authored_roles(generated).generated == [Symbol("replicate.yy")]
+    # A draw runs the calls in order, each at its own element of `x`.
+    draw, oracle = prepare_generated(generated)(point(1), Xoshiro(1)), Xoshiro(1)
+    @test draw.replicate.yy == [rand(oracle, Normal(xi, exp(point(1)[1]))) for xi in x]
 end
 
 contract_error(f) = try
@@ -223,11 +241,13 @@ end
         end), (; x), (; y))))
         @test latent !== nothing && occursin("`z`", latent)
     end
-    # Two array arguments of a latent broadcast.
+    # Two array arguments of a latent broadcast. An observation reads the
+    # latent, so its calls are fitted and their sizes checked at binding.
     x, w = [0.5, -1.0, 1.5], [0.1, 0.2]
     both = contract_error(() -> build_kernel(bound(:(begin
         z .~ shifted_row.(x, w)
-    end), (; x, w), (;))))
+        seen ~ Normal(sum(z), 1)
+    end), (; x, w), (; seen = 0.5))))
     @test both !== nothing && occursin("`w`", both)
 end
 

@@ -87,30 +87,40 @@ end
 
 @testset "cell latents: sampled arguments, constrained families and bounds" begin
     mu = [[10.0, 20.0, 5.0], [7.0, 3.0]]
+    # Each cell's `near` observes the sum of that cell's latents, so every
+    # sampled site reaches an observation and is fitted.
+    near = [0.5, -0.3]
+    # The observation's term, given the latents' values in plate order.
+    seen(x) = logpdf(Normal(sum(x[1:3]), 1.0), near[1]) +
+        logpdf(Normal(sum(x[4:5]), 1.0), near[2])
     lognormal = quote
         b ~ Normal(0, 1)
         s ~ Exponential(1)
         @plate for i in eachindex(mu)
             m = log.(mu[i]) .+ b
             w[i] .~ LogNormal.(m, s)
+            near[i] ~ Normal(sum(w[i]), 1.0)
         end
     end
     function lognormal_oracle(v)
         b, s = v[1], exp(v[2])
         locs = vcat(log.(mu[1]) .+ b, log.(mu[2]) .+ b)
         return logpdf(Normal(), b) + logpdf(Exponential(1), s) + v[2] +
-            sum(logpdf.(LogNormal.(locs, s), exp.(v[3:7]))) + sum(v[3:7])
+            sum(logpdf.(LogNormal.(locs, s), exp.(v[3:7]))) + sum(v[3:7]) +
+            seen(exp.(v[3:7]))
     end
     truncated_form = quote
         c ~ Normal(0, 1)
         @plate for i in eachindex(mu)
             h[i] .~ truncated.(Normal.(log.(mu[i]) .* c, 1.0), 0.0, Inf)
+            near[i] ~ Normal(sum(h[i]), 1.0)
         end
     end
     function truncated_oracle(v)
         locs = vcat(log.(mu[1]), log.(mu[2])) .* v[1]
         return logpdf(Normal(), v[1]) +
-            sum(logpdf.(truncated.(Normal.(locs, 1.0), 0.0, Inf), exp.(v[2:6]))) + sum(v[2:6])
+            sum(logpdf.(truncated.(Normal.(locs, 1.0), 0.0, Inf), exp.(v[2:6]))) + sum(v[2:6]) +
+            seen(exp.(v[2:6]))
     end
     # Positive families and `restricted` keep the original density, with the
     # transform's Jacobian.
@@ -119,18 +129,19 @@ end
         @plate for i in eachindex(mu)
             e[i] .~ Exponential.(mu[i] .* exp(c))
             r[i] .~ restricted.(Normal.(log.(mu[i]), 1.0), 0.0, Inf)
+            near[i] ~ Normal(sum(e[i]) + sum(r[i]), 1.0)
         end
     end
     function positive_oracle(v)
         flat = vcat(mu[1], mu[2])
         e, r = exp.(v[2:6]), exp.(v[7:11])
         return logpdf(Normal(), v[1]) + sum(logpdf.(Exponential.(flat .* exp(v[1])), e)) +
-            sum(logpdf.(Normal.(log.(flat), 1.0), r)) + sum(v[2:11])
+            sum(logpdf.(Normal.(log.(flat), 1.0), r)) + sum(v[2:11]) + seen(e .+ r)
     end
     for (ast, oracle, u) in ((lognormal, lognormal_oracle, [0.2, -0.3, 0.1, 0.5, -0.2, 0.4, 0.0]),
             (truncated_form, truncated_oracle, [0.3, 0.1, -0.5, 0.2, 0.4, -0.1]),
             (positive, positive_oracle, [0.1, 2.0, 2.5, 1.2, 1.8, 0.9, 2.2, 2.9, 1.6, 1.9, 1.1]))
-        bound = bind_data(lower_rkppl(ast, (; mu)), (; mu))
+        bound = bind_data(lower_rkppl(ast, (; mu, near); conditioned = (:near,)), (; mu, near))
         built = build_kernel(bound)
         @test length(coordinate_names(built.layout)) == length(u)
         sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
@@ -144,20 +155,25 @@ end
 
 @testset "cell latents: numbers, shared arrays, matrices and empty cells" begin
     # Numbers at every index: one scalar per index, as `th[i] ~ Normal(m[i], 1)`.
+    # Each model's `near` observes its latents, so they are fitted; the
+    # observation adds no coordinate and no prior term.
     m = [0.5, -1.0, 2.0]
+    near = [0.2, -0.4, 1.1]
     dotted = quote
         @plate for i in eachindex(m)
             th[i] .~ Normal.(m[i], 1)
+            near[i] ~ Normal(th[i], 1.0)
         end
     end
     undotted = quote
         @plate for i in eachindex(m)
             th[i] ~ Normal(m[i], 1)
+            near[i] ~ Normal(th[i], 1.0)
         end
     end
     u = [0.1, 0.2, 0.3]
-    for ast in (dotted, undotted), source in ((; m), (:m,))
-        bound = bind_data(lower_rkppl(ast, source), (; m))
+    for ast in (dotted, undotted), source in ((; m, near), (:m, :near))
+        bound = bind_data(lower_rkppl(ast, source; conditioned = (:near,)), (; m, near))
         built = build_kernel(bound)
         @test coordinate_names(built.layout) == [Symbol("th.1"), Symbol("th.2"), Symbol("th.3")]
         @test constrain(built.layout, u).th == u
@@ -183,9 +199,11 @@ end
     matrices = quote
         @plate for i in eachindex(A)
             M[i] .~ Normal.(A[i], 1)
+            near[i] ~ Normal(sum(M[i]), 1.0)
         end
     end
-    bound = bind_data(lower_rkppl(matrices, (; A)), (; A))
+    data = (; A, near = [0.5, -0.5])
+    bound = bind_data(lower_rkppl(matrices, data; conditioned = (:near,)), data)
     built = build_kernel(bound)
     @test coordinate_names(built.layout) == Symbol.(["M.1.1.1", "M.1.2.1", "M.1.1.2",
         "M.1.2.2", "M.2.1.1", "M.2.1.2", "M.2.1.3"])
@@ -199,16 +217,19 @@ end
     empty_cells = quote
         @plate for i in eachindex(e)
             v[i] .~ Normal.(e[i], 1)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     e = [[1.0, 2.0], Float64[], [3.0]]
-    bound = bind_data(lower_rkppl(empty_cells, (; e)), (; e))
+    data = (; e, near = [0.5, 1.5, -0.5])
+    bound = bind_data(lower_rkppl(empty_cells, data; conditioned = (:near,)), data)
     built = build_kernel(bound)
     @test constrain(built.layout, [0.3, 0.4, 0.5]).v == [[0.3, 0.4], Float64[], [0.5]]
     @test _cvl_q(built, bound, :prior, [0.3, 0.4, 0.5]) ≈
         sum(logpdf.(Normal.([1.0, 2.0, 3.0], 1), [0.3, 0.4, 0.5])) rtol = 1e-12
     e = Vector{Float64}[]
-    bound = bind_data(lower_rkppl(empty_cells, (; e)), (; e))
+    data = (; e, near = Float64[])
+    bound = bind_data(lower_rkppl(empty_cells, data; conditioned = (:near,)), data)
     built = build_kernel(bound)
     @test built.layout.total == 0
     @test _cvl_q(built, bound, :prior, Float64[]) == 0.0
@@ -270,8 +291,13 @@ _cvl_join(blocks...) = Expr(:block, (a for b in blocks
     cells(u) = [u[1:3], u[4:5]]
     shifted(m) = [l .+ mk for (l, mk) in zip(lm, m)]
     vlp(locs, v, s) = sum(sum(logpdf.(Normal.(l, s), w)) for (l, w) in zip(locs, v))
+    # Each cell's `near` observes the sum of `v[i]`, so `v` and every value it
+    # reads are fitted. `seen` is that observation's term.
+    near = [0.5, -0.3]
+    seen(v) = sum(logpdf(Normal(sum(w), 1.0), near[k]) for (k, w) in enumerate(v))
     latent(read) = :(@plate for i in eachindex(mu)
         v[i] .~ Normal.(log.(mu[i]) .+ $read, 0.5)
+        near[i] ~ Normal(sum(v[i]), 1.0)
     end)
     affine = quote
         a ~ Normal(0, 1)
@@ -290,6 +316,7 @@ _cvl_join(blocks...) = Expr(:block, (a for b in blocks
             @plate for i in eachindex(mu)
                 mi = m[i]
                 v[i] .~ Normal.(log.(mu[i]) .+ mi, 0.5)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end), (; mu, x), u -> two(u[1] .+ u[2] .* x, u), [:a, :b]),
         (_cvl_join(:(m[1:3] .~ Normal.(0, 1)), latent(:(m[g[i]]))), (; mu, g),
@@ -329,16 +356,19 @@ _cvl_join(blocks...) = Expr(:block, (a for b in blocks
         (_cvl_join(:(m[1:2] .~ Normal.(0, 1)), quote
             @plate for i in eachindex(mu)
                 v[i] .~ Normal.(log.(mu[i]), exp(m[i]))
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
         end), (; mu), u -> sum(logpdf.(Normal(), u[1:2])) +
             sum(sum(logpdf.(Normal.(lm[k], exp(u[k])), w)) for (k, w) in enumerate(cells(u[3:7]))),
             [:m, :m]),
     ]
     for (ast, data, oracle, heads) in cases
+        data = merge(data, (; near))
         saved = deepcopy(data)
         n = length(heads) + 5
+        posterior = w -> oracle(w) + seen(cells(w[(n - 4):end]))
         for source in (data, keys(data))
-            bound = bind_data(lower_rkppl(ast, source), data)
+            bound = bind_data(lower_rkppl(ast, source; conditioned = (:near,)), data)
             built = build_kernel(bound)
             names = coordinate_names(built.layout)
             @test [Symbol(first(split(String(s), "."))) for s in names[1:(n - 5)]] == heads
@@ -348,17 +378,17 @@ _cvl_join(blocks...) = Expr(:block, (a for b in blocks
             sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
             for w in (u, reverse(u))
                 value, gradient = sampler_value_and_gradient!(sampler, similar(w), w)
-                @test value ≈ oracle(w) rtol = 1e-12
-                @test gradient ≈ _cvl_fd(oracle, w) rtol = 1e-6 atol = 1e-8
+                @test value ≈ posterior(w) rtol = 1e-12
+                @test gradient ≈ _cvl_fd(posterior, w) rtol = 1e-6 atol = 1e-8
             end
         end
         @test data == saved
     end
     # Rebinding sizes each index again from the data.
-    plan = lower_rkppl(cases[2][1], (:mu, :x))
+    plan = lower_rkppl(cases[2][1], (:mu, :x, :near); conditioned = (:near,))
     mus = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]
     xs = [0.1, 0.2, 0.3]
-    bound = bind_data(plan, (; mu = mus, x = xs))
+    bound = bind_data(plan, (; mu = mus, x = xs, near = [0.5, -0.3, 1.0]))
     built = build_kernel(bound)
     @test built.layout.total == 2 + 6
     u = collect(range(0.1, 0.8; length = 8))
@@ -372,14 +402,17 @@ end
 @testset "cell latents: dimensions that differ by index, and shapes not built yet" begin
     # Valid Julia, but each cell then reads a value of another type: warned,
     # not refused (user feedback on `0027dq6`, review `1dvac2l`).
+    # In every model below an observation `near` reads `v`, so `v` and the
+    # values its law reads are fitted, and lowering or binding checks them.
     mixed = quote
         @plate for i in eachindex(x)
             v[i] .~ Normal.(x[i], 1)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     x = Any[[1.0, 2.0], [1.0 2.0; 3.0 4.0]]
     bound = @test_logs (:warn, r"different dimensions") match_mode = :any bind_data(
-        lower_rkppl(mixed, (:x,)), (; x))
+        lower_rkppl(mixed, (:x, :near); conditioned = (:near,)), (; x, near = [0.5, -0.3]))
     built = build_kernel(bound)
     u = collect(0.1:0.1:0.6)
     @test constrain(built.layout, u).v == [[0.1, 0.2], [0.3 0.5; 0.4 0.6]]
@@ -392,10 +425,12 @@ end
         b ~ Normal(0, 1)
         @plate for i in eachindex(x)
             v[i] .~ Normal.(_cvl_pair(b), 1)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     gap = try
-        lower_rkppl(by_call, (; x = [1.0, 2.0]); mod = @__MODULE__)
+        lower_rkppl(by_call, (; x = [1.0, 2.0], near = [0.5, -0.3]); mod = @__MODULE__,
+            conditioned = (:near,))
         false
     catch err
         err isa SurfaceLoweringError &&
@@ -403,13 +438,16 @@ end
         true
     end
     @test_broken !gap
+    # A cell over `levels(…)` holds no observation, so `near` reads `v` whole.
     by_level = quote
         @plate for k in levels(g)
             v[k] .~ Normal.(m[k], 1)
         end
+        near ~ Normal(sum(sum.(v)), 1.0)
     end
     gap = try
-        lower_rkppl(by_level, (; g = [1, 2], m = [[1.0], [2.0, 3.0]]))
+        lower_rkppl(by_level, (; g = [1, 2], m = [[1.0], [2.0, 3.0]], near = 0.5);
+            conditioned = (:near,))
         false
     catch err
         err isa SurfaceLoweringError &&
@@ -421,10 +459,12 @@ end
     # declaration's), an earlier plate's outputs, and a definition holding
     # one array per index (`b .* w` over arrays) read at the index.
     mu = [[10.0, 20.0, 5.0], [7.0, 3.0]]
+    near = [0.5, -0.3]
     by_colon = quote
         B[1:2, 1:3] .~ Normal.(0, 1)
         @plate for i in eachindex(mu)
             v[i] .~ Normal.(B[i, :], 0.5)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     by_output = quote
@@ -434,11 +474,12 @@ end
         end
         @plate for i in eachindex(mu)
             v[i] .~ Normal.(log.(mu[i]) .+ r[i], 0.5)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
     for ast in (by_colon, by_output)
         gap = try
-            lower_rkppl(ast, (; mu))
+            lower_rkppl(ast, (; mu, near); conditioned = (:near,))
             false
         catch err
             err isa SurfaceLoweringError &&
@@ -452,11 +493,12 @@ end
         m = b .* w
         @plate for i in eachindex(mu)
             v[i] .~ Normal.(log.(mu[i]) .+ m[i], 0.5)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
-    data = (; mu, w = [[1.0, 2.0, 3.0], [4.0, 5.0]])
+    data = (; mu, w = [[1.0, 2.0, 3.0], [4.0, 5.0]], near)
     gap = try
-        bind_data(lower_rkppl(by_arrays, data), data)
+        bind_data(lower_rkppl(by_arrays, data; conditioned = (:near,)), data)
         false
     catch err
         err isa ContractValidationError &&

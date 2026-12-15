@@ -610,7 +610,8 @@ end
         L_L_corr ~ LKJCholesky(2, 2.0)
         L = L_scales .* L_L_corr
     end
-    function likelihood(means...; definitions = ())
+    function likelihood(means...; definitions = (),
+            u = [0.5, -0.25, 0.1, 0.3, -0.1, 0.7])
         plan = lower_rkppl(Expr(:block, :(a1 ~ Normal(0, 1)), :(a2 ~ Normal(0, 1)),
             :(b2 ~ Normal(0, 1)), definitions..., factor.args...,
             :(eachrow(hcat(y1, y2)) .~
@@ -618,7 +619,6 @@ end
             (:y1, :y2, :x); conditioned = (:y1, :y2, :x))
         bound = bind_data(plan, cols)
         built = build_kernel(bound)
-        u = [0.5, -0.25, 0.1, 0.3, -0.1, 0.7]
         nt = constrain(built.layout, u)
         @test only(plan.responses).family === MvNormalCholeskyFam
         _check_gradient(built.spec, bound, u)
@@ -629,8 +629,10 @@ end
         return sum(logpdf(MvNormal([m1(i), m2(i)], L * L'),
             [cols[:y1][i], cols[:y2][i]]) for i in eachindex(cols[:x]))
     end
-    # One row of numbers is the mean of every outcome row.
-    value, nt = likelihood(:a1, :(2 * a2))
+    # One row of numbers is the mean of every outcome row. No mean reads `b2`
+    # here, so it is a generated quantity without a coordinate.
+    value, nt = likelihood(:a1, :(2 * a2); u = [0.5, -0.25, 0.3, -0.1, 0.7])
+    @test !haskey(nt, :b2)
     @test value ≈ oracle(nt, _ -> nt.a1, _ -> 2 * nt.a2)
     # A filled column beside a varying column, inline and as a definition.
     varying(nt) = i -> nt.a2 + nt.b2 * cols[:x][i]
@@ -982,7 +984,9 @@ end
         L_L_corr ~ LKJCholesky(K, 2.0)
         eachrow(Y) .~ MvNormalCholesky.(eachrow(a' .+ x .* b'), Ref(Diagonal(L_scales) * L_L_corr))
     end
-    design_abs = m_mat(; x = cols[:x], K = 2)
+    # Conditioned on `Y` without a value, the design keeps the fit's coordinates.
+    design_inputs = (; x = cols[:x], K = 2)
+    design_abs = bind_data(lower_rkppl(m_mat, design_inputs; conditioned = (:Y,)), design_inputs)
     @test ReactiveKernelsPPL._absent_observations(ReactiveKernelsPPL._bound_plan(design_abs)) == [:Y]
     p_full = m_mat(; x = cols[:x], K = 2) | (; Y = Y2)
     @test Base.remove_linenums!(deepcopy(build_kernel(design_abs).program)) ==

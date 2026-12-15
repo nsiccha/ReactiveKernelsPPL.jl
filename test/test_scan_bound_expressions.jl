@@ -386,7 +386,8 @@ end
 @testset "an invalid expression bound is refused as its named length is" begin
     # A bound below the first step's predecessor, and a bound that is not an
     # integer, are refused when the model is bound. The refusal names what
-    # the author wrote.
+    # the author wrote. The observation `seen` reads the trajectory `h`, so
+    # `h` and `s` are parameters and binding checks the scan's bound.
     short = quote
         s ~ Exponential(1)
         @scan begin
@@ -396,6 +397,7 @@ end
                 h[t] ~ Normal(h[t - 1], s)
             end
         end
+        seen ~ Normal(sum(h), 1.0)
     end
     fractional = quote
         s ~ Exponential(1)
@@ -405,14 +407,16 @@ end
                 h[t] ~ Normal(h[t - 1], s)
             end
         end
+        seen ~ Normal(sum(h), 1.0)
     end
     for (ast, w, spelled) in ((short, [1.0, 2.0, 3.0, 4.0], "length(w) - 3"),
             (fractional, [1.5, 2.0], "sum(w)"))
-        err = lowering_error(ast, (; w); observed = ())
+        err = lowering_error(ast, (; w, seen = 0.5); observed = (:seen,))
         @test err isa ContractValidationError
         @test occursin("`$spelled` must bind an integer", sprint(showerror, err))
         # refused: the named length is refused too.
-        @test lowering_error(named(ast), (; w); observed = ()) isa ContractValidationError
+        @test lowering_error(named(ast), (; w, seen = 0.5); observed = (:seen,)) isa
+            ContractValidationError
     end
 
     # refused: a latent trajectory has no length before the scan writes it;

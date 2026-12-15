@@ -46,8 +46,13 @@ end
         data = Dict(:y=>[2.0,3.0], :x=>[1.0,2.0])
         bound, built, kernel, u = _evidence_query(expr, data, (a=0.3,s=1.2))
         lows = loexpr === :s ? [1.2,1.2] : loexpr == :(s-1) ? [0.2,0.2] : [0.0,1.0]
+        # Where the bound does not read `s`, no likelihood term does: `s` is a
+        # generated quantity, with no coordinate and no prior term.
+        reads_s = loexpr === :s || loexpr == :(s-1)
+        @test authored_roles(bound).generated == (reads_s ? Symbol[] : [:s])
         expected = EvidenceD.logpdf(EvidenceD.Normal(),0.3) +
-            EvidenceD.logpdf(EvidenceD.Exponential(),1.2) + logjac(built.layout,u) +
+            (reads_s ? EvidenceD.logpdf(EvidenceD.Exponential(),1.2) : 0.0) +
+            logjac(built.layout,u) +
             sum(EvidenceD.logpdf(EvidenceD.truncated(EvidenceD.Normal(0.3,1),lo,5),y)
                 for (lo,y) in zip(lows,data[:y]))
         @test Base.invokelatest(kernel,u) ≈ expected atol=2e-12

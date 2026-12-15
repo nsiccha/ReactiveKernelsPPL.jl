@@ -55,14 +55,18 @@ function check_response(head, distribution, x, y; standardized = false)
         s ~ Exponential(1)
         y .~ $rhs
     end
+    # A standardized law reads `s` alone. There a second response reads `a`,
+    # so both sites are parameters.
+    standardized && push!(body.args, :(seen .~ Normal.(a, 1.0)))
     model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
-    fit = (standardized ? model() : model(; x)) | (; y)
+    fit = standardized ? model() | (; y, seen = [0.5]) : model(; x) | (; y)
     built = build_kernel(fit)
     u = [0.2, -0.3]
     posterior(v) = begin
         a, s = v[1], exp(v[2])
         prior = D.logpdf(D.Normal(), a) + D.logpdf(D.Exponential(), s) + v[2]
-        prior + sum((D.logpdf(standardized ? distribution(s) :
+        observed = standardized ? D.logpdf(D.Normal(a, 1.0), 0.5) : 0.0
+        prior + observed + sum((D.logpdf(standardized ? distribution(s) :
             distribution(exp(a + xi), s), yi) for (xi, yi) in zip(x, y)); init = 0.0)
     end
     sampler = prepare_sampler(built, fit, u; backend)
@@ -113,8 +117,12 @@ end
         draws = query(Float64[], Xoshiro(568)).y
         @test draws ≈ [rand(rng, law) for i in 1:8]
 
-        prior = ReactiveKernelsPPL.RKPPLModel(:(begin z ~ $head($(args...)) end), @__MODULE__)
-        prior_fit = prior()
+        # The observation reads `z`, so `z` is a coordinate with this prior density.
+        prior = ReactiveKernelsPPL.RKPPLModel(:(begin
+            z ~ $head($(args...))
+            seen ~ Normal(z, 1.0)
+        end), @__MODULE__)
+        prior_fit = prior() | (; seen = 0.5)
         built = build_kernel(prior_fit)
         density = prepare_query(built, prior_fit, :prior)
         @test all(z -> Base.invokelatest(density, [z]) ≈ D.logpdf(law, z), draws)

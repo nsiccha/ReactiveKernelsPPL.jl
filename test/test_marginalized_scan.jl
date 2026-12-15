@@ -1044,9 +1044,11 @@ end
     end
     @test occursin("no top-level `@scan` and no `@plate` cell `@scan` carries `q`",
         refusal(observed(base), :q, data, y))
-    # The observation must be bound data.
+    # The observation must be bound data: `y` conditioned without a value is
+    # refused.
     unobserved = try
-        bind_data(marginalize(RKPPLModel(observed(base), @__MODULE__)(; T = 4), :x))
+        bind_data(lower_rkppl(marginalize(RKPPLModel(observed(base), @__MODULE__), :x),
+            (; T = 4); conditioned = (:y,)), (; T = 4))
         "no error"
     catch e
         sprint(showerror, e)

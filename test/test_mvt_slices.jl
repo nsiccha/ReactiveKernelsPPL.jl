@@ -184,13 +184,16 @@ end
     _check_gradient(built.spec, plan, u)
 
     # A slice prior's density factors: one per slice, summing to its prior.
+    # The observation `seen` reads `b`, so `b` and the scale and degrees of
+    # freedom its law reads are parameters.
     m = @rkppl begin
         tau[1:2] .~ Exponential.(1)
         L ~ LKJCholesky(2, 2.0)
         nu ~ Exponential(5)
         eachrow(b[1:3, 1:2]) .~ MvTDistCholesky(nu, zeros(2), tau .* L)
+        seen ~ Normal(sum(b), 1.0)
     end
-    plan = bind_data(m())
+    plan = m() | (; seen = 0.5)
     built = build_kernel(plan)
     u = _av_point(built.layout.total)
     nt = constrain(built.layout, u)
@@ -219,18 +222,21 @@ end
 end
 
 @testset "multivariate t slices: prior draws" begin
+    # The observation `seen` reads `B` and `C`, so both slice priors are
+    # parameters and the layout holds a prior draw of them.
     m = @rkppl begin
         L ~ LKJCholesky(2, 1.5)
         tau[1:2] .~ HalfNormal.(0.7)
         nu ~ Gamma(2.0, 10.0)
         eachrow(B[levels(group), 1:2]) .~ MvTDistCholesky(nu, zeros(2), tau .* L)
         eachcol(C[1:2, 1:3]) .~ MvTDist(3, [1.0, -1.0], [1.0 0.2; 0.2 0.5])
+        seen ~ Normal(sum(B) + sum(C), 1.0)
     end
-    fit = m(; group = [2, 1, 1, 3])
+    fit = m(; group = [2, 1, 1, 3]) | (; seen = 0.5)
     d = prepare_prior(fit)(Xoshiro(9))
     @test size(d.B) == (3, 2) && size(d.C) == (2, 3)
     @test d.nu > 0 && all(isfinite, d.B) && all(isfinite, d.C)
-    p = bind_data(fit)
+    p = fit
     @test constrain(assign_layout(p), unconstrain(assign_layout(p), d)).B ≈ d.B
 end
 

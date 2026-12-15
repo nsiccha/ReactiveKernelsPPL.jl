@@ -272,8 +272,10 @@ function method_case(data; head=:basis_methods, live=true)
         z[1:3] .~ Normal.(0, 1)
         mu = P * (omega2 .* z)
         y .~ Normal.(mu, 0.7)
+        # `seen` reads `a`, so `a` is a parameter also where the axis is data.
+        seen .~ Normal.(a, 1.0)
     end
-    plan = lower_rkppl(ast, data; conditioned=(:y,), mod=Models)
+    plan = lower_rkppl(ast, data; conditioned=(:y, :seen), mod=Models)
     bound = bind_data(plan, data)
     return plan, bound, build_kernel(bound)
 end
@@ -288,11 +290,11 @@ function method_reference(data, u; live=true)
          for x in axis, b in 1:3]
     mu = P * (omega2 .* z)
     return logpdf(Normal(), a) + sum(logpdf.(Normal(), z)) +
-        sum(logpdf.(Normal.(mu, 0.7), data.y))
+        sum(logpdf.(Normal.(mu, 0.7), data.y)) + sum(logpdf.(Normal.(a, 1.0), data.seen))
 end
 
 @testset "PPL composes constructed object endpoints" begin
-    data = (; t=[0.5, 0.9, 1.4, 2.1], y=[0.2, -0.1, 0.4, 0.3])
+    data = (; t=[0.5, 0.9, 1.4, 2.1], y=[0.2, -0.1, 0.4, 0.3], seen=[0.5, 0.1, -0.2, 0.3])
     original = deepcopy(data)
     u = [0.1, -0.2, 0.3, 0.15]
     for head in (:basis_methods, :basis_alias, :(Models.basis_methods)),
@@ -313,7 +315,7 @@ end
         end
         @test data == original
         if head === :basis_methods && !live
-            changed = (; t=data.t .+ [0.1, 0.0, -0.1, 0.2], y=data.y)
+            changed = (; t=data.t .+ [0.1, 0.0, -0.1, 0.2], y=data.y, seen=data.seen)
             rebound = bind_data(plan, changed)
             resampled = prepare_sampler(build_kernel(rebound), rebound, u;
                 backend=BACKEND)

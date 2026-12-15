@@ -65,54 +65,61 @@ _bound_extent_nodes(ex) = ex isa Expr ?
 end
 
 @testset "bound array extent expressions and validation" begin
+    # Each model's observation `seen` reads its declared array, so the array
+    # is a parameter and the binding sizes and checks its extent.
     plan = lower_rkppl(quote
         K = J + 1
         z[1:K] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
-    end, (:J, :y); conditioned = (:y,))
+        seen ~ Normal(sum(z), 1.0)
+    end, (:J, :y, :seen); conditioned = (:y, :seen))
     @test build_kernel(bind_data(plan,
-        Dict{Symbol,Any}(:J => 3, :y => [0.2]))).layout.total == 5
+        Dict{Symbol,Any}(:J => 3, :y => [0.2], :seen => 0.5))).layout.total == 5
 
     two_axes = lower_rkppl(quote
         B[1:(2 * J), 1:J] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
-    end, (:J, :y); conditioned = (:y,))
+        seen ~ Normal(sum(B), 1.0)
+    end, (:J, :y, :seen); conditioned = (:y, :seen))
     @test build_kernel(bind_data(two_axes,
-        Dict{Symbol,Any}(:J => 2, :y => [0.2]))).layout.total == 9
+        Dict{Symbol,Any}(:J => 2, :y => [0.2], :seen => 0.5))).layout.total == 9
 
     level_expr = lower_rkppl(quote
         z[1:(length(levels(g)) + 1)] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
-    end, (:g, :y); conditioned = (:y,))
+        seen ~ Normal(sum(z), 1.0)
+    end, (:g, :y, :seen); conditioned = (:y, :seen))
     @test build_kernel(bind_data(level_expr,
-        Dict{Symbol,Any}(:g => [1, 2], :y => [0.2]))).layout.total == 4
+        Dict{Symbol,Any}(:g => [1, 2], :y => [0.2], :seen => 0.5))).layout.total == 4
 
     direct = lower_rkppl(quote
         z[1:J] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
-    end, (:J, :y); conditioned = (:y,))
+        seen ~ Normal(sum(z), 1.0)
+    end, (:J, :y, :seen); conditioned = (:y, :seen))
     @test build_kernel(bind_data(direct,
-        Dict{Symbol,Any}(:J => 0, :y => [0.2]))).layout.total == 1
+        Dict{Symbol,Any}(:J => 0, :y => [0.2], :seen => 0.5))).layout.total == 1
     for bad in (-1, 1.5, true)
         # A declared extent is an ordinary nonnegative integer size.
         @test_throws ContractValidationError bind_data(direct,
-            Dict{Symbol,Any}(:J => bad, :y => [0.2]))
+            Dict{Symbol,Any}(:J => bad, :y => [0.2], :seen => 0.5))
     end
     @test_throws ContractValidationError bind_data(direct,
-        Dict{Symbol,Any}(:y => [0.2]))
+        Dict{Symbol,Any}(:y => [0.2], :seen => 0.5))
 
     live = lower_rkppl(quote
         a ~ Normal(0, 1)
         z[1:a] .~ Normal.(0, 1)
         y .~ Normal.(a, 1)
-    end, (:y,); conditioned = (:y,))
+        seen ~ Normal(sum(z), 1.0)
+    end, (:y, :seen); conditioned = (:y, :seen))
     # A sampled value cannot set the structural coordinate pack at bind.
     @test_throws ContractValidationError bind_data(live,
-        Dict{Symbol,Any}(:y => [0.2]))
+        Dict{Symbol,Any}(:y => [0.2], :seen => 0.5))
 end
 
 # Sizes and data-derived numbers are runtime model inputs (user principle
@@ -170,15 +177,20 @@ end
 
 @testset "one program for every extent of every packed block" begin
     @testset "one-axis arrays, the empty extent, and blocks packed after them" begin
+        # The observation `seen` reads `M` and `w`, so both are parameters
+        # packed after `z`.
         programs = _extent_check(quote
                 z[1:n] .~ LogNormal.(mu, sd)
                 M[1:2, 1:3] .~ Normal.(0, 1)
                 w[1:3] .~ Normal.(0, 1)
                 y .~ Normal.(z, obs_sd)
+                seen ~ Normal(sum(M) + sum(w), 1.0)
             end,
-            [(n = n, mu = -0.2, sd = 0.3, obs_sd = 0.7, y = [0.9 + 0.1i for i in 1:n]) for n in (2, 4)],
+            [(n = n, mu = -0.2, sd = 0.3, obs_sd = 0.7, y = [0.9 + 0.1i for i in 1:n], seen = 0.5)
+                for n in (2, 4)],
             (v, d) -> sum(logpdf.(LogNormal(d.mu, d.sd), v.z)) +
-                _normals(v.M) + _normals(v.w) + sum(logpdf.(Normal.(v.z, d.obs_sd), d.y)))
+                _normals(v.M) + _normals(v.w) + sum(logpdf.(Normal.(v.z, d.obs_sd), d.y)) +
+                logpdf(Normal(sum(v.M) + sum(v.w), 1.0), d.seen); conditioned = (:y, :seen))
         # The program reads the extent itself. `M` and `w` keep their literal
         # shapes and start where the data-sized block ends.
         text = string(first(programs))
@@ -187,15 +199,19 @@ end
         @test occursin("reshape(_ppl_arrflat_M, 2, 3)", text)
         # An empty array keeps the program. Its prepared query does not: RK
         # splits a data-bound branch of the likelihood by its lanes, and zero
-        # lanes keep the guarded branch.
+        # lanes keep the guarded branch. The observation `seen` reads `z`, so
+        # `z` is a parameter, of zero coordinates when `n` is 0.
         _extent_check(quote
                 z[1:n] .~ LogNormal.(mu, sd)
                 w[1:2] .~ Normal.(0, 1)
                 y .~ Normal.(w[1], 1.0)
+                seen ~ Normal(sum(z), 1.0)
             end,
-            [(n = n, mu = 0.1, sd = 0.3, y = [0.9, 1.0]) for n in (2, 0)],
+            [(n = n, mu = 0.1, sd = 0.3, y = [0.9, 1.0], seen = 0.5) for n in (2, 0)],
             (v, d) -> sum(logpdf.(LogNormal(d.mu, d.sd), v.z); init = 0.0) + _normals(v.w) +
-                sum(logpdf.(Normal.(v.w[1], 1.0), d.y)); same_type = false)
+                sum(logpdf.(Normal.(v.w[1], 1.0), d.y)) +
+                logpdf(Normal(sum(v.z; init = 0.0), 1.0), d.seen);
+            conditioned = (:y, :seen), same_type = false)
     end
     @testset "two-axis arrays with both axes data" begin
         _extent_check(quote
@@ -356,18 +372,23 @@ end
             string(first(programs)))
     end
     @testset "plate latents, the empty loop included" begin
+        # Each cell's observation `near[i]` reads `a[i]`, so `a` is a parameter.
         loop = quote
             @plate for i in eachindex(x)
                 a[i] ~ Normal(x[i], 1)
+                near[i] ~ Normal(a[i], 1.0)
             end
             w[1:2] .~ Normal.(0, 1)
             y .~ Normal.(w[1], 1.0)
         end
         want = (v, d) -> sum(logpdf.(Normal.(d.x, 1), v.a); init = 0.0) + _normals(v.w) +
-            sum(logpdf.(Normal.(v.w[1], 1.0), d.y))
-        _extent_check(loop, [(x = [0.9, 1.0], y = [0.5]), (x = [0.9, 1.0, 1.1, 0.7], y = [0.5])], want)
-        _extent_check(loop, [(x = [0.9, 1.0], y = [0.5]), (x = Float64[], y = [0.5])], want;
-            same_type = false)
+            sum(logpdf.(Normal.(v.w[1], 1.0), d.y)) +
+            sum(logpdf.(Normal.(v.a, 1.0), d.near); init = 0.0)
+        _extent_check(loop, [(x = [0.9, 1.0], y = [0.5], near = zeros(2)),
+            (x = [0.9, 1.0, 1.1, 0.7], y = [0.5], near = zeros(4))], want; conditioned = (:y, :near))
+        _extent_check(loop, [(x = [0.9, 1.0], y = [0.5], near = zeros(2)),
+            (x = Float64[], y = [0.5], near = Float64[])], want;
+            conditioned = (:y, :near), same_type = false)
         # The binding supplies the response extent, including when no rows are
         # present. The unpacker can use it without reading observed values.
         over_response = quote
@@ -381,6 +402,8 @@ end
             want_response; same_type=false)
     end
     @testset "scans, centered and non-centered" begin
+        # The observation `seen` reads `w`, so `w` is a parameter packed after
+        # the trajectory.
         _extent_check(quote
                 @scan begin
                     s[1] ~ Normal(0, 1)
@@ -390,11 +413,13 @@ end
                 end
                 w[1:2] .~ Normal.(0, 1)
                 y .~ Normal.(s, 1.0)
+                seen ~ Normal(sum(w), 1.0)
             end,
-            [(T = 2, y = [0.9, 1.0]), (T = 4, y = [0.9, 1.0, 1.1, 0.7])],
+            [(T = 2, y = [0.9, 1.0], seen = 0.5), (T = 4, y = [0.9, 1.0, 1.1, 0.7], seen = 0.5)],
             (v, d) -> logpdf(Normal(), v.s[1]) +
                 sum(logpdf.(Normal.(v.s[1:(end - 1)], 1.0), v.s[2:end])) +
-                _normals(v.w) + sum(logpdf.(Normal.(v.s, 1.0), d.y)))
+                _normals(v.w) + sum(logpdf.(Normal.(v.s, 1.0), d.y)) +
+                logpdf(Normal(sum(v.w), 1.0), d.seen); conditioned = (:y, :seen))
         _extent_check(quote
                 @scan begin
                     s[1] ~ Normal(0, 1)
@@ -405,14 +430,16 @@ end
                 end
                 w[1:2] .~ Normal.(0, 1)
                 y .~ Normal.(s, 1.0)
+                seen ~ Normal(sum(w), 1.0)
             end,
-            [(T = 2, y = [0.9, 1.0]), (T = 4, y = [0.9, 1.0, 1.1, 0.7])],
+            [(T = 2, y = [0.9, 1.0], seen = 0.5), (T = 4, y = [0.9, 1.0, 1.1, 0.7], seen = 0.5)],
             (v, d) -> begin
                 # The host returns the sampled seed and innovations.
                 z = v._ppl_scan_z_s
                 _normals(z) + _normals(v.w) +
-                    sum(logpdf.(Normal.(z[1] .+ 0.5 .* [0.0; cumsum(z[2:end])], 1.0), d.y))
-            end)
+                    sum(logpdf.(Normal.(z[1] .+ 0.5 .* [0.0; cumsum(z[2:end])], 1.0), d.y)) +
+                    logpdf(Normal(sum(v.w), 1.0), d.seen)
+            end; conditioned = (:y, :seen))
     end
     @testset "ordered thresholds and their level count" begin
         logit_mass(c, k) = k == 1 ? log(logistic(c[1])) :
@@ -541,15 +568,19 @@ end
             end,
             [(a = -1.0, b = 2.0, y = [0.9, 1.0]), (a = -3.0, b = 5.0, y = [0.9, 1.0])],
             (v, d) -> logpdf(Uniform(d.a, d.b), v.s) + sum(logpdf.(Normal.(v.s, 1.0), d.y)))
+        # The observation `seen` reads `z`, so `z` is a parameter packed
+        # before `s`.
         _extent_check(quote
                 z[1:n] .~ Normal.(0, 1)
                 s[1:m] .~ Uniform.(lo, hi)
                 y .~ Normal.(s[ids], 1.0)
+                seen ~ Normal(sum(z), 1.0)
             end,
-            [(n = 2, m = 2, lo = 0.0, hi = 2.0, ids = [1, 2], y = [0.9, 1.0]),
-                (n = 5, m = 3, lo = 0.5, hi = 2.5, ids = [1, 3], y = [0.9, 1.0])],
+            [(n = 2, m = 2, lo = 0.0, hi = 2.0, ids = [1, 2], y = [0.9, 1.0], seen = 0.5),
+                (n = 5, m = 3, lo = 0.5, hi = 2.5, ids = [1, 3], y = [0.9, 1.0], seen = 0.5)],
             (v, d) -> _normals(v.z) + sum(logpdf.(Uniform(d.lo, d.hi), v.s)) +
-                sum(logpdf.(Normal.(v.s[d.ids], 1.0), d.y)))
+                sum(logpdf.(Normal.(v.s[d.ids], 1.0), d.y)) +
+                logpdf(Normal(sum(v.z), 1.0), d.seen); conditioned = (:y, :seen))
         # A literal bound stays literal: it is part of the authored source.
         literal = bind_data(lower_rkppl(quote
                 s ~ truncated(Normal(0, 1), 0.25, Inf)
@@ -559,13 +590,15 @@ end
     end
     @testset "literal extents stay literal" begin
         # A model whose positions depend on no data is the program it always was.
+        # The observation `seen` reads `M`, so `M` is a parameter packed after `w`.
         plan = lower_rkppl(quote
                 a ~ Normal(0, 1)
                 w[1:2] .~ Normal.(0, 1)
                 M[1:2, 1:3] .~ Normal.(0, 1)
                 y .~ Normal.(a .+ w[1], 1.0)
-            end, (y = [0.9, 1.0],); conditioned = (:y,))
-        bound = bind_data(plan, (y = [0.9, 1.0],))
+                seen ~ Normal(sum(M), 1.0)
+            end, (y = [0.9, 1.0], seen = 0.5); conditioned = (:y, :seen))
+        bound = bind_data(plan, (y = [0.9, 1.0], seen = 0.5))
         text = string(kernel_expr(bound, build_kernel(bound).layout))
         @test occursin("view(unconstrained, 2:3)", text)
         @test occursin("view(unconstrained, 4:9)", text)
@@ -837,14 +870,17 @@ _level_code(g, labels) = [findfirst(==(x), labels) for x in g]
             (g = ["z", "x", "y", "z"], y = [0.1, 0.2, 0.3, 0.4])],
             (v, d) -> _normals(v.c) +
                 sum(logpdf.(Normal.(v.c[_level_code(d.g, unique(d.g))], 1.0), d.y)))
+        # The observation `seen` reads `c`, so `c` is a parameter.
         selected = quote
             c[levels(g)[2:end]] .~ Normal.(0, 1)
             y .~ Normal.(1.0, 1.0)
+            seen ~ Normal(sum(c), 1.0)
         end
         _extent_check(selected, [
-            (g = ["a", "b", "c"], y = [0.1, 0.2]),
-            (g = ["p", "q", "r", "s", "t"], y = [0.1, 0.2])],
-            (v, d) -> _normals(v.c) + sum(logpdf.(Normal(1.0, 1.0), d.y)))
+            (g = ["a", "b", "c"], y = [0.1, 0.2], seen = 0.5),
+            (g = ["p", "q", "r", "s", "t"], y = [0.1, 0.2], seen = 0.5)],
+            (v, d) -> _normals(v.c) + sum(logpdf.(Normal(1.0, 1.0), d.y)) +
+                logpdf(Normal(sum(v.c), 1.0), d.seen); conditioned = (:y, :seen))
     end
     @testset "a data vector as an axis, and a plate over levels" begin
         over_values = quote

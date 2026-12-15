@@ -342,14 +342,19 @@ end
     x0 = [-0.5, 0.2, 0.7, 1.2]
     x1 = [0.9, -0.3, 0.4, -1.1]
     m = 3
-    design = m_qi(; x = x0, m)
+    # A design without response values: `y` is conditioned without a value,
+    # so `beta` keeps its coordinates and `f` stays a value of the fit. A
+    # call that omits `y` observes nothing and has no coordinates.
+    held(model, inputs) =
+        bind_data(lower_rkppl(model, inputs; conditioned = (:y,)), inputs)
+    design = held(m_qi, (; x = x0, m))
     built = build_kernel(design)
     u = [0.3, -0.5, 0.2]
     q = prepare_query(built, design, (:f,); inputs = (:x,))
     @test Base.invokelatest(q, u, x0) ≈ _make_no_getindex(x0, m) * u
     @test Base.invokelatest(q, u, x1) ≈ _make_no_getindex(x1, m) * u
     @test Base.invokelatest(q, u, x1) ==
-        Base.invokelatest(prepare_query(built, m_qi(; x = x1, m), (:f,)), u)
+        Base.invokelatest(prepare_query(built, held(m_qi, (; x = x1, m)), (:f,)), u)
 
     # Structural field change inside a custom AbstractMatrix is refused without calling getindex.
     m_qi_struct = @rkppl begin
@@ -358,7 +363,7 @@ end
         f = A * beta
         y .~ Normal.(f, 1.0)
     end
-    d_struct = m_qi_struct(; x = [-1.0, 0.5, -0.2])
+    d_struct = held(m_qi_struct, (; x = [-1.0, 0.5, -0.2]))
     b_struct = build_kernel(d_struct)
     q_struct = prepare_query(b_struct, d_struct, (:f,); inputs = (:x,))
     u_struct = [0.2, -0.4]

@@ -1,0 +1,1261 @@
+module ActivityRoleTests
+using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using DifferentiationInterface: AutoEnzyme
+using LogExpFunctions: logistic
+
+# Which unobserved sampled sites the sampler fits follows from the program
+# (decision 00ksn5f; todo 0djb1l0): a site whose value reaches a likelihood
+# term is a parameter, and one that reaches none is a generated quantity. A
+# generated quantity has no coordinate and no density, the density and its
+# gradient compute nothing of it, and `prepare_generated` draws it at a
+# parameter draw. No annotation marks it.
+
+const PPL = ReactiveKernelsPPL
+const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
+
+module Fixtures
+using ReactiveKernelsPPL
+using Random
+struct Shift{T}
+    lower::T
+end
+ReactiveKernelsPPL.sampling_draw(rng, d::Shift) = d.lower + randexp(rng)
+ReactiveKernelsPPL.sampling_logdensity(d::Shift, x) = x > d.lower ? d.lower - x : -Inf
+ReactiveKernelsPPL.sampling_geometry(::Type{Shift}, args, shape) =
+    ParameterGeometry(shape, 1; support = :lower_bounded,
+        constrain = (u, shape, lo) -> lo + exp(only(u)),
+        unconstrain = (v, shape, lo) -> [log(v - lo)],
+        logjac = (u, shape, lo) -> only(u))
+# A density above `lower` whose mass, `1 / rate`, moves with `rate`. It has a
+# geometry and no draw.
+struct Decay{T,R}
+    lower::T
+    rate::R
+end
+ReactiveKernelsPPL.sampling_logdensity(d::Decay, x) = x > d.lower ? -d.rate * (x - d.lower) : -Inf
+ReactiveKernelsPPL.sampling_geometry(::Type{Decay}, args, shape) =
+    ParameterGeometry(shape, 1; support = :lower_bounded,
+        constrain = (u, shape, lo, rate) -> lo + exp(only(u)),
+        unconstrain = (v, shape, lo, rate) -> [log(v - lo)],
+        logjac = (u, shape, lo, rate) -> only(u))
+# A score for a value someone else supplies: neither a geometry nor a draw.
+struct Score{T}
+    mu::T
+end
+ReactiveKernelsPPL.sampling_logdensity(d::Score, y) = -(y - d.mu)^2 / 2
+inner(mu) = error("the fragment expands structurally")
+const fragment = RKPPLSubmodel(:inner, [:mu], quote
+    b ~ Shift(mu)
+    return b
+end, @__MODULE__)
+ReactiveKernelsPPL.sampling_fragment(::typeof(inner)) = fragment
+pair(mu) = error("the fragment expands structurally")
+const pair_fragment = RKPPLSubmodel(:pair, [:mu], quote
+    scale ~ Shift(0.0)
+    z ~ Shift(mu)
+    return scale * z
+end, @__MODULE__)
+ReactiveKernelsPPL.sampling_fragment(::typeof(pair)) = pair_fragment
+# The same density-only law under a name the fragment's module binds.
+const bound_law = Decay
+decaying(rate) = error("the fragment expands structurally")
+const decay_fragment = RKPPLSubmodel(:decaying, [:rate], quote
+    x ~ bound_law(0.0, rate)
+    return x
+end, @__MODULE__)
+ReactiveKernelsPPL.sampling_fragment(::typeof(decaying)) = decay_fragment
+end
+
+coordinates(plan) = [e.name for e in assign_layout(plan).entries]
+# This module binds a function under a name a model below samples.
+shadowed(x) = exp(x)
+
+generated(plan) = plan.draw_source.generated
+plan_of(bound) = bound isa StructuralPlan ? bound : bind_data(bound)
+
+function density_and_gradient(plan, u)
+    built = build_kernel(plan)
+    q = prepare_sampler(built, plan, u; backend = BACKEND)
+    g = zeros(length(u))
+    value, _ = Base.invokelatest(sampler_value_and_gradient!, q, g, u)
+    return value, g
+end
+
+const x = [0.5, 1.5, 4.0]
+const y = x .+ 0.25
+
+@testset "an unread draw in a plate is a generated quantity" begin
+    with = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            mu[i] = s * x[i]
+            y[i] ~ Normal(mu[i], 1)
+            yrep[i] ~ Normal(mu[i], 41.5)
+        end
+        total = sum(yrep)
+    end
+    without = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            mu[i] = s * x[i]
+            y[i] ~ Normal(mu[i], 1)
+        end
+    end
+    p = plan_of(with(; x) | (; y))
+    reference = plan_of(without(; x) | (; y))
+    @test coordinates(p) == coordinates(reference) == [:s]
+    @test generated(p) == [:yrep, :total]
+    @test p.draw_source.generated_sites == [:yrep]
+    @test isempty(generated(reference))
+    # The density and its gradient are those of the model without the draw.
+    for u in ([0.3], [-1.2])
+        @test density_and_gradient(p, u) == density_and_gradient(reference, u)
+    end
+    # The prepared density program holds nothing of the generated law.
+    built = build_kernel(p)
+    program = string(ReactiveKernels.code_expr(prepare_query(built, p, :sampler)))
+    @test !occursin("41.5", program)
+    @test !haskey(built.spec.ports, :yrep)
+    @test !haskey(built.spec.ports, :total)
+    # A generated draw runs each cell once, from the parameter draw.
+    q = prepare_generated(p)
+    for (seed, s) in ((3, 0.7), (4, 2.5))
+        draw = q((; s), Xoshiro(seed))
+        oracle = Xoshiro(seed)
+        yrep = [rand(oracle, Normal(s * xi, 41.5)) for xi in x]
+        @test keys(draw) == (:yrep, :total)
+        @test draw.yrep == yrep
+        @test draw.total == sum(yrep)
+        u = [log(s)]
+        @test q(u, Xoshiro(seed)) == q(constrain(assign_layout(p), u), Xoshiro(seed))
+    end
+    # The caller's stream is not advanced.
+    stream = Xoshiro(11)
+    q((; s = 1.0), stream)
+    @test stream == Xoshiro(11)
+    # The joint prior draws the parameter and the generated site.
+    prior = prepare_prior(p)(Xoshiro(5))
+    oracle = Xoshiro(5)
+    s = rand(oracle, Exponential(1))
+    @test prior == (; s, yrep = [rand(oracle, Normal(s * xi, 41.5)) for xi in x])
+    # An empty plate has empty draws.
+    none = prepare_generated(with(; x = Float64[]) | (; y = Float64[]))((; s = 1.0), Xoshiro(1))
+    @test none.yrep == Float64[] && none.total == 0
+end
+
+@testset "the density computes no definition that no likelihood reads" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        extra = exp(a) + 17.25
+        y .~ Normal.(a .* x, 1)
+    end
+    p = plan_of(m(; x) | (; y))
+    @test coordinates(p) == [:a]
+    @test isempty(generated(p))
+    built = build_kernel(p)
+    @test !occursin("17.25", string(ReactiveKernels.code_expr(prepare_query(built, p, :sampler))))
+    # The definition is a value of the model, computed when a query asks.
+    @test Base.invokelatest(prepare_query(built, p, (:extra,)), [0.3]) == exp(0.3) + 17.25
+end
+
+@testset "with nothing observed every site is drawn" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        h = a + 1
+        b ~ Fixtures.Shift(h)
+    end
+    p = plan_of(m())
+    @test assign_layout(p).total == 0
+    @test generated(p) == [:a, :h, :b]
+    @test p.draw_source.generated_sites == [:a, :b]
+    built = build_kernel(p)
+    @test Base.invokelatest(prepare_query(built, p, :sampler), Float64[]) == 0
+    for seed in (1, 2)
+        oracle = Xoshiro(seed)
+        a = rand(oracle, Normal(0, 1))
+        b = a + 1 + randexp(oracle)
+        @test prepare_generated(p)(Float64[], Xoshiro(seed)) == (; a, h = a + 1, b)
+        @test prepare_generated(p)((;), Xoshiro(seed)) == (; a, h = a + 1, b)
+        @test prepare_prior(p)(Xoshiro(seed)) == (; a, b)
+    end
+end
+
+@testset "a response the call omits is drawn, and one it conditions on is fitted" begin
+    m = @rkppl begin
+        a ~ Normal(0, 5)
+        b ~ Normal(0, 2)
+        sigma ~ Exponential(1.0)
+        mu = a .+ b .* x
+        y .~ Normal.(mu, sigma)
+    end
+    fitted = plan_of(m(; x) | (; y))
+    @test coordinates(fitted) == [:a, :b, :sigma]
+    @test isempty(generated(fitted))
+    @test prepare_generated(fitted)([0.1, 0.2, 0.3], Xoshiro(1)) == (;)
+    prior = plan_of(m(; x))
+    @test assign_layout(prior).total == 0
+    @test generated(prior) == [:a, :b, :sigma, :mu, :y]
+    draw = prepare_generated(prior)(Float64[], Xoshiro(6))
+    oracle = Xoshiro(6)
+    a = rand(oracle, Normal(0, 5))
+    b = rand(oracle, Normal(0, 2))
+    sigma = rand(oracle, Exponential(1.0))
+    mu = a .+ b .* x
+    @test draw == (; a, b, sigma, mu, y = [rand(oracle, Normal(m, sigma)) for m in mu])
+end
+
+@testset "a site that reaches an observation through other sites is fitted" begin
+    m = @rkppl begin
+        mu0 ~ Normal(0, 1)
+        tau ~ Exponential(1)
+        theta[1:J] .~ Normal.(mu0, tau)
+        y .~ Normal.(theta[g], 1)
+        ynew[1:J] .~ Normal.(theta, 1)
+    end
+    p = plan_of(m(; J = 2, g = [1, 1, 2]) | (; y))
+    @test coordinates(p) == [:mu0, :tau, :theta]
+    @test generated(p) == [:ynew]
+    theta = [0.4, -0.6]
+    draw = prepare_generated(p)((; mu0 = 0.1, tau = 0.8, theta), Xoshiro(7))
+    oracle = Xoshiro(7)
+    @test draw == (; ynew = [rand(oracle, Normal(t, 1)) for t in theta])
+end
+
+@testset "a site's role does not depend on where its statement stands" begin
+    before = @rkppl begin
+        a ~ Normal(0, 1)
+        z ~ Normal(a, 1)
+        w[1:n] .~ Normal.(z, 1)
+        y ~ Normal(a, 1)
+    end
+    after = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Normal(a, 1)
+        z ~ Normal(a, 1)
+        w[1:n] .~ Normal.(z, 1)
+    end
+    for m in (before, after)
+        p = plan_of(m(; n = 2) | (; y = 0.3))
+        @test coordinates(p) == [:a]
+        @test generated(p) == [:z, :w]
+        draw = prepare_generated(p)((; a = 0.2), Xoshiro(8))
+        oracle = Xoshiro(8)
+        z = rand(oracle, Normal(0.2, 1))
+        @test draw == (; z, w = [rand(oracle, Normal(z, 1)) for _ in 1:2])
+        value, gradient = density_and_gradient(p, [0.2])
+        @test value ≈ logpdf(Normal(0, 1), 0.2) + logpdf(Normal(0.2, 1), 0.3)
+        @test gradient ≈ [-0.2 + (0.3 - 0.2)]
+    end
+end
+
+@testset "a definition is generated only when it reads a draw" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        h = 2 * a
+        z ~ Normal(h, 1)
+        w = z + h
+        y ~ Normal(a, 1)
+    end
+    p = plan_of(m() | (; y = 0.3))
+    @test coordinates(p) == [:a]
+    @test generated(p) == [:z, :w]
+    built = build_kernel(p)
+    @test Base.invokelatest(prepare_query(built, p, (:h,)), [0.4]) == 0.8
+    draw = prepare_generated(p)([0.4], Xoshiro(9))
+    z = rand(Xoshiro(9), Normal(0.8, 1))
+    @test draw == (; z, w = z + 0.8)
+end
+
+@testset "a density factor keeps what it reads" begin
+    # A law on a value another statement gives is a term of the density.
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        h = a + 1
+        h ~ Normal(0, 2)
+    end
+    p = plan_of(m())
+    @test coordinates(p) == [:a]
+    @test isempty(generated(p))
+    value, gradient = density_and_gradient(p, [0.3])
+    @test value ≈ logpdf(Normal(0, 1), 0.3) + logpdf(Normal(0, 2), 1.3)
+    @test gradient ≈ [-0.3 - 1.3 / 4]
+end
+
+@testset "a caller-owned law without a draw is a density, and its site a parameter" begin
+    # `Decay`'s mass, `1 / r`, moves with `r`: `x` is evidence about `r` though
+    # nothing reads `x`. The law has a geometry and no draw, so it is a
+    # density only and `x` stays fitted with what its law reads, as before
+    # 0.2.20. `b`, under a built-in law, is drawn.
+    density = @rkppl begin
+        r ~ Exponential(1)
+        x ~ Fixtures.Decay(0.0, r)
+        b ~ Normal(0, 1)
+    end
+    p = plan_of(density())
+    @test coordinates(p) == [:r, :x]
+    @test generated(p) == [:b]
+    u = [0.3, -0.2]
+    r, x = exp.(u)
+    value, gradient = density_and_gradient(p, u)
+    @test value ≈ -r + u[1] - r * x + u[2]
+    @test gradient ≈ [-r + 1 - r * x, -r * x + 1]
+    # The same holds in a `@plate` cell.
+    cells = @rkppl begin
+        r ~ Exponential(1)
+        @plate for i in 1:2
+            x[i] ~ Fixtures.Decay(0.0, r)
+        end
+    end
+    @test generated(plan_of(cells())) == Symbol[]
+    # In a submodel body the law is the one the body's module binds.
+    nested = @rkppl begin
+        r ~ Exponential(1)
+        branch ~ Fixtures.decaying(r)
+    end
+    p = plan_of(nested())
+    @test assign_layout(p).total == 2
+    @test isempty(generated(p))
+
+    # A law that supplies its draw is a distribution: its unread site is drawn.
+    drawn = @rkppl begin
+        r ~ Exponential(1)
+        x ~ Fixtures.Shift(r)
+    end
+    p = plan_of(drawn())
+    @test isempty(coordinates(p))
+    @test generated(p) == [:r, :x]
+
+    # A law without a geometry is no latent's law. A response the caller
+    # leaves out under it is generated: nothing is fitted, the other draws
+    # are those of the model, and only a draw that asks for the response
+    # says what the law lacks.
+    scored = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Fixtures.Score(a)
+    end
+    p = plan_of(scored())
+    @test isempty(coordinates(p))
+    @test generated(p) == [:a, :y]
+    @test prepare_generated(p, (:a,))(Float64[], Xoshiro(2)) == (; a = rand(Xoshiro(2), Normal(0, 1)))
+    @test_throws "needs a sampling_draw method" prepare_generated(p)(Float64[], Xoshiro(2))
+    @test coordinates(plan_of(scored() | (; y = 0.4))) == [:a]
+
+    # A law the model module does not bind is refused when the model is
+    # lowered, also at a site nothing reads.
+    @test_throws SurfaceLoweringError lower_rkppl(quote
+        a ~ Normal(0, 1)
+        q ~ Nowhere(1)
+        y ~ Normal(a, 1)
+    end, (; y = 0.1); conditioned = (:y,), mod = @__MODULE__)
+end
+
+@testset "a submodel's sites follow the same rule" begin
+    m = @rkppl begin
+        location ~ Normal(0, 1)
+        branch ~ Fixtures.inner(location)
+        y ~ Normal(location, 1)
+    end
+    p = plan_of(m() | (; y = 0.5))
+    @test assign_layout(p).total == 1
+    draw = prepare_generated(p)([0.25], Xoshiro(10))
+    @test draw.branch.b == 0.25 + randexp(Xoshiro(10))
+    # Read by the observation, the same site is a parameter.
+    read = @rkppl begin
+        location ~ Normal(0, 1)
+        branch ~ Fixtures.inner(location)
+        y ~ Normal(branch, 1)
+    end
+    q = plan_of(read() | (; y = 0.5))
+    @test assign_layout(q).total == 2
+    @test isempty(generated(q))
+end
+
+@testset "a call on a model value is refused though no value reads it" begin
+    # `shadowed` is a model value, and a call on it is refused. No value reads
+    # it; were it cut from the fitted program, the call would name this
+    # module's function instead, and the model would lower and fit.
+    refused = "which is a model value, not a function"
+    called = quote
+        shadowed ~ Normal(0, 1)
+        f = shadowed(0.1)
+        y ~ Normal(f, 1)
+    end
+    @test_throws refused lower_rkppl(called, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,))
+    dotted = quote
+        shadowed ~ Normal(0, 1)
+        f = shadowed.(x)
+        y .~ Normal.(f, 1)
+    end
+    @test_throws refused lower_rkppl(dotted, (; x = [0.1, 0.2], y = [0.5, 0.4]);
+        mod = @__MODULE__, conditioned = (:y,))
+    # The same for a model value taken as a law.
+    law = quote
+        shadowed ~ Normal(0, 1)
+        y ~ shadowed(0.1)
+    end
+    @test_throws refused lower_rkppl(law, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,))
+    # Without the sampled value the name is the module's function.
+    plain = quote
+        f = shadowed(0.1)
+        y ~ Normal(f, 1)
+    end
+    p = bind_data(lower_rkppl(plain, (; y = 0.5); mod = @__MODULE__, conditioned = (:y,)), (; y = 0.5))
+    @test assign_layout(p).total == 0
+end
+
+@testset "a cell local read outside its plate is refused by name" begin
+    # Nothing but the misplaced read reaches the plate. Cut, the read would
+    # be of a name nothing defines; kept, lowering names the cell local.
+    outside = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        @plate for i in eachindex(x)
+            m = a + x[i]
+            c[i] = 2 * m
+        end
+        y .~ Normal.(m, s)
+    end
+    data = (; x = [0.1, 0.2], y = [0.3, 0.4])
+    @test_throws "`m` is a cell local of the `@plate`" lower_rkppl(outside, data;
+        conditioned = (:y,), mod = @__MODULE__)
+end
+
+@testset "the analysis is one pass, linear in the program" begin
+    function chain(n)
+        body = Expr(:block, :(a0 ~ Normal(0, 1)))
+        for k in 1:n
+            push!(body.args, :($(Symbol(:d, k)) = $(Symbol(:a, k - 1)) + 1))
+            push!(body.args, :($(Symbol(:a, k)) ~ Normal($(Symbol(:d, k)), 1)))
+        end
+        push!(body.args, :(y ~ Normal($(Symbol(:a, n ÷ 2)), 1)))
+        return body
+    end
+    cost(n) = minimum(@elapsed(PPL._activity_roles(chain(n), Set([:y]), Set([:y]))) for _ in 1:5)
+    roles = PPL._activity_roles(chain(400), Set([:y]), Set([:y]))
+    @test length(roles.statements) == 802
+    # The 200 sites after the observed one's ancestors are drawn, and so are
+    # the 199 definitions that read one of them.
+    @test count(roles.generated) == 399
+    @test count(roles.fitted) == 402
+    cost(100)
+    small, large = cost(500), cost(4000)
+    @test large < 40 * small
+    @test large < 1.0
+    # Many statements on one name: each name is followed once.
+    function shared(n)
+        body = Expr(:block)
+        for k in 1:n
+            push!(body.args, :(v[$k] ~ Normal(0, 1)))
+        end
+        push!(body.args, :(y ~ Normal(sum(v), 1)))
+        return body
+    end
+    @test all(PPL._activity_roles(shared(50), Set([:y]), Set([:y])).fitted)
+    one(n) = minimum(@elapsed(PPL._activity_roles(shared(n), Set([:y]), Set([:y]))) for _ in 1:5)
+    one(100)
+    @test one(4000) < 40 * one(500)
+    # A program of draws only: nothing is observed.
+    drawn(n) = minimum(@elapsed(PPL._draw_source(chain(n), @__MODULE__, Set{Symbol}(),
+        Set{Symbol}(), PPL.SubmodelScope[])) for _ in 1:5)
+    fit, source, _ = PPL._draw_source(chain(50), @__MODULE__, Set{Symbol}(), Set{Symbol}(),
+        PPL.SubmodelScope[])
+    @test isempty(fit.args) && length(source.generated) == 102 && length(source.generated_sites) == 52
+    drawn(100)
+    @test drawn(4000) < 40 * drawn(500)
+end
+
+@testset "a generated submodel call is the record of its sampled locals" begin
+    m = @rkppl begin
+        location ~ Normal(0, 1)
+        effect ~ Fixtures.pair(location)
+        shifted = effect + 1
+        y ~ Normal(location, 1)
+    end
+    p = plan_of(m() | (; y = 0.5))
+    @test coordinates(p) == [:location]
+    q = prepare_generated(p)
+    draw = q([0.25], Xoshiro(10))
+    oracle = Xoshiro(10)
+    scale = randexp(oracle)
+    z = 0.25 + randexp(oracle)
+    # The form a prior draw and the sampler's constrained draw give a call.
+    @test draw.effect == (; scale, z)
+    @test draw.shifted == scale * z + 1
+    prior = prepare_prior(p)(Xoshiro(10))
+    @test keys(prior.effect) == (:scale, :z)
+    # The record supplies the call's sites again; its definitions follow.
+    again = q((; location = 0.25, effect = (; scale = 2.0, z = 3.0)), Xoshiro(1))
+    @test again.effect == (; scale = 2.0, z = 3.0)
+    @test again.shifted == 7.0
+end
+
+@testset "a restriction whose mass is constant is drawn from the truncated law" begin
+    m = @rkppl begin
+        a ~ restricted(Normal(0.2, 0.7), 0.0, 2.0)
+        b ~ restricted(Flat(), 0.5, 2.5)
+        scale ~ Exponential(1)
+        half ~ restricted(Normal(0, scale), 0, Inf)
+        y ~ Normal(0, 1)
+    end
+    p = plan_of(m() | (; y = 0.1))
+    @test isempty(coordinates(p))
+    @test generated(p) == [:a, :b, :scale, :half]
+    draw = prepare_generated(p)(Float64[], Xoshiro(3))
+    oracle = Xoshiro(3)
+    @test draw.a == rand(oracle, truncated(Normal(0.2, 0.7), 0.0, 2.0))
+    @test draw.b == rand(oracle, Uniform(0.5, 2.5))
+    @test draw.scale == rand(oracle, Exponential(1))
+    @test draw.half == rand(oracle, truncated(Normal(0, draw.scale), 0, Inf))
+    @test prepare_prior(p)(Xoshiro(3)) == draw
+
+    # A restriction whose mass moves with a sampled value is a term of the
+    # density on that value: both sites are parameters, and no conditional
+    # law draws the site.
+    moving = @rkppl begin
+        center ~ Normal(0, 1)
+        a ~ restricted(Normal(center, 1), 0, Inf)
+        y ~ Normal(0, 1)
+    end
+    q = plan_of(moving() | (; y = 0.1))
+    @test coordinates(q) == [:center, :a]
+    @test isempty(generated(q))
+    value, gradient = density_and_gradient(q, [0.3, log(0.8)])
+    @test value ≈ logpdf(Normal(0, 1), 0.3) + logpdf(Normal(0.3, 1), 0.8) + log(0.8) +
+        logpdf(Normal(0, 1), 0.1)
+    @test_throws SurfaceLoweringError prepare_prior(q)
+
+    # A bound computed from the model's inputs alone is a constant. One
+    # computed from a sampled value moves with it.
+    bounded = @rkppl begin
+        lo = minimum(x)
+        hi = lo + 2
+        a ~ restricted(Normal(0, 1), lo, hi)
+        y ~ Normal(0, 1)
+    end
+    constant = plan_of(bounded(; x) | (; y = 0.1))
+    @test isempty(coordinates(constant))
+    @test generated(constant) == [:a]
+    oracle = Xoshiro(4)
+    @test prepare_generated(constant)(Float64[], Xoshiro(4)).a ==
+        rand(oracle, truncated(Normal(0, 1), 0.5, 2.5))
+    derived = @rkppl begin
+        center ~ Normal(0, 1)
+        lo = center - 1
+        a ~ restricted(Normal(0, 1), lo, Inf)
+        y ~ Normal(0, 1)
+    end
+    @test coordinates(plan_of(derived() | (; y = 0.1))) == [:center, :a]
+
+    # An improper flat density has no draw. The model lowers, and the draw of
+    # that site says so. A draw that supplies the site's value does not ask;
+    # a prior draw supplies none, and refuses when it is prepared.
+    flat = @rkppl begin
+        a ~ Flat()
+        b ~ Normal(a, 1)
+        y ~ Normal(0, 1)
+    end
+    r = plan_of(flat() | (; y = 0.1))
+    @test isempty(coordinates(r))
+    flat_query = prepare_generated(r)
+    @test_throws "draw at `a`: an improper flat density" flat_query(Float64[], Xoshiro(1))
+    seed = Xoshiro(4)
+    supplied = flat_query((; a = 2.0), seed)
+    @test supplied.a == 2.0
+    @test supplied.b == rand(copy(seed), Normal(2.0, 1))
+    @test_throws SurfaceLoweringError prepare_prior(r)
+
+    # A query for some of the generated quantities draws only what they
+    # read, so a site without a draw that they do not read is never asked.
+    apart = @rkppl begin
+        a ~ Flat()
+        tau ~ Exponential(1)
+        b ~ Normal(0, tau)
+        twice = 2 * b
+        y ~ Normal(0, 1)
+    end
+    r = plan_of(apart() | (; y = 0.1))
+    @test generated(r) == [:a, :tau, :b, :twice]
+    @test_throws "draw at `a`" prepare_generated(r)(Float64[], Xoshiro(1))
+    seed = Xoshiro(6)
+    oracle = copy(seed)
+    part = prepare_generated(r, (:twice,))(Float64[], seed)
+    @test keys(part) == (:twice,)
+    @test part.twice == 2 * rand(oracle, Normal(0, rand(oracle, Exponential(1))))
+    # A supplied site is read, as in the whole query.
+    @test prepare_generated(r, [:b, :twice])((; tau = 0.5, b = 1.5), Xoshiro(1)) == (; b = 1.5, twice = 3.0)
+    @test_throws "draw at `a`" prepare_generated(r, (:a, :twice))(Float64[], Xoshiro(1))
+    @test_throws "`y` is not a generated quantity of this model; it has `a`, `tau`, `b`, `twice`" prepare_generated(r, (:y,))
+    unbounded = @rkppl begin
+        a ~ restricted(Flat(), 0, Inf)
+        y ~ Normal(0, 1)
+    end
+    @test_throws ArgumentError prepare_generated(plan_of(unbounded() | (; y = 0.1)))(Float64[], Xoshiro(1))
+end
+
+@testset "a draw that names a generated site supplies its value" begin
+    m = @rkppl begin
+        tau ~ Exponential(1)
+        effect ~ Normal(0, tau)
+        mu = 2 * effect
+        ynew ~ Normal(mu, 1)
+        y ~ Normal(tau, 1)
+    end
+    p = plan_of(m() | (; y = 0.5))
+    @test coordinates(p) == [:tau]
+    q = prepare_generated(p)
+    oracle = Xoshiro(4)
+    effect = rand(oracle, Normal(0, 0.8))
+    @test q((; tau = 0.8), Xoshiro(4)) ==
+        (; effect, mu = 2 * effect, ynew = rand(oracle, Normal(2 * effect, 1)))
+    # The supplied site is read, the definition recomputed, the rest drawn.
+    @test q((; tau = 0.8, effect = 1.5), Xoshiro(4)) ==
+        (; effect = 1.5, mu = 3.0, ynew = rand(Xoshiro(4), Normal(3.0, 1)))
+    @test q((; tau = 0.8, effect = 1.5, ynew = -2.0), Xoshiro(4)) ==
+        (; effect = 1.5, mu = 3.0, ynew = -2.0)
+    # A supplied definition is not a site: it is recomputed.
+    @test q((; tau = 0.8, effect = 1.5, mu = 99.0), Xoshiro(4)).mu == 3.0
+
+    # With nothing observed there are no coordinates. A draw made on one
+    # design is carried to another by naming its sites.
+    regression = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        mu = a .+ b .* x
+        y .~ Normal.(mu, 0.5)
+    end
+    first_design = prepare_generated(plan_of(regression(; x = [0.0, 1.0])))
+    draw = first_design(Float64[], Xoshiro(8))
+    second_design = prepare_generated(plan_of(regression(; x = [2.0, 3.0, 4.0])))
+    moved = second_design((; a = draw.a, b = draw.b), Xoshiro(9))
+    @test (moved.a, moved.b) == (draw.a, draw.b)
+    @test moved.mu == draw.a .+ draw.b .* [2.0, 3.0, 4.0]
+    oracle = Xoshiro(9)
+    @test moved.y == [rand(oracle, Normal(location, 0.5)) for location in moved.mu]
+end
+
+@testset "authored_roles reads each name's role without building" begin
+    m = @rkppl begin
+        tau ~ Exponential(1)
+        effect ~ Normal(0, tau)
+        mu = 2 * effect
+        ynew ~ Normal(mu, 1)
+        spread = 3 * tau
+        loc = tau + 1
+        y ~ Normal(loc, 1)
+    end
+    @test authored_roles(m() | (; y = 0.5)) == (; observed = [:y], fitted = [:tau, :loc],
+        generated = [:effect, :mu, :ynew], unreached = [:spread])
+    # Nothing observed: every site is generated, and so is what reads one.
+    @test authored_roles(m()) == (; observed = Symbol[], fitted = Symbol[],
+        generated = [:tau, :effect, :mu, :ynew, :spread, :loc, :y], unreached = Symbol[])
+    scoped = @rkppl begin
+        location ~ Normal(0, 1)
+        effect ~ Fixtures.pair(location)
+        y ~ Normal(location, 1)
+    end
+    roles = authored_roles(scoped() | (; y = 0.5))
+    @test roles.fitted == [:location]
+    @test Set(roles.generated) == Set([Symbol("effect.scale"), Symbol("effect.z"), :effect])
+end
+
+@testset "a recurrence follows the same rule and is drawn as the loop it states" begin
+    T = 5
+    ydata = [0.1, -0.2, 0.3, 0.0, 0.5]
+    # Its sampled seed and innovations reach the observation through the
+    # carried array: they are parameters, held as the layout holds them.
+    m = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        sigma ~ Exponential(1)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + sigma * innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+        yrep .~ Normal.(h, 0.3)
+    end
+    without = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        sigma ~ Exponential(1)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + sigma * innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    p = plan_of(m(; T) | (; y = ydata))
+    @test coordinates(p) == [:phi, :sigma, :_ppl_scan_z_h]
+    @test generated(p) == [:yrep]
+    @test authored_roles(p) == (; observed = [:y], fitted = [:phi, :sigma, :h],
+        generated = [:yrep], unreached = Symbol[])
+    layout = assign_layout(p)
+    u = collect(range(-0.4, 0.6; length = layout.total))
+    density = prepare_query(build_kernel(p), p, :sampler)
+    reference = plan_of(without(; T) | (; y = ydata))
+    @test Base.invokelatest(density, u) ==
+        Base.invokelatest(prepare_query(build_kernel(reference), reference, :sampler), u)
+    # The generated quantity reads the trajectory the density computes.
+    draw = constrain(layout, u)
+    values = draw._ppl_scan_z_h
+    h = [values[1]]
+    for t in 2:T
+        push!(h, draw.phi * h[end] + draw.sigma * values[t])
+    end
+    @test Base.invokelatest(prepare_query(build_kernel(p), p, (:h,)), u) ≈ h
+    oracle = Xoshiro(1)
+    @test prepare_generated(p)(u, Xoshiro(1)).yrep == [rand(oracle, Normal(mean, 0.3)) for mean in h]
+
+    # With nothing observed the recurrence is drawn with everything else.
+    nothing_observed = plan_of(m(; T))
+    @test isempty(coordinates(nothing_observed))
+    @test generated(nothing_observed) == [:phi, :sigma, :h, :_ppl_scan_z_h, :y, :yrep]
+    @test authored_roles(nothing_observed).generated == [:phi, :sigma, :h, :y, :yrep]
+    q = prepare_generated(nothing_observed)
+    all_drawn = q(Float64[], Xoshiro(3))
+    oracle = Xoshiro(3)
+    phi, sigma = rand(oracle, Normal(0, 0.5)), rand(oracle, Exponential(1))
+    h = [rand(oracle, Normal(0, 1))]
+    values = copy(h)
+    for t in 2:T
+        push!(values, rand(oracle, Normal(0, 1)))
+        push!(h, phi * h[end] + sigma * values[end])
+    end
+    @test (all_drawn.phi, all_drawn.sigma) == (phi, sigma)
+    @test all_drawn.h == h
+    # The sampled values under the name the fitted layout gives them, so the
+    # draw packs into the layout of the model with its response observed.
+    @test all_drawn._ppl_scan_z_h == values
+    @test unconstrain(layout, all_drawn) ≈ [phi, log(sigma), values...]
+    again = q((; phi, sigma, _ppl_scan_z_h = values), Xoshiro(9))
+    @test again.h == h
+    @test again.y != all_drawn.y
+    # A prior draw of the fitted model draws the recurrence too.
+    prior = prepare_prior(p)(Xoshiro(3))
+    @test (prior.phi, prior.sigma, prior._ppl_scan_z_h) == (phi, sigma, values)
+
+    # A recurrence that samples its carried array at every step is held as
+    # that array.
+    centered = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                h[t] ~ Normal(phi * h[t - 1], 0.7)
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    fitted = plan_of(centered(; T) | (; y = ydata))
+    @test coordinates(fitted) == [:phi, :h]
+    drawn = plan_of(centered(; T))
+    @test isempty(coordinates(drawn))
+    @test plan_of(centered(; T)).draw_source.generated_sites == [:phi, :h, :y]
+    value = prepare_generated(drawn)(Float64[], Xoshiro(5))
+    oracle = Xoshiro(5)
+    phi = rand(oracle, Normal(0, 0.5))
+    h = [rand(oracle, Normal(0, 1))]
+    for t in 2:T
+        push!(h, rand(oracle, Normal(phi * h[end], 0.7)))
+    end
+    @test (value.phi, value.h) == (phi, h)
+    @test prepare_prior(fitted)(Xoshiro(5)) == (; phi, h)
+    @test prepare_generated(drawn)((; phi, h = fill(2.0, T)), Xoshiro(5)).h == fill(2.0, T)
+
+    # A recurrence that samples nothing is a definition: fitted when an
+    # observation reads it, and recomputed for a generated quantity.
+    decay = @rkppl begin
+        rate ~ Exponential(1)
+        @scan begin
+            level[1] = 1.0
+            for t in 2:T
+                level[t] = level[t - 1] * exp(-rate)
+            end
+        end
+        y .~ Normal.(level, 0.3)
+        yrep .~ Normal.(level, 0.3)
+    end
+    observed = plan_of(decay(; T) | (; y = ydata))
+    @test coordinates(observed) == [:rate]
+    @test generated(observed) == [:yrep]
+    level = accumulate((value, _) -> value * exp(-0.5), 1:T-1; init = 1.0)
+    level = [1.0; level]
+    oracle = Xoshiro(6)
+    @test prepare_generated(observed)((; rate = 0.5), Xoshiro(6)).yrep ==
+        [rand(oracle, Normal(mean, 0.3)) for mean in level]
+    unobserved = plan_of(decay(; T))
+    @test generated(unobserved) == [:rate, :level, :y, :yrep]
+    @test unobserved.draw_source.generated_sites == [:rate, :y, :yrep]
+    @test prepare_generated(unobserved)((; rate = 0.5), Xoshiro(6)).level == level
+
+    # A recurrence no observation reads is drawn while the rest is fitted.
+    side = @rkppl begin
+        mu ~ Normal(0, 1)
+        @scan begin
+            walk[1] ~ Normal(mu, 1)
+            for t in 2:T
+                step ~ restricted(Normal(0, 1), 0, Inf)
+                walk[t] = walk[t - 1] + step
+            end
+        end
+        y .~ Normal.(mu, 0.3)
+    end
+    s = plan_of(side(; T) | (; y = ydata))
+    @test coordinates(s) == [:mu]
+    @test generated(s) == [:walk, :_ppl_scan_z_walk]
+    value = prepare_generated(s)((; mu = 0.25), Xoshiro(7))
+    oracle = Xoshiro(7)
+    walk = [rand(oracle, Normal(0.25, 1))]
+    for t in 2:T
+        push!(walk, walk[end] + rand(oracle, truncated(Normal(0, 1), 0, Inf)))
+    end
+    @test value.walk == walk
+    @test issorted(value.walk)
+end
+
+@testset "a recurrence in a @plate cell follows the same rule" begin
+    lengths = [3, 2]
+    ydata = [[0.1, 0.2, 0.3], [0.5, -0.5]]
+    m = @rkppl begin
+        phi ~ Normal(0, 0.7)
+        sigma ~ Exponential(1)
+        @plate for g in eachindex(n)
+            @scan begin
+                h[1] ~ Normal(0, 1)
+                for t in 2:n[g]
+                    innovation ~ Normal(0, 1)
+                    h[t] = phi * h[t - 1] + sigma * innovation
+                end
+            end
+            loc[g] = h
+            y[g] .~ Normal.(loc[g], 1)
+            yrep[g] .~ Normal.(loc[g], 0.3)
+        end
+    end
+    # One trajectory per cell, from a parameter draw's seeds and innovations.
+    function trajectories(phi, sigma, seeds, innovations)
+        offset = 0
+        return map(eachindex(lengths)) do g
+            h = [seeds[g]]
+            for t in 2:lengths[g]
+                push!(h, phi * h[end] + sigma * innovations[offset + t - 1])
+            end
+            offset += lengths[g] - 1
+            h
+        end
+    end
+    seed_site, step_site = :_rkppl_scan_h_seed_h_1, :_rkppl_scan_h_draw_innovation
+
+    # Observed, the cells' seeds and innovations are parameters, and the
+    # generated quantity reads the trajectories the density computes.
+    p = plan_of(m(; n = lengths) | (; y = ydata))
+    @test coordinates(p) == [:phi, :sigma, seed_site, step_site]
+    @test generated(p) == [:yrep]
+    @test authored_roles(p) == (; observed = [:y], fitted = [:phi, :sigma, :loc],
+        generated = [:yrep], unreached = Symbol[])
+    layout = assign_layout(p)
+    u = collect(range(-0.4, 0.6; length = layout.total))
+    draw = constrain(layout, u)
+    loc = trajectories(draw.phi, draw.sigma, draw[seed_site], draw[step_site])
+    @test Base.invokelatest(prepare_query(build_kernel(p), p, (:loc,)), u) ≈ loc
+    oracle = Xoshiro(1)
+    @test prepare_generated(p)(u, Xoshiro(1)).yrep ==
+        [[rand(oracle, Normal(mean, 0.3)) for mean in h] for h in loc]
+
+    # With nothing observed each cell draws its recurrence, and the draw
+    # holds the sampled values as the fitted layout names them.
+    drawn = plan_of(m(; n = lengths))
+    @test isempty(coordinates(drawn))
+    @test generated(drawn) == [:phi, :sigma, seed_site, step_site, :loc, :y, :yrep]
+    @test authored_roles(drawn).generated == [:phi, :sigma, :loc, :y, :yrep]
+    q = prepare_generated(drawn)
+    value = q(Float64[], Xoshiro(2))
+    oracle = Xoshiro(2)
+    phi, sigma = rand(oracle, Normal(0, 0.7)), rand(oracle, Exponential(1))
+    seeds, innovations, expected_y, expected_yrep = Float64[], Float64[], Vector{Float64}[], Vector{Float64}[]
+    for g in eachindex(lengths)
+        push!(seeds, rand(oracle, Normal(0, 1)))
+        h = [seeds[end]]
+        for t in 2:lengths[g]
+            push!(innovations, rand(oracle, Normal(0, 1)))
+            push!(h, phi * h[end] + sigma * innovations[end])
+        end
+        push!(expected_y, [rand(oracle, Normal(mean, 1)) for mean in h])
+        push!(expected_yrep, [rand(oracle, Normal(mean, 0.3)) for mean in h])
+    end
+    @test (value.phi, value.sigma) == (phi, sigma)
+    @test value[seed_site] == seeds
+    @test value[step_site] == innovations
+    @test value.loc == trajectories(phi, sigma, seeds, innovations)
+    @test value.y == expected_y
+    @test value.yrep == expected_yrep
+    @test unconstrain(layout, value) ≈ [phi, log(sigma), seeds..., innovations...]
+    # The draw's sampled values supply the recurrences again.
+    again = q((; phi, sigma, seed_site => seeds, step_site => innovations), Xoshiro(7))
+    @test again.loc == value.loc
+    @test again.y != value.y
+    @test_throws SurfaceLoweringError q((; phi, sigma, seed_site => seeds), Xoshiro(7))
+    # A prior draw of the fitted model draws them too.
+    prior = prepare_prior(p)(Xoshiro(2))
+    @test (prior.phi, prior.sigma) == (phi, sigma)
+    @test length(prior[seed_site]) == 2 && length(prior[step_site]) == 3
+
+    # A cell recurrence that samples nothing is recomputed for a generated
+    # quantity.
+    decay = @rkppl begin
+        rate ~ Exponential(1)
+        @plate for g in eachindex(n)
+            @scan begin
+                level[1] = start[g]
+                for t in 2:n[g]
+                    level[t] = level[t - 1] * exp(-rate)
+                end
+            end
+            mean[g] = level
+            y[g] .~ Normal.(mean[g], 1)
+            yrep[g] .~ Normal.(mean[g], 0.3)
+        end
+    end
+    d = plan_of(decay(; n = lengths, start = [1.0, 4.0]) | (; y = ydata))
+    @test coordinates(d) == [:rate]
+    @test generated(d) == [:yrep]
+    levels = [[1.0, exp(-0.5), exp(-0.5)^2], [4.0, 4.0 * exp(-0.5)]]
+    oracle = Xoshiro(3)
+    @test prepare_generated(d)((; rate = 0.5), Xoshiro(3)).yrep ≈
+        [[rand(oracle, Normal(mean, 0.3)) for mean in level] for level in levels]
+end
+
+# A submodel written with `@rkppl`, whose value is an array.
+@rkppl effects(design, ncoef, loc, scale) = begin
+    beta[1:ncoef] .~ Normal.(loc, scale)
+    return design * beta
+end
+
+# An expression lowered by name has no value to read a shape from. A `.~`
+# whose law reads a submodel call's value keeps its broadcast until the call
+# is expanded, so its draw is one value per element (BRM's prior-only models).
+@testset "a response that reads a submodel call's value is drawn elementwise" begin
+    main = quote
+        design = hcat(ones(length(x)), x)
+        population ~ effects(design, 2, 0.0, 1.0)
+        mu = population
+        sigma ~ Exponential(1.0)
+        y .~ Normal.(mu, sigma)
+    end
+    cols = Dict{Symbol,Any}(:x => x)
+    p = bind_data(lower_rkppl(main, cols; mod = @__MODULE__, conditioned = ()), cols)
+    @test assign_layout(p).total == 0
+    draw = prepare_generated(p)(Float64[], Xoshiro(1))
+    oracle = Xoshiro(1)
+    beta = [rand(oracle, Normal(0.0, 1.0)) for _ in 1:2]
+    mu = hcat(ones(length(x)), x) * beta
+    sigma = rand(oracle, Exponential(1.0))
+    @test draw.population == (; beta)
+    @test draw.mu ≈ mu
+    @test draw.sigma == sigma
+    @test draw.y ≈ [rand(oracle, Normal(m, sigma)) for m in mu]
+    # Observed, the same expression fits the call's coefficients and `sigma`.
+    observed = merge(cols, Dict{Symbol,Any}(:y => y))
+    fit = bind_data(lower_rkppl(main, observed; mod = @__MODULE__, conditioned = (:y,)), observed)
+    @test coordinates(fit) == [:sigma, Symbol("population.beta")]
+    @test isempty(generated(fit))
+end
+
+# A program that reads no input binds without any column. A site conditioned
+# without a value is then an observation without a value, and what it reads is
+# fitted (BRM's second conditioning of a prior-only model).
+@testset "a valueless observation binds a program that has no input" begin
+    broadcast = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Normal.(a, 1)
+    end
+    scalar = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y ~ Normal(a, 1)
+    end
+    for m in (broadcast, scalar), cols in (Dict{Symbol,Any}(), (;))
+        p = bind_data(lower_rkppl(m, cols; conditioned = (:y,)), cols)
+        @test coordinates(p) == [:a]
+        @test PPL._absent_observations(p) == [:y]
+        roles = authored_roles(p)
+        @test roles.observed == [:y] && roles.fitted == [:a] && isempty(roles.generated)
+        built = build_kernel(p)
+        @test Base.invokelatest(prepare_query(built, p, :prior), [0.3]) ≈ logpdf(Normal(0.0, 1.0), 0.3)
+        # Not conditioned, the same program observes nothing.
+        prior = bind_data(lower_rkppl(m, cols; conditioned = ()), cols)
+        @test assign_layout(prior).total == 0
+        @test generated(prior) == [:a, :y]
+    end
+    # An input the program reads is still required, and named.
+    reads = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Normal.(a .* x, 1)
+    end
+    err = try
+        bind_data(lower_rkppl(reads, (;); conditioned = (:y,)), (;))
+        nothing
+    catch e
+        e
+    end
+    @test err isa Exception && occursin("x", sprint(showerror, err))
+end
+
+# A submodel with one site its caller reads and one that only its value reads.
+@rkppl partial(design) = begin
+    scale ~ Exponential(1)
+    z ~ Normal(0, 1)
+    return z .* design
+end
+
+# Lowering reads a law on a name as a density factor on the value the
+# program's statement for that name gives, wherever that statement stands.
+# The analysis reads it the same way, so what the factor reads is fitted.
+@testset "a law above the statement that gives its value is a density factor" begin
+    above = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        d .~ Normal.(0, s)
+        @plate for i in eachindex(x)
+            d[i] = a * x[i]
+        end
+    end
+    below = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(x)
+            d[i] = a * x[i]
+        end
+        d .~ Normal.(0, s)
+    end
+    u = [0.3, -0.2]
+    expected = logpdf(Normal(0, 1), 0.3) + logpdf(Exponential(1), exp(-0.2)) - 0.2 +
+        sum(logpdf.(Normal(0, exp(-0.2)), 0.3 .* x))
+    for m in (above, below)
+        p = plan_of(m(; x))
+        @test coordinates(p) == [:a, :s]
+        @test isempty(generated(p))
+        @test first(density_and_gradient(p, u)) ≈ expected
+    end
+    @test density_and_gradient(plan_of(above(; x)), u) == density_and_gradient(plan_of(below(; x)), u)
+    # A read of a name above its definition outside a plate is no program.
+    forward = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        d .~ Normal.(0, s)
+        d = a .* x
+    end
+    @test_throws "reads `d` before" plan_of(forward(; x))
+    bound = @rkppl begin
+        z ~ restricted(Normal(mu, 1), 0, Inf)
+        mu ~ Normal(0, 1)
+        seen ~ Normal(z, 1)
+    end
+    @test_throws "reads `mu` before" plan_of(bound() | (; seen = 0.5))
+end
+
+# A bare name a cell samples is the cell's own value, one per cell, unless
+# the model holds a value of that name: then the law scores the model's
+# value, which a cell cannot state, whatever reads it.
+@testset "a bare law in a @plate cell" begin
+    observed = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(x)
+            y ~ Normal(s * x[i], 1)
+        end
+    end
+    @test_throws "bare per-cell sample `y ~ ...` does not lower" plan_of(observed(; x) | (; y = 0.3))
+    defined = @rkppl begin
+        a ~ Normal(0, 1)
+        h = a + 1
+        @plate for i in eachindex(x)
+            h ~ Normal(x[i], 1)
+        end
+    end
+    @test_throws "bare per-cell sample `h ~ ...` does not lower" plan_of(defined(; x))
+    # A cell's own draw that no likelihood term reads is drawn once per cell.
+    noisy = @rkppl begin
+        s ~ Exponential(1)
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(s * x[i], 1)
+            e ~ Normal(0, 1)
+            yrep[i] = s * x[i] + e
+        end
+    end
+    p = plan_of(noisy(; x) | (; y))
+    @test coordinates(p) == [:s]
+    @test generated(p) == [:yrep]
+    oracle = Xoshiro(2)
+    @test prepare_generated(p)((; s = 0.5), Xoshiro(2)).yrep ==
+        [0.5 * xi + rand(oracle, Normal(0, 1)) for xi in x]
+end
+
+# A name the caller supplies or conditions on is data. A definition of it
+# stays in the fitted program, where lowering refuses it.
+@testset "a definition of a conditioned name is refused" begin
+    src = quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        mu = a .+ x
+        y .~ Normal.(mu, s)
+    end
+    @test_throws "mu is bound data and cannot be redefined" lower_rkppl(src, (:x, :mu);
+        conditioned = (:mu,), mod = @__MODULE__)
+    @test_throws "mu is bound data and cannot be redefined" lower_rkppl(src, (:x, :mu, :y);
+        conditioned = (:mu, :y), mod = @__MODULE__)
+end
+
+# A submodel call whose value no likelihood term reads is generated. A site
+# of the call that a term reads is still fitted, under the call's name.
+@testset "a generated call keeps the names of its fitted sites" begin
+    m = @rkppl begin
+        effect ~ partial(x)
+        y .~ Normal.(0, effect.scale)
+    end
+    p = plan_of(m(; x) | (; y))
+    @test coordinates(p) == [Symbol("effect.scale")]
+    @test generated(p) == [Symbol("effect.z"), :effect]
+    @test p.draw_source.generated_sites == [Symbol("effect.z")]
+    u = [log(0.7)]
+    @test first(density_and_gradient(p, u)) ≈
+        logpdf(Exponential(1), 0.7) + log(0.7) + sum(logpdf.(Normal(0, 0.7), y))
+    fitted = constrain(assign_layout(p), u)
+    @test fitted.effect.scale ≈ 0.7
+    oracle = Xoshiro(3)
+    @test prepare_generated(p)(fitted, Xoshiro(3)) == (; effect = (; z = rand(oracle, Normal(0, 1))))
+end
+
+# A recurrence binds its own names. Where the model holds a value of one of
+# them too, the recurrence still reads the model's value: the site stays
+# fitted, and a cell's recurrence on an observation's name stays in the
+# fitted program, where lowering refuses it.
+@testset "a recurrence's own names do not hide the model's" begin
+    T = 4
+    ydata = [0.1, 0.2, 0.3, 0.4]
+    shadow = @rkppl begin
+        e ~ Normal(0, 1)
+        @scan begin
+            walk[1] = e
+            for t in 2:T
+                e ~ Normal(0, 1)
+                walk[t] = walk[t - 1] + e
+            end
+        end
+        y .~ Normal.(walk, 0.3)
+    end
+    p = plan_of(shadow(; T) | (; y = ydata))
+    @test coordinates(p) == [:e, :_ppl_scan_z_walk]
+    @test isempty(generated(p))
+    u = [0.2, -0.1, 0.4, 0.3]
+    walk = cumsum(u)
+    @test first(density_and_gradient(p, u)) ≈
+        sum(logpdf.(Normal(0, 1), u)) + sum(logpdf.(Normal.(walk, 0.3), ydata))
+    carried = @rkppl begin
+        phi ~ Normal(0, 0.7)
+        @plate for g in eachindex(n)
+            @scan begin
+                y[1] ~ Normal(0, 1)
+                for t in 2:n[g]
+                    y[t] ~ Normal(phi * y[t - 1], 1)
+                end
+            end
+        end
+    end
+    @test_throws "redefines bound data" plan_of(
+        carried(; n = [3, 2]) | (; y = [[0.1, 0.2, 0.3], [0.5, -0.5]]))
+end
+
+@testset "an omitted response is drawn from the law its density states" begin
+    xs = [0.2, -0.4]
+    n = [5, 7]
+    w = [0.5, 2.0]
+    a0 = 0.3
+    eta = a0 .+ xs
+    p = logistic.(eta)
+    rate = exp.(eta)
+    inflated(count, zi) = MixtureModel([Dirac(0), count], [zi, 1 - zi])
+    hurdle(rate, zero) = MixtureModel([Dirac(0), truncated(Poisson(rate); lower = 1)], [zero, 1 - zero])
+    # The law as the model writes it, the law of each response at `a = a0`,
+    # and a response the density is read at.
+    cases = Any[
+        (:(Poisson.(exp.(a .+ x))), Poisson.(rate), [1, 3]),
+        (:(PoissonLog.(a .+ x)), Poisson.(rate), [1, 3]),
+        (:(Bernoulli.(logistic.(a .+ x))), Bernoulli.(p), [1, 0]),
+        (:(BernoulliLogit.(a .+ x)), Bernoulli.(p), [1, 0]),
+        (:(Binomial.(n, logistic.(a .+ x))), Binomial.(n, p), [2, 6]),
+        (:(BinomialLogit.(n, a .+ x)), Binomial.(n, p), [2, 6]),
+        (:(NegativeBinomial2.(exp.(a .+ x), 2.5)), NegativeBinomial.(2.5, 2.5 ./ (2.5 .+ rate)), [0, 4]),
+        (:(NegativeBinomial2Log.(a .+ x, 2.5)), NegativeBinomial.(2.5, 2.5 ./ (2.5 .+ rate)), [0, 4]),
+        (:(NegativeBinomial.(exp.(a .+ x), 0.4)), NegativeBinomial.(rate, 0.4), [0, 4]),
+        (:(GammaLog.(2.0, a .+ x)), Gamma.(2.0, rate ./ 2.0), [0.7, 1.9]),
+        (:(BetaLogit.(a .+ x, 6.0)), Beta.(p .* 6, (1 .- p) .* 6), [0.3, 0.8]),
+        (:(BetaBinomial2.(n, logistic.(a .+ x), 3.0)), BetaBinomial.(n, p .* 3, (1 .- p) .* 3), [2, 6]),
+        (:(InverseGaussian.(exp.(a .+ x), 1.7)), InverseGaussian.(rate, 1.7), [0.7, 1.9]),
+        (:(ZeroInflatedPoisson.(exp.(a .+ x), 0.2)), inflated.(Poisson.(rate), 0.2), [0, 3]),
+        (:(ZeroInflatedBinomial.(n, logistic.(a .+ x), 0.2)), inflated.(Binomial.(n, p), 0.2), [0, 6]),
+        (:(HurdlePoisson.(exp.(a .+ x), 0.2)), hurdle.(rate, 0.2), [0, 3]),
+        (:(VonMises.(a .+ x, 1.5)), VonMises.(eta, 1.5), [0.1, 0.4]),
+        (:(censored.(Normal.(a .+ x, 1.0), -1.0, 1.0)), censored.(Normal.(eta, 1.0), -1.0, 1.0), [0.1, 1.0]),
+    ]
+    inputs = (; x = xs, n)
+    for (k, (law, expected, ydata)) in enumerate(cases)
+        ast = quote
+            a ~ Normal(0, 1)
+            y .~ $law
+        end
+        # Unconditioned, the response is generated: the fit's `a` supplies
+        # its law, and each element is one draw from it.
+        free = bind_data(lower_rkppl(ast, inputs; mod = @__MODULE__, conditioned = ()), inputs)
+        @test generated(free) == [:a, :y]
+        seed = Xoshiro(k)
+        drawn = prepare_generated(free)((; a = a0), seed)
+        oracle = copy(seed)
+        @test drawn.y == map(d -> rand(oracle, d), expected)
+        # Conditioned on, its density is that law's.
+        data = (; inputs..., y = ydata)
+        fit = bind_data(lower_rkppl(ast, data; mod = @__MODULE__, conditioned = (:y,)), data)
+        @test first(density_and_gradient(fit, [a0])) ≈
+            logpdf(Normal(0, 1), a0) + sum(logpdf.(expected, ydata))
+    end
+
+    # A weight scales the density and changes no draw.
+    weighted_ast = quote
+        a ~ Normal(0, 1)
+        y .~ weighted.(Normal.(a .+ x, 1.0), w)
+    end
+    weighted_inputs = (; x = xs, w)
+    free = bind_data(lower_rkppl(weighted_ast, weighted_inputs; mod = @__MODULE__, conditioned = ()),
+        weighted_inputs)
+    seed = Xoshiro(31)
+    oracle = copy(seed)
+    @test prepare_generated(free)((; a = a0), seed).y == map(d -> rand(oracle, d), Normal.(eta, 1.0))
+
+    # An angle on a circle is drawn on the circle.
+    circular_ast = quote
+        a ~ Normal(0, 1)
+        y .~ CircularVonMises.(a .+ x, 1.5, 0.0, $(2pi))
+    end
+    free = bind_data(lower_rkppl(circular_ast, (; x = xs); mod = @__MODULE__, conditioned = ()), (; x = xs))
+    seed = Xoshiro(32)
+    oracle = copy(seed)
+    angles = prepare_generated(free)((; a = a0), seed).y
+    @test angles == map(d -> mod(rand(oracle, d), 2pi), VonMises.(eta, 1.5))
+    @test all(angle -> 0 <= angle < 2pi, angles)
+
+    # A law with no draw refuses at its own site, when that site is drawn.
+    interval_ast = quote
+        a ~ Normal(0, 1)
+        y .~ interval_censored.(Normal.(a .+ x, 1.0), hi)
+    end
+    interval_inputs = (; x = xs, hi = [1.0, 2.0])
+    free = bind_data(lower_rkppl(interval_ast, interval_inputs; mod = @__MODULE__, conditioned = ()),
+        interval_inputs)
+    query = prepare_generated(free)
+    @test_throws "draw at `y`: no native draw constructor for `interval_censored`" query((; a = a0), Xoshiro(1))
+    @test query((; a = a0, y = [0.5, 0.6]), Xoshiro(1)).y == [0.5, 0.6]
+end
+
+end

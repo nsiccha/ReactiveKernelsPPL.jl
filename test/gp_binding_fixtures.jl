@@ -44,8 +44,13 @@ function _gpb_build(name, spelling, kind; K = 3, n = 6)
         f = $value
         y .~ Normal.($location, 0.7)
     end
-    inputs = kind === :scalar ? (; y) : kind in (:array, :plate) ? (; oi, y) : cols
-    plan = lower_rkppl(ast, inputs; mod = GPBindingModels, conditioned = (:y,))
+    # The data value reads no parameter. The observation `seen` reads `s`, so
+    # `s` is a parameter there too.
+    kind === :data && push!(ast.args, :(seen ~ Normal(s, 1.0)))
+    inputs = kind === :scalar ? (; y) : kind in (:array, :plate) ? (; oi, y) :
+        kind === :data ? (; cols..., seen = 0.5) : cols
+    plan = lower_rkppl(ast, inputs; mod = GPBindingModels,
+        conditioned = kind === :data ? (:y, :seen) : (:y,))
     bound = bind_data(plan, Dict{Symbol,Any}(pairs(inputs)))
     built = build_kernel(bound)
     u = [0.25sin(i) for i in 1:built.layout.total]
@@ -59,7 +64,8 @@ function _gpb_oracle(fx, u)
         fx.kind === :data ? (0.4 .* fx.cols.x .+ 0.1)[fx.cols.oi] :
         nt.s .* fx.cols.x[fx.cols.oi]
     prior = fx.kind in (:array, :plate) ? sum(logpdf.(Normal(), nt.z)) : logpdf(Normal(), nt.s)
-    return sum(logpdf.(Normal.(mu, 0.7), fx.cols.y)) + prior
+    seen = fx.kind === :data ? logpdf(Normal(nt.s, 1.0), 0.5) : 0.0
+    return sum(logpdf.(Normal.(mu, 0.7), fx.cols.y)) + prior + seen
 end
 
 function _gpb_findiff(f, u)

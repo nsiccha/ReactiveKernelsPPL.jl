@@ -28,11 +28,15 @@ nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
     end)
     fx = F.build(renamed, 2, 4)
     @test prepare_query(fx.built, fx.plan, :sampler)(fx.u) ≈ F.oracle(fx, fx.u).total
-    p = F.SCOPED(; g=["a", "b"], K=2)
+    # The observation `seen` reads the block's `b` and its rows, so `b` and
+    # the rows' `z` are parameters.
+    scoped = Base.merge(F.SCOPED, :(seen ~ Normal(block.b + sum(block), 1)))
+    p = scoped(; g=["a", "b"], K=2) | (; seen=0.5)
     b = build_kernel(p)
     @test b.layout.total == 5
     @test all(n -> !startswith(string(n), "block.c"), coordinate_names(b.layout))
-    @test prepare_query(b, p, :sampler)(zeros(5)) ≈ 5logpdf(Normal(), 0.0)
+    @test prepare_query(b, p, :sampler)(zeros(5)) ≈
+        5logpdf(Normal(), 0.0) + logpdf(Normal(0.0, 1), 0.5)
     # A response in the same original plate survives removal of its row law
     # and reads the replacement declaration.
     joint = @rkppl begin
@@ -56,13 +60,17 @@ nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
 end
 
 @testset "plate definitions keep their attached density factors" begin
+    # The observation `seen` reads `x`, so `x` is a parameter under every edit
+    # below, also where no factor on `t` remains.
     model = @rkppl begin
         x[1:n] .~ Normal.(0, 1)
         @plate for i in 1:n
             t[i] = 2 * x[i]
         end
         t .~ Normal.(0, width)
+        seen ~ Normal(sum(x), 1)
     end
+    seen = 0.5
     saved = deepcopy(model.ast)
     plate_edit = quote
         @plate for j in 1:n
@@ -73,10 +81,10 @@ end
             (plate_edit, 4, 0.7), (:(t .~ Normal.(0, 2 * width)), 2, 1.4),
             (:(@remove_factor t), 2, 0.0), ((; t=fill(0.25, 3)), 0, 0.0))
         candidate = edit === nothing ? model : Base.merge(model, edit)
-        bound = candidate(; n=3, width=0.7)
+        bound = candidate(; n=3, width=0.7) | (; seen)
         built = build_kernel(bound)
         u = [0.2, -0.3, 0.4]
-        oracle(v) = sum(logpdf.(Normal(), v)) +
+        oracle(v) = sum(logpdf.(Normal(), v)) + logpdf(Normal(sum(v), 1), seen) +
             (width == 0 ? 0.0 : sum(logpdf.(Normal(0, width), multiplier .* v)))
         @test built.layout.total == 3
         @test prepare_query(built, bound, :sampler)(u) ≈ oracle(u)
@@ -90,12 +98,13 @@ end
     prior = @rkppl begin
         x[1:n] .~ Normal.(0, 1)
         t[1:n] .~ Normal.(0, width)
+        seen ~ Normal(sum(x), 1)
     end
-    replaced = Base.merge(prior, plate_edit)(; n=3, width=0.7)
+    replaced = Base.merge(prior, plate_edit)(; n=3, width=0.7) | (; seen)
     built = build_kernel(replaced)
     @test built.layout.total == 3
     @test prepare_query(built, replaced, :sampler)([0.2, -0.3, 0.4]) ≈
-        sum(logpdf.(Normal(), [0.2, -0.3, 0.4]))
+        sum(logpdf.(Normal(), [0.2, -0.3, 0.4])) + logpdf(Normal(0.3, 1), seen)
     # Forward references retain the same factor role, including names-only
     # lowering. A data-only plate output remains a derived observation.
     forward = @rkppl begin
@@ -156,28 +165,33 @@ end
         args = student ? Any[:nu, :means, :values] : Any[:means, :values]
         model = RKPPLModel(quote
             eachrow(c[1:G, 1:K]) .~ $(Expr(:., head, Expr(:tuple, args...)))
+            seen ~ Normal(sum(c), 1.0)
         end, @__MODULE__)
-        p = model(; G=3, K=2, means, values, nu=[4.0, 5.0, 7.0])
+        binding = model(; G=3, K=2, means, values, nu=[4.0, 5.0, 7.0])
+        # The observation `seen` reads `c`, so its rows are parameters.
+        p = binding | (; seen=0.5)
         b = build_kernel(p)
         u = 0.2 .* sin.(collect(1:6))
-        oracle(v) = begin
+        rows(v) = begin
             c = reshape(v, 3, 2)
             sum(logpdf(student ? MvTDist([4.0,5.0,7.0][j], means[j], factors[j]*factors[j]') :
                 MvNormal(means[j], factors[j]*factors[j]'), c[j,:]) for j in 1:3)
         end
+        oracle(v) = rows(v) + logpdf(Normal(sum(v), 1.0), 0.5)
         @test prepare_query(b, p, :sampler)(u) ≈ oracle(u)
         sampler = prepare_sampler(b, p, u; backend=REVERSE)
         grad = zeros(6)
         sampler_value_and_gradient!(sampler, grad, u)
         @test grad ≈ F.finite_gradient(oracle, u) rtol=2e-6 atol=2e-7
-        catalogue = density_factors(b, bind_data(p))
+        catalogue = density_factors(b, p)
         selected = select_factors(catalogue; kind=:prior, site=:c, entries=2)
         law = student ? MvTDist(5.0, means[2], factors[2]*factors[2]') :
             MvNormal(means[2], factors[2]*factors[2]')
         @test prepare_query(b, p, selected)(u) ≈ logpdf(law, reshape(u,3,2)[2,:])
-        conditioned = p | (; c=reshape(u,3,2))
+        # Observed, the rows are the likelihood and `seen` is drawn.
+        conditioned = binding | (; c=reshape(u,3,2))
         observed = prepare_query(build_kernel(conditioned), conditioned, :pointwise)(Float64[])
-        @test sum(observed.c) ≈ oracle(u)
+        @test sum(observed.c) ≈ rows(u)
     end
 end
 
@@ -230,18 +244,22 @@ end
 
     # Full @rkppl latent model with sampled S = L * L' and mus::Vector{Vector{Float64}}:
     # exact gradient + strictly zero bytes per row (allocs(G=400) == allocs(G=40)).
+    # The observation `seen` reads `B`, whose law reads the scales and the
+    # correlation factor, so all three are parameters.
     m_shared_cov = @rkppl begin
         L_scales[1:2] .~ Exponential.(1)
         L_L_corr ~ LKJCholesky(2, 2)
         L = L_scales .* L_L_corr
         S = L * L'
         eachrow(B[1:G, 1:2]) .~ MvNormal.(mus, Ref(S))
+        seen ~ Normal(sum(B), 1.0)
     end
     m_shared_chol = @rkppl begin
         L_scales[1:2] .~ Exponential.(1)
         L_L_corr ~ LKJCholesky(2, 2)
         L = L_scales .* L_L_corr
         eachrow(B[1:G, 1:2]) .~ MvNormalCholesky.(mus, Ref(L))
+        seen ~ Normal(sum(B), 1.0)
     end
     m_shared_t = @rkppl begin
         L_scales[1:2] .~ Exponential.(1)
@@ -249,12 +267,13 @@ end
         L = L_scales .* L_L_corr
         S = L * L'
         eachrow(B[1:G, 1:2]) .~ MvTDist.(Ref(nu), mus, Ref(S))
+        seen ~ Normal(sum(B), 1.0)
     end
     for (m, is_t) in ((m_shared_cov, false), (m_shared_chol, false), (m_shared_t, true))
         allocs = Int[]
         for G in (40, 400)
             mus = [[0.2 * sin(g), -0.3 * cos(g)] for g in 1:G]
-            p = is_t ? m(; G, mus, nu=5.0) : m(; G, mus)
+            p = (is_t ? m(; G, mus, nu=5.0) : m(; G, mus)) | (; seen=0.5)
             b = build_kernel(p)
             u = [0.1 * sin(i) for i in 1:b.layout.total]
             q = prepare_sampler(b, p, u; backend=REVERSE)
@@ -277,7 +296,7 @@ end
                 Lg = nt.L_scales .* nt.L_L_corr
                 Sg = Lg * Lg'
                 law = is_t ? MvTDist(5.0, mus[2], Sg) : MvNormal(mus[2], Sg)
-                catalogue = density_factors(b, bind_data(p))
+                catalogue = density_factors(b, p)
                 selected = select_factors(catalogue; kind=:prior, site=:B, entries=2)
                 @test prepare_query(b, p, selected)(u) ≈ logpdf(law, nt.B[2, :])
             end
@@ -293,19 +312,30 @@ end
 end
 
 @testset "runtime LKJ stacks retain orientation and individual densities" begin
+    # The observation `seen` reads each level's factor through `r`, so the
+    # stack and `eta` are parameters, beside the `z` that `r` multiplies.
     model = @rkppl begin
         eta ~ Exponential(1)
         @plate for s in levels(g)
             L[s] ~ LKJCholesky(K, eta, 'U')
         end
+        z[levels(g), 1:K] .~ Normal.(0, 1)
+        @plate for i in eachindex(g)
+            r[i, 1:K] = L[g[i]] * z[g[i], :]
+        end
+        seen .~ Normal.(r[:, 2], 0.7)
     end
-    p = bind_data(model(; K=3, g=["a", "b", "a"]))
+    g, level, seen = ["a", "b", "a"], [1, 2, 1], [0.3, -0.2, 0.1]
+    p = model(; K=3, g) | (; seen)
     b = build_kernel(p)
     u = 0.1 .* sin.(collect(1:b.layout.total))
     function oracle(v)
         nt = constrain(b.layout, v)
         logpdf(Exponential(), nt.eta) + sum(logpdf(LKJCholesky(3, nt.eta),
-            Cholesky(UpperTriangular(nt.L[:, :, s]))) for s in 1:2) + logjac(b.layout,v)
+            Cholesky(UpperTriangular(nt.L[:, :, s]))) for s in 1:2) +
+            sum(logpdf.(Normal(), nt.z)) +
+            sum(logpdf(Normal(dot(nt.L[2, :, level[i]], nt.z[level[i], :]), 0.7), seen[i])
+                for i in eachindex(g)) + logjac(b.layout,v)
     end
     @test prepare_query(b, p, :sampler)(u) ≈ oracle(u)
     q = prepare_sampler(b, p, u; backend=REVERSE)

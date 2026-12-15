@@ -468,15 +468,16 @@ end
     end
     @test structures[1] == structures[2]
     # A dotted cell latent reads the joint latent's value at the index, of its
-    # geometry's shape there.
+    # geometry's shape there. `near` reads `v`, so `v` is a parameter.
     ast = quote
         @plate for i in eachindex(x)
             z[i] ~ _CJLFixtures.ZeroSum(x[i], 1.0)
             v[i] .~ Normal.(z[i], 0.5)
+            near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
-    d = (; x = [[0.1, -0.2, 0.4], [0.3, 0.1]])
-    bound = bind_data(lower_rkppl(ast, d), d)
+    d = (; x = [[0.1, -0.2, 0.4], [0.3, 0.1]], near = zeros(2))
+    bound = bind_data(lower_rkppl(ast, d; conditioned = (:near,)), d)
     built = build_kernel(bound)
     @test built.layout.total == 3 + 5
     u = [0.3, -0.1, 0.4, 0.2, -0.3, 0.1, 0.5, -0.2]
@@ -486,7 +487,8 @@ end
         lp = 0.0
         for (i, z) in enumerate([_CJLFixtures.s2z_basis(3) * w[1:2], _CJLFixtures.s2z_basis(2) * w[3:3]])
             vi = i == 1 ? w[4:6] : w[7:8]
-            lp += sum(logpdf.(Normal.(d.x[i], 1.0), z)) + sum(logpdf.(Normal.(z, 0.5), vi))
+            lp += sum(logpdf.(Normal.(d.x[i], 1.0), z)) + sum(logpdf.(Normal.(z, 0.5), vi)) +
+                logpdf(Normal(sum(vi), 1.0), d.near[i])
         end
         lp
     end

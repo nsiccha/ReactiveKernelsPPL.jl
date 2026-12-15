@@ -538,13 +538,16 @@ end
     x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
     z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
     y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
-    data = (; x, z, y)
+    # The observation `seen` reads `d`, so `d` is a parameter under every
+    # scale, the refused one included, which does not read it.
+    data = (; x, z, y, seen = 0.5)
     lowered(scale) = lower_rkppl(quote
         a ~ Normal(0, 1)
         c ~ Normal(0, 1)
         d ~ Normal(0, 1)
         y .~ Normal.(a .+ 0.5 .* x, $scale)
-    end, data; conditioned = (:y,))
+        seen ~ Normal(d, 1.0)
+    end, data; conditioned = (:y, :seen))
     refused = lowered(:(exp.(tanh.(c .* z))))
     undotted = lowered(:(exp.(c .* z + d .* x)))
     dotted = lowered(:(exp.(c .* z .+ d .* x)))
@@ -560,7 +563,8 @@ end
     a, c, d = 0.3, -0.2, 0.45
     priors(a, c, d) = sum(D.logpdf.(D.Normal(0, 1), (a, c, d)))
     density(scale) = (a, c, d) -> priors(a, c, d) +
-        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, scale(c, d)), y))
+        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, scale(c, d)), y)) +
+        D.logpdf(D.Normal(d, 1.0), 0.5)
     results = map((refused, undotted, dotted)) do plan
         bound = bind_data(plan, data)
         built = build_kernel(bound)

@@ -24,11 +24,14 @@ storage_logdensity(y, a) = -sum(abs2, y .- a)
 end
 
 @testset "bound scalar prior arguments cross numeric ports" begin
+    # The observation `seen` reads `a`, so `a` is a parameter with its prior.
     src = quote
         a ~ Normal(m, 1)
+        seen ~ Normal(a, 1.0)
     end
     for m in (0.4, 0.4f0, Int16(2))
-        fit = bind_data(lower_rkppl(src, (;m); mod=@__MODULE__), (;m))
+        fit = bind_data(lower_rkppl(src, (;m, seen=0.5); conditioned=(:seen,),
+            mod=@__MODULE__), (;m, seen=0.5))
         built, u = build_kernel(fit), [0.3]
         for value in (m, m + one(m))
             data = bind_data(fit, (;m=value))
@@ -42,8 +45,14 @@ end
     for (rhs, y) in ((:(Normal(a, 1)), 0.4), (:(Normal(a, 1)), 0.4f0),
             (:(Binomial(5, 0.4)), 2), (:(Binomial(5, 0.4)), Int16(2)))
         @testset "$(typeof(y))" begin
+            # `a` is a parameter where a law reads it. `Binomial(5, 0.4)` does
+            # not, so there the law on `b`, a value the model defines, reads
+            # `a`. That law is a density factor: it adds to the prior, not to
+            # the likelihood, and binds no data.
+            factor = y isa Integer ? (:(b = 2 * a), :(b ~ Normal(0, 1))) : ()
             src = quote
                 a ~ Normal(0, 1)
+                $(factor...)
                 y ~ $rhs
             end
             fit = bind_data(lower_rkppl(src, (;y); conditioned=(:y,),
@@ -54,8 +63,9 @@ end
                 D.logpdf(law, y)
             design = bind_data(fit, NamedTuple())
             @test build_kernel(design).program == built.program
-            @test Base.invokelatest(prepare_query(built, design, :prior), u) ≈
-                D.logpdf(D.Normal(), only(u))
+            prior = D.logpdf(D.Normal(), only(u)) +
+                (y isa Integer ? D.logpdf(D.Normal(), 2 * only(u)) : 0.0)
+            @test Base.invokelatest(prepare_query(built, design, :prior), u) ≈ prior
             names = Tuple(sort!(collect(keys(design.columns))))
             bound = NamedTuple{names}(Tuple(design.columns[k] for k in names))
             query = ReactiveKernels.prepare(built.spec;

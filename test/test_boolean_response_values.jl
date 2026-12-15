@@ -49,6 +49,13 @@ function _bool_response_case(name, n)
         y .~ $rhs
     end
     expected = logpdf(Normal(), q.a) + logpdf(Normal(0.1), q.b) + ll
+    if name === :weibull
+        # `Weibull.(2.0)` reads neither `a` nor `b`. The observation `seen`
+        # reads both, so they are parameters as in the other cases.
+        push!(ast.args, :(seen ~ Normal(a + b, 1.0)))
+        data[:seen] = 0.5
+        expected += logpdf(Normal(q.a + q.b, 1.0), 0.5)
+    end
     return ast, data, q, expected
 end
 

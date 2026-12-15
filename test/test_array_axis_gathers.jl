@@ -67,6 +67,9 @@ end
         built = build_kernel(bound)
         u = _av_point(built.layout.total)
         nt = constrain(built.layout, u)
+        # `w` is a parameter only where the location reads it (`:matvec`);
+        # otherwise it is a generated quantity with no prior term.
+        @test haskey(nt, :w) == (read === :matvec)
         codes = index === :levels ?
             [findfirst(==(v), ["a", "b", "c"]) for v in g] : g
         A = derived ? nt.B' : nt.B
@@ -76,7 +79,8 @@ end
         @test _av_node(built, bound, :likelihood, u) ≈
             sum(logpdf.(Normal.(mu, 0.7), _av_y()))
         @test _av_node(built, bound, :prior, u) ≈
-            sum(logpdf.(Normal(), nt.B)) + sum(logpdf.(Normal(), nt.w))
+            sum(logpdf.(Normal(), nt.B)) +
+            (read === :matvec ? sum(logpdf.(Normal(), nt.w)) : 0.0)
         _check_gradient(built.spec, bound, u)
     end
 end

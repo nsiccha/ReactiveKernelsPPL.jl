@@ -18,7 +18,7 @@ using Test
 
 # Lower + bind + build + query a prior-vocab program; return
 # `(bound, built, kern, layout)`.
-function _pv_query(prog::Expr, cols::Dict{Symbol,AbstractVector})
+function _pv_query(prog::Expr, cols::AbstractDict{Symbol})
     plan = lower_rkppl(prog, keys(cols); conditioned = keys(cols))
     bound = bind_data(plan, cols)
     built = build_kernel(bound)
@@ -41,6 +41,10 @@ end
 _pv_cols() = Dict{Symbol,AbstractVector}(:y => copy(_PV_Y), :x => copy(_PV_X))
 _pv_gcols() = Dict{Symbol,AbstractVector}(:y => copy(_PV_Y), :x => copy(_PV_X),
     :g => copy(_PV_G))
+# The observed value of `seen`, an observation that reads sites no response
+# reads, so that each of them is a parameter with its prior.
+const _PV_SEEN = 0.5
+_pv_seen_cols() = Dict{Symbol,Any}(:y => copy(_PV_Y), :x => copy(_PV_X), :seen => _PV_SEEN)
 
 # Location-scale Student-t log-density from the standard TDist
 # (Distributions.jl has no 3-arg StudentT; the thin layer follows the
@@ -66,6 +70,8 @@ _pv_param(plan, nm::Symbol) = only(p for p in plan.parameters if p.name === nm)
 const _PV_UNBOUND = Module(:PriorVocabUnbound)
 
 @testset "prior vocab sampled admission" begin
+    # The observation `seen` reads `t`, `l`, `g` and `u`, so each is a
+    # parameter under its family.
     plan = lower_rkppl(quote
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
@@ -76,7 +82,8 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
             u ~ Uniform(-1, 2)
             s ~ Exponential(1)
             y .~ Normal.(mu, s)
-        end, (:y, :x); conditioned = (:y, :x))
+            seen ~ Normal(t + l + g + u, 1.0)
+        end, (:y, :x, :seen); conditioned = (:y, :x, :seen))
     t = _pv_param(plan, :t)
     @test t.family === :student_t
     @test t.args == (arg1 = 3, arg2 = 1, arg3 = 2)
@@ -91,6 +98,8 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
     @test u.family === :uniform
     @test u.args == (arg1 = -1, arg2 = 2)
     @testset "sampled hyperparameters" begin
+        # The observation `seen` reads `t`, whose law reads `nu`, so both are
+        # parameters.
         plan = lower_rkppl(quote
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
@@ -99,12 +108,15 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                 t ~ StudentT(nu, 0, 1)
                 s ~ Exponential(1)
                 y .~ Normal.(mu, s)
-            end, (:y, :x); conditioned = (:y, :x))
+                seen ~ Normal(t, 1.0)
+            end, (:y, :x, :seen); conditioned = (:y, :x, :seen))
         t = _pv_param(plan, :t)
         @test t.family === :student_t
         @test t.args == (arg1 = :nu, arg2 = 0, arg3 = 1)
     end
     @testset "constructor spellings" begin
+        # The observation `seen` reads `t`, so `t` is a parameter under each
+        # spelling.
         for (rhs, msg) in ((:(student_t(3, 0, 1)), "`student_t`, which is not defined"),
                 (:(laplace(0, 1)), "`laplace`, which is not defined"),
                 (:(TDist(3)), nothing))
@@ -116,7 +128,8 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                         t ~ $rhs
                         s ~ Exponential(1)
                         y .~ Normal.(mu, s)
-                    end, (:y, :x); conditioned = (:y, :x), mod = _PV_UNBOUND)
+                        seen ~ Normal(t, 1.0)
+                    end, (:y, :x, :seen); conditioned = (:y, :x, :seen), mod = _PV_UNBOUND)
                 nothing
             catch e
                 e
@@ -134,6 +147,8 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
         end
     end
     @testset "Uniform bounds retain sampled dependencies" begin
+        # The observation `seen` reads `u`, whose law reads `lo`, so both are
+        # parameters.
         sampled = lower_rkppl(quote
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
@@ -142,14 +157,17 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                 u ~ Uniform(lo, 2)
                 s ~ Exponential(1)
                 y .~ Normal.(mu, s)
-            end, (:y, :x); conditioned = (:y, :x))
+                seen ~ Normal(u, 1.0)
+            end, (:y, :x, :seen); conditioned = (:y, :x, :seen))
         uniform = _pv_param(sampled, :u)
         @test uniform.family === :uniform
         @test uniform.args == (arg1 = :lo, arg2 = 2)
         @test uniform.support_override === nothing
         # refused: Uniform bounds out of order (malformed distribution)
         for rhs in (:(Uniform(2, -1)), :(Uniform(0, Inf)))
-            # refused: battery of malformed Uniform literals (all entries P)
+            # refused: battery of malformed Uniform literals (all entries P).
+            # `seen` reads `u`, so `u` is a parameter and lowering checks its
+            # bounds.
             @test_throws ContractValidationError lower_rkppl(quote
                     a ~ Normal(0, 1)
                     b ~ Normal(0, 1)
@@ -157,7 +175,8 @@ const _PV_UNBOUND = Module(:PriorVocabUnbound)
                     u ~ $rhs
                     s ~ Exponential(1)
                     y .~ Normal.(mu, s)
-                end, (:y, :x); conditioned = (:y, :x))
+                    seen ~ Normal(u, 1.0)
+                end, (:y, :x, :seen); conditioned = (:y, :x, :seen))
         end
     end
 end
@@ -205,6 +224,8 @@ end
 end
 
 @testset "prior vocab truncated halves" begin
+    # The observation `seen` reads `h`, `l`, `g` and `n`, so each is a
+    # parameter under its truncated family.
     plan = lower_rkppl(quote
             a ~ Normal(0, 1)
             b ~ Normal(0, 1)
@@ -215,7 +236,8 @@ end
             n ~ truncated(Normal(0, 2), 0, Inf)
             s ~ Exponential(1)
             y .~ Normal.(mu, s)
-        end, (:y, :x); conditioned = (:y, :x))
+            seen ~ Normal(h + l + g + n, 1.0)
+        end, (:y, :x, :seen); conditioned = (:y, :x, :seen))
     h = _pv_param(plan, :h)
     @test h.family === :student_t
     @test h.args == (arg1 = 3, arg2 = 0, arg3 = 2)
@@ -223,6 +245,8 @@ end
     @test _pv_param(plan, :l).support_override === (:truncated, 0.0, Inf)
     @test _pv_param(plan, :g).support_override === (:truncated, 0.0, Inf)
     @test _pv_param(plan, :n).support_override === (:truncated, 0.0, Inf)
+    # In each case below the observation `seen` reads `h`, so `h` is a
+    # parameter under its truncation.
     @testset "non-zero-location truncation" begin
         @test (lower_rkppl(quote
                 a ~ Normal(0, 1)
@@ -231,7 +255,8 @@ end
                 h ~ truncated(StudentT(3, 1, 2), 0, Inf)
                 s ~ Exponential(1)
                 y .~ Normal.(mu, s)
-            end, (:y, :x); conditioned = (:y, :x)); true)
+                seen ~ Normal(h, 1.0)
+            end, (:y, :x, :seen); conditioned = (:y, :x, :seen)); true)
     end
     @testset "upper-only and finite intervals across families" begin
         @test (lower_rkppl(quote
@@ -241,7 +266,8 @@ end
                 h ~ truncated(StudentT(3, 0, 2), -Inf, 1)
                 s ~ Exponential(1)
                 y .~ Normal.(mu, s)
-            end, (:y, :x); conditioned = (:y, :x)); true)
+                seen ~ Normal(h, 1.0)
+            end, (:y, :x, :seen); conditioned = (:y, :x, :seen)); true)
         @test (lower_rkppl(quote
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
@@ -249,7 +275,8 @@ end
                 h ~ truncated(Laplace(0, 1), -1, 1)
                 s ~ Exponential(1)
                 y .~ Normal.(mu, s)
-            end, (:y, :x); conditioned = (:y, :x)); true)
+                seen ~ Normal(h, 1.0)
+            end, (:y, :x, :seen); conditioned = (:y, :x, :seen)); true)
     end
 end
 
@@ -389,8 +416,9 @@ _pv_m1_oracle(a::Real, b::Real, s::Real) =
     _pv_student(4, 0, 2, a) + logpdf(Laplace(0, 1), b) +
     logpdf(Exponential(1), s) + _pv_gauss_ll(a, b, s) + log(s)
 
-# M2: new sampled families as pure prior contributors alongside ordinary
-# Normal declarations for the intercept and slope.
+# M2: new sampled families alongside ordinary Normal declarations for the
+# intercept and slope. The response reads none of `t`, `l` and `g`; the
+# observation `seen` reads all three, so each is a parameter with its prior.
 const _PV_M2 = quote
     a ~ Normal(0, 1)
     b ~ Normal(0, 1)
@@ -400,14 +428,16 @@ const _PV_M2 = quote
     g ~ Logistic(2, 0.5)
     s ~ Exponential(1)
     y .~ Normal.(mu, s)
+    seen ~ Normal(t + l + g, 1.0)
 end
 _pv_m2_oracle(a::Real, b::Real, t::Real, l::Real, g::Real, s::Real) =
     logpdf(Normal(0, 1), a) + logpdf(Normal(0, 1), b) +
     _pv_student(3, 1, 2, t) + logpdf(Laplace(0, 1.5), l) +
     logpdf(Logistic(2, 0.5), g) + logpdf(Exponential(1), s) +
-    _pv_gauss_ll(a, b, s) + log(s)
+    _pv_gauss_ll(a, b, s) + log(s) + logpdf(Normal(t + l + g, 1.0), _PV_SEEN)
 
 # M3: interval-constrained Uniform plus a half-StudentT (exact +log(2)).
+# The observation `seen` reads `u` and `h`, so both are parameters.
 const _PV_M3 = quote
     a ~ Normal(0, 1)
     b ~ Normal(0, 1)
@@ -416,12 +446,14 @@ const _PV_M3 = quote
     h ~ truncated(StudentT(3, 0, 2), 0, Inf)
     s ~ Exponential(1)
     y .~ Normal.(mu, s)
+    seen ~ Normal(u + h, 1.0)
 end
 _pv_m3_oracle(a::Real, b::Real, u::Real, h::Real, s::Real) =
     logpdf(Normal(0, 1), a) + logpdf(Normal(0, 1), b) +
     logpdf(Uniform(-1, 2), u) + _pv_student(3, 0, 2, h) + log(2) +
     logpdf(Exponential(1), s) + _pv_gauss_ll(a, b, s) +
-    _pv_interval_logjac(-1, 2, u) + log(h) + log(s)
+    _pv_interval_logjac(-1, 2, u) + log(h) + log(s) +
+    logpdf(Normal(u + h, 1.0), _PV_SEEN)
 
 # M4: mixed predictor with a wide homogeneous factor plate (StudentT
 # levels) plus a Cauchy width-1 block.
@@ -443,11 +475,11 @@ end
     _, _, kern, lay = _pv_query(_PV_M1, _pv_cols())
     @test _pv_posterior(kern, lay, (a = 0.5, b = -0.25, s = 1.3)) ≈
         _pv_m1_oracle(0.5, -0.25, 1.3) rtol = 1e-12
-    _, _, kern, lay = _pv_query(_PV_M2, _pv_cols())
+    _, _, kern, lay = _pv_query(_PV_M2, _pv_seen_cols())
     q = (a = 0.25, b = 0.5, t = 1.5, l = -0.5, g = 2.25, s = 0.8)
     @test _pv_posterior(kern, lay, q) ≈
         _pv_m2_oracle(0.25, 0.5, 1.5, -0.5, 2.25, 0.8) rtol = 1e-12
-    _, _, kern, lay = _pv_query(_PV_M3, _pv_cols())
+    _, _, kern, lay = _pv_query(_PV_M3, _pv_seen_cols())
     q = (a = -0.5, b = 1.25, u = 0.5, h = 1.1, s = 2.0)
     @test _pv_posterior(kern, lay, q) ≈
         _pv_m3_oracle(-0.5, 1.25, 0.5, 1.1, 2.0) rtol = 1e-12
@@ -459,7 +491,7 @@ end
 
 # One Enzyme-vs-findiff gradient check at a constrained probe (no oracle
 # needed).
-function _pv_enzyme_check(prog::Expr, cols::Dict{Symbol,AbstractVector},
+function _pv_enzyme_check(prog::Expr, cols::AbstractDict{Symbol},
         q::NamedTuple)
     bound, built, kern, lay = _pv_query(prog, cols)
     u = unconstrain(lay, q)
@@ -474,9 +506,9 @@ end
 
 @testset "prior vocab Enzyme gradients" begin
     _pv_enzyme_check(_PV_M1, _pv_cols(), (a = 0.5, b = -0.25, s = 1.3))
-    _pv_enzyme_check(_PV_M2, _pv_cols(),
+    _pv_enzyme_check(_PV_M2, _pv_seen_cols(),
         (a = 0.25, b = 0.5, t = 1.5, l = -0.5, g = 2.25, s = 0.8))
-    _pv_enzyme_check(_PV_M3, _pv_cols(),
+    _pv_enzyme_check(_PV_M3, _pv_seen_cols(),
         (a = -0.5, b = 1.25, u = 0.5, h = 1.1, s = 2.0))
     _pv_enzyme_check(_PV_M4, _pv_gcols(), (c = [0.3, -0.4, 0.1], b = 0.75,))
 end
@@ -562,6 +594,8 @@ end
 end
 
 # Normalized sampled halves, migrated from the retired support keywords.
+# The response reads `s`; the observation `seen` reads `t`, so both halves
+# are parameters.
 const _PV_M5 = quote
     a ~ Normal(0,1)
     b ~ Normal(0,1)
@@ -569,16 +603,18 @@ const _PV_M5 = quote
     t ~ HalfCauchy(5)
     mu = a .+ b .* x
     y .~ Normal.(mu,s)
+    seen ~ Normal(t, 1.0)
 end
 @testset "normalized halves values and gradients" begin
     q = (a=0.5,b=-0.25,s=1.3,t=2.1)
-    _,_,kern,lay = _pv_query(_PV_M5,_pv_cols())
+    _,_,kern,lay = _pv_query(_PV_M5,_pv_seen_cols())
     expected = logpdf(Normal(),q.a) + logpdf(Normal(),q.b) +
         logpdf(truncated(Normal(0,2),0,Inf),q.s) +
         logpdf(truncated(Cauchy(0,5),0,Inf),q.t) +
-        _pv_gauss_ll(q.a,q.b,q.s) + log(q.s) + log(q.t)
+        _pv_gauss_ll(q.a,q.b,q.s) + log(q.s) + log(q.t) +
+        logpdf(Normal(q.t, 1.0), _PV_SEEN)
     @test _pv_posterior(kern,lay,q) ≈ expected rtol=1e-12
-    _pv_enzyme_check(_PV_M5,_pv_cols(),q)
+    _pv_enzyme_check(_PV_M5,_pv_seen_cols(),q)
 end
 
 # M8: centered hierarchical factor prior — `c[levels(g)] .~

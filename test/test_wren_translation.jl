@@ -1,9 +1,12 @@
 # Translation between Wren models and `@rkppl` programs (the package
 # extension loaded with WrenCore and WrenDists). A translation states the same
 # joint density at the same parameter values under the same parameter names,
-# so every model here is evaluated in both languages at one point. The
-# expected programs pin the spelling a translation produces. Nothing here
-# samples.
+# so the models here are evaluated in both languages at one point. An `@rkppl`
+# program holds a sampled site in its density where an observation's law
+# reads it, so the observations of an evaluated model read each of its
+# latents. A program that observes nothing draws its sites: it is checked by
+# their role and by its export. The expected programs pin the spelling a
+# translation produces. Nothing here samples.
 #
 # WrenCore and ReactiveKernelsPPL both export `condition`, so the Wren names
 # stay inside this module.
@@ -70,9 +73,12 @@ const PRIORS = [
     :(WD.TruncatedFlat(-1.0, 2.0)) => (:(restricted(Flat(), -1.0, 2.0)), 0.9),
 ]
 
+# Each prior's model observes `obs` under a law that reads `x`, so `x` is a
+# parameter of the translated program.
 for (i, (wren, _)) in enumerate(PRIORS)
-    @eval @wren function $(Symbol(:prior_, i))()
+    @eval @wren function $(Symbol(:prior_, i))(obs)
         x ~ $wren
+        @observe @iid obs ~ WD.Normal(x, 1.5)
         return nothing
     end
 end
@@ -80,8 +86,8 @@ end
 @testset "prior vocabulary" begin
     for (i, (wren, (rkppl, value))) in enumerate(PRIORS)
         @testset "$wren" begin
-            model = getfield(@__MODULE__, Symbol(:prior_, i))()
-            @test rkppl_source(model) == Expr(:block, :(x ~ $rkppl))
+            model = getfield(@__MODULE__, Symbol(:prior_, i))([0.3, -1.2, 2.0])
+            @test rkppl_source(model) == Expr(:block, :(x ~ $rkppl), :(obs .~ Normal(x, 1.5)))
             reference = wren_logjoint(model, (; x = value))
             @test isfinite(reference)
             @test agrees(rkppl_logjoint(from_wren(model), (; x = value)), reference)
@@ -255,26 +261,35 @@ end
     end)
 end
 
-# The function forms of a repeated and of an elementwise draw.
-@wren function products(x, n)
+# The function forms of a repeated and of an elementwise draw. Each drawn
+# array is the location of an observed one, so `s`, `z` and `w` are parameters.
+@wren function products(x, n, obs_z, obs_w)
     s ~ WD.Exponential(1.0)
     z ~ WrenCore.iid(WD.Normal(0.0, s), n)
     w ~ WrenCore.independent(WD.Normal.(x, s))
+    for i in eachindex(obs_z)
+        @observe obs_z[i] ~ WD.Normal(z[i], 1.0)
+    end
+    for i in eachindex(obs_w)
+        @observe obs_w[i] ~ WD.Normal(w[i], 1.0)
+    end
 end
 
 @testset "iid and independent as right-hand sides" begin
-    model = products(X_DATA, 2)
+    model = products(X_DATA, 2, [0.4, -0.1], Y_DATA)
     @test clean(rkppl_source(model)) == clean(quote
         s ~ Exponential(1.0)
         z[1:n] .~ Normal(0.0, s)
         w[axes(x, 1)] .~ Normal.(x, s)
+        obs_z .~ Normal.(z, 1.0)
+        obs_w .~ Normal.(w, 1.0)
     end)
     point = (; s = 0.7, z = [0.2, -0.5], w = [0.0, 0.4, -0.2, 1.0, 0.9])
     @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
 end
 
 # Conditioning a Wren model observes the variable; without it the same
-# statement declares a parameter.
+# statement declares the array.
 @wren function draws(n)
     x ~ WD.Normal()
     @iid y ~ WD.Normal(x, 2.0) size=n
@@ -286,8 +301,13 @@ end
         y[1:n] .~ Normal(x, 2.0)
     end)
     prior_point = (; x = 0.4, y = [0.3, -0.2, 1.1])
-    @test from_wren(draws(3)) isa RKPPLBoundModel
-    @test agrees(rkppl_logjoint(from_wren(draws(3)), prior_point),
+    # The translation of the unconditioned model observes nothing, so the
+    # `@rkppl` program draws `x` and `y`: they are generated quantities, and
+    # its density holds neither. Its export states both to Wren again.
+    binding = from_wren(draws(3))
+    @test binding isa RKPPLBoundModel
+    @test authored_roles(binding).generated == [:x, :y]
+    @test agrees(wren_logjoint(to_wren(binding), prior_point),
         wren_logjoint(draws(3), prior_point))
     model = draws(3) | (; y = [0.3, -0.2, 1.1])
     @test clean(rkppl_source(model)) == clean(quote
@@ -329,10 +349,13 @@ end
     @test owner(from_wren(draws(5))) === owner(from_wren(prior))
     @test agrees(rkppl_logjoint(from_wren(observed), (; x = 0.4)),
         wren_logjoint(observed, (; x = 0.4)))
-    five = (; x = 0.4, y = [0.3, -0.2, 1.1, 0.0, 2.0])
-    @test agrees(rkppl_logjoint(from_wren(draws(3)), (; x = 0.4, y = five.y[1:3])),
-        wren_logjoint(draws(3), (; x = 0.4, y = five.y[1:3])))
-    @test agrees(rkppl_logjoint(from_wren(draws(5)), five), wren_logjoint(draws(5), five))
+    # The translations that observe nothing draw `x` and `y`, so their density
+    # holds neither. A conditioned model of another length shares the owner of
+    # the conditioned translations and evaluates its own `y`.
+    longer = draws(5) | (; y = [0.3, -0.2, 1.1, 0.0, 2.0])
+    @test owner(from_wren(longer)) === owner(from_wren(observed))
+    @test agrees(rkppl_logjoint(from_wren(longer), (; x = 0.4)),
+        wren_logjoint(longer, (; x = 0.4)))
 end
 
 # A loop with a cell local stays a loop.
@@ -424,22 +447,25 @@ end
     @test agrees(rkppl_logjoint(from_wren(model), point), reference)
 end
 
-# One class probability vector shared by every observation.
-@wren function shared_classes(y, p)
+# One class probability vector shared by every entry of `y`. The observed
+# `obs` reads `a`, so `a` is a parameter.
+@wren function shared_classes(y, p, obs)
     a ~ WD.Normal()
     @observe @iid y ~ WD.Categorical(p)
+    @observe @iid obs ~ WD.Normal(a, 1.0)
 end
 
 # `Categorical(p)` is one distribution over a whole vector, so it is written
 # undotted for both data probabilities and a sampled simplex.
 @testset "a shared class probability vector stays undotted" begin
-    model = shared_classes([1, 3, 2, 3], [0.2, 0.3, 0.5])
+    model = shared_classes([1, 3, 2, 3], [0.2, 0.3, 0.5], [0.3, -0.2])
     @test clean(rkppl_source(model)) == clean(quote
         a ~ Normal(0.0, 1.0)
         y .~ Categorical(p)
+        obs .~ Normal(a, 1.0)
     end)
     for y in ([1, 3, 2, 3], Int[])
-        observed = shared_classes(y, [0.2, 0.3, 0.5])
+        observed = shared_classes(y, [0.2, 0.3, 0.5], [0.3, -0.2])
         @test agrees(rkppl_logjoint(from_wren(observed), (; a = 0.4)),
             wren_logjoint(observed, (; a = 0.4)))
     end
@@ -531,18 +557,22 @@ end
 end
 
 # WrenDists' Geometric (0.1.5) counts the failures before the first success.
+# The observed `obs` reads the latent count `g`, so `g` is latent state of the
+# translated program.
 if isdefined(WD, :Geometric)
-    @wren function geometric_counts(y)
+    @wren function geometric_counts(y, obs)
         q ~ WD.Beta(2.0, 2.0)
         g ~ WD.Geometric(q)
         @observe @iid y ~ WD.Geometric(q)
+        @observe @iid obs ~ WD.Normal(g, 1.0)
     end
     @testset "a Geometric count is a NegativeBinomial with one success" begin
-        model = geometric_counts([0, 2, 1])
+        model = geometric_counts([0, 2, 1], [2.4, 3.1])
         @test clean(rkppl_source(model)) == clean(quote
             q ~ Beta(2.0, 2.0)
             g ~ NegativeBinomial(1, q)
             y .~ NegativeBinomial(1, q)
+            obs .~ Normal(g, 1.0)
         end)
         point = (; q = 0.35, g = 3)
         reference = wren_logjoint(model, point)
@@ -564,8 +594,9 @@ end
 end
 
 # Classes under a `Categorical` of given probabilities, shared and per column.
-# WrenDists has no `Dirichlet`, so no sampled simplex translates.
-@wren function present_classes(p, P, y, w)
+# WrenDists has no `Dirichlet`, so no sampled simplex translates. The observed
+# `obs` reads `a`, so `a` is a parameter.
+@wren function present_classes(p, P, y, w, obs)
     a ~ WD.Normal()
     for i in eachindex(y)
         if !ismissing(y[i])
@@ -577,6 +608,7 @@ end
             @observe w[i] ~ WD.Categorical(P[:, i])
         end
     end
+    @observe @iid obs ~ WD.Normal(a, 1.0)
 end
 
 # A plan, a binding, or a model whose conditioned values bind it.
@@ -662,22 +694,25 @@ logpdf_normal(x) = -(x^2 + log(2pi)) / 2
     # entries in both languages.
     p = [0.2, 0.3, 0.5]
     P = [0.1 0.6 0.3 0.25; 0.7 0.2 0.3 0.25; 0.2 0.2 0.4 0.5]
+    obs = [0.3, -0.2]
     for (y, w) in ((Union{Missing,Int}[1, missing, 3, missing], Union{Missing,Int}[missing, 2, 3, missing]),
             ([1, 2, 3, 2], [3, 1, 2, 1]),
             (Union{Missing,Int}[1, 2, 3, 2], Union{Missing,Int}[3, 1, 2, 1]),
             (Union{Missing,Int}[missing, missing], fill(missing, 4)))
-        model = present_classes(p, P, y, w)
+        model = present_classes(p, P, y, w, obs)
         @test clean(rkppl_source(model)) == clean(quote
             a ~ Normal(0.0, 1.0)
             y .~ Categorical(p)
             @plate for i in eachindex(w)
                 w[i] ~ Categorical(P[:, i])
             end
+            obs .~ Normal(a, 1.0)
         end)
         reference = wren_logjoint(model, (; a = 0.3))
         @test agrees(reference, logpdf_normal(0.3) +
             sum((log(p[y[i]]) for i in eachindex(y) if !ismissing(y[i])); init = 0.0) +
-            sum((log(P[w[i], i]) for i in eachindex(w) if !ismissing(w[i])); init = 0.0))
+            sum((log(P[w[i], i]) for i in eachindex(w) if !ismissing(w[i])); init = 0.0) +
+            sum(logpdf_normal.(obs .- 0.3)))
         plan = from_wren(model)
         @test agrees(rkppl_logjoint(plan, (; a = 0.3)), reference)
         @test agrees(wren_logjoint(to_wren(plan), (; a = 0.3)), reference)
@@ -712,7 +747,24 @@ logpdf_normal(x) = -(x^2 + log(2pi)) / 2
             end
             return nothing
         end))
-    for plan in (classes(; p) | (; y), looped_classes(; P) | (; y), condition(classes; p, y))
+    # The export writes `a ~ …` whether or not an observation reads `a`; the
+    # density of an `@rkppl` program holds `a` only where one does. The two
+    # languages are compared on these programs with an observed `obs` that
+    # reads `a`.
+    read_classes = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Categorical(p)
+        obs .~ Normal.(a, 1.0)
+    end
+    read_looped_classes = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            y[i] ~ Categorical(P[:, i])
+        end
+        obs .~ Normal.(a, 1.0)
+    end
+    for plan in (read_classes(; p) | (; y, obs), read_looped_classes(; P) | (; y, obs),
+            condition(read_classes; p, y, obs))
         reference = rkppl_logjoint(bound(plan), (; a = 0.3))
         @test isfinite(reference)
         @test agrees(wren_logjoint(to_wren(plan), (; a = 0.3)), reference)
@@ -862,14 +914,18 @@ end
     end); y = Y_DATA)
     @test captured isa RKPPLModel
     @test agrees(wren_logjoint(to_wren(captured), (; a = 0.6)), rkppl_logjoint(captured(), (; a = 0.6)))
-    # A binding with nothing observed states the prior of every declaration.
+    # A binding with nothing observed draws every declaration: `a` and `z` are
+    # generated quantities, and its density holds neither. Its export states
+    # the prior of both.
     prior_only = @rkppl begin
         a ~ Normal(0, 1)
         z[1:n] .~ Normal.(a, 2.0)
     end
     binding = prior_only(; n = 3)
     prior_point = (; a = 0.6, z = [0.1, -0.5, 1.0])
-    @test agrees(wren_logjoint(to_wren(binding), prior_point), rkppl_logjoint(binding, prior_point))
+    @test authored_roles(binding).generated == [:a, :z]
+    @test agrees(wren_logjoint(to_wren(binding), prior_point), logpdf_normal(0.6) +
+        sum(logpdf_normal.((prior_point.z .- 0.6) ./ 2.0) .- log(2.0)))
 end
 
 @testset "statements without a Wren counterpart are refused" begin

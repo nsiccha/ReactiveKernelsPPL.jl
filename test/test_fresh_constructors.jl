@@ -139,10 +139,12 @@ const LEVEL_MODEL = quote
     y .~ Normal.(mu, 1)
 end
 
-@noinline function build_levels(cache, groups; source=LEVEL_MODEL, check=true)
-    train = (; group=groups, group_fit=groups, y=Float64.(groups))
-    design = (; group=[2, 1], y=[2., 4.])
-    lower(d; kwargs...) = lower_rkppl(source, d; mod=(@__MODULE__), conditioned=(:y,), kwargs...)
+# `observed` holds the values of the observations `source` adds to `LEVEL_MODEL`.
+@noinline function build_levels(cache, groups; source=LEVEL_MODEL, observed=(;), check=true)
+    train = (; group=groups, group_fit=groups, y=Float64.(groups), observed...)
+    design = (; group=[2, 1], y=[2., 4.], observed...)
+    lower(d; kwargs...) = lower_rkppl(source, d; mod=(@__MODULE__),
+        conditioned=(:y, keys(observed)...), kwargs...)
     fit = frozen_values(bind_data(lower(train), train), :classes)
     plan = bind_data(lower(design; frozen=fit), design)
     # bind_data's structural-analysis table sweeps dead lowering owners
@@ -170,9 +172,10 @@ end
     build_levels(cache, [1, 2, 3])
     # This particular program reads the fitted width from a graph input.
     @test cache.entry === first_entry
+    # The observation `seen` reads `extra`, so `extra` is one more parameter.
     extended = copy(LEVEL_MODEL)
-    push!(extended.args, :(extra ~ Normal(0, 1)))
-    build_levels(cache, [1, 2, 3]; source=extended)
+    push!(extended.args, :(extra ~ Normal(0, 1)), :(seen ~ Normal(extra, 1)))
+    build_levels(cache, [1, 2, 3]; source=extended, observed=(; seen=0.5))
     @test cache.entry !== first_entry
     @test any(a.run === b.run for a in first_entry.constructor.steps,
               b in cache.entry.constructor.steps)
@@ -319,12 +322,16 @@ end
 
 @testset "replaying a nested child releases the previous fitted inputs" begin
     cache = KernelBuildCache()
+    # The observation `seen` reads `extra`, so `extra` is a parameter and its
+    # truncated prior's normalizer is a child of the program.
     source = copy(LEVEL_MODEL)
-    push!(source.args, :(extra ~ truncated(Normal(0, 1), 0.2, 2.0)))
-    build_levels(cache, [1, 2, 1]; source)
+    push!(source.args, :(extra ~ truncated(Normal(0, 1), 0.2, 2.0)),
+        :(seen ~ Normal(extra, 1)))
+    observed = (; seen=0.5)
+    build_levels(cache, [1, 2, 1]; source, observed)
     entry = cache.entry
     @test entry !== nothing
-    refs = build_levels(cache, [4, 2, 1]; source, check=false)
+    refs = build_levels(cache, [4, 2, 1]; source, observed, check=false)
     @test cache.entry === entry
     GC.gc(true)
     @test refs.levels.value === nothing

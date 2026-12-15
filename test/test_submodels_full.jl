@@ -182,11 +182,13 @@ end
     w ~ smf_pcs_ncp(m, t)
     return w
 end
+# The return reads `q`, so a response that reads the call's value reaches the
+# plate's draws and they are parameters.
 @rkppl smf_pcs_plate(m) = begin
     @plate for i in 1:3
         q[i] ~ Normal(m, 1)
     end
-    return m
+    return m + sum(q)
 end
 
 @testset "full submodels: namespacing rule (expanded AST)" begin

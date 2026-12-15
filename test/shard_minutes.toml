@@ -43,6 +43,7 @@
 "test_macro_dependencies.jl" = 0.2
 "test_host_draw_queries.jl" = 0.4
 "test_generation.jl" = 1.1
+"test_activity_roles.jl" = 3.0
 "test_contract.jl" = 0.8
 "test_layout.jl" = 0.1
 "test_integer_parameters.jl" = 5.6

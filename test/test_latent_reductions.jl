@@ -21,13 +21,17 @@ end
         @test coordinate_names(fx.built.layout) == [Symbol("z.$i") for i in 1:n]
         _check_latent_reduction(fx)
     end
-    # A literal domain needs no response consumer to establish its size.
+    # A literal domain needs no response of its length to establish its size.
+    # The one observation reads only the reduction `sum(z)`, which makes the
+    # nine cells parameters.
     ast = quote
         @plate for i in 1:(4 + 5)
             z[i] ~ Normal(0, 1)
         end
+        seen .~ Normal.(sum(z), 1)
     end
-    bound = bind_data(lower_rkppl(ast, ()), NamedTuple())
+    inputs = (; seen=[0.5])
+    bound = bind_data(lower_rkppl(ast, inputs; conditioned=(:seen,)), inputs)
     built = build_kernel(bound)
     @test built.layout.total == 9
     @test Base.invokelatest(prepare_query(built, bound, :prior), zeros(9)) ≈

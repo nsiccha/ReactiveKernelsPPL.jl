@@ -292,26 +292,31 @@ Base.:*(A::_CountedColumns, x::AbstractVector) =
     # once per checked column, and a valid one scores as before.
     mixed = [0.6 0.0; 0.5 0.1; -0.1 0.9]
     weights = [1.0 0.5; 0.0 0.5]
+    # The observation `seen` reads `s`, so `s` is the one coordinate of the
+    # packed point `[0.1]`.
     fixed = quote
         s ~ Normal(0, 1)
         @plate for i in eachindex(w)
             w[i] ~ Categorical(P * W[:, doc[i]])
         end
+        seen ~ Normal(s, 1.0)
     end
-    valid = (; P=_CountedColumns(mixed), W=weights, doc=[2, 2, 2], w=[1, 2, 3])
-    valid_bound = bind_data(lower_rkppl(fixed, valid; conditioned=(:w,)), valid)
+    valid = (; P=_CountedColumns(mixed), W=weights, doc=[2, 2, 2], w=[1, 2, 3], seen=0.5)
+    valid_bound = bind_data(lower_rkppl(fixed, valid; conditioned=(:w, :seen)), valid)
     _CATEGORICAL_PRODUCTS[] = 0
     @test _cat_q(build_kernel(valid_bound), valid_bound, :likelihood, [0.1]) ≈
-        sum(log((mixed * weights[:, 2])[y]) for y in valid.w) atol=1e-12
+        sum(log((mixed * weights[:, 2])[y]) for y in valid.w) +
+        logpdf(Normal(0.1, 1.0), valid.seen) atol=1e-12
     @test _CATEGORICAL_PRODUCTS[] == 1
     # refused: column 1 gives the third category probability -0.1 (dev §1).
-    negative = (; P=_CountedColumns(mixed), W=weights, doc=[2, 1], w=[1, 2])
-    negative_bound = bind_data(lower_rkppl(fixed, negative; conditioned=(:w,)), negative)
+    negative = (; P=_CountedColumns(mixed), W=weights, doc=[2, 1], w=[1, 2], seen=0.5)
+    negative_bound = bind_data(lower_rkppl(fixed, negative; conditioned=(:w, :seen)), negative)
     @test_throws DomainError _cat_q(build_kernel(negative_bound), negative_bound,
         :likelihood, [0.1])
     # refused: `P * W[:, j]` needs one weight per column of `P`, as in Julia.
-    short = (; P=_CountedColumns(mixed), W=ones(1, 2), doc=[1], w=[1])
-    short_bound = bind_data(lower_rkppl(fixed, short; conditioned=(:w,)), short)
-    @test_throws DimensionMismatch _cat_q(build_kernel(short_bound), short_bound,
-        :likelihood, [0.1])
+    # Binding evaluates the product on the bound data and reports Julia's
+    # error there (decision `0qvzfus`).
+    short = (; P=_CountedColumns(mixed), W=ones(1, 2), doc=[1], w=[1], seen=0.5)
+    @test_throws "throws Julia's `DimensionMismatch`" bind_data(
+        lower_rkppl(fixed, short; conditioned=(:w, :seen)), short)
 end

@@ -27,12 +27,15 @@ const _MVR_D = [(a - b)^2 for a in (0.1, 0.5, 0.8, 1.6), b in (0.1, 0.5, 0.8, 1.
 @testset "multivariate normal Reverse gradients beside a plate" begin
     cases = [
         # A constant covariance's rows; a dotted cell latent reads a column.
+        # Each cell's observation `near[i]` reads `v[i]`, whose law reads `B`,
+        # so both are parameters.
         ("MvNormal rows read by a cell latent", quote
             eachrow(B[1:2, 1:2]) .~ MvNormal(zeros(2), [1.0 0.5; 0.5 2.0])
             @plate for i in eachindex(mu)
                 v[i] .~ Normal.(log.(mu[i]) .+ B[i, 2], 0.5)
+                near[i] ~ Normal(sum(v[i]), 1.0)
             end
-        end, (; mu = [[10.0, 20.0, 5.0], [7.0, 3.0]]), ()),
+        end, (; mu = [[10.0, 20.0, 5.0], [7.0, 3.0]], near = zeros(2)), (:near,)),
         # Correlated group effects from a scaled LKJ factor, as BRM writes them.
         ("MvNormalCholesky rows with a sampled factor", quote
             sd[1:2] .~ Exponential.(1.0)

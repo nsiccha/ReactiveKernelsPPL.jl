@@ -23,7 +23,7 @@ const DATA = (;
     M = [2.0 0.5 0.0; 0.5 3.0 1.0; 0.0 1.0 4.0],
     X = [1.0 2.0; 3.0 4.0; 5.0 6.0], c2 = [0.3, -0.4],
     iv = [1, 2, 3], bv = [true, false, true],
-    y = [0.1, 0.4, -0.3], s = 0.8,
+    y = [0.1, 0.4, -0.3], s = 0.8, seen = 0.5,
 )
 
 const SAMPLED = (
@@ -35,7 +35,18 @@ const SAMPLED = (
 mentions(ex, name::Symbol) = ex === name ||
     (ex isa Expr && any(a -> mentions(a, name), ex.args))
 
-# A position places the form where a model reads it.
+# The sampled sites a position's model has, with the form that sums each.
+function sampled(ex, position::Symbol)
+    sites = Pair{Symbol,Any}[:t => :t]
+    mentions(ex, :z) && push!(sites, :z => :(sum(z)))
+    mentions(ex, :B) && push!(sites, :B => :(sum(B)))
+    position === :scalar_prior && push!(sites, :q => :q)
+    position === :array_prior && push!(sites, :q => :(sum(q)))
+    return sites
+end
+
+# A position places the form where a model reads it. The observation `seen`
+# reads every sampled site, so each is a parameter whatever the form reads.
 function model(ex, position::Symbol)
     statements = Any[SAMPLED.t]
     mentions(ex, :z) && push!(statements, SAMPLED.z)
@@ -44,6 +55,8 @@ function model(ex, position::Symbol)
     position === :observation && push!(statements, :(y .~ Normal.($ex, s)))
     position === :scalar_prior && push!(statements, :(q ~ Normal($ex, 1)))
     position === :array_prior && push!(statements, :(q[1:3] .~ Normal.($ex, 1)))
+    total = foldl((a, b) -> :($a + $b), last.(sampled(ex, position)))
+    push!(statements, :(seen ~ Normal($total, 1.0)))
     return Expr(:block, statements...)
 end
 
@@ -53,13 +66,10 @@ nl(x, m, s) = -0.5 * log(2π) - log(s) - 0.5 * ((x - m) / s)^2
 # RKPPL's outcome: `(; ok, value, env, stage, error)`.
 function rkppl_outcome(ex, position::Symbol; mod = @__MODULE__)
     stage = :lower
-    names = Symbol[:t]
-    mentions(ex, :z) && push!(names, :z)
-    mentions(ex, :B) && push!(names, :B)
-    position in (:scalar_prior, :array_prior) && push!(names, :q)
+    names = first.(sampled(ex, position))
     try
         plan = lower_rkppl(model(ex, position), DATA;
-            conditioned = position === :observation ? (:y,) : (), mod)
+            conditioned = position === :observation ? (:y, :seen) : (:seen,), mod)
         stage = :bind
         bound = bind_data(plan, DATA)
         stage = :build
@@ -102,7 +112,8 @@ function julia_meaning(ex, position::Symbol, env)
     if position === :observation
         e isa Real || e isa AbstractVector{<:Real} && length(e) == 3 ||
             return (:refuse, "Normal.($(summary(e)), s) does not broadcast to y")
-        return (:value, sum(nl.(DATA.y, e, DATA.s)))
+        return (:value, sum(nl.(DATA.y, e, DATA.s)) +
+            nl(DATA.seen, sum(sum, values(env)), 1.0))
     elseif position === :scalar_prior
         e isa Real || return (:refuse, "Normal($(summary(e)), 1) has no method")
         return (:value, standard + nl(env.q, e, 1))
@@ -712,7 +723,7 @@ end
     lowered(ast) = lower_rkppl(ast, data; conditioned = (:y, :Y), mod = @__MODULE__)
     wide = [
         quote m ~ Normal(); y .~ Normal.(v' .+ m, s) end,
-        quote z[1:4] .~ Normal.(v', 1) end,
+        quote z[1:4] .~ Normal.(v', 1); y .~ Normal.(sum(z), s) end,
         quote m[1:3] .~ Normal.(0, 1); y .~ Normal.(m', s) end,
         # s is supplied even if only the generated kernel needs it.
         # Dividing a sampled matrix by a scalar preserves both axes.

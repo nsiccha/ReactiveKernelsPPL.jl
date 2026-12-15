@@ -26,9 +26,14 @@ end
     return offset
 end
 
+# `point` holds `gain`, then one offset per reading. `gain` reaches a likelihood
+# term through `expected` alone, which the observation of `z` reads only when
+# `fitted`. Otherwise `gain` is a generated quantity: it has no coordinate and
+# no prior term, so the value and the gradient are those of the offsets.
 function scalar_posterior(data, point, fitted, external)
     logpdf(r) = -(abs2(r) + log(2π)) / 2
-    value = sum(logpdf, point)
+    coordinates = fitted ? eachindex(point) : eachindex(point)[2:end]
+    value = sum(logpdf, point[coordinates])
     gradient = -point
     for k in eachindex(data.ids), s in eachindex(data.y[k]), j in eachindex(data.y[k][s])
         residual = data.y[k][s][j] - (point[k + 1] + data.x[k][s][j])
@@ -42,7 +47,7 @@ function scalar_posterior(data, point, fitted, external)
         value += logpdf(residual)
         fitted && (gradient[1] += residual * u)
     end
-    return value, gradient
+    return value, gradient[coordinates]
 end
 
 @testset "Nested observation axes survive predictor replanning" begin
@@ -69,12 +74,14 @@ end
         end
         plan = lower_rkppl(model, small; mod=@__MODULE__, conditioned=(:y, :z))
         @test plan.nested_broadcasts == Set([:y])
-        for (data, point) in ((small, [0.3, -0.4]), (large, [-0.2, 0.5, 0.7]))
+        for (data, full) in ((small, [0.3, -0.4]), (large, [-0.2, 0.5, 0.7]))
             bound = bind_data(plan, data)
             built = build_kernel(bound)
-            @test coordinate_names(built.layout) ==
-                [:gain; [Symbol("reading.offset.", k) for k in eachindex(data.ids)]]
-            refvalue, refgradient = scalar_posterior(data, point, fitted, external)
+            # `gain` is a coordinate only where the observation of `z` reads it.
+            offsets = [Symbol("reading.offset.", k) for k in eachindex(data.ids)]
+            @test coordinate_names(built.layout) == (fitted ? [:gain; offsets] : offsets)
+            point = fitted ? full : full[2:end]
+            refvalue, refgradient = scalar_posterior(data, full, fitted, external)
             primal = prepare_query(built, bound, :sampler)
             @test Base.invokelatest(primal, point) ≈ refvalue
             sampler = prepare_sampler(built, bound, point;

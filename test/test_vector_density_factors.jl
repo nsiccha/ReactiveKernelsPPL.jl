@@ -384,18 +384,22 @@ soft_sums(phi) = soft_all(COMPONENTS * phi, SCALES)
         @test length(pointwise.sums) == (law.args[1] === :.~ ? 2 : 1)
     end
     # A data-only value, or one reading observed data, keeps its observation.
-    for (body, conditioned, value) in (
+    # The data-only value does not read `a`; the observation `seen` does, so
+    # `a` is a parameter with its prior.
+    for (body, conditioned, value, data) in (
             (quote
                 a ~ Normal(0, 1)
+                seen ~ Normal(a, 1.0)
                 ys = y .* 2
                 ys .~ LogDensity.(soft, 1.0)
-            end, (), a -> soft_all(2 .* DATA.y, 1.0)),
+            end, (:seen,), a -> soft_all(2 .* DATA.y, 1.0) + logpdf(Normal(a, 1.0), 0.5),
+                merge(DATA, (; seen = 0.5))),
             (quote
                 a ~ Normal(0, 1)
                 scaled = y .* a
                 scaled .~ LogDensity.(soft, 1.0)
-            end, (:y,), a -> soft_all(DATA.y .* a, 1.0)))
-        plan = model(body; conditioned)
+            end, (:y,), a -> soft_all(DATA.y .* a, 1.0), DATA))
+        plan = model(body; conditioned, data)
         @test isempty(plan.factors)
         @test [p.name for p in plan.external_observations] == [body.args[end].args[2]]
         built = build_kernel(plan)

@@ -38,6 +38,8 @@ end
     return sum(value)
 end
 
+# The observation `seen` reads `gain`, so `gain` is a parameter and `score`,
+# which reads only parameters, is a value of the fitted program.
 const _CVC_MODEL = @rkppl begin
     gain ~ Normal(0, 1)
     @plate for i in eachindex(groups)
@@ -45,14 +47,16 @@ const _CVC_MODEL = @rkppl begin
         y[i] ~ Normal(cells[i], 1)
     end
     score = gain * sum(cells)
+    seen ~ Normal(gain, 1.0)
 end
 
 _cvc_nodes(ex) = ex isa Expr ? 1 + sum(_cvc_nodes, ex.args; init = 0) : 1
 
 @testset "supplied per-cell values cut their producers" begin
-    training = (; groups = [[1, 2], [1]], tables = [[1, 2], [1]], y = zeros(2))
+    training = (; groups = [[1, 2], [1]], tables = [[1, 2], [1]], y = zeros(2),
+        seen = 0.5)
     saved = deepcopy(training)
-    fitted = bind_data(lower_rkppl(_CVC_MODEL, training; conditioned = (:y,)), training)
+    fitted = bind_data(lower_rkppl(_CVC_MODEL, training; conditioned = (:y, :seen)), training)
     built = build_kernel(fitted)
     u = zeros(built.layout.total)
     gain_position = only(e.offset for e in built.layout.entries if e.name === :gain)

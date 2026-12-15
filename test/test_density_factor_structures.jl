@@ -11,7 +11,9 @@ Base.size(v::DensityStructureReads) = size(v.values)
 Base.IndexStyle(::Type{DensityStructureReads}) = IndexLinear()
 Base.getindex(v::DensityStructureReads, i::Int) = (push!(v.reads, i); v.values[i])
 
-function _check_density_structure(built, plan, selected, u, support, reference)
+# `reads` are the coordinates the query reads: the support, unless an event's
+# value is a constant of coordinates its support names.
+function _check_density_structure(built, plan, selected, u, support, reference; reads = support)
     @test factor_support(selected; u0 = u) == support
     for event in selected
         @test factor_support(selected.catalogue, event; u0 = u) ⊆ support
@@ -19,7 +21,7 @@ function _check_density_structure(built, plan, selected, u, support, reference)
     q = prepare_query(built, plan, selected; u0 = u)
     recording = DensityStructureReads(u, Int[])
     @test q(recording) ≈ reference(u)
-    @test sort(unique(recording.reads)) == support
+    @test sort(unique(recording.reads)) == reads
     ad = prepare_query_ad(prepare_ad, built, plan, selected,
         _STRUCTURE_FACTOR_REVERSE, u; coordinates = :support)
     for shift in (0.0, 0.1)
@@ -51,12 +53,15 @@ _density_structure_nodes(x) = 0
         loc = a .+ x
         r[1:R] .~ Normal.(loc, sd)
         z[1:n] .~ Normal.(0.4, tau)
+        seen ~ Normal(sum(r) + sum(z), 1.0)
     end, @__MODULE__)
     types = Tuple{DataType,DataType}[]
     sizes = Tuple{Int,Int}[]
     for R in (1, 4, 103)
         x = [0.1i for i in 1:R]
-        plan = bind_data(model(; R, x, n = 2R))
+        # The observation reads `r` and `z`, so they and their parents are
+        # coordinates. The catalogue holds no event of an observation.
+        plan = model(; R, x, n = 2R) | (; seen = 0.5)
         built = build_kernel(plan)
         u = [0.2sin(i) for i in 1:built.layout.total]
         catalogue = density_factors(built, plan)
@@ -115,9 +120,11 @@ end
         model = RKPPLModel(quote
             M[$(dims.args...)] .~ Normal.(0.3, 1.7)
             $slices(B[$(dims.args...)]) .~ MvNormalCholesky.($slices(M), Ref(F))
+            seen ~ Normal(sum(B), 1.0)
         end, @__MODULE__)
         F = [1.2 0.0; 0.3 0.8]
-        plan = bind_data(model(; J, F))
+        # The observation reads `B`, whose law reads `M`, so both are coordinates.
+        plan = model(; J, F) | (; seen = 0.5)
         built = build_kernel(plan)
         u = [0.2sin(i) for i in 1:built.layout.total]
         catalogue = density_factors(built, plan)
@@ -160,12 +167,15 @@ end
         r[1:R, 1:K] .~ Normal.(loc, sd)
         w[1:R, 1:K] .~ Normal.(row, 1.3)
         z[1:n] .~ Normal.(0.4, sd)
+        seen ~ Normal(sum(r) + sum(w) + sum(z), 1.0)
     end, @__MODULE__)
     for (R, K) in ((6, 1), (4, 3))
         X = [0.1i - 0.2j for i in 1:R, j in 1:K]
         row = reshape([0.3j - 0.4 for j in 1:K], 1, K)
         n = 2R
-        plan = bind_data(model(; R, K, X, row, n))
+        # The observation reads `r`, `w` and `z`, so they and their parents
+        # are coordinates.
+        plan = model(; R, K, X, row, n) | (; seen = 0.5)
         built = build_kernel(plan)
         u = [0.2sin(i) for i in 1:built.layout.total]
         catalogue = density_factors(built, plan)
@@ -204,8 +214,11 @@ end
         _check_density_structure(built, plan, selected, u,
             sort!(vcat(scalar(:sd), scalar(:a), at(:r)[[2 + R * (k - 1) for k in 1:K]])),
             reference)
-        # Every event sums to the model's density (it observes nothing).
-        @test prepare_query(built, plan, select_factors(catalogue); u0 = u)(u) ≈
+        # The events are the priors and Jacobians: with the observation's
+        # density they sum to the model's density.
+        constrained = constrain(built.layout, u)
+        @test prepare_query(built, plan, select_factors(catalogue); u0 = u)(u) +
+            normal(0.5, sum(constrained.r) + sum(constrained.w) + sum(constrained.z), 1.0) ≈
             prepare_query(built, plan, :sampler)(u)
     end
 end
@@ -214,9 +227,11 @@ end
     model = RKPPLModel(quote
         unrelated ~ Normal(0.0, 1.0)
         eachrow(P[1:J, 1:3]) .~ Dirichlet([1.0, 2.0, 3.0])
+        seen ~ Normal(unrelated + sum(P), 1.0)
     end, @__MODULE__)
     for J in (3, 103)
-        plan = bind_data(model(; J))
+        # The observation reads `unrelated` and `P`, so both are coordinates.
+        plan = model(; J) | (; seen = 0.5)
         built = build_kernel(plan)
         u = [0.2sin(i) for i in 1:built.layout.total]
         catalogue = density_factors(built, plan)
@@ -303,8 +318,11 @@ end
         m ~ Normal(0.3, 1.2)
         child ~ _density_named_child(m)
         var"child.b" ~ Normal(0.0, 2.0)
+        seen ~ Normal(child + var"child.b", 1.0)
     end
-    plan = bind_data(model())
+    # The observation reads the call's value and `var"child.b"`, so they and
+    # `m` are coordinates. The catalogue holds no event of an observation.
+    plan = model() | (; seen = 0.5)
     built = build_kernel(plan)
     u = [0.2sin(i) for i in 1:built.layout.total]
     catalogue = density_factors(built, plan)

@@ -82,7 +82,8 @@ end
             conditioned = (:y,), mod = @__MODULE__), design),
         "value lowering" => bind_data(lower_rkppl(_AO_REPORTER, design;
             conditioned = (:y,), mod = @__MODULE__), design),
-        "model call without the response" => m(; x = X[1:4], x_fit = X),
+        "model lowering with the response conditioned" => bind_data(
+            lower_rkppl(m, design; conditioned = (:y,)), design),
     )
     u = unconstrain(built.layout, (; a = 0.2, b = -0.5, s = 1.3))
     expected = 0.2 .+ -0.5 .* (X[1:4] .- mean(X)) ./ std(X)
@@ -95,6 +96,18 @@ end
     # The model call observes once the response is supplied, as before.
     @test _ao_eval(prepare_query(built, m(; x = X, x_fit = X) | (; y = Y), :sampler), u) ≈
         _ao_eval(prepare_query(built, fit, :sampler), u) rtol = 1e-12
+    # A model call that omits the response does not condition on it. That is
+    # another program: nothing is observed, so no site reaches a likelihood
+    # term and none is a coordinate (roles from the activity analysis).
+    unobserved = bind_data(m(; x = X[1:4], x_fit = X))
+    @test isempty(ReactiveKernelsPPL._absent_observations(unobserved))
+    @test assign_layout(unobserved).total == 0
+    roles = authored_roles(unobserved)
+    @test isempty(roles.observed) && isempty(roles.fitted)
+    @test roles.generated == [:a, :b, :s, :mu, :y]
+    # Its predictor at given parameter values is a generated definition.
+    @test prepare_generated(unobserved)((; a = 0.2, b = -0.5, s = 1.3), Xoshiro(1)).mu ≈
+        expected rtol = 1e-12
 end
 
 @testset "absent observations: building from a binding without its response" begin
@@ -691,10 +704,18 @@ end
         m = level .+ state
         y .~ Normal.(m, 1.0)
     end
+    # It observes nothing, so `rho` and `level` are generated quantities. The
+    # location at given values of them is read from the generated draw.
     design = model(; n = T, x = X)
-    built = build_kernel(design)
+    @test assign_layout(bind_data(design)).total == 0
+    @test prepare_generated(design)((rho = 0.5, level = 1.1), Xoshiro(1)).m ≈
+        1.1 .+ _ao_scan_state(0.5, X) rtol = 1e-12
+    # Conditioned without a value, the same model keeps its coordinates.
+    inputs = (; n = T, x = X)
+    held = bind_data(lower_rkppl(model, inputs; conditioned = (:y,)), inputs)
+    built = build_kernel(held)
     u = unconstrain(built.layout, (rho = 0.5, level = 1.1))
-    @test _ao_eval(prepare_query(built, design, (:m,)), u) ≈
+    @test _ao_eval(prepare_query(built, held, (:m,)), u) ≈
         1.1 .+ _ao_scan_state(0.5, X) rtol = 1e-12
 end
 

@@ -46,8 +46,9 @@ value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
 (; value, gradient)
 ```
 
-Bind inputs with `model(; inputs...)`. Observe with `| (; y)` to retain the
-density. A model-call keyword pins a declared variable, removing its
+Bind inputs with `model(; inputs...)`; observe with `| (; y)`. Sites that
+reach no observation are [generated quantities](generated-quantities.md).
+A model-call keyword pins a declared variable, removing its
 declaration and density. For responses supporting `missing`, one program
 masks absent entries across all patterns.
 
@@ -128,42 +129,6 @@ parameters(coordinates)
 
 Use `prepare_query_ad` for derivatives or `ReactiveKernels.js_source` for
 JavaScript. [`WORKFLOW_WANTS`](@ref) lists the fields and coverage.
-
-## Prior draws
-
-```@example prior_generation
-using ReactiveKernelsPPL, Random, Distributions
-model = @rkppl begin
-    a ~ Normal(location, 1)
-    @generate replicate[1:n] .~ Normal.(a, 0.5)
-end
-fit = model(; location=0.2, n=3)
-draws = prepare_prior(fit)(Xoshiro(7), 4)
-design = model(; location=0.2, n=8)
-prepare_generated(design)(draws[1], Xoshiro(11)).replicate
-```
-
-```@example prior_generation
-using ReactiveKernels: code_expr
-@rkppl calibration(center) = begin
-    offset ~ Normal(center, 1)
-    return 2 * offset
-end
-model = @rkppl begin
-    theta ~ Normal(0, 1)
-    y ~ Normal(theta, 1)
-    @generate begin
-        @plate for i in eachindex(groups)
-            value[i] ~ calibration(theta + groups[i])
-        end
-        offsets = value.offset  # retain the local draw behind each return
-    end
-end
-q = prepare_generated(model(; groups=[1.0, 3.0]) | (; y=0.7))
-draw = q([1.25], Xoshiro(17))
-@assert draw.value == 2 .* draw.offsets
-code_expr(q)
-```
 
 ## Inspection
 

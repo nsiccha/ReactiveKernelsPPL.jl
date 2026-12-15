@@ -82,15 +82,20 @@ end
                                               nonallocating = :invalid)
 end
 
-@testset "prepare a prior target without an observation" begin
+@testset "prepare a target without an observation" begin
+    # Nothing is observed. The law on `h`, a value another statement defines,
+    # is a term of the density, so `s`, which `h` reads, is a parameter.
     prior = @rkppl begin
         s ~ Exponential(1.0)
+        h = s + 1
+        h ~ Normal(0, 2)
     end
     for source in (prior, prior())
         target = prepare_sampler(source, (; s = 2.0); backend = BACKEND)
         value, gradient = LogDensityProblems.logdensity_and_gradient(target, [log(2.0)])
-        @test value ≈ -2 + log(2.0)
-        @test gradient ≈ [-1.0]
+        # The prior of `s` and its log-Jacobian, then `Normal(0, 2)` at `h = 3`.
+        @test value ≈ -2 + log(2.0) - (3.0^2 / 8 + log(2.0) + log(2π) / 2)
+        @test gradient ≈ [-1.0 - 3.0 / 4 * 2.0]
     end
 end
 

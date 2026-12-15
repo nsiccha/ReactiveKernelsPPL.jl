@@ -11,9 +11,12 @@ function _cap_pointwise_boundary(kind, K=2)
         expected = data
     else
         L = lkj_chol_constrain(fill(0.2,K*(K-1)÷2),K)
-        ast = quote a ~ Normal(0,1); L ~ LKJCholesky($K,2.3) end
-        data = (; L)
-        expected = (; L=K == 1 ? 0.0 : logpdf(LKJCholesky(K,2.3),Cholesky(LowerTriangular(L))))
+        # The empty observation `seen` reads `a`, so `a` is a parameter; it
+        # adds nothing to the density.
+        ast = quote a ~ Normal(0,1); seen .~ Normal.(a,1); L ~ LKJCholesky($K,2.3) end
+        data = (; seen=Float64[], L)
+        expected = (; seen=Float64[],
+            L=K == 1 ? 0.0 : logpdf(LKJCholesky(K,2.3),Cholesky(LowerTriangular(L))))
     end
     plan = bind_data(lower_rkppl(ast,data; conditioned=keys(data)),Dict{Symbol,Any}(pairs(data)))
     built = build_kernel(plan)

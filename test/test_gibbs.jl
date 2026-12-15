@@ -148,16 +148,19 @@ end
 end
 
 @testset "joint blocks and malformed conditionals" begin
+    # The observation `seen` reads `k` and `z`, so both are integer parameters.
     model = @rkppl begin
         k ~ Bernoulli(0.3)
         z ~ Bernoulli(k)
+        seen ~ Normal(k + z, 1)
     end
-    plan = model() | (;)
+    plan = model() | (; seen=0.5)
     built = build_kernel(plan)
     problem = prepare_gibbs(built, plan, Float64[];
         discrete=(; k=0,z=0), blocks=((:k,:z),))
     conditional = only(problem.integers).kernel(Float64[], (; k=0,z=0))
-    @test PPL._gibbs_weights(conditional.logweights) ≈ [0.7,0.0,0.0,0.3]
+    weights = [0.7 * pdf(Normal(0,1), 0.5), 0.0, 0.0, 0.3 * pdf(Normal(2,1), 0.5)]
+    @test PPL._gibbs_weights(conditional.logweights) ≈ weights ./ sum(weights)
     chain = initialize_gibbs(Xoshiro(8), problem, Float64[]; discrete=(; k=0,z=0))
     draws = gibbs_draws(chain, 100)
     @test all(d -> d.k == d.z, draws.discrete)
@@ -188,18 +191,23 @@ end
     @test all(d -> -1 <= d.t.k <= 2 && 1 <= d.z <= 3, draws.discrete)
     @test draws.parameters.t.k == [d.t.k for d in draws.discrete]
 
+    # The observation `seen` reads `k`, so `k` is an integer parameter. It is
+    # wide and lies at the largest upper bound: at `hi = 300` the states above
+    # `typemax(UInt8)` hold about a third of the conditional's mass.
     uniform = @rkppl begin
         k ~ DiscreteUniform(lo,hi)
+        seen ~ Normal(k, 100)
     end
     sizes = Int[]
     nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
     for hi in (0,2,300)
-        bound = uniform(; lo=0,hi) | (;)
+        bound = uniform(; lo=0,hi) | (; seen=300.0)
         prepared = prepare_gibbs(build_kernel(bound), bound, Float64[]; discrete=(; k=UInt8(0)))
         block = only(prepared.integers)
         value = block.kernel(Float64[], (; k=0))
         @test length(value.states) == hi+1
-        @test PPL._gibbs_weights(value.logweights) ≈ fill(1/(hi+1),hi+1)
+        weights = pdf.(Normal.(0:hi, 100), 300.0)
+        @test PPL._gibbs_weights(value.logweights) ≈ weights ./ sum(weights)
         push!(sizes, nodes(code_expr(block.kernel)))
         chain = initialize_gibbs(Xoshiro(20), prepared, Float64[]; discrete=(; k=UInt8(0)))
         output = gibbs_draws(chain, 50)
@@ -211,16 +219,24 @@ end
 end
 
 @testset "integer-dependent transforms retain their Jacobian" begin
+    # The observation `seen` reads `x`, whose bound reads `k`, so both are
+    # parameters.
     model = @rkppl begin
         k ~ Bernoulli(0.3)
         x ~ Uniform(0, k+1)
+        seen ~ Normal(x, 1)
     end
-    plan = model() | (;)
+    plan = model() | (; seen=0.5)
     built = build_kernel(plan)
     problem = prepare_gibbs(built, plan, [0.2]; discrete=(; k=0), backend=BACKEND)
     for x in (-0.7, 0.2, 1.4)
         conditional = only(problem.integers).kernel([x], (; k=0))
-        @test PPL._gibbs_weights(conditional.logweights) ≈ [0.7,0.3]
+        # The prior and the Jacobian leave the weights of `k` at 0.7 and 0.3;
+        # the observation reads the physical x, `(k + 1) * fraction`.
+        fraction = 1 / (1 + exp(-x))
+        weights = [0.7 * pdf(Normal(fraction,1), 0.5),
+            0.3 * pdf(Normal(2 * fraction,1), 0.5)]
+        @test PPL._gibbs_weights(conditional.logweights) ≈ weights ./ sum(weights)
         for k in 0:1
             # Holding packed coordinates fixed changes the physical x with k.
             # The joint density in those coordinates includes that Jacobian.

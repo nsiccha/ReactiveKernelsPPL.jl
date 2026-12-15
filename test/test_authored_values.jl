@@ -26,16 +26,19 @@ const AST = quote
     p = sqrt(sigma) / (1 + tau) .+ exp.(z) .* 2
     ys = s * sigma
     y .~ Normal.(eff, sigma)
+    # This observation reads `tau` and, through `m`, `w`, so every sampled
+    # site is a parameter.
+    seen ~ Normal(m, tau)
 end
-const DATA = (; y = [0.1, 0.4, -0.3], s = 0.5)
+const DATA = (; y = [0.1, 0.4, -0.3], s = 0.5, seen = 0.5)
 
-bound_model() = bind_data(lower_rkppl(AST, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+bound_model() = bind_data(lower_rkppl(AST, DATA; conditioned = (:y, :seen), mod = @__MODULE__), DATA)
 
 @testset "authored_values lists the authored values" begin
     bound = bound_model()
     built = build_kernel(bound)
     records = authored_values(built, bound)
-    # Authoring order; data (`s`) and the observed `y` are not values.
+    # Authoring order; data (`s`) and the observed `y` and `seen` are not values.
     @test [r.name for r in records] ==
         [:sigma, :mu, :tau, :r, :d, :z, :eff, :b, :c, :w, :m, :zd, :p, :ys]
     byname = Dict(r.name => r for r in records)
@@ -145,17 +148,24 @@ end
 end
 
 @testset "authored_values accepts models and bindings like build_kernel" begin
-    prior = @rkppl begin
+    # The observation reads `s`, so `s` is a coordinate. A model that holds its
+    # observation needs no further inputs, and its call returns the bound plan.
+    observed = condition(@rkppl(begin
         s ~ Exponential(1)
         t = 2s
-    end
-    built = build_kernel(prior)
-    records = authored_values(built, prior)
-    @test records == authored_values(built, bind_data(prior()))
+        seen ~ Normal(s, 1.0)
+    end); seen = 0.5)
+    built = build_kernel(observed)
+    records = authored_values(built, observed)
+    @test records == authored_values(built, observed())
     @test [r.name for r in records] == [:s, :t]
 
+    # A law on a value the model defines is a likelihood term: it reads `z`,
+    # so `z` is a coordinate of a binding that observes nothing.
     model = @rkppl begin
         z[1:n] .~ Normal.(0, 1)
+        total = sum(z)
+        total ~ Normal(0, 1)
     end
     built = build_kernel(model(; n = 2))
     for n in (2, 5)
@@ -163,13 +173,14 @@ end
         u0 = fill(0.25, n)
         records = authored_values(built, binding; u0, args = ())
         @test records == authored_values(built, bind_data(binding); u0)
-        @test only(records) == (; name = :z, shape = (n,), reads = collect(1:n), positive = false)
+        @test records == [(; name = :z, shape = (n,), reads = collect(1:n), positive = false),
+            (; name = :total, shape = (), reads = collect(1:n), positive = false)]
         @test_throws ContractValidationError authored_values(built, binding; u0 = zeros(n + 1))
     end
 end
 
 @testset "authored_values needs a bound plan" begin
-    plan = lower_rkppl(AST, DATA; conditioned = (:y,), mod = @__MODULE__)
+    plan = lower_rkppl(AST, DATA; conditioned = (:y, :seen), mod = @__MODULE__)
     built = build_kernel(bind_data(plan, DATA))
     # refused: a value's shape and reads are at the bound data (todo 09cvrd1:
     # "`shape`: … at the bound data").

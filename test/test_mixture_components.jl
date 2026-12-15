@@ -79,7 +79,15 @@ function fixture(n; kind=:builtin, shared=false, weights=[0.8,0.2], scale=0.7,
         mu = $location
         y .~ MixtureModel.(vcat.(Normal.(mu, scale), $other), $weight_expression)
     end
-    plan = lower_rkppl(ast,data;mod=@__MODULE__,conditioned=(:y,))
+    # Where neither the location nor the weights nor the second component
+    # read `b`, the observation `seen` reads it, so `b` is a parameter in
+    # every fixture.
+    reads_b = !shared || rowweights || sharedweights === :parameter || kind === :custom
+    if !reads_b
+        push!(ast.args, :(seen ~ Normal(b, 1.0)))
+        data = merge(data, (; seen = 0.5))
+    end
+    plan = lower_rkppl(ast,data;mod=@__MODULE__,conditioned=reads_b ? (:y,) : (:y,:seen))
     bound = bind_data(plan,data)
     built = build_kernel(bound)
     (;data,plan,bound,built,u=[0.2,-0.3,-0.1],kind,shared,rowweights,sharedweights)
@@ -100,7 +108,8 @@ function oracle(fx,u)
             w*density(law,fx.data.y[i]))
     end
     prior = sum(D.logpdf(D.Normal(),v) for v in u)
-    (;points,prior,total=prior+sum(points;init=0.0))
+    seen = haskey(fx.data,:seen) ? D.logpdf(D.Normal(b,1.0),fx.data.seen) : 0.0
+    (;points,prior,total=prior+sum(points;init=0.0)+seen)
 end
 # The oracle's density, zero off the support: Distributions.jl's
 # `pdf(InverseGamma(...), x)` throws a DomainError at a negative `x`.
@@ -324,11 +333,19 @@ end
     for n in (3,11), scope in (:bound,:shared,:row)
         data = (;x=[0.1i for i in 1:n], y=[0.2sin(i) for i in 1:n])
         scale = scope === :bound ? 0.2 : scope === :shared ? :s : :(s .+ x)
-        bound = bind_data(lower_rkppl(quote
+        ast = quote
             s ~ Normal(0,1)
             y .~ MixtureModel.(vcat.(Normal.(0.0,1.0),
                 CountedLaw.(0.0,$scale)), Ref([0.0,1.0]))
-        end,data;mod=@__MODULE__,conditioned=(:y,)),data)
+        end
+        # A bound scale reads no parameter: there the observation `seen`
+        # reads `s`, so `s` is a parameter in every scope.
+        if scope === :bound
+            push!(ast.args, :(seen ~ Normal(s, 1.0)))
+            data = merge(data, (; seen = 0.5))
+        end
+        bound = bind_data(lower_rkppl(ast,data;mod=@__MODULE__,
+            conditioned=scope === :bound ? (:y,:seen) : (:y,)),data)
         built = build_kernel(bound)
         prepared = prepare_query(built,bound,:sampler)
         for s in (0.3,-0.2,800.0)

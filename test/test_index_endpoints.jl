@@ -187,14 +187,18 @@ end
             check(plan, data, (p, d) -> prior(p) +
                 sum(logpdf.(Normal.(p.b .* d.x, exp(element(p))), d.y)))
         end
-        # The same argument in the generic law plate.
+        # The same argument in the generic law plate. Where the argument does
+        # not read `b`, no likelihood term does: `b` is a generated quantity,
+        # with no coordinate and no prior term.
+        reads_b = index == :(2 * Z[end] - b)
         gamma = quote
             Z[levels(g), 1:2] .~ Normal.(0, 1)
             b ~ Normal(0, 1)
             y .~ Gamma.(2.0, exp($index))
         end
         data = (; g, y = positive)
-        check(lowered(gamma, data), data, (p, d) -> prior(p) +
+        check(lowered(gamma, data), data, (p, d) -> sum(logpdf.(Normal(0, 1), p.Z)) +
+            (reads_b ? logpdf(Normal(0, 1), p.b) : 0.0) +
             sum(logpdf.(Gamma(2.0, exp(element(p))), d.y)))
     end
 end

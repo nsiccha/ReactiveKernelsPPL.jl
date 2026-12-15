@@ -278,23 +278,29 @@ end
 
 @testset "a caller-owned law's arguments call model-module functions across fresh lowerings" begin
     # One joint latent per index, of `block_size(k[i])` values: 3 + 4 + 2
-    # coordinates beside `s`'s.
+    # coordinates beside `s`'s. Each cell's observation `near[i]` reads its
+    # latent, whose law reads `s`, so all of them are parameters.
     cell = quote
         s ~ LogNormal(0.0, 1.0)
         @plate for i in eachindex(k)
             z[i] ~ Block(block_size(k[i]), 0.0, s)
+            near[i] ~ Normal(sum(z[i]), 1.0)
         end
     end
     cell_prior(u) = logpdf(LogNormal(0.0, 1.0), exp(u[1])) +
         sum(logpdf.(Normal(0.0, exp(u[1])), u[2:end]))
-    # One model-level latent above `lower_of(k)` = 0.5.
+    # One model-level latent above `lower_of(k)` = 0.5, read by the
+    # observation `near`.
     model = quote
         z ~ Shifted(lower_of(k))
+        near ~ Normal(z, 1.0)
     end
     model_prior(u) = -(0.5 + exp(u[1]))
-    for (ast, data, total, prior) in ((cell, (; k = [2, 3, 1]), 10, cell_prior),
-            (model, (; k = 2), 1, model_prior))
-        lower() = bind_data(lower_rkppl(ast, data; mod = caller_law_namespace()), data)
+    for (ast, data, total, prior) in (
+            (cell, (; k = [2, 3, 1], near = zeros(3)), 10, cell_prior),
+            (model, (; k = 2, near = 0.5), 1, model_prior))
+        lower() = bind_data(lower_rkppl(ast, data; mod = caller_law_namespace(),
+            conditioned = (:near,)), data)
         first_plan = lower()
         built = build_kernel(first_plan)
         @test built.layout.total == total

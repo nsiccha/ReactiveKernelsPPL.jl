@@ -174,11 +174,14 @@ end
 @testset "integer bounds come from data" begin
     for declaration in (:(Binomial(n,p)), :(DiscreteUniform(0,n)),
             :(restricted(Bernoulli(p),0,n)))
+        # The observation `seen` reads `k`, so `k` is an integer parameter and
+        # its support bound `n` a free parameter.
         model = RKPPLModel(quote
             n ~ Normal(3,1)
             k ~ $declaration
+            seen ~ Normal(k,1)
         end, @__MODULE__)
-        @test_throws ContractValidationError bind_data(model(;p=0.4))
+        @test_throws ContractValidationError model(;p=0.4) | (;seen=0.5)
     end
 end
 

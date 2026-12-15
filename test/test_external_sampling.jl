@@ -206,13 +206,16 @@ end
     oracle = w -> -log(2pi)/2-(w[1]-0.2)^2/2 +
         sum(-log(2pi)/2-(x-w[1])^2/2 for x in y)
     _external_gradient(built, plan, u, oracle)
+    # The constant fragment reads nothing. `seen` reads `a`, so `a` is a parameter.
     constant_plan, constant_built = _external_built(quote
         a ~ Normal(0, 1)
         y ~ ExternalSamplingFixtures.foreign_constant()
-    end, Dict(:y=>y))
+        seen ~ Normal(a, 1)
+    end, Dict(:y=>y, :seen=>0.5))
     _external_gradient(constant_built, constant_plan, u,
         w -> -log(2pi)/2-w[1]^2/2 +
-            sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)))
+            sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, w[1]))
 end
 
 @testset "data-sized custom parameters and density-only RHS values" begin
@@ -232,24 +235,30 @@ end
             sum(-log(2pi)/2-(x-w[1])^2/2 for x in w[2:end]; init=0.0)
         _external_gradient(built, plan, u, oracle)
     end
+    # A density-only RHS value reads nothing. `seen` reads `a`, so `a` is a
+    # parameter here and in the whole-event model after the loop.
     for broadcast in (false, true)
         statement = broadcast ? :(y .~ ExternalSamplingFixtures.standard_normal) :
             :(y ~ ExternalSamplingFixtures.standard_normal)
         y = broadcast ? [0.1, -0.2] : 0.1
-        plan, built = _external_built(Expr(:block, :(a ~ Normal(0, 1)), statement), Dict(:y=>y))
+        plan, built = _external_built(Expr(:block, :(a ~ Normal(0, 1)), statement,
+            :(seen ~ Normal(a, 1))), Dict(:y=>y, :seen=>0.5))
         @test built.layout.total == 1
         reference = w -> -log(2pi)/2-w[1]^2/2 +
             (broadcast ? sum(ExternalSamplingFixtures.normal_lpdf.(y, 0.0)) :
-                ExternalSamplingFixtures.normal_lpdf(y, 0.0))
+                ExternalSamplingFixtures.normal_lpdf(y, 0.0)) +
+            ExternalSamplingFixtures.normal_lpdf(0.5, w[1])
         _external_gradient(built, plan, [0.2], reference)
     end
     # Whole-event observations do not acquire a parameter geometry or layout.
     plan, built = _external_built(quote
         a ~ Normal(0, 1)
         y ~ ExternalSamplingFixtures.PairSimplex()
-    end, Dict(:y=>[0.3, 0.7]))
+        seen ~ Normal(a, 1)
+    end, Dict(:y=>[0.3, 0.7], :seen=>0.5))
     @test built.layout.total == 1
-    @test _external_value(built, plan, [0.2], :likelihood) ≈ log(6*0.3*0.7)
+    @test _external_value(built, plan, [0.2], :likelihood) ≈ log(6*0.3*0.7) +
+        ExternalSamplingFixtures.normal_lpdf(0.5, 0.2)
 end
 
 @testset "custom RHS source replay and observation expressions" begin
@@ -356,7 +365,11 @@ end
     @test small.layout.total == 2
     @test original.columns[:N] == 2
     # Missing geometry is diagnosed before any statistical constructor runs.
-    @test_throws ArgumentError lower_rkppl(quote x ~ LogDensity(identity) end, ())
+    # `seen` reads `x`, so `x` is a parameter and needs a geometry.
+    @test_throws ArgumentError lower_rkppl(quote
+        x ~ LogDensity(identity)
+        seen ~ Normal(x, 1)
+    end, (; seen=0.5); conditioned=(:seen,))
     @test_throws ArgumentError sampling_logdensity(1, 0.0)
     @test_throws ContractValidationError _external_built(sized, Dict(:N=>-1))
     @test_throws ContractValidationError _external_built(sized, Dict(:N=>2.5))

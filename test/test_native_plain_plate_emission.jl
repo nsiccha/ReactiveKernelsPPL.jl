@@ -79,17 +79,22 @@ end
 end
 
 @testset "ordinary vector prior keeps scale-before-square behavior" begin
+    # The observation `seen` reads `beta`, so `beta` is a parameter. It reads
+    # `beta[2]`, which is 0.0 at the position below, as `seen` is: it adds
+    # logpdf(Normal(0, 1), 0.0) to the value and nothing to the gradient.
     m = @rkppl begin
         beta[1:2] .~ Normal.(0, 1e150)
+        seen ~ Normal(beta[2], 1.0)
     end
-    plan = bind_data(m())
+    plan = m() | (; seen = 0.0)
     built = build_kernel(plan)
     position = [1e160, 0.0]
     query = prepare_sampler(built, plan, position;
         backend=AutoEnzyme(;mode=Enzyme.Reverse))
     gradient = similar(position)
     value, _ = sampler_value_and_gradient!(query,gradient,position)
-    expected = sum(-0.5*(v/1e150)^2-log(1e150)-0.5log(2pi) for v in position)
+    expected = sum(-0.5*(v/1e150)^2-log(1e150)-0.5log(2pi) for v in position) -
+        0.5log(2pi)
     @test isfinite(value)
     @test value ≈ expected rtol=1e-12
     @test gradient ≈ [-1e-140, 0.0] rtol=1e-10

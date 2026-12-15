@@ -5,9 +5,9 @@ using DifferentiationInterface
 using Enzyme
 using Test
 
-function _scan_cap_sampler(program, data)
+function _scan_cap_sampler(program, data; conditioned = (:y,))
     plan = bind_data(lower_rkppl(program, Tuple(keys(data));
-        conditioned = (:y,)), data)
+        conditioned), data)
     built = build_kernel(plan)
     u = [0.2sin(i) for i in 1:built.layout.total]
     sampler = prepare_sampler(built, plan, u;
@@ -93,6 +93,8 @@ function _scan_cap_values(n, form; response = :normal, steps = n)
         :negative => :(-b .* h), :nested => :(b .* (h .+ x)),
         :product => :(h .* h), :alias => :(v))
     likelihood, ydata, law = _SCAN_CAP_RESPONSES[response]
+    # The observation `seen` reads `b`, so `b` is a parameter in every form,
+    # also where `mu` does not read it.
     program = quote
         b ~ Cauchy(0, 1)
         phi ~ Normal(0, 1)
@@ -107,11 +109,12 @@ function _scan_cap_values(n, form; response = :normal, steps = n)
         v = 2.0 .* h
         mu = $(expression[form])
         $likelihood
+        seen ~ Normal(b, 1.0)
     end
     y = [ydata(t) for t in 1:n]
     x = [0.2cos(t) for t in 1:n]
-    data = Dict{Symbol,Any}(:x => x, :y => y, :T => steps)
-    f = _scan_cap_sampler(program, data)
+    data = Dict{Symbol,Any}(:x => x, :y => y, :T => steps, :seen => 0.5)
+    f = _scan_cap_sampler(program, data; conditioned = (:y, :seen))
     parameter(u, name) = u[only(e for e in f.built.layout.entries
         if e.name === name).offset]
     zentry = only(e for e in f.built.layout.entries if e.kind === :scan)
@@ -119,7 +122,8 @@ function _scan_cap_values(n, form; response = :normal, steps = n)
         b, phi = parameter(u, :b), parameter(u, :phi)
         z = u[zentry.offset:(zentry.offset + zentry.size - 1)]
         trajectory = accumulate((h, e) -> phi * h + e, z)
-        lp = logpdf(Cauchy(), b) + logpdf(Normal(), phi) + sum(logpdf.(Normal(), z))
+        lp = logpdf(Cauchy(), b) + logpdf(Normal(), phi) + sum(logpdf.(Normal(), z)) +
+            logpdf(Normal(b, 1.0), 0.5)
         for t in eachindex(y)
             h = trajectory[length(trajectory) == 1 ? 1 : t]
             mu = form === :literal || form === :alias ? 2h :

@@ -36,7 +36,10 @@ function _plv_oracle(built, cols, kind, u)
     c = kind in (:varying, :latent) ? nt.c :
         kind === :constant ? fill(2.0, length(lv)) :
         [nt.a + 2(cols[:m][k] + nt.z[j]) for (j, k) in enumerate(lv)]
-    prior = logpdf(Normal(0, 2), nt.a) + sum(logpdf.(Normal(), nt.z))
+    # Under `:constant` no statement reads `z`, so `z` is a generated
+    # quantity, absent from the density.
+    prior = logpdf(Normal(0, 2), nt.a) +
+        (kind === :constant ? 0.0 : sum(logpdf.(Normal(), nt.z)))
     if kind === :varying
         prior += sum(logpdf(Normal(nt.a + cols[:m][k], exp(nt.z[j])), c[j])
             for (j, k) in enumerate(lv))

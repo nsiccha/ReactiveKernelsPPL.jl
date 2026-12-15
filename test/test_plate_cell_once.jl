@@ -170,12 +170,16 @@ function _pco_fixture(kind, n)
     bound = bind_data(lower_rkppl(ast, data; conditioned = (:y1, :y2),
         mod = @__MODULE__), data)
     built = build_kernel(bound)
+    # `b` reaches a likelihood term only through `lb`. Where no observation
+    # reads `lb`, `b` is a generated quantity: no coordinate and no prior.
+    fitted_b = kind in (:output_and_observation, :data_only_beside_live)
+    @test (:b in coordinate_names(built.layout)) == fitted_b
     q = kind === :level_outputs ? q0 : Base.structdiff(q0, NamedTuple{(:u,)})
     u = unconstrain(built.layout, q)
     function oracle(v)
         q = constrain(built.layout, v)
         l1, l2 = oracle_loc(d, q)
-        prior = logpdf(Normal(), q.a) + logpdf(Normal(), q.b) +
+        prior = logpdf(Normal(), q.a) + (fitted_b ? logpdf(Normal(), q.b) : 0.0) +
             logpdf(Exponential(1.0), q.s) +
             (haskey(q, :u) ? sum(logpdf.(Normal(), q.u)) : 0.0)
         prior + logjac(built.layout, v) + _pco_lik(y1, l1, q.s) + _pco_lik(y2, l2, q.s)

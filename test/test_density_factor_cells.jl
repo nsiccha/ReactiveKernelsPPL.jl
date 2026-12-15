@@ -22,13 +22,17 @@ end
         scale ~ Exponential(1.4)
         @plate for i in eachindex(means)
             z[i] ~ DensityCellLaw.Joint(means[i], scale)
+            seen[i] .~ Normal.(z[i], 1.0)
         end
     end
     emitted, reads = Int[], Int[]
     nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
     for J in (3, 103)
         means = [[0.2sin(i+j) for j in 1:mod1(i, 3)] for i in 1:J]
-        plan = bind_data(model(; means))
+        # Each cell's observation reads its `z[i]`, so `z` and `scale` are
+        # coordinates. The catalogue holds no event of an observation.
+        seen = [fill(0.5, length(m)) for m in means]
+        plan = model(; means) | (; seen)
         built = build_kernel(plan)
         u = [0.2sin(i) for i in 1:built.layout.total]
         catalogue = density_factors(built, plan)
@@ -49,13 +53,21 @@ end
         other_jacobian = select_factors(catalogue; kind = :log_jacobian, site = :z, entries = 3)
         different_cells = select_factors(catalogue, vcat(collect(selected), collect(other_jacobian)))
         combined_support = sort!(unique!(vcat(support, factor_support(other_jacobian; u0 = u))))
-        _check_density_structure(built, plan, different_cells, u, combined_support, reference)
+        # This law's Jacobian is the constant 0: its event's support names
+        # the cell's coordinates, and the query reads none of them.
+        _check_density_structure(built, plan, different_cells, u, combined_support, reference;
+            reads = support)
         q = prepare_query(built, plan, selected; u0 = u)
         push!(emitted, nodes(code_expr(q)))
         recording = DensityStructureReads(u, Int[])
         q(recording)
         push!(reads, length(recording.reads))
-        @test prepare_query(built, plan, select_factors(catalogue))(u) ≈
+        # The events are the priors and Jacobians: with the observations'
+        # densities they sum to the model's density.
+        cells = constrain(built.layout, u).z
+        observed = sum(-0.5log(2pi) - 0.5*(seen[i][j] - cells[i][j])^2
+            for i in eachindex(seen) for j in eachindex(seen[i]))
+        @test prepare_query(built, plan, select_factors(catalogue))(u) + observed ≈
             prepare_query(built, plan, :sampler)(u)
     end
     @test emitted[1] == emitted[2]
@@ -65,16 +77,18 @@ end
 @testset "factor selections are checked against the bound program" begin
     model = @rkppl begin
         z[1:J] .~ Normal.(means, 1.7)
+        seen ~ Normal(sum(z), 1.0)
     end
     means = [0.2, -0.1, 0.4]
-    plan = bind_data(model(; J = 3, means))
+    # The observation reads `z`, so it is a coordinate with a prior event.
+    plan = model(; J = 3, means) | (; seen = 0.5)
     built = build_kernel(plan)
     catalogue = density_factors(built, plan)
     selected = select_factors(catalogue; site = :z, entries = 2)
-    equivalent = bind_data(model(; J = 3, means = copy(means)))
+    equivalent = model(; J = 3, means = copy(means)) | (; seen = 0.5)
     @test prepare_query(build_kernel(equivalent), equivalent, selected)(zeros(3)) ≈
         prepare_query(built, plan, selected)(zeros(3))
-    changed = bind_data(model(; J = 3, means = means .+ 1))
+    changed = model(; J = 3, means = means .+ 1) | (; seen = 0.5)
     @test_throws ContractValidationError prepare_query(build_kernel(changed), changed, selected)
     malformed = FactorSelection(catalogue, [DensityFactor(:prior, :z, 4)])
     @test_throws ArgumentError prepare_query(built, plan, malformed)

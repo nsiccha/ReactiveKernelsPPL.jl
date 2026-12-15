@@ -3304,7 +3304,9 @@ function _statement_value_reads!(out::Set{Symbol}, ex::Expr)
         ex.args[1] isa Expr && _statement_value_reads!(out, ex.args[1])
         foreach(a -> _statement_value_reads!(out, a), ex.args[2:end])
     elseif ex.head === :. && length(ex.args) == 2
-        ex.args[2] isa QuoteNode && _statement_value_reads!(out, ex.args[1])
+        # A field read, or a broadcast call: its arguments, and the callable
+        # where an expression constructs it (`K(mu, s).logpdf.(x)`).
+        (ex.args[2] isa QuoteNode || ex.args[1] isa Expr) && _statement_value_reads!(out, ex.args[1])
         ex.args[2] isa Expr && foreach(a -> _statement_value_reads!(out, a),
             (ex.args[2]::Expr).args)
     elseif ex.head === :kw
@@ -3324,12 +3326,18 @@ end
 function _closure_reads(lambda::Expr)
     params = lambda.args[1]
     bound = Set{Symbol}()
+    reads = Set{Symbol}()
     for p in (Meta.isexpr(params, :tuple) ? params.args : Any[params])
+        # A default value reads the enclosing names.
+        if p isa Expr && p.head in (:(=), :kw) && length(p.args) == 2
+            _statement_value_reads!(reads, p.args[2])
+            p = p.args[1]
+        end
         Meta.isexpr(p, :(::)) && (p = p.args[1])
         p isa Symbol && push!(bound, p)
     end
     _assigned_names!(bound, lambda.args[2])
-    return setdiff!(_statement_value_reads!(Set{Symbol}(), lambda.args[2]), bound)
+    return setdiff!(_statement_value_reads!(reads, lambda.args[2]), bound)
 end
 
 # Locals a body assigns, outside its nested cells.

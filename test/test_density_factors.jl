@@ -16,8 +16,11 @@ end
         joint[1:2] ~ MvNormalCholesky(means, F)
         concentration = [exp(location), 1.5, 2.0]
         simplex ~ Dirichlet(concentration)
+        seen ~ Normal(sum(joint) + sum(simplex), 1.0)
     end
-    plan = bind_data(model(; F = [1.2 0.0; 0.3 0.8]))
+    # The observation reads `joint` and `simplex`, whose laws read `location`,
+    # so all three are coordinates. The catalogue holds no event of an observation.
+    plan = model(; F = [1.2 0.0; 0.3 0.8]) | (; seen = 0.5)
     built = build_kernel(plan)
     u = collect(unconstrain(built.layout, (; location = 0.2,
         joint = [0.4, -0.1], simplex = [0.2, 0.3, 0.5])))
@@ -44,12 +47,18 @@ end
     @test factor_support(c, only(joint); u0 = u) == joint_support
     selected = select_factors(c)
     q = prepare_query_ad(prepare_ad, built, plan, selected, _FACTOR_REVERSE, u)
+    # The events are the priors and Jacobians: with the observation's density
+    # they sum to the model's density.
+    likelihood = prepare_query_ad(prepare_ad, built, plan, :likelihood, _FACTOR_REVERSE, u)
     sampler = prepare_query_ad(prepare_ad, built, plan, :sampler, _FACTOR_REVERSE, u)
     for point in (u, u .+ 0.12)
         value, gradient = ad_value_and_gradient(q, point)
+        observed, observed_gradient = ad_value_and_gradient(likelihood, point)
         target, target_gradient = ad_value_and_gradient(sampler, point)
-        @test value ≈ target
-        @test gradient ≈ target_gradient
+        values = constrain(built.layout, point)
+        @test observed ≈ _factor_normal(0.5, sum(values.joint) + sum(values.simplex), 1.0)
+        @test value + observed ≈ target
+        @test gradient + observed_gradient ≈ target_gradient
         h = 1e-5
         value_query = prepare_query(built, plan, selected; u0 = point)
         finite_difference = map(eachindex(point)) do i
@@ -72,11 +81,14 @@ Base.getindex(v::FactorReadVector, i::Int) = (push!(v.reads, i); v.values[i])
         z[1:J] .~ Normal.(center, scale)
         bounded[1:J] .~ Uniform.(-2.0, 3.0)
         y .~ Normal.(z[group], 0.9)
+        seen ~ Normal(sum(bounded), 1.0)
     end, @__MODULE__)
     emitted, reads = Int[], Int[]
     for J in (3, 301)
         data = (; group = [1, 2], y = [0.2, -0.1])
-        plan = model(; J, group = data.group) | (; data.y)
+        # The observation `seen` reads `bounded`, so `bounded` is a coordinate
+        # as `z` is. The catalogue holds no event of an observation.
+        plan = model(; J, group = data.group) | (; data.y, seen = 0.5)
         built = build_kernel(plan)
         u = collect(unconstrain(built.layout, (; center = 0.2, scale = 0.8,
             z = fill(0.4, J), bounded = fill(0.6, J))))
@@ -198,8 +210,11 @@ end
         upper = center + width
         bounded ~ Uniform(center, upper)
         unrelated[1:50] .~ Normal.(1.0, 2.0)
+        seen ~ Normal(bounded + sum(unrelated), 1.0)
     end
-    plan = bind_data(model())
+    # The observation reads `bounded` and `unrelated`, so they and the bounds'
+    # parents `center` and `width` are coordinates.
+    plan = model() | (; seen = 0.5)
     built = build_kernel(plan)
     u = collect(unconstrain(built.layout, (; center = 0.2, width = 1.1,
         bounded = 0.6, unrelated = zeros(50))))

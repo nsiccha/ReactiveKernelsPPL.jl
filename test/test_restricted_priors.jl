@@ -3,7 +3,7 @@ import Distributions as D
 
 function _restriction_check(expr, data, values, density; normalized=nothing)
     before = deepcopy(data)
-    observed = haskey(data, :y) ? (:y,) : ()
+    observed = Tuple(n for n in (:y, :seen) if haskey(data, n))
     plan = bind_data(lower_rkppl(expr, data; conditioned=observed), data)
     built = build_kernel(plan)
     u = unconstrain(built.layout, values)
@@ -139,20 +139,23 @@ end
 
 @testset "restriction observes, pins and retains array domains" begin
     for observed in (-0.1, 0.4, 1.1)
+        # `seen` reads `a`, so `a` is the model's one coordinate.
         model = @rkppl begin
             x ~ restricted(Normal(0, 1), 0, 1)
             a ~ Normal(0, 1)
+            seen ~ Normal(a, 1.0)
         end
-        p = model() | (; x=observed)
+        p = model() | (; x=observed, seen=0.5)
         b = build_kernel(p)
         u = [0.2]
+        likelihood = D.logpdf(D.Normal(0.2, 1.0), 0.5)
         expected = 0 <= observed <= 1 ? D.logpdf(D.Normal(), observed) +
-            D.logpdf(D.Normal(), 0.2) : -Inf
+            D.logpdf(D.Normal(), 0.2) + likelihood : -Inf
         @test Base.invokelatest(prepare_query(b, p, :sampler), u) ≈ expected
-        pinned = model(;x=observed) | NamedTuple()
+        pinned = model(;x=observed) | (; seen=0.5)
         pb = build_kernel(pinned)
         @test Base.invokelatest(prepare_query(pb, pinned, :sampler), u) ≈
-            D.logpdf(D.Normal(), 0.2)
+            D.logpdf(D.Normal(), 0.2) + likelihood
     end
     for n in (0, 3, 9)
         expr = quote
@@ -218,11 +221,15 @@ end
             x[1:3] .~ restricted.($wrapper.(2 * s), 0.2, 2)
         end, (;), values, q -> D.logpdf(D.Exponential(1), q.s) +
             sum(D.logpdf.(base(0, 2q.s), q.x)) + 3log(2))
+        # A normalized `truncated` law is no likelihood term: `seen` reads
+        # `s` and `x`, so they are parameters.
         _restriction_check(quote
             s ~ Exponential(1)
             x[1:3] .~ truncated.($wrapper.(2 * s), 0.2, 2)
-        end, (;), values, q -> D.logpdf(D.Exponential(1), q.s) +
-            sum(D.logpdf.(D.truncated(base(0, 2q.s), 0.2, 2), q.x)))
+            seen ~ Normal(s + sum(x), 1.0)
+        end, (; seen=0.5), values, q -> D.logpdf(D.Exponential(1), q.s) +
+            sum(D.logpdf.(D.truncated(base(0, 2q.s), 0.2, 2), q.x)) +
+            D.logpdf(D.Normal(q.s + sum(q.x), 1.0), 0.5))
     end
     # refused: `truncated` divides by the base mass inside the bounds, which an
     # improper `Flat()` lacks; `restricted.(Flat.(), lo, hi)` is the flat kernel.

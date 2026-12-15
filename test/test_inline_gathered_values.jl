@@ -19,6 +19,9 @@ const y = [0.1, -0.4, 1.1, 0.6, -0.2, 0.5]
 
 passthrough(v) = v
 
+# The law on `total`, a value the model defines, is a likelihood term that
+# reads every declared site, so each is a parameter with its prior whichever
+# sites a shape's location reads.
 const PRIORS = (
     :(a ~ Normal(0, 1)),
     :(s ~ Exponential(1)),
@@ -28,6 +31,8 @@ const PRIORS = (
     :(Z[levels(g), 1:2] .~ Normal.(0, 1)),
     :(L ~ LKJCholesky(2, 2.0)),
     :(v[unique(gi)] .~ Normal.(0, 1)),
+    :(total = a + s + sum(tau) + sum(z) + sum(w) + sum(Z) + sum(L) + sum(v)),
+    :(total ~ Normal(0, 1)),
 )
 
 prior(p) = logpdf(Normal(0, 1), p.a) + logpdf(Exponential(1), p.s) +
@@ -35,6 +40,9 @@ prior(p) = logpdf(Normal(0, 1), p.a) + logpdf(Exponential(1), p.s) +
     sum(logpdf.(Normal(0, 1), p.w)) + sum(logpdf.(Normal(0, 1), p.Z)) +
     logpdf(LKJCholesky(2, 2.0), Cholesky(LowerTriangular(p.L))) +
     sum(logpdf.(Normal(0, 1), p.v))
+
+total_value(p) = p.a + p.s + sum(p.tau) + sum(p.z) + sum(p.w) + sum(p.Z) +
+    sum(p.L) + sum(p.v)
 
 # Independent level lookup: the position of each label in `levels(g)`.
 code(d) = indexin(d.g, sort(unique(d.g)))
@@ -111,7 +119,7 @@ function check(bound, data, location)
     target(u) = begin
         p = constrain(built.layout, u)
         prior(p) + sum(logpdf.(Normal.(location(p, data), 1.0), data.y)) +
-            logjac(built.layout, u)
+            logpdf(Normal(0, 1), total_value(p)) + logjac(built.layout, u)
     end
     u = [0.3sin(1.3i) for i in 1:built.layout.total]
     saved = copy(u)
