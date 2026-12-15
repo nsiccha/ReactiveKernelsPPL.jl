@@ -2679,9 +2679,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # declared, its uses stay typed (an untyped `union(data, …)` takes Base's
     # vector path, which a package adding `lastindex` invalidates).
     data::Set{Symbol} = input_data
+    plate_data_locals = _PlateDataLocals()
     sample, factors, det, plate_ctx, plate_specs, scans, joints, cell_broadcasts,
         cell_priors, cell_latents, cell_geometries =
-        _partition_statements(ast, data; array_entries, mod)
+        _partition_statements(ast, data; array_entries, mod, plate_data_locals)
     sample, factors = _vector_density_factors(sample, factors, det, data,
         plate_specs, scans, intersect(observing, data))
     # A vector factor conditioned by name enters `likelihood`, as a
@@ -3414,8 +3415,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
             if k in indexed_observations || k in indexed_external),
         named_values, factors = factor_params, cell_priors, cell_latents,
         cell_geometries)
-    isempty(nested_broadcasts) && isempty(observation_names) ||
-        (plan = _with(plan; nested_broadcasts, observation_names))
+    isempty(nested_broadcasts) && isempty(observation_names) && isempty(plate_data_locals) ||
+        (plan = _with(plan; nested_broadcasts, observation_names, plate_data_locals))
     isempty(ctx.number_arguments) ||
         (plan = _with(plan; number_arguments = ctx.number_arguments))
     _confirm_whole_value_data(plan, rawdata; whole)
@@ -6153,6 +6154,7 @@ _refuse_retired_panel_sample(st) = st isa Expr && _is_retired_panel_sample(st) &
     _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
 
 function _partition_statements(ast::Expr, data::Set{Symbol};
+        plate_data_locals = _PlateDataLocals(),
         array_entries::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
     sample = SampleStmt[]
     factors = SampleStmt[]
@@ -6176,7 +6178,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     cell_geometries = Dict{Symbol,CellGeometry}()
     args, plate_ctx, plate_params = _expand_plates(ast.args, data;
         broadcasts = cell_broadcasts, array_entries, cell_priors, cell_latents,
-        cell_geometries, mod)
+        cell_geometries, mod, plate_data_locals)
     joint_declarations = _joint_factor_declarations(args, data)
     # Defined names, collected before lowering so the checks below admit
     # forward references. The scan never throws — the main loop below owns
@@ -7544,6 +7546,7 @@ end
 # plate context: `(lhs, line, bare-symbols)` per spliced statement for
 # the post-analysis whole-vector check.
 function _expand_plates(args, data::Set{Symbol};
+        plate_data_locals = _PlateDataLocals(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         array_entries::Set{Symbol} = Set{Symbol}(),
         cell_priors::Vector{Symbol} = Symbol[],
@@ -7580,6 +7583,7 @@ function _expand_plates(args, data::Set{Symbol};
         if arg isa Expr && arg.head === :macrocall && !isempty(arg.args) &&
                 arg.args[1] === Symbol("@plate") && length(arg.args) == 3
             # Ordinary indexed plates lower over their authored range.
+            source_loop = _plate_loop(arg)
             pl = line
             if length(arg.args) >= 2 && arg.args[2] isa LineNumberNode
                 pl = arg.args[2].line
@@ -7620,9 +7624,14 @@ function _expand_plates(args, data::Set{Symbol};
             end
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
+            data_locals = Dict{Symbol,Symbol}()
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
                 names = value_names, scalars = _scalar_parameter_names(args),
-                prior_defs)
+                prior_defs, data_locals)
+            if !isempty(data_locals)
+                push!(plate_data_locals, source_loop => Dict(
+                    get(locals, n, n) => col for (n, col) in data_locals))
+            end
             _array_entry_values!(arrays, definitions)
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
@@ -7727,6 +7736,7 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
 end
 
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
+        data_locals = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         scalars::Set{Symbol} = Set{Symbol}(), prior_defs::Set{Symbol} = Set{Symbol}())
@@ -7789,13 +7799,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
-            plate_defs; scalars, prior_defs)
+            plate_defs; scalars, prior_defs, data_locals)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -8149,6 +8159,7 @@ end
 # Partial observation loops compute their arguments inside retained RK cells.
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
+        data_locals = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         prior_defs::Set{Symbol} = Set{Symbol}(),
@@ -8372,7 +8383,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx;
             prior_defs))
     end
-    _emit_cell_values!(out, values, plate_defs)
+    _emit_cell_values!(out, values, plate_defs, data_locals)
     return out, ctx, params
 end
 
@@ -8686,6 +8697,7 @@ _has_crossed_cell_index(ex) = ex isa Expr &&
 # columns (`y[i] ~ Normal(r1[i], s)`) and lower as in a scalar plate.
 function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
         plate_defs::Set{Symbol}; scalars::Set{Symbol} = Set{Symbol}(),
+        data_locals = Dict{Symbol,Symbol}(),
         prior_defs::Set{Symbol} = Set{Symbol}())
     axis = rkind[1] === :levels ? rkind[2] : nothing
     indices = axis === nothing ? _plate_index_values(rkind) : nothing
@@ -8798,7 +8810,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
         append!(out, _desugar_cell_sample(c, ivar, rkind, line, data,
             plate_defs, ctx, params, pidx; prior_defs))
     end
-    _emit_cell_values!(out, values, plate_defs)
+    _emit_cell_values!(out, values, plate_defs, data_locals)
     return out, ctx, params
 end
 
@@ -8873,7 +8885,7 @@ function _cell_value!(out, values::_CellValues, name::Symbol, locals, rhs;
     return name
 end
 
-function _emit_cell_values!(out, values::_CellValues, plate_defs)
+function _emit_cell_values!(out, values::_CellValues, plate_defs, data_locals)
     (; ivar, axis, indices, data, entries, statements) = values
     # Keep every named value on the dependency path to its consumers. A
     # shared tuple made before HAVE is known can otherwise copy a public
@@ -8971,6 +8983,7 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs)
     for k in reverse(eachindex(statements))
         haskey(holding, k) && continue
         columns[k] in needed || continue
+        dataonly[k] && (data_locals[first(statements[k])] = columns[k])
         push!(plate_defs, columns[k])
         push!(private, column(columns[k], statements[1:k-1], last(statements[k])))
     end

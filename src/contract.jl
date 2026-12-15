@@ -1210,7 +1210,12 @@ function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
     end
 end
 
-# The expanded author program is used only by native random queries. Density
+# A retained plate's local names, before scoping, and the data columns
+# lowering assigned them. Keep the loop with its bindings: distinct plates
+# can reuse both the iteration variable and every local name.
+const _PlateDataLocals = Vector{Pair{Expr,Dict{Symbol,Symbol}}}
+
+# The expanded author program is used by shape checks and native random queries. Density
 # planning, row counts and the numerical build cache do not read this field.
 struct _DrawSource
     model::Expr
@@ -1323,6 +1328,7 @@ struct StructuralPlan
     number_arguments::Vector{Pair{Symbol,String}}
     # Internal selected response columns retain their authored public names.
     observation_names::Dict{Symbol,Symbol}
+    plate_data_locals::_PlateDataLocals
 
     # Every entry point, including the all-fields copy used by `_with`,
     # sees complete response metadata before interpreting a range. A mi
@@ -1334,7 +1340,7 @@ struct StructuralPlan
             cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
             cell_geometries, data_values, documentation, marginalized_integers,
             nested_broadcasts, draw_source, number_arguments,
-            observation_names = Dict{Symbol,Symbol}())
+            observation_names = Dict{Symbol,Symbol}(), plate_data_locals = _PlateDataLocals())
         return new(_canonical_response_ranges(responses), predictors,
             population_priors, parameters, assignments, derived, columns, n_obs,
             roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
@@ -1343,7 +1349,7 @@ struct StructuralPlan
             external_observations, cell_broadcasts, named_values, factors, cell_priors,
             frozen, cell_latents, cell_geometries, data_values, documentation,
             marginalized_integers, _plan_symbols(nested_broadcasts), draw_source, number_arguments,
-            observation_names)
+            observation_names, plate_data_locals)
     end
 end
 
@@ -2186,7 +2192,7 @@ const _MULTI_AXIS_SLOTS = (:responses, :predictors, :population_priors,
     :array_parameters, :indexed_observations, :external_observations,
     :cell_broadcasts, :named_values, :factors, :cell_priors, :frozen,
     :cell_latents, :cell_geometries, :data_values, :draw_source, :documentation, :marginalized_integers, :nested_broadcasts,
-    :number_arguments, :observation_names)
+    :number_arguments, :observation_names, :plate_data_locals)
 
 # Observation-shaped values and their data dependencies. Parameters sized
 # by levels or coefficient width are shared values, so their priors do not
@@ -2597,7 +2603,7 @@ function _read_only_by_selection(plan::StructuralPlan, name::Symbol)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :responses, :external_observations,
             :indexed_observations, :cell_broadcasts, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         visit(getfield(plan, f))
     end
     for r in plan.responses, f in fieldnames(LikelihoodSpec)
@@ -3299,35 +3305,33 @@ _external_event_span(plan, p) =
 # only they read (`_emit_cell_values!`). Guard those producers at binding and
 # generation; public value definitions and latent prior arguments retain their
 # ordinary evaluation.
-function _guard_missing_observation_argument(name, ex, plan, columns)
-    indices = _selected_plate_indices(ex)
-    indices === nothing && return ex
+function _observation_argument_presence(name, indices, plan, columns)
+    indices === nothing && return nothing
     private(n) = Base.isgensym(n) && occursin("_rkppl_selected", String(n))
     shared = _is_shared_observed_local(name)
     # Location extraction can retain the private argument as an OffsetTerm
     # reading a synthetic column, instead of keeping its plate in the term.
     shared || private(name) || any(p -> private(p.name) &&
-        any(t -> name in t.columns, p.terms), plan.predictors) || return ex
+        any(t -> name in t.columns, p.terms), plan.predictors) || return nothing
     # A cell local that only observation arguments read is skipped where all
     # of their observations are: an argument's plate reads the local whole,
     # so the observations are those of the arguments it feeds.
     targets = Set{Symbol}([name])
     if shared || _is_observed_cell_local(name)
         targets = _observed_local_arguments(plan, name, columns)
-        (targets === nothing || isempty(targets)) && return ex
+        (targets === nothing || isempty(targets)) && return nothing
     end
     readers = [r for r in plan.responses if
         !isdisjoint(targets, _response_reads(plan, r, targets))]
-    isempty(readers) && return ex
     present = nothing
     for r in readers
-        r.range isa Expr || return ex
+        r.range isa Expr || return nothing
         rows = _response_range_indices(columns, r)
         # Resolved module calls spell Base.eachindex, while the response
         # range retains eachindex. Compare their ordinary bound indices.
-        collect(_eval_value_expr(indices, n -> columns[n], r.label)) == rows || return ex
+        collect(_eval_value_expr(indices, n -> columns[n], r.label)) == rows || return nothing
         value = get(columns, r.response, nothing)
-        value isa AbstractArray || return ex
+        value isa AbstractArray || return nothing
         maskname = _observed_mask_name(r.response)
         # A bound response's presence is its mask column, which the program
         # reads (a data value, never a constant spliced into the program). A
@@ -3336,13 +3340,20 @@ function _guard_missing_observation_argument(name, ex, plan, columns)
         selected = if haskey(columns, maskname)
             Expr(:ref, maskname, indices, r.range.args[3:end]...)
         else
-            Missing <: eltype(value) || return ex
+            Missing <: eltype(value) || return nothing
             QuoteNode(Array(_untyped(broadcast)(!ismissing, value)[rows, r.range.args[3:end]...]))
         end
         present = present === nothing ? selected :
             Expr(:call, GlobalRef(Base, :broadcast), GlobalRef(Base, :|), present, selected)
     end
-    shared && return _present_rows_plate(ex, indices, present)
+    return present
+end
+
+function _guard_missing_observation_argument(name, ex, plan, columns)
+    indices = _selected_plate_indices(ex)
+    present = _observation_argument_presence(name, indices, plan, columns)
+    present === nothing && return ex
+    _is_shared_observed_local(name) && return _present_rows_plate(ex, indices, present)
     # The skipped arm's value is never read: the density is guarded by the
     # same presence. A live argument is computed from the Float64 packed
     # parameters, so its skipped arm is a Float64 zero and the cell stays
@@ -3826,7 +3837,7 @@ function _uncached_label_only_columns(plan::StructuralPlan)
     for f in fieldnames(StructuralPlan)
         f in (:columns, :roles, :n_obs, :submodel_scopes, :cell_broadcasts,
             :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         visit(getfield(plan, f))
     end
     return setdiff!(labels, numeric)
@@ -9560,7 +9571,7 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
             :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -9618,7 +9629,7 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     for f in fieldnames(StructuralPlan)
         f in (:columns, :n_obs, :roles, :submodel_scopes, :cell_broadcasts,
             :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         _drop_held_names!(unused, getfield(plan, f))
     end
     defs = Pair{Symbol,Any}[a.name => a.expr for a in plan.assignments]
@@ -9736,7 +9747,7 @@ function _uncached_model_level_inputs(plan::StructuralPlan, raw::AbstractSet{Sym
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :n_obs, :roles,
             :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         if f === :parameters
             for p in plan.parameters
                 p.family === :external && p.name in plan.conditioned && continue
@@ -10164,7 +10175,7 @@ function _uncached_bound_value_inputs(plan::StructuralPlan)
     seen = Base.IdSet{Any}()
     for f in fieldnames(StructuralPlan)
         f in (:columns, :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names) && continue
+            :number_arguments, :observation_names, :plate_data_locals) && continue
         _collect_bound_value_inputs!(found, getfield(plan, f), seen)
     end
     return found
