@@ -69,12 +69,12 @@ A slice of the label set `S` has the log density
 
 - the sum of the cells labelled in `S`, plus
 - every authored prior and coordinate-Jacobian term ([`density_factors`](@ref))
-  that owns a packed coordinate those cells reach, with the coordinates those
-  terms read added in turn until nothing new is reached. Each term counts once,
-  however many labels reach it.
+  that owns a packed coordinate those cells reach. Add each term's owned
+  coordinates and [`factor_support`](@ref) in turn until nothing new is
+  reached. Each term counts once, however many labels reach it.
 
-Its coordinates, [`slice_coordinates`](@ref), are exactly the coordinates that
-density reads. Nothing outside them is read or differentiated, and cells of
+The resulting [`slice_coordinates`](@ref) cover every coordinate the density
+may read. Nothing outside them is read or differentiated, and cells of
 other labels are not evaluated. Hyperparameters such as a group scale join the
 slice through the priors that read them, and a joint law or coupled transform
 stays whole: if a slice reaches one of its coordinates, all of them join.
@@ -85,7 +85,7 @@ matched by [`coordinate_identities`](@ref). It differs where the whole binding
 changes a slice's terms: a joint law over every unit, or a data-derived value
 computed from all rows (for example a frame centred on all sites).
 
-An authored density that owns no coordinate and reads coordinates both inside
+An authored density that owns no coordinate and has support both inside
 and outside a slice cannot be assigned to it, and that slice is refused with a
 `ContractValidationError` naming the density.
 
