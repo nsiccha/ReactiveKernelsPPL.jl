@@ -154,15 +154,19 @@ end
 @testset "Normal truncated priors use the same finite log normalizer" begin
     for (lo, hi) in ((38.5, 40.5), (-42., -40.), (40., Inf), (-Inf, -40.))
         x = isfinite(lo) && isfinite(hi) ? (lo+hi)/2 : isfinite(lo) ? lo+1 : hi-1
+        # The observation `seen` reads `x`, and `x` reads `m`, so both are
+        # parameters. Observed at `x` itself, it adds the standard Normal
+        # density at zero, `-log(2pi)/2`, and nothing to the `m` gradient.
         expr = quote
             m ~ Normal(0., 10.)
             x ~ truncated(Normal(m, 1.), $lo, $hi)
+            seen ~ Normal(x, 1.)
         end
-        k, u = _tail_query(expr, NamedTuple(), (; m=0., x); conditioned=())
+        k, u = _tail_query(expr, (; seen=x), (; m=0., x); conditioned=(:seen,))
         mass, gm, _ = _normal_interval_reference(lo, hi, 0., 1.)
         # The truncation transform is the only additional Jacobian.
         jac = isfinite(lo) && isfinite(hi) ? log(hi-lo)-log(4) : 0.0
-        expected = -log(2pi)-log(10)-x^2/2-mass+jac
+        expected = -log(2pi)-log(10)-x^2/2-mass+jac-log(2pi)/2
         Base.invokelatest() do
             @test k(u) ≈ expected atol=3e-12
             g = only(Enzyme.gradient(Enzyme.Reverse, k, u))

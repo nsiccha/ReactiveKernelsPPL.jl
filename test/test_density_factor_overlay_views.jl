@@ -154,8 +154,12 @@ end
         field[1:mesh.ncoordinates] ~ OverlayViewField(spatial_length, temporal_length, L, mesh)
         tau[1:1] .~ Normal.(0.0, 1.0)
         z[1:4] .~ Normal.(0.0, 1.0)
+        seen ~ Normal(sum(field) + sum(tau) + sum(z), 1.0)
     end
-    plan = bind_data(model(; N = 4, T = 4, L = [1.0;;]))
+    # The observation reads `field`, `tau` and `z`, so they and the lengths the
+    # field's law reads are coordinates. The catalogue holds no event of an
+    # observation, so the selection below is every prior and Jacobian.
+    plan = model(; N = 4, T = 4, L = [1.0;;]) | (; seen = 0.5)
     built = build_kernel(plan)
     u = 0.1 .* sin.(1:built.layout.total)
     original = copy(u)

@@ -423,28 +423,31 @@ end
     end
 
     # Bare bound data columns match their named twins and Distributions oracles.
+    # The response reads only data; the scalar observation `seen` reads `a`, so
+    # `a` is the one parameter, with its prior.
     r_data = [0.8, 1.5, 2.2, 1.1, 3.0]
     p_data = [0.2, 0.7, 0.4, 0.85, 0.5]
     u1 = [0.25]
     for (name, bare_ast, named_ast, data, obs, ll) in (
         ("Poisson data",
-            :(begin a ~ Normal(0, 1); y .~ Poisson.(r_data) end),
-            :(begin a ~ Normal(0, 1); r = r_data; y .~ Poisson.(r) end),
-            (; r_data), (; y = y_cnt), sum(logpdf.(Poisson.(r_data), y_cnt))),
+            :(begin a ~ Normal(0, 1); y .~ Poisson.(r_data); seen ~ Normal(a, 1.0) end),
+            :(begin a ~ Normal(0, 1); r = r_data; y .~ Poisson.(r); seen ~ Normal(a, 1.0) end),
+            (; r_data), (; y = y_cnt, seen = 0.5), sum(logpdf.(Poisson.(r_data), y_cnt))),
         ("Bernoulli data",
-            :(begin a ~ Normal(0, 1); b .~ Bernoulli.(p_data) end),
-            :(begin a ~ Normal(0, 1); p = p_data; b .~ Bernoulli.(p) end),
-            (; p_data), (; b = y_bin), sum(logpdf.(Bernoulli.(p_data), y_bin))),
+            :(begin a ~ Normal(0, 1); b .~ Bernoulli.(p_data); seen ~ Normal(a, 1.0) end),
+            :(begin a ~ Normal(0, 1); p = p_data; b .~ Bernoulli.(p); seen ~ Normal(a, 1.0) end),
+            (; p_data), (; b = y_bin, seen = 0.5), sum(logpdf.(Bernoulli.(p_data), y_bin))),
         ("Binomial data",
-            :(begin a ~ Normal(0, 1); k .~ Binomial.(trials, p_data) end),
-            :(begin a ~ Normal(0, 1); p = p_data; k .~ Binomial.(trials, p) end),
-            (; trials, p_data), (; k = y_cnt), sum(logpdf.(Binomial.(trials, p_data), y_cnt))),
+            :(begin a ~ Normal(0, 1); k .~ Binomial.(trials, p_data); seen ~ Normal(a, 1.0) end),
+            :(begin a ~ Normal(0, 1); p = p_data; k .~ Binomial.(trials, p); seen ~ Normal(a, 1.0) end),
+            (; trials, p_data), (; k = y_cnt, seen = 0.5), sum(logpdf.(Binomial.(trials, p_data), y_cnt))),
     )
         @testset "data column: $name" begin
             bare = _slf_eval(bare_ast, data, obs, u1)
             named = _slf_eval(named_ast, data, obs, u1; check_ad = false)
             @test only(bare.plan.responses).link === IdentityLink
-            oracle(v) = logpdf(Normal(0, 1), only(v)) + ll
+            oracle(v) = logpdf(Normal(0, 1), only(v)) + ll +
+                logpdf(Normal(only(v), 1.0), 0.5)
             _slf_check(bare, oracle, u1)
             @test bare.val ≈ named.val rtol = 1e-13 atol = 1e-14
         end

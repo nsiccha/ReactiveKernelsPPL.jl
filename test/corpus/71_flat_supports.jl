@@ -4,6 +4,6 @@ begin
     b ~ Normal(0, 1)
     mu = a .+ b .* x
     s ~ Exponential(1)
-    y .~ Normal.(mu, s)
     u ~ Uniform(0,100)
+    y .~ Normal.(mu .+ u, s)
 end

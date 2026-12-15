@@ -69,16 +69,22 @@ logistic(u) = inv(1 + exp(-u))
 end
 
 @testset "a Student-t array prior with shared degrees of freedom" begin
+    # The observations `seen` read `lambda` cell by cell, so its cells are
+    # parameters with their prior. Each adds its own term and that term's
+    # derivative.
     scales = @rkppl begin
         lambda[1:K] .~ restricted.(StudentT.(nu, 0, 1), 0, Inf)
+        seen .~ Normal.(lambda, 1.0)
     end
     reference(nu, u) = sum(x -> logpdf(TDist(nu), exp(x)) + x, u; init = 0.0)
     derivative(nu, u) = 1 - (nu + 1) * exp(2u) / (nu + exp(2u))
+    observed(u) = sum(x -> logpdf(Normal(exp(x), 1.0), 0.5), u; init = 0.0)
+    observed_derivative(u) = (0.5 .- exp.(u)) .* exp.(u)
     structures = Int[]
     compiled_types = Any[]
     for (nu, K) in ((3.0, 5), (3.0, 50), (7.5, 1), (3.0, 0))
         points = ([0.4 * sin(i) for i in 1:K], [-0.3 * cos(i) for i in 1:K])
-        q, results = evaluations(scales(; K, nu), points)
+        q, results = evaluations(scales(; K, nu) | (; seen = fill(0.5, K)), points)
         @test special_calls(q) == 0
         if K in (5, 50)
             expr = Base.remove_linenums!(deepcopy(code_expr(q.kernel)))
@@ -87,23 +93,26 @@ end
             @test occursin("for ", sprint(print, expr))
         end
         for (u, value, g) in results
-            @test value ≈ reference(nu, u)
-            @test g ≈ derivative.(nu, u)
+            @test value ≈ reference(nu, u) + observed(u)
+            @test g ≈ derivative.(nu, u) .+ observed_derivative(u)
         end
     end
     # Increasing the live plate extent retains iteration in RK's emitted
     # primal instead of copying its cell body for each data element.
     @test structures[1] == structures[2]
     @test compiled_types[1] === compiled_types[2]
-    # Degrees of freedom that are a parameter keep the normalizer.
+    # Degrees of freedom that are a parameter keep the normalizer. `seen`
+    # reads `lambda`, whose law reads `nu`, so both are parameters.
     free = @rkppl begin
         nu ~ LogNormal(1, 0.5)
         lambda[1:K] .~ restricted.(StudentT.(nu, 0, 1), 0, Inf)
+        seen ~ Normal(sum(lambda), 1.0)
     end
     u = [log(3.0), -0.5, 0.25]
-    q, ((_, value, _),) = evaluations(free(; K = 2), (u,))
+    q, ((_, value, _),) = evaluations(free(; K = 2) | (; seen = 0.5), (u,))
     @test special_calls(q) > 0
-    @test value ≈ logpdf(LogNormal(1, 0.5), 3.0) + log(3.0) + reference(3.0, u[2:3])
+    @test value ≈ logpdf(LogNormal(1, 0.5), 3.0) + log(3.0) + reference(3.0, u[2:3]) +
+        logpdf(Normal(sum(exp, u[2:3]), 1.0), 0.5)
 end
 
 end

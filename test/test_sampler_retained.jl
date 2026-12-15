@@ -49,9 +49,14 @@ _retained_ragged = @rkppl begin
     end
 end
 
+# Nothing is observed. The law on the defined `total` is a density factor, a
+# likelihood term that reads `a` and `s`, so both are parameters; it adds no
+# observation, so `:pointwise` has no entry.
 _retained_prior_only = @rkppl begin
     a ~ Normal(0, 1)
     s ~ Exponential(1)
+    total = a + s
+    total ~ Normal(0, 1)
 end
 
 function _retained_data()

@@ -137,7 +137,6 @@ using Test
                 a0 ~ Exponential(1.0)
                 a1 ~ Beta(1.0, 1.0)
                 b1 ~ Beta(1.0, 1.0)
-                sigma ~ Exponential(1.0)
                 T = length(y)
                 @scan begin
                     s2[1] = a0 + a1 * (y[1] - m)^2 + b1
@@ -145,7 +144,9 @@ using Test
                         s2[t] = a0 + a1 * (y[t - 1] - m)^2 + b1 * s2[t - 1]
                     end
                 end
-                y .~ Normal.(m, sigma)
+                # The response reads the variances, which keeps the scan and
+                # its three parameters in the fitted program.
+                y .~ Normal.(m, sqrt.(s2))
             end), (:y,), SurfaceLoweringError),
     ]
     capabilities = Set(["literal prob rejected"])

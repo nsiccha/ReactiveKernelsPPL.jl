@@ -6,31 +6,38 @@ const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 
 @rkppl axis_component(X) = begin
     beta[axes(X, 2)] .~ Normal.(0, 1)
-    return 0.0
+    return sum(beta)
 end
 @rkppl fixed_component(X, ncoef) = begin
     beta[1:ncoef] .~ Normal.(0, 1)
-    return 0.0
+    return sum(beta)
 end
 
 # Binding must infer the broadcast's axes without calling its scalar body.
 unavailable_value(a) = error("live scalar body was evaluated")
 
+# In `:nested`, `:unused` and `:unavailable` the response reads `a` and the
+# coefficients' sum, so they are parameters, and never `X`'s values: only
+# `X`'s axes size the coefficients.
 function source(kind)
     prefix = quote
         a ~ Normal(0, 1)
         X = hcat(ones(length(x)), a .* x)
     end
     if kind === :nested
-        return quote $(prefix.args...); pop ~ axis_component(X); y .~ Normal.(0, 1) end
+        return quote $(prefix.args...); pop ~ axis_component(X); y .~ Normal.(a + pop, 1) end
     elseif kind === :unused
-        return quote $(prefix.args...); beta[axes(X, 2)] .~ Normal.(0, 1); y .~ Normal.(0, 1) end
+        return quote
+            $(prefix.args...)
+            beta[axes(X, 2)] .~ Normal.(0, 1)
+            y .~ Normal.(a + sum(beta), 1)
+        end
     elseif kind === :unavailable
         return quote
             a ~ Normal(0, 1)
             X = hcat(ones(length(x)), unavailable_value.(a .* x))
             beta[axes(X, 2)] .~ Normal.(0, 1)
-            y .~ Normal.(0, 1)
+            y .~ Normal.(a + sum(beta), 1)
         end
     elseif kind === :alias
         return quote
@@ -97,7 +104,8 @@ function reference(kind, data, names, u)
     q = Dict(zip(names, u))
     prior = sum(v -> logpdf(Normal(), v), u; init = 0.0)
     mean = if kind in (:unused, :nested, :unavailable)
-        zeros(length(data.x))
+        # `a` plus the coefficients' sum: the sum of every coordinate.
+        fill(sum(u), length(data.x))
     else
         b = [q[Symbol("beta.$i")] for i in 1:(kind === :matrix ? 3 : 2)]
         column = kind === :named ? exp.(q[:a] .* data.x) :
@@ -153,7 +161,8 @@ const KINDS = (:unused, :nested, :unavailable, :alias, :named, :vector, :matrix,
                 @test value ≈ other(w) rtol = 1e-12
                 @test grad ≈ gradient(oracle, w) rtol = 1e-5 atol = 1e-7
                 @test data == original
-                kind in (:unused, :nested, :unavailable) && (@test grad ≈ -w)
+                kind in (:unused, :nested, :unavailable) &&
+                    (@test grad ≈ -w .+ sum(data.y .- sum(w)))
             end
         end
     end

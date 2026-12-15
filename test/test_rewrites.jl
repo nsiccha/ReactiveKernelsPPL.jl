@@ -67,10 +67,14 @@ end
             _rewrite_design_oracle(head, merge(data, (; y = reverse(data.y))), u[1], u[2:3])
         # Call pins remove the response statement (conditioning principle 9).
         # Pin X too: only its shape is needed by the remaining beta prior.
+        # With the response removed nothing reaches a likelihood term, so
+        # alpha and beta are generated quantities: the sampler has no
+        # coordinates and no density.
         pinned = bind_data(model(; X = hcat(data.x1, data.x2), y = data.y))
         @test isempty(pinned.responses)
-        @test _rewrite_node(pinned, :sampler, u) ≈
-            logpdf(Normal(0, 5), u[1]) + sum(logpdf.(Normal(0, 2), u[2:3]))
+        @test authored_roles(pinned).generated == [:alpha, :beta]
+        @test build_kernel(pinned).layout.total == 0
+        @test _rewrite_node(pinned, :sampler, Float64[]) == 0
         # Refused: supplied sampling names require explicit observation or a
         # merge pin, per standing conditioning principle 9 (decision 18h1h54).
         @test_throws SurfaceLoweringError lower_rkppl(ast, keys(data))
@@ -139,7 +143,11 @@ const _rewrite_pinned_coefficients = merge(_rewrite_coefficients, (; b = [0.2, -
         a ~ Normal(0, 1)
     end
     plan = bind_data(prior())
-    @test _rewrite_node(plan, :prior, [0.4]) ≈ logpdf(Normal(), 0.4)
+    # Nothing is observed, so `a` is a generated quantity: no coordinate and
+    # no prior density.
+    @test authored_roles(plan).generated == [:a]
+    @test build_kernel(plan).layout.total == 0
+    @test _rewrite_node(plan, :prior, Float64[]) == 0
     pinned = bind_data(prior(; a = 0.2))
     @test build_kernel(pinned).layout.total == 0
     @test _rewrite_node(pinned, :sampler, Float64[]) == 0
@@ -370,20 +378,22 @@ end
 end
 
 @testset "statement rewrites preserve declarations and scopes" begin
+    # `seen` reads `b`, so `b` is a parameter of the fit.
     base = @rkppl begin
         b[1:2] .~ Normal.(0, 1)
         scale ~ _rewrite_nested()
         y .~ Normal.(scale, 1)
+        seen .~ Normal.(b, 1.0)
     end
-    data = (; y = [0.2, -0.1])
+    data = (; y = [0.2, -0.1], seen = [0.5, 0.5])
     before = deepcopy(base.ast)
     changed = merge(base, :(b[1:2] .~ Normal.(0, 2)),
         :(scale.s.tau ~ HalfCauchy(0.5)))
-    plan = lower_rkppl(changed, data; conditioned = (:y,))
+    plan = lower_rkppl(changed, data; conditioned = (:y, :seen))
     @test only(plan.array_parameters).args.arg2 == 2
     @test only(plan.parameters).family == :cauchy
     @test only(plan.parameters).args.arg2 == 0.5
-    original = lower_rkppl(base, data; conditioned = (:y,))
+    original = lower_rkppl(base, data; conditioned = (:y, :seen))
     @test only(original.parameters).family == :normal
     @test isempty(base.fixed) && isempty(base.rewrites)
 

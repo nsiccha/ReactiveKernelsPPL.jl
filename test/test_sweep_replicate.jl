@@ -170,7 +170,10 @@ _sr_sb_vec(names, pairs) = [Dict(pairs)[n] for n in names]
     @testset "rate_4: prior-only parameter alongside" begin
         plan = lower_rkppl(_SR_R4_PROG, (:k, :n); conditioned = (:k, :n))
         @test only(plan.responses).family === BinomialLogitFam
-        @test Set(p.name for p in plan.parameters) == Set([:theta, :thetaprior])
+        # `thetaprior` reaches no likelihood term, so it is a generated
+        # quantity, not a parameter.
+        @test Set(p.name for p in plan.parameters) == Set([:theta])
+        @test authored_roles(plan).generated == [:thetaprior]
     end
     @testset "dugongs: nonlinear mean via extracted column" begin
         plan = lower_rkppl(_SR_DUG_PROG, (:y, :age); conditioned = (:y, :age))
@@ -212,10 +215,13 @@ end
     end
     @testset "rate_4 (prior-only thetaprior)" begin
         _, _, kern, lay = _sr_query(_SR_R4_PROG, _sr_r1_cols())
+        # `thetaprior` reaches no likelihood term, so it is a generated
+        # quantity: no coordinate, no prior and no Jacobian in the posterior.
+        @test coordinate_names(lay) == [:theta]
         q = (theta = 0.6, thetaprior = 0.4)
         got = _sr_posterior(kern, lay, q)
         want = logpdf(Beta(1.0, 1.0), 0.6) + logpdf(Binomial(10, 0.6), 6) +
-               log(0.6 * 0.4) + logpdf(Beta(1.0, 1.0), 0.4) + log(0.4 * 0.6)
+               log(0.6 * 0.4)
         @test got ≈ want rtol = 1e-12
     end
     @testset "dugongs (nonlinear mean, u0 point)" begin
@@ -298,11 +304,15 @@ end
     end
     @testset "rate_4 (R4)" begin
         # SB: R1 plus prior-only thetaprior ~ Beta(1,1), kept sampled via
-        # a density-exact `0 *` link; probe (0.6, 0.4).
+        # a density-exact `0 *` link; probe (0.6, 0.4). Here `thetaprior`
+        # reaches no likelihood term, so it is a generated quantity with no
+        # coordinate and no density: the posterior is R1's, which is SB's R4
+        # without thetaprior's prior and log Jacobian.
+        @test _SR_SB.R4.lp ≈ _SR_SB.R1.lp + logpdf(Beta(1.0, 1.0), 0.4) +
+            log(0.4 * 0.6) rtol = 1e-12
         _sr_sb_check(_SR_R4_PROG, _sr_r1_cols(),
-            (theta = 0.6, thetaprior = 0.4), _SR_SB.R4,
-            [:theta => _SR_SB.R4.grad[1],
-                :thetaprior => _SR_SB.R4.grad[2]])
+            (theta = 0.6, thetaprior = 0.4), _SR_SB.R1,
+            [:theta => only(_SR_SB.R1.grad)])
     end
     @testset "ark (ARK)" begin
         # SB: alpha/b ~ Normal(0,10), sigma ~ normalized

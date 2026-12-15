@@ -9,5 +9,5 @@ begin
     u ~ Uniform(-1, 2)
     h ~ truncated(StudentT(3, 0, 2), 0, Inf)
     s ~ Exponential(1)
-    y .~ Normal.(mu, s)
+    y .~ Normal.(mu .+ t .+ l .+ g .+ u .+ h, s)
 end

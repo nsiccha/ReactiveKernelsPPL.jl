@@ -125,8 +125,10 @@ _lr_matrix_oracle(sel) = (nt, d) ->
             _lr_matrix_oracle(M -> M[2:3, :]))
         _lr_check(_lr_matrix_model(:(M[:, $lit])), _lr_matrix_model(:(M[:, a:b])),
             _lr_matrix_oracle(M -> M[:, 2:3]))
+        # No observation reads `M` here, so `w` and `M` are generated
+        # quantities: the density holds `v` alone.
         _lr_check(_lr_matrix_model(:(v[$lit])), _lr_matrix_model(:(v[a:b])),
-            (nt, d) -> _lr_vw(nt) + _lr_loc(nt, sum(nt.v[2:3]), d))
+            (nt, d) -> sum(logpdf.(Normal(), nt.v)) + _lr_loc(nt, sum(nt.v[2:3]), d))
     end
 
     @testset "a declared vector" begin

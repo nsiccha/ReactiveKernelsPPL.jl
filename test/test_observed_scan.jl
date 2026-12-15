@@ -701,7 +701,8 @@ end
 
 @testset "without data, the same block is a latent trajectory" begin
     # Top level: a prior-only recurrence of a supplied length binds with no
-    # observation rows, and samples the trajectory.
+    # observation rows, and samples the trajectory. The observation `seen`
+    # reads the trajectory, so `phi`, `sigma` and `y` are parameters.
     m = @rkppl begin
         phi ~ Uniform(-1, 1)
         sigma ~ Exponential(1)
@@ -711,16 +712,18 @@ end
                 y[t] ~ Normal(phi * y[t - 1], sigma)
             end
         end
+        seen ~ Normal(sum(y), 1.0)
     end
     for T in (1, 5)
-        built = build_kernel(m(; T))
+        fit = m(; T) | (; seen = 0.5)
+        built = build_kernel(fit)
         @test coordinate_names(built.layout) == [:phi, :sigma, (Symbol("y.", t) for t in 1:T)...]
         u = [0.2, -0.1, (0.3sin(t) for t in 1:T)...]
         phi, sigma, y = 2 / (1 + exp(-u[1])) - 1, exp(u[2]), u[3:end]
         expected = logpdf(Uniform(-1, 1), phi) + logpdf(Exponential(1), sigma) +
             logpdf(Normal(0, sigma / sqrt(1 - phi^2)), y[1]) +
             sum(logpdf(Normal(phi * y[t - 1], sigma), y[t]) for t in 2:T; init = 0.0)
-        @test Base.invokelatest(prepare_query(built, bind_data(m(; T)), :prior), u) ≈ expected rtol = 1e-12
+        @test Base.invokelatest(prepare_query(built, fit, :prior), u) ≈ expected rtol = 1e-12
     end
 end
 

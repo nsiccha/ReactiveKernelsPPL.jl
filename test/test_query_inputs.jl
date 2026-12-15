@@ -12,6 +12,14 @@ _qi(q, args...) = Base.invokelatest(q, args...)
 _rebound(built, plan, want, u) =
     Base.invokelatest(Base.invokelatest(prepare_query, built, plan, want), u)
 
+# A design: the model's inputs are bound and its response `y` is conditioned
+# on without a value, so the sites `y` reads are parameters, as in a fit. A
+# model call that omits `y` observes nothing and has no coordinates.
+function _design(model; inputs...)
+    data = (; inputs...)
+    return bind_data(lower_rkppl(model, data; conditioned = (:y,)), data)
+end
+
 _refused(f, needle) = try
     f()
     false
@@ -45,17 +53,17 @@ end
 
 @testset "a scan over runtime data matches rebinding, bit for bit" begin
     n = 40
-    design = QI_SCAN(; n, x = rand(n))
+    design = _design(QI_SCAN; n, x = rand(n))
     built = build_kernel(design)
     u = randn(built.layout.total)
     q = prepare_query(built, design, (:background,); inputs = (:x,))
     both = prepare_query(built, design, (:background, :state); inputs = :x)
     for _ in 1:5
         xx = rand(n)
-        expected = _rebound(built, QI_SCAN(; n, x = xx), (:background,), u)
+        expected = _rebound(built, _design(QI_SCAN; n, x = xx), (:background,), u)
         @test _qi(q, u, xx) == expected
         @test _qi(both, u, xx) ==
-            _rebound(built, QI_SCAN(; n, x = xx), (:background, :state), u)
+            _rebound(built, _design(QI_SCAN; n, x = xx), (:background, :state), u)
     end
     @test occursin("q(u, x)", sprint(show, q))
 end
@@ -76,11 +84,11 @@ end
 @testset "what binding computes from an input follows the call" begin
     x0, x1 = collect(1.0:5.0), collect(10.0:14.0)
     for model in (QI_DEFINED, QI_INLINE)
-        design = model(; x = x0)
+        design = _design(model; x = x0)
         built = build_kernel(design)
         u = [0.25]
         q = prepare_query(built, design, (:background,); inputs = (:x,))
-        @test _qi(q, u, x1) == _rebound(built, model(; x = x1), (:background,), u)
+        @test _qi(q, u, x1) == _rebound(built, _design(model; x = x1), (:background,), u)
         @test _qi(q, u, x1) == 0.25 .+ 2 .* x1
         # The binding's own values reproduce the bound query.
         @test _qi(q, u, x0) == _rebound(built, design, (:background,), u)
@@ -95,12 +103,12 @@ end
 
 @testset "a bound number is named as authored" begin
     x0, x1 = collect(1.0:5.0), collect(10.0:14.0)
-    design = QI_SCALAR(; x = x0, s = 2.0)
+    design = _design(QI_SCALAR; x = x0, s = 2.0)
     built = build_kernel(design)
     u = [-0.5]
     q = prepare_query(built, design, (:background,); inputs = (:s, :x))
     @test _qi(q, u, 3.0, x1) ==
-        _rebound(built, QI_SCALAR(; x = x1, s = 3.0), (:background,), u)
+        _rebound(built, _design(QI_SCALAR; x = x1, s = 3.0), (:background,), u)
     qs = prepare_query(built, design, (:background,); inputs = (:s,))
     @test _qi(qs, u, 3.0) == -0.5 .+ 3.0 .* x0
 end
@@ -134,11 +142,11 @@ end
 
 @testset "a value matrix over an input follows the call" begin
     x0, x1 = [-1.0, 0.5, 2.0], [3.0, -2.0, 0.25]
-    design = QI_MATRIX(; x = x0)
+    design = _design(QI_MATRIX; x = x0)
     built = build_kernel(design)
     u = [0.2, -0.3]
     q = prepare_query(built, design, (:mu,); inputs = (:x,))
-    @test _qi(q, u, x1) == _rebound(built, QI_MATRIX(; x = x1), (:mu,), u)
+    @test _qi(q, u, x1) == _rebound(built, _design(QI_MATRIX; x = x1), (:mu,), u)
     @test _qi(q, u, x1) ≈ 0.2 .- 0.3 .* x1
 end
 
@@ -151,7 +159,7 @@ end
 
 @testset "per-call checks" begin
     x0 = [0.1, 0.9, 0.2]
-    design = QI_COUNTED(; x = x0)
+    design = _design(QI_COUNTED; x = x0)
     built = build_kernel(design)
     u = [0.0]
     q = prepare_query(built, design, (:background,); inputs = (:x,))
@@ -178,6 +186,16 @@ const QI_DERIVED_OBSERVATION = @rkppl begin
     z .~ Normal.(level, 1.0)
 end
 
+# `QI_DEFINED` with a second observation, `seen`, which reads `level`: with
+# `y` pinned in the call, `seen` is what makes `level` a parameter.
+const QI_PINNED = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    w = dbl(x)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+    seen ~ Normal(level, 1.0)
+end
+
 @testset "refused inputs name why" begin
     x0 = collect(1.0:5.0)
     design = QI_DEFINED(; x = x0) | (; y = rand(5))
@@ -197,15 +215,15 @@ end
     @test _refused(() -> prepare_query(build_kernel(derived), derived, :likelihood;
         inputs = (:x,)), "computes `z`")
     # A value pinned in the call is data, not an observation.
-    pinned = QI_DEFINED(; x = x0, y = rand(5))
+    pinned = QI_PINNED(; x = x0, y = rand(5)) | (; seen = 0.5)
     qp = prepare_query(build_kernel(pinned), pinned, (:background,); inputs = (:y,))
     @test _qi(qp, [0.0], rand(5)) == 2 .* x0
     # Integer data index, count and size the program; binding checks them.
-    scan = QI_SCAN(; n = 4, x = rand(4))
+    scan = _design(QI_SCAN; n = 4, x = rand(4))
     @test _refused(() -> prepare_query(build_kernel(scan), scan, (:background,);
         inputs = (:n,)), "floating-point")
     # Factor labels map to level codes at binding.
-    factor = QI_FACTOR(; g = [2.0, 1.0, 2.0], x = [0.1, 0.2, 0.3])
+    factor = _design(QI_FACTOR; g = [2.0, 1.0, 2.0], x = [0.1, 0.2, 0.3])
     @test _refused(() -> prepare_query(build_kernel(factor), factor, (:mu,);
         inputs = (:g,)), "level codes")
     q = prepare_query(build_kernel(factor), factor, (:mu,); inputs = (:x,))

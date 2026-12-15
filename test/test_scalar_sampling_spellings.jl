@@ -72,6 +72,13 @@ function _ssp_constructor_error(ast, inputs, observations = (;))
     end
 end
 
+# A sampled site is a sampler parameter when it reaches a likelihood term,
+# such as an observation's law. Where no other statement of a program below
+# reads the site under test, the program observes `seen` under a law that
+# reads the site, and that observation is its likelihood.
+const _SSP_SEEN = (; seen = 0.5)
+_ssp_seen(location) = logpdf(Normal(location, 1), _SSP_SEEN.seen)
+
 @testset "one scalar parameter keeps all scalar sampling spellings" begin
     # Census C01:C04, row 14. Both broadcasts over numbers have scalar output.
     inputs = (; m = 0.7, s = 1.3)
@@ -80,8 +87,8 @@ end
     prior(th) = logpdf(law, th.a)
     for statement in (:(a ~ Normal(m, s)), :(a ~ Normal.(m, s)),
             :(a .~ Normal(m, s)), :(a .~ Normal.(m, s)))
-        fx = _ssp_check(Expr(:block, statement), inputs, (;), (; a = -0.2),
-            prior, th -> 0.0)
+        fx = _ssp_check(Expr(:block, statement, :(seen ~ Normal(a, 1))), inputs,
+            _SSP_SEEN, (; a = -0.2), prior, th -> _ssp_seen(th.a))
         @test fx.built.layout.total == 1
         @test constrain(fx.built.layout, fx.u).a isa Number
     end
@@ -96,8 +103,9 @@ end
             :(a ~ truncated(Normal.(Ref(m), Ref(s)), -2, 2)))
         expected = statement.args[3].args[1] === :truncated ?
             truncated(law, -2, 2) : law
-        _ssp_check(Expr(:block, statement), inputs, (;), (; a = 0.3),
-            th -> logpdf(expected, th.a), th -> 0.0)
+        _ssp_check(Expr(:block, statement, :(seen ~ Normal(a, 1))), inputs,
+            _SSP_SEEN, (; a = 0.3), th -> logpdf(expected, th.a),
+            th -> _ssp_seen(th.a))
     end
     # The early cell API must receive the dotted expression, so it sees
     # which arguments Julia broadcasts before applying the shared check.
@@ -124,8 +132,9 @@ end
     for tilde in (:~, Symbol(".~"))
         rhs, expected = :(truncated.(Ref(Normal(m, s)), -2, 2)), law
         statement = Expr(:call, tilde, :a, rhs)
-        fx = _ssp_check(Expr(:block, statement), inputs, (;), (; a = 0.3),
-            th -> logpdf(expected, th.a), th -> 0.0)
+        fx = _ssp_check(Expr(:block, statement, :(seen ~ Normal(a, 1))), inputs,
+            _SSP_SEEN, (; a = 0.3), th -> logpdf(expected, th.a),
+            th -> _ssp_seen(th.a))
         @test fx.built.layout.total == 1
     end
     # The shared expression-only API preserves nested law values too.
@@ -136,13 +145,15 @@ end
     evaluate = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :m, :s), checked))
     @test logpdf(Base.invokelatest(evaluate, inputs.m, inputs.s), 0.3) ≈
         logpdf(nested, 0.3)
-    error = _ssp_constructor_error(Expr(:block, Expr(:call, :~, :a, rhs)), inputs)
+    error = _ssp_constructor_error(Expr(:block, Expr(:call, :~, :a, rhs),
+        :(seen ~ Normal(a, 1))), inputs, _SSP_SEEN)
     @test error isa SurfaceLoweringError
     @test occursin("nested truncations", _ssp_error_message(error))
     @test_throws MethodError truncated(Ref(Normal(inputs.m, inputs.s)), -2, 2)
     error = _ssp_constructor_error(quote
         a ~ truncated(Ref(Normal(m, s)), -2, 2)
-    end, inputs)
+        seen ~ Normal(a, 1)
+    end, inputs, _SSP_SEEN)
     @test error isa Union{SurfaceLoweringError,ContractValidationError}
 end
 
@@ -161,10 +172,12 @@ end
 
 @testset "names-only scalar declarations retain their scalar role" begin
     inputs = (; m = 0.7, s = 1.3)
+    supplied = merge(inputs, _SSP_SEEN)
     for statement in (:(a ~ Normal(m, s)), :(a ~ Normal.(m, s)),
             :(a .~ Normal(m, s)), :(a .~ Normal.(m, s)))
-        plan = lower_rkppl(Expr(:block, statement), keys(inputs); mod = @__MODULE__)
-        bound = bind_data(plan, inputs)
+        plan = lower_rkppl(Expr(:block, statement, :(seen ~ Normal(a, 1))),
+            keys(supplied); conditioned = (:seen,), mod = @__MODULE__)
+        bound = bind_data(plan, supplied)
         built = build_kernel(bound)
         @test built.layout.total == 1
         u = unconstrain(built.layout, (; a = -0.2))
@@ -241,9 +254,11 @@ end
     inputs = (; m = 0.2, s = 1.3, lo = 0.0)
     ast = :(begin
         a ~ truncated(Normal(m, s); lower = lo, upper = nothing)
+        seen ~ Normal(a, 1)
     end)
     law = truncated(Normal(inputs.m, inputs.s); lower = inputs.lo, upper = nothing)
-    _ssp_check(ast, inputs, (;), (; a = 0.7), th -> logpdf(law, th.a), th -> 0.0)
+    _ssp_check(ast, inputs, _SSP_SEEN, (; a = 0.7), th -> logpdf(law, th.a),
+        th -> _ssp_seen(th.a))
     for (wrapper, y) in ((:truncated, [0.2, 0.8]), (:censored, [0.0, 0.8]))
         statement = :(y .~ $wrapper(Normal(t, s); lower = lo, upper = nothing))
         source = Expr(:block, :(t ~ Normal(0, 1)), statement)
@@ -258,10 +273,12 @@ end
 @testset "keyword bound results may switch between a number and nothing" begin
     ast = :(begin
         a ~ truncated(Normal(0, 1); lower = flag ? lo : nothing, upper = nothing)
+        seen ~ Normal(a, 1)
     end)
-    plan = lower_rkppl(ast, (; flag = true, lo = 0.2); mod = @__MODULE__)
+    plan = lower_rkppl(ast, (; flag = true, lo = 0.2, _SSP_SEEN...);
+        conditioned = (:seen,), mod = @__MODULE__)
     for flag in (true, false, true)
-        bound = bind_data(plan, (; flag, lo = 0.2))
+        bound = bind_data(plan, (; flag, lo = 0.2, _SSP_SEEN...))
         built = build_kernel(bound)
         u = unconstrain(built.layout, (; a = 0.7))
         expected = logpdf(truncated(Normal(); lower = flag ? 0.2 : nothing), 0.7)
@@ -272,10 +289,12 @@ end
 @testset "one wrapper's keyword bound is not an array" begin
     source = :(begin
         a ~ truncated(Normal(0, 1); lower = lo)
+        seen ~ Normal(a, 1)
     end)
-    plan = lower_rkppl(source, (; lo = 0.0); mod = @__MODULE__)
-    @test bind_data(plan, (; lo = 0.1)) isa StructuralPlan
-    error = _ssp_error(() -> bind_data(plan, (; lo = [0.0, 0.2])))
+    plan = lower_rkppl(source, (; lo = 0.0, _SSP_SEEN...);
+        conditioned = (:seen,), mod = @__MODULE__)
+    @test bind_data(plan, (; lo = 0.1, _SSP_SEEN...)) isa StructuralPlan
+    error = _ssp_error(() -> bind_data(plan, (; lo = [0.0, 0.2], _SSP_SEEN...)))
     @test error isa ContractValidationError
     @test occursin("truncated.", _ssp_error_message(error))
     for wrapper in (:truncated, :censored)
@@ -290,9 +309,11 @@ end
     lo = [0.0, 0.2]
     replacement = :(begin
         x[1:2] .~ truncated.(Normal.(0, 1), lo, Inf)
+        seen ~ Normal(sum(x), 1)
     end)
-    _ssp_check(replacement, (; lo), (;), (; x = [0.4, 0.7]),
-        th -> sum(logpdf.(truncated.(Normal(), lo, Inf), th.x)), th -> 0.0)
+    _ssp_check(replacement, (; lo), _SSP_SEEN, (; x = [0.4, 0.7]),
+        th -> sum(logpdf.(truncated.(Normal(), lo, Inf), th.x)),
+        th -> _ssp_seen(sum(th.x)))
 end
 
 _ssp_keyword_metadata(; tag) = tag
@@ -396,9 +417,10 @@ end
     law = truncated(Normal.(inputs.m, inputs.s), 0, Inf)
     ast = :(begin
         a ~ truncated(Normal.(m, s), 0, Inf)
+        seen ~ Normal(a, 1)
     end)
-    fx = _ssp_check(ast, inputs, (;), (; a = 0.6),
-        th -> logpdf(law, th.a), th -> 0.0)
+    fx = _ssp_check(ast, inputs, _SSP_SEEN, (; a = 0.6),
+        th -> logpdf(law, th.a), th -> _ssp_seen(th.a))
     @test fx.built.layout.total == 1
     ast = :(begin
         t ~ Normal(0, 1)
@@ -420,12 +442,13 @@ end
         ast = :(begin
             t ~ Normal(0, 1)
             x[1:n] .~ Ref(Normal(m + t, s))
+            seen ~ Normal(sum(x), 1)
         end)
         x = [0.2 * cos(i) for i in 1:n]
-        fx = _ssp_check(ast, inputs, (;), (; t = 0.1, x),
+        fx = _ssp_check(ast, inputs, _SSP_SEEN, (; t = 0.1, x),
             th -> logpdf(Normal(), th.t) +
                 sum(logpdf.(Ref(Normal(inputs.m + th.t, inputs.s)), th.x); init = 0.0),
-            th -> 0.0)
+            th -> _ssp_seen(sum(th.x; init = 0.0)))
         @test size(constrain(fx.built.layout, fx.u).x) == (n,)
         y = [0.1 * sin(i) for i in 1:n]
         ast = :(begin
@@ -445,34 +468,37 @@ end
         @test_throws MethodError Normal(zeros(n), 1)
         error = _ssp_constructor_error(:(begin
             z ~ Normal(zeros(n), 1)
-        end), (; n))
+            seen ~ Normal(sum(z), 1)
+        end), (; n), _SSP_SEEN)
         @test error isa Union{SurfaceLoweringError,ContractValidationError}
         @test occursin("Normal.", _ssp_error_message(error))
         ast = :(begin
             z[1:n] .~ Normal.(0, 1)
+            seen ~ Normal(sum(z), 1)
         end)
-        fx = _ssp_check(ast, (; n), (;), (; z = zeros(n)),
-            th -> sum(logpdf.(Normal(), th.z); init = 0.0), th -> 0.0)
+        fx = _ssp_check(ast, (; n), _SSP_SEEN, (; z = zeros(n)),
+            th -> sum(logpdf.(Normal(), th.z); init = 0.0),
+            th -> _ssp_seen(sum(th.z; init = 0.0)))
         @test size(constrain(fx.built.layout, fx.u).z) == (n,)
     end
 end
 
 @testset "numeric constructor arguments are checked again at binding" begin
-    observations = (; y = [0.1, -0.2, 0.4])
+    observations = (; y = [0.1, -0.2, 0.4], _SSP_SEEN...)
     for (ast, conditioned) in (
-            (:(begin a ~ Normal(m, s) end), ()),
-            (:(begin a ~ Normal.(m, s) end), ()),
-            (:(begin a .~ Normal(m, s) end), ()),
-            (:(begin a .~ Normal.(m, s) end), ()),
-            (:(begin x[1:3] .~ Ref(Normal(m, s)) end), ()),
+            (:(begin a ~ Normal(m, s); seen ~ Normal(a, 1) end), (:seen,)),
+            (:(begin a ~ Normal.(m, s); seen ~ Normal(a, 1) end), (:seen,)),
+            (:(begin a .~ Normal(m, s); seen ~ Normal(a, 1) end), (:seen,)),
+            (:(begin a .~ Normal.(m, s); seen ~ Normal(a, 1) end), (:seen,)),
+            (:(begin x[1:3] .~ Ref(Normal(m, s)); seen ~ Normal(sum(x), 1) end), (:seen,)),
             (:(begin t ~ Normal(0, 1); y .~ Ref(Normal(m + t, s)) end), (:y,)))
         data = Dict{Symbol,Any}(:m => 0.3, :s => 1.2)
-        isempty(conditioned) || merge!(data, pairs(observations))
+        foreach(name -> data[name] = observations[name], conditioned)
         changed = copy(data)
         # Check a direct constructor argument at binding. In the final
         # model m is only an operand of m+t; that complete expression has
         # its own execution-time Julia semantics and result check.
-        changed[isempty(conditioned) ? :m : :s] = [0.3, 0.2, -0.1]
+        changed[conditioned == (:y,) ? :s : :m] = [0.3, 0.2, -0.1]
         for names in (false, true)
             plan = lower_rkppl(ast, names ? keys(data) : data; conditioned)
             @test bind_data(plan, data) isa StructuralPlan
@@ -519,8 +545,9 @@ end
         @test_throws MethodError Normal(location, 1.3)
         ast = :(begin
             x[1:2] .~ Normal($expression, s)
+            seen ~ Normal(sum(x), 1)
         end)
-        error = _ssp_constructor_error(ast, (; v = nested, s = 1.3))
+        error = _ssp_constructor_error(ast, (; v = nested, s = 1.3), _SSP_SEEN)
         @test error isa Union{SurfaceLoweringError,ContractValidationError}
         @test occursin("Normal.", _ssp_error_message(error))
     end

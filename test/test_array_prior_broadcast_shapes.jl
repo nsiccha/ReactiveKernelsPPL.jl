@@ -16,7 +16,10 @@ end
 
 # The reference broadcasts Distributions.jl laws against constrained values;
 # it never reads the generated density or its broadcast implementation.
-function _apbs_check(plan, data, prior; gradient = true, reuse = nothing)
+# `center(t)` is the response's location. Each model's response reads its
+# declared array: a sampled site is a parameter, with coordinates and a prior
+# density, where its value reaches an observation.
+function _apbs_check(plan, data, prior, center; gradient = true, reuse = nothing)
     original = deepcopy(data)
     bound = bind_data(plan, data)
     built = build_kernel(bound)
@@ -26,7 +29,7 @@ function _apbs_check(plan, data, prior; gradient = true, reuse = nothing)
     theta = constrain(built.layout, u)
     expected(v) = begin
         t = constrain(built.layout, v)
-        prior(t) + sum(logpdf.(Normal(t.a, 1), data[:y]); init = 0.0) +
+        prior(t) + sum(logpdf.(Normal(center(t), 1), data[:y]); init = 0.0) +
             logjac(built.layout, v)
     end
     q = prepare_query(execution, bound, :prior)
@@ -50,8 +53,9 @@ end
     ast = quote
         a ~ Normal(0, 1)
         B[1:2, 1:3] .~ Normal.(location, scale)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(B), 1)
     end
+    center(t) = t.a + sum(t.B)
     # Census A27/A27d: a vector varies along the first axis; a row varies
     # along the second. These unequal means expose accidental flattening.
     cases = (
@@ -69,7 +73,7 @@ end
         plan = lower_rkppl(ast, isodd(i) ? keys(data) : data; conditioned = (:y,))
         prior(t) = logpdf(Normal(), t.a) +
             sum(logpdf.(Normal.(location, scale), t.B))
-        fx = _apbs_check(plan, data, prior; gradient = i in (3, 4))
+        fx = _apbs_check(plan, data, prior, center; gradient = i in (3, 4))
         @test size(fx.theta.B) == (2, 3)
     end
 end
@@ -78,13 +82,14 @@ end
     ast = quote
         a ~ Normal(0, 1)
         x[1:3] .~ Normal.(location, scale)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(x), 1)
     end
     data = Dict{Symbol,Any}(:location => [0.3], :scale => [0.8], :y => [0.1])
     plan = lower_rkppl(ast, keys(data); conditioned = (:y,))
     prior(t) = logpdf(Normal(), t.a) +
         sum(logpdf.(Normal.(data[:location], data[:scale]), t.x))
-    fx = _apbs_check(plan, data, prior)
+    center(t) = t.a + sum(t.x)
+    fx = _apbs_check(plan, data, prior, center)
     @test size(fx.theta.x) == (3,)
 end
 
@@ -93,14 +98,15 @@ end
         a ~ Normal(0, 1)
         M = location .+ a
         B[1:2, 1:3] .~ Normal.(M, 0.8)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(B), 1)
     end
+    center(t) = t.a + sum(t.B)
     for location in ([0.2, -0.4], [0.2 -0.4 0.7])
         data = Dict{Symbol,Any}(:location => location, :y => [0.1])
         plan = lower_rkppl(ast, keys(data); conditioned = (:y,))
         prior(t) = logpdf(Normal(), t.a) +
             sum(logpdf.(Normal.(location .+ t.a, 0.8), t.B))
-        _apbs_check(plan, data, prior)
+        _apbs_check(plan, data, prior, center)
     end
 end
 
@@ -108,21 +114,24 @@ end
     ast = quote
         a ~ Normal(0, 1)
         B[1:2, 1:3] .~ truncated.(Normal.(location, scale), 0, Inf)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(B), 1)
     end
     data = Dict{Symbol,Any}(:location => [0.2, -0.4],
         :scale => [0.8 1.1 0.6], :y => [0.1])
     plan = lower_rkppl(ast, keys(data); conditioned = (:y,))
     prior(t) = logpdf(Normal(), t.a) +
         sum(logpdf.(truncated.(Normal.(data[:location], data[:scale]), 0, Inf), t.B))
-    _apbs_check(plan, data, prior)
+    center(t) = t.a + sum(t.B)
+    _apbs_check(plan, data, prior, center)
 end
 
 @testset "array prior broadcast shape mismatches follow Julia" begin
+    # The response reads each declared array, so the array is a parameter and
+    # binding checks the axes of its prior's arguments.
     matrix = lower_rkppl(quote
         a ~ Normal(0, 1)
         B[1:2, 1:3] .~ Normal.(location, 1)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(B), 1)
     end, (:location, :y); conditioned = (:y,))
     # Census A27b/A27c: matching a trailing axis or total linear length
     # cannot turn a 3- or 6-vector into a valid 2×3 argument.
@@ -134,7 +143,7 @@ end
     vector = lower_rkppl(quote
         a ~ Normal(0, 1)
         x[1:3] .~ Normal.(location, 1)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(x), 1)
     end, (:location, :y); conditioned = (:y,))
     for location in ([0.1, 0.2], collect(0.1:0.1:0.6))
         @test_throws DimensionMismatch logpdf.(Normal.(location, 1), zeros(3))
@@ -149,8 +158,9 @@ _apbs_nodes(ex) = ex isa Expr ? 1 + sum(_apbs_nodes, ex.args; init = 0) : 0
     ast = quote
         a ~ Normal(0, 1)
         B[1:R, 1:C] .~ Normal.(location, scale)
-        y .~ Normal.(a, 1)
+        y .~ Normal.(a + sum(B), 1)
     end
+    center(t) = t.a + sum(t.B)
     plan = lower_rkppl(ast, (:R, :C, :location, :scale, :y); conditioned = (:y,))
     programs = Expr[]
     sizes = Int[]
@@ -162,7 +172,7 @@ _apbs_nodes(ex) = ex isa Expr ? 1 + sum(_apbs_nodes, ex.args; init = 0) : 0
             :scale => scale, :y => [0.1, -0.2])
         prior(t) = logpdf(Normal(), t.a) +
             sum(logpdf.(Normal.(location, scale), t.B); init = 0.0)
-        fx = _apbs_check(plan, data, prior; reuse = first_build)
+        fx = _apbs_check(plan, data, prior, center; reuse = first_build)
         @test size(fx.theta.B) == (R, C)
         first_build === nothing && (first_build = fx.built)
         push!(programs, Base.remove_linenums!(kernel_expr(fx.bound, fx.built.layout)))

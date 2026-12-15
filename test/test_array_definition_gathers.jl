@@ -16,25 +16,36 @@ _adg_definition(::Val{:opaque}) = (:(b = passthrough(z)), :(b[g, 1]))
 _adg_definition(::Val{:opaque_vector}) = (:(b = firstcolumn(z)), :(b[g]))
 _adg_definition(::Val{:opaque_rows}) = (:(b = passthrough(z)), :(b[g, :] * sd))
 
+# The opaque reads of `z` leave `sd` unread. There the observation `seen`
+# reads it, so `sd` is a parameter under every definition.
+_adg_seen(kind) = kind in (:opaque, :opaque_vector)
+
 function _adg_plan(kind)
     definition, read = _adg_definition(Val(kind))
-    return lower_rkppl(quote
+    ast = quote
         a ~ Normal(0, 5)
         sd[1:2] .~ Normal.(0, 1)
         z[levels(h), 1:2] .~ Normal.(0, 1)
         $definition
         mu = a .+ $read
         y .~ Normal.(mu, 0.7)
-    end, (:y, :g, :h); mod = ArrayDefinitionGatherModels, conditioned = (:y, :g, :h))
+    end
+    names = (:y, :g, :h)
+    if _adg_seen(kind)
+        push!(ast.args, :(seen ~ Normal(sum(sd), 1.0)))
+        names = (names..., :seen)
+    end
+    return lower_rkppl(ast, names; mod = ArrayDefinitionGatherModels, conditioned = names)
 end
 
 function _adg_columns(kind, G, n)
     # String level labels belong to h; g contains positions, including
     # repeated and reversed positions. Matrix linear reads cross columns.
     K = kind === :linear_matrix ? 2G : G
-    return Dict(:h => ["level_$(mod1(i, G))" for i in 1:n],
+    cols = Dict(:h => ["level_$(mod1(i, G))" for i in 1:n],
         :g => [mod1(K - i, K) for i in 1:n],
         :y => [0.4 * sin(0.9i) for i in 1:n])
+    return _adg_seen(kind) ? merge(cols, Dict{Symbol,Any}(:seen => 0.5)) : cols
 end
 
 function _adg_build(kind, G, n)
@@ -56,8 +67,9 @@ _adg_read(::Val{:opaque_rows}, nt, g) = nt.z[g, :] * nt.sd
 function _adg_oracle(fx, u)
     nt = constrain(fx.built.layout, u)
     mu = nt.a .+ _adg_read(Val(fx.kind), nt, fx.cols[:g])
-    likelihood = sum(logpdf.(Normal.(mu, 0.7), fx.cols[:y]))
-    prior = logpdf(Normal(0, 5), nt.a) + sum(logpdf.(Normal(), nt.sd)) +
+    likelihood = sum(logpdf.(Normal.(mu, 0.7), fx.cols[:y])) +
+        (_adg_seen(fx.kind) ? logpdf(Normal(sum(nt.sd), 1.0), fx.cols[:seen]) : 0.0)
+    prior =logpdf(Normal(0, 5), nt.a) + sum(logpdf.(Normal(), nt.sd)) +
         sum(logpdf.(Normal(), nt.z))
     return (; likelihood, prior, posterior = likelihood + prior)
 end

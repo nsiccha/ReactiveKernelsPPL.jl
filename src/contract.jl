@@ -1200,11 +1200,21 @@ _BindingData(ranks = Dict{Symbol,Int}()) =
 # planning, row counts and the numerical build cache do not read this field.
 struct _DrawSource
     model::Expr
-    generated::Expr
     mod::Module
     inputs::Set{Symbol}
     observed::Set{Symbol}
     scopes::Vector{SubmodelScope}
+    # The model names activity analysis found to be generated quantities,
+    # in statement order, and those of them a `~` draws (`_draw_source`).
+    generated::Vector{Symbol}
+    generated_sites::Vector{Symbol}
+    # The program a draw runs: `model`, with each restriction whose mass is a
+    # constant as its normalized law.
+    draws::Expr
+    # The other names the model writes: those a likelihood term reaches, and
+    # the definitions that none reaches and that read no draw.
+    fitted::Vector{Symbol}
+    unreached::Vector{Symbol}
 end
 
 """
@@ -10900,8 +10910,8 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
         true
     end
     isempty(dims) || _fail(:bind, "dims keys are not consumed: use explicit array dimensions and authored @plate ranges")
-    isempty(columns) && _has_observation_axis(plan) && throw(ContractValidationError(
-        "[bind] bind_data requires non-empty columns"))
+    # A program that reads no input binds without columns: its observations
+    # are then absent. An input the program reads is refused by name below.
     columns = _checked_columns(columns)
     # Rebinding a binding: what it left absent stays absent unless supplied.
     filter!(p -> _supplied(last(p)), columns)

@@ -11,6 +11,10 @@ function _cap_range_fixture(kind, n)
     rows = kind === :literal_single ? (3:3) : (2:n)
     data = Dict{Symbol,Any}(:y => kind in (:matrix, :free_matrix, :axis1_matrix_inactive, :literal_matrix) ? hcat(y, y .+ 10) : y,
         :x => kind === :axis1_matrix_inactive ? hcat(x, fill(-1.0, n)) : x)
+    # The `:free_matrix` loop holds latent cells only. `seen`, with one row
+    # per row of `y`, observes their sum, so the cells and the scalars are
+    # parameters. No entry of `y` is scored.
+    kind === :free_matrix && (data[:seen] = fill(1.5, n))
     # Selection is independent of missingness: unselected entries remain
     # present, and changing them must not change the authored density.
     observed = kind in (:top_singleton, :top_wide, :singleton, :inactive, :singleton_latent) ?
@@ -53,6 +57,7 @@ function _cap_range_fixture(kind, n)
             end : Expr(:block, :(mu = $value), Expr(:call, :~, lhs, :(Normal(mu, 0.7))))
         push!(ast.args, Expr(:macrocall, Symbol("@plate"), LineNumberNode(1),
             Expr(:for, Expr(:(=), :i, iterator), body)))
+        kind === :free_matrix && push!(ast.args, :(seen .~ Normal.(b + sum(theta), 1.0)))
     end
     plan = lower_rkppl(ast, data; conditioned=keys(data))
     bound = bind_data(plan, data)
@@ -63,7 +68,8 @@ function _cap_range_fixture(kind, n)
     u = unconstrain(built.layout, values)
     function pointwise(v)
         p = constrain(built.layout, v)
-        kind === :free_matrix && return Float64[]
+        kind === :free_matrix &&
+            return logpdf.(Normal(p.b + sum(p.theta; init=0.0), 1.0), data[:seen])
         literal && return [logpdf(Normal(p.a + p.b*x[i], 0.7), y[i]) for i in rows]
         kind === :singleton_latent && return [logpdf(Normal(p.theta[i] + p.b*x[i], 0.7), y[i]) for i in axes(y, 2)]
         if kind in (:longer_inactive, :axis1_matrix_inactive)
@@ -107,7 +113,9 @@ end
         @test gradient ≈ _cap_range_fd(fx.oracle, fx.u) rtol=5e-6
         pw = Base.invokelatest(prepare_query(fx.built, fx.bound, :pointwise), fx.u)
         if kind === :free_matrix
-            @test pw == (;)
+            # `seen` is the only observation: `y` has no pointwise entry.
+            @test keys(pw) == (:seen,)
+            @test pw.seen ≈ fx.pointwise(fx.u)
             @test length(constrain(fx.built.layout, fx.u).theta) == 8
         else
             @test pw.y ≈ fx.pointwise(fx.u)

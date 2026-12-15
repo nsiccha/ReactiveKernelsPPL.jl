@@ -335,6 +335,9 @@ end
     end
 
     xr = xs[rows]
+    # `seen` reads `a` and `b`, so both are parameters whichever of them the
+    # location reads.
+    seen_term(u) = logpdf(Normal(u[1] + u[2], 1.0), 0.5)
     for (loc, oracle) in (
             (:(x[rows] .+ e), (a, b) -> xr .+ e(a, b)),
             (:(x[rows] .+ logistic.(a)), (a, b) -> xr .+ logistic(a)),
@@ -347,8 +350,9 @@ end
             e = logistic.(b) .* exp.(a)
             m = logistic(mean(x))
             y .~ Normal.($loc, 0.7)
-        end, data; conditioned = (:y,))
-        _lv_check(f, located(oracle), points)
+            seen ~ Normal(a + b, 1.0)
+        end, merge(data, (; seen = 0.5)); conditioned = (:y, :seen))
+        _lv_check(f, u -> located(oracle)(u) + seen_term(u), points)
     end
 end
 

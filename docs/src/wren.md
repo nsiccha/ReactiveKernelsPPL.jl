@@ -1,6 +1,6 @@
 # Wren models
 
-Load WrenCore and WrenDists beside ReactiveKernelsPPL to translate a [Wren](https://github.com/JuliaBayes/Wren.jl) model into an `@rkppl` program, or a program into a Wren model. Both languages state a model as Julia statements around `~`, so a translation maps statement to statement and leaves every other expression as written. For valid distribution parameters, the translated model has the same joint density at the same parameter values, under the same parameter names.
+Load WrenCore and WrenDists beside ReactiveKernelsPPL to translate a [Wren](https://github.com/JuliaBayes/Wren.jl) model into an `@rkppl` program, or a program into a Wren model. Both languages state a model as Julia statements around `~`, so a translation maps statement to statement and leaves every other expression as written. For valid distribution parameters, the translated model has the same joint density at the same parameter values, under the same parameter names. Wren also scores a latent no observation reads; `@rkppl` draws it as a [generated quantity](generated-quantities.md).
 
 Translation retains Julia distribution-constructor validation. WrenDists 0.1.3 leaves categorical probability vectors unchecked: its density reads `log(p[y])`, even when another entry is negative or the vector does not sum to one. The translated categorical law rejects those invalid vectors. A timing comparison therefore includes validation work that this Wren baseline does not perform.
 
@@ -39,7 +39,7 @@ rkppl_source(wren_model)
 
 The program reads as an `@rkppl` author would write it. A repeated draw is a declared array, the loop over observations is one dotted statement, and the intercepts have one declaration: Wren's flat prior followed by an observation of the same parameter states that parameter's density, which an `@rkppl` program states once.
 
-The bound plan evaluates like any other. Its density at a point equals Wren's.
+The bound plan's density at a point equals Wren's.
 
 ```@example wren
 plan = from_wren(wren_model)
@@ -86,7 +86,7 @@ A dotted statement becomes a loop when its arguments are numbers and vectors, re
 
 The function's arguments are the inputs the program reads, in the order its statements first name them. The function that calls `to_wren` can evaluate the model, without `Base.invokelatest`. Each body, a submodel's too, reads the names of the program's module; `logistic`, `logit`, `log1pexp`, `logsumexp`, `logaddexp` and `log1mexp` resolve to LogExpFunctions when that module does not bind them. `wren_source` qualifies distribution constructors with `WrenDists`; pass `dists = :WD` for another prefix or `dists = nothing` for none.
 
-`rkppl_source` and `wren_source` return expressions without source lines, for reading. `from_wren` and `to_wren` return the models. WrenCore's `@batch` does not accept an expression whose macro calls carry no source line, so evaluate the printed text of a `wren_source`, or call `to_wren`.
+`rkppl_source` and `wren_source` return expressions without source lines, for reading. WrenCore's `@batch` does not accept an expression whose macro calls carry no source line, so evaluate the printed text of a `wren_source`, or call `to_wren`.
 
 `from_wren` reads every statement `to_wren` writes for a program without those constructs, with one exception: `independent(D.(…))` whose vector arguments are all definitions, because an `@rkppl` program sizes a declared array from data or from a declared array.
 

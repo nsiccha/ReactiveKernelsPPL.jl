@@ -21,7 +21,8 @@ ReactiveKernelsPPL.sampling_draw(rng, d::Distributions.Distribution) = rand(rng,
 for head in (:Normal, :LogNormal, :Cauchy, :Exponential, :Gamma, :Beta,
         :InverseGamma, :TDist, :Laplace, :Logistic, :Uniform, :Weibull,
         :Chi, :Chisq, :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Dirichlet,
-        :MvNormal, :MvTDist, :truncated)
+        :MvNormal, :MvTDist, :truncated, :censored, :Poisson, :NegativeBinomial,
+        :InverseGaussian, :VonMises)
     @eval ReactiveKernelsPPL._generation_constructor(::Val{$(QuoteNode(head))}) =
         Distributions.$head
 end
@@ -32,6 +33,40 @@ ReactiveKernelsPPL._generation_constructor(::Val{:Ordered}) = Distributions.Join
 ReactiveKernelsPPL._generation_constructor(::Val{:HalfNormal}) = _half_normal
 ReactiveKernelsPPL._generation_constructor(::Val{:HalfCauchy}) = _half_cauchy
 ReactiveKernelsPPL._generation_constructor(::Val{:StudentT}) = _student_t
+
+# The response laws RKPPL parameterizes itself. A weight scales a density and
+# changes no draw.
+_weighted(law, weight) = law
+# `NegativeBinomial2(mu, phi)`: mean mu, variance mu + mu^2 / phi.
+_negative_binomial2(mu, phi) = Distributions.NegativeBinomial(phi, phi / (phi + mu))
+# `BetaBinomial2(n, mu, phi)`: success probability Beta(mu * phi, (1 - mu) * phi).
+_beta_binomial2(n, mu, phi) = Distributions.BetaBinomial(n, mu * phi, (1 - mu) * phi)
+# Zero inflation is a structural zero with probability zi.
+_zero_inflated(count, zi) =
+    Distributions.MixtureModel([Distributions.Dirac(0), count], [zi, 1 - zi])
+_zero_inflated_poisson(rate, zi) = _zero_inflated(Distributions.Poisson(rate), zi)
+_zero_inflated_binomial(n, p, zi) = _zero_inflated(Distributions.Binomial(n, p), zi)
+# A hurdle is zero with probability p_zero and a positive count otherwise.
+_hurdle_poisson(rate, p_zero) = Distributions.MixtureModel(
+    [Distributions.Dirac(0), Distributions.truncated(Distributions.Poisson(rate); lower = 1)],
+    [p_zero, 1 - p_zero])
+# `CircularVonMises(mu, kappa, lo, hi)`: the angle on the circle `[lo, hi)`.
+struct _CircularLaw{D,T}
+    law::D
+    lo::T
+    hi::T
+end
+_circular_von_mises(mu, kappa, lo, hi) =
+    _CircularLaw(Distributions.VonMises(mu, kappa), promote(lo, hi)...)
+ReactiveKernelsPPL.sampling_draw(rng, d::_CircularLaw) =
+    d.lo + mod(rand(rng, d.law) - d.lo, d.hi - d.lo)
+ReactiveKernelsPPL._generation_constructor(::Val{:CircularVonMises}) = _circular_von_mises
+ReactiveKernelsPPL._generation_constructor(::Val{:weighted}) = _weighted
+ReactiveKernelsPPL._generation_constructor(::Val{:NegativeBinomial2}) = _negative_binomial2
+ReactiveKernelsPPL._generation_constructor(::Val{:BetaBinomial2}) = _beta_binomial2
+ReactiveKernelsPPL._generation_constructor(::Val{:ZeroInflatedPoisson}) = _zero_inflated_poisson
+ReactiveKernelsPPL._generation_constructor(::Val{:ZeroInflatedBinomial}) = _zero_inflated_binomial
+ReactiveKernelsPPL._generation_constructor(::Val{:HurdlePoisson}) = _hurdle_poisson
 
 # RKPPL's constrained LKJ value is the requested triangular factor matrix.
 struct _FactorLaw{D}
@@ -254,26 +289,18 @@ _rk_law(::Val{:binomial}, c) = Distributions.Binomial(_arg(c, 1, :n), _probabili
 _rk_law(::Val{:beta_binomial}, c) = Distributions.BetaBinomial(c._1, c._2, c._3)
 _rk_law(::Val{:negative_binomial}, c) = Distributions.NegativeBinomial(c._1, c._2)
 
-# `negative_binomial2(mu, phi)`: mean mu, variance mu + mu^2 / phi.
-function _rk_law(::Val{:negative_binomial2}, c)
-    mu, phi = _arg(c, 1, :mu), _arg(c, 2, :phi)
-    return Distributions.NegativeBinomial(phi, phi / (phi + mu))
-end
-
-# Zero inflation is a structural zero with probability zi.
-_zero_inflated(count, zi) =
-    Distributions.MixtureModel([Distributions.Dirac(0), count], [zi, 1 - zi])
+_rk_law(::Val{:negative_binomial2}, c) = _negative_binomial2(_arg(c, 1, :mu), _arg(c, 2, :phi))
 
 function _rk_law(::Val{:zero_inflated_poisson}, c)
     rate = _arg(c, 1, :rate)
     rate === nothing && (rate = exp(c.log_rate))
-    return _zero_inflated(Distributions.Poisson(rate), _arg(c, 2, :zi))
+    return _zero_inflated_poisson(rate, _arg(c, 2, :zi))
 end
 
 function _rk_law(::Val{:zero_inflated_binomial}, c)
     n, p = _arg(c, 1, :n), _arg(c, 2, :p)
     p === nothing && (p = logistic(c.logit))
-    return _zero_inflated(Distributions.Binomial(n, p), _arg(c, 3, :zi))
+    return _zero_inflated_binomial(n, p, _arg(c, 3, :zi))
 end
 
 _rk_law(::Val{:zero_inflated_binomial_logit_zi}, c) = _zero_inflated(

@@ -9,9 +9,10 @@ lengths and the number of coordinates.
 ## Emit the entries
 
 `cpp_source(built, plan; want, name, runtime)` translates one entry of a
-`build_kernel` output. `plan` is any binding of the program, `model(; data...)`
-or the plan `bind_data` lowers it to (ReactiveKernelsPPL 0.1.357 and later
-for the former); its values only type the inputs.
+`build_kernel` output. `plan` is a binding of the program,
+`model(; data...) | (; y)`, or the plan `bind_data` lowers it to
+(ReactiveKernelsPPL 0.1.357 and later for the former); its values only type
+the inputs.
 
 ```@example cppppl
 using ReactiveKernels, ReactiveKernelsPPL

@@ -61,7 +61,7 @@ export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, Assig
 export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
-export prepare_prior, prepare_generated, sampling_draw
+export prepare_prior, prepare_generated, authored_roles, sampling_draw
 export ContractValidationError, validate_plan, validate_structure, validate_data
 export topological_order, isbound, bind_data, COLUMN_ROLES
 export FrozenValues, frozen_values, LoweringCache

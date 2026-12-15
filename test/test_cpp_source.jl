@@ -58,9 +58,14 @@ end
 
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
-# `rkppl-cpp-source-b9316b01`, from EpiNow2's model).
+# `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind
+# `CPP_BOUNDS` with `y` pinned, so it observes nothing: the law on `total`, a
+# value the model defines, is the term of the density that `p` reaches, which
+# makes `p` a parameter.
 const CPP_BOUNDS = @rkppl begin
     p[1:length(lo)] .~ restricted.(Flat.(), lo, hi)
+    total = sum(p)
+    total ~ Normal(1.0, 2.0)
     y .~ Normal.(sum(p), 1.0)
 end
 

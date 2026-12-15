@@ -131,13 +131,15 @@ end
     @test isempty(observed.conditioned)
     @test observed_data.tau == 0.9
 
-    # Prior-only models need no data mapping or observation axis.
+    # Prior-only models need no data mapping or observation axis. Nothing is
+    # observed, so `a` is a generated quantity: the model has no coordinate.
     prior = lower_rkppl(quote
         a ~ Normal(0, 1)
     end, (;))
     empty_bound = bind_data(prior, (;))
     @test isempty(empty_bound.columns)
-    @test coordinate_names(build_kernel(empty_bound).layout) == [:a]
+    @test authored_roles(empty_bound).generated == [:a]
+    @test coordinate_names(build_kernel(empty_bound).layout) == Symbol[]
 end
 
 @testset "data values: a pinned number is the definition it replaces" begin

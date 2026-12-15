@@ -101,7 +101,11 @@ end
     return v
 end
 
-lowered(ast, data) = bind_data(lower_rkppl(ast, data; mod = @__MODULE__), data)
+# Each model below observes `seen` under a law that reads the call's value (in
+# each cell, for a call in a `@plate`) and every model-level site, so every
+# sampled site reaches a likelihood term and is a parameter.
+lowered(ast, data) = bind_data(lower_rkppl(ast, data; mod = @__MODULE__,
+    conditioned = (:seen,)), data)
 
 function same_model(free, twin)
     built = map(build_kernel, (free, twin))
@@ -120,17 +124,21 @@ end
     plate(sm, data) = lowered(quote
         @plate for i in eachindex(ns)
             c[i] ~ $sm(ns[i])
+            seen[i] ~ Normal(c[i], 1)
         end
     end, data)
-    data = (; ns = [3, 4])
+    data = (; ns = [3, 4], seen = zeros(2))
     @test same_model(plate(:outer_free, data), plate(:outer_arg, data)) == 9
     single(sm, data) = lowered(quote
         c ~ $sm(n)
+        seen ~ Normal(c, 1)
     end, data)
-    @test same_model(single(:outer_free, (; n = 3)), single(:outer_arg, (; n = 3))) == 4
+    @test same_model(single(:outer_free, (; n = 3, seen = 0.5)),
+        single(:outer_arg, (; n = 3, seen = 0.5))) == 4
     scalar(sm, data) = lowered(quote
         @plate for i in eachindex(ns)
             c[i] ~ $sm()
+            seen[i] ~ Normal(c[i], 1)
         end
     end, data)
     @test same_model(scalar(:outer_free_scalar, data), scalar(:outer_arg_scalar, data)) == 4
@@ -142,8 +150,10 @@ end
     shadowed(sm, data) = lowered(quote
         w ~ Normal(0, 1)
         c ~ $sm(n)
+        seen ~ Normal(w + c, 1)
     end, data)
-    @test same_model(shadowed(:outer_free, (; n = 3)), shadowed(:outer_arg, (; n = 3))) == 5
+    @test same_model(shadowed(:outer_free, (; n = 3, seen = 0.5)),
+        shadowed(:outer_arg, (; n = 3, seen = 0.5))) == 5
 end
 
 @testset "enclosing arguments, deeper nesting and variants" begin
@@ -151,17 +161,21 @@ end
         t ~ Normal(0, 1)
         @plate for i in eachindex(ns)
             c[i] ~ $sm(ns[i], exp(t))
+            seen[i] ~ Normal(c[i], 1)
         end
     end, data)
-    data = (; ns = [3, 4])
+    data = (; ns = [3, 4], seen = zeros(2))
     @test same_model(scaled(:outer_scale, data), scaled(:outer_scale_arg, data)) == 8
     deep(sm, data) = lowered(quote
         c ~ $sm(n)
+        seen ~ Normal(c, 1)
     end, data)
-    @test same_model(deep(:top_free, (; n = 3)), deep(:top_arg, (; n = 3))) == 4
+    @test same_model(deep(:top_free, (; n = 3, seen = 0.5)),
+        deep(:top_arg, (; n = 3, seen = 0.5))) == 4
     variant(sm, data) = lowered(quote
         @plate for i in eachindex(ns)
             c[i] ~ $sm(ns[i])
+            seen[i] ~ Normal(c[i], 1)
         end
     end, data)
     @test same_model(variant(:outer_free_twice, data), variant(:outer_arg_twice, data)) == 9

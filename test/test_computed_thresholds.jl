@@ -51,13 +51,15 @@ function _ct_fd(f, u)
 end
 
 function _ct_bound(ast, data)
-    plan = lower_rkppl(ast, data; mod = @__MODULE__, conditioned = (:y,))
+    conditioned = haskey(data, :seen) ? (:y, :seen) : (:y,)
+    plan = lower_rkppl(ast, data; mod = @__MODULE__, conditioned)
     bind_data(plan, data)
 end
 
 # Value, ordinary Enzyme Reverse gradient, pointwise densities and the
 # likelihood against `oracle(nt) = (; prior, pointwise)`, read from the
-# layout's own constrained values; the input vector is not written.
+# layout's own constrained values; the input vector is not written. An
+# oracle's optional `seen` is the term of the observation `seen`.
 function _ct_check(bound, u, oracle)
     built = build_kernel(bound)
     @test built.layout.total == length(u)
@@ -65,7 +67,7 @@ function _ct_check(bound, u, oracle)
     sampler = prepare_sampler(built, bound, u;
         backend = AutoEnzyme(; mode = Enzyme.Reverse))
     total(v) = (o = oracle(constrain(built.layout, v));
-        Float64(o.prior + _ct_sum(o.pointwise)))
+        Float64(o.prior + _ct_sum(o.pointwise) + get(o, :seen, 0)))
     value, grad = sampler_value_and_gradient!(sampler, similar(u), u)
     @test value ≈ total(u) rtol = 1e-12
     @test grad ≈ _ct_fd(total, u) rtol = 2e-6 atol = 2e-8
@@ -105,7 +107,7 @@ function _ct_shared_ast(structure, link; discrimination = false, centre = :mean)
     response = discrimination ?
         :(Ordinal.($structure(), $link(), b .* x, Ref(cuts), exp.(gamma .* x))) :
         :(Ordinal.($structure(), $link(), b .* x, Ref(cuts)))
-    quote
+    ast = quote
         m ~ Normal(0, 1)
         b ~ Normal(0, 1)
         gamma ~ Normal(0, 1)
@@ -114,6 +116,11 @@ function _ct_shared_ast(structure, link; discrimination = false, centre = :mean)
         $(_ct_centre(centre))
         y .~ $response
     end
+    # Without discrimination the response does not read `gamma`. The
+    # observation `seen`, stated before the response, reads it there, so
+    # `gamma` is a parameter in either program.
+    discrimination || insert!(ast.args, length(ast.args), :(seen ~ Normal(gamma, 1.0)))
+    return ast
 end
 
 function _ct_shared_oracle(data, structure, link; discrimination = false)
@@ -122,13 +129,14 @@ function _ct_shared_oracle(data, structure, link; discrimination = false)
         pointwise = [Float64(_ct_logmass(link, structure, c, big(nt.b) * data.x[i],
             discrimination ? exp(big(nt.gamma) * data.x[i]) : big(1), data.y[i]))
             for i in eachindex(data.y)]
-        (; prior = _ct_stdnormal((nt.m, nt.b, nt.gamma, nt.log_gap...)), pointwise)
+        seen = discrimination ? big(0) : _ct_normal(data.seen - big(nt.gamma), 1)
+        (; prior = _ct_stdnormal((nt.m, nt.b, nt.gamma, nt.log_gap...)), pointwise, seen)
     end
 end
 
 @testset "a computed cutpoint vector shared by every observation" begin
     data = (; y = [1, 3, 2, 4, 1, 2, 4, 3], n_gaps = 2,
-        x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3, 1.4, -0.2])
+        x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3, 1.4, -0.2], seen = 0.5)
     u = [0.15, -0.4, 0.25, 0.3, -0.2]
     for structure in (:Cumulative, :StoppingRatio), link in keys(_ct_links),
             discrimination in (false, true)
@@ -138,7 +146,8 @@ end
 end
 
 @testset "an inline computed cutpoint vector reads as its named twin" begin
-    data = (; y = [1, 3, 2, 4, 1, 2], n_gaps = 2, x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3])
+    data = (; y = [1, 3, 2, 4, 1, 2], n_gaps = 2, x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3],
+        seen = 0.5)
     for structure in (:Cumulative, :StoppingRatio)
         ast = _ct_shared_ast(structure, :LogitLink)
         # `cuts = m .+ s .- mean(s); … Ref(cuts)` with the definition inlined.
@@ -153,9 +162,10 @@ end
 @testset "one program for every computed threshold count" begin
     for structure in (:Cumulative, :StoppingRatio)
         ast = _ct_shared_ast(structure, :ProbitLink)
-        three = (; y = [1, 3, 2, 3], x = [-0.5, 0.2, 0.1, 0.9], n_gaps = 1)
-        five = (; y = [1, 5, 2, 4, 3, 5], x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3], n_gaps = 3)
-        plan = lower_rkppl(ast, three; mod = @__MODULE__, conditioned = (:y,))
+        three = (; y = [1, 3, 2, 3], x = [-0.5, 0.2, 0.1, 0.9], n_gaps = 1, seen = 0.5)
+        five = (; y = [1, 5, 2, 4, 3, 5], x = [-0.5, 0.2, 0.1, 0.9, -1.0, 0.3], n_gaps = 3,
+            seen = 0.5)
+        plan = lower_rkppl(ast, three; mod = @__MODULE__, conditioned = (:y, :seen))
         shapes = map((three, five)) do data
             u = collect(range(-0.3, 0.4; length = 3 + data.n_gaps))
             result = _ct_check(bind_data(plan, data), u,
@@ -197,7 +207,7 @@ end
 
 @testset "a level beyond a computed vector is outside its support" begin
     for structure in (:Cumulative, :StoppingRatio)
-        data = (; y = [1, 2, 5], x = [0.1, -0.3, 0.2], n_gaps = 2)
+        data = (; y = [1, 2, 5], x = [0.1, -0.3, 0.2], n_gaps = 2, seen = 0.5)
         bound = _ct_bound(_ct_shared_ast(structure, :LogitLink), data)
         built = build_kernel(bound)
         u = [0.15, -0.4, 0.25, 0.3, -0.2]

@@ -151,14 +151,17 @@ end
 end
 
 @testset "the destination axes govern broadcasting in a sized cell prior" begin
+    # The observation `near` reads each cell's weights, so `group.w` is a
+    # parameter and its prior's shapes are checked when the model binds.
     model = quote
         @plate for i in eachindex(n)
             group[i] ~ matrix_weights(n[i], center[i])
+            near[i] ~ Normal(sum(group[i]), 1)
         end
     end
     function build(n, center)
-        d = (; n, center)
-        build_kernel(bind_data(lower_rkppl(model, d; mod = @__MODULE__), d))
+        d = (; n, center, near = zeros(length(n)))
+        build_kernel(bind_data(lower_rkppl(model, d; mod = @__MODULE__, conditioned = (:near,)), d))
     end
     built = build([2, 1], [[-0.3, 0.1], [0.5]])
     u = collect(0.1:0.1:0.6)

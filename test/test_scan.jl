@@ -289,7 +289,9 @@ end
 end
 
 @testset "scan surface: @scan lowers into the plan" begin
-    # A valid population-GLM model with an (as-yet unreferenced) @scan block.
+    # A valid population-GLM model whose location reads an @scan block's
+    # trajectory. A scan that no observation reads is a generated quantity
+    # and is absent from the plan.
     plan = lower_rkppl(quote
         a ~ Normal(0, 1)
         b ~ Normal(0, 2)
@@ -302,7 +304,7 @@ end
                 h[t] ~ Normal(phi * h[t - 1], s)
             end
         end
-        mu = a .+ b .* x
+        mu = a .+ b .* x .+ h
         y .~ Normal.(mu, sigma)
     end, (:x, :y, :T); conditioned = (:x, :y))
     @test length(plan.scans) == 1
@@ -642,15 +644,18 @@ end
 end
 
 @testset "tanh assignment: scalar and dotted admitted" begin
+    # The observation `seen` reads `s`, so `s`, `phi` and `phi_raw` are
+    # parameters and `phi` is an assignment of the plan.
     plan = lower_rkppl(quote
         phi_raw ~ Normal(0, 1)
         a ~ Normal(0, 1)
         sigma ~ Exponential(1)
         phi = tanh(phi_raw)
         s ~ Normal(phi, 1.0)
+        seen ~ Normal(s, 1.0)
         mu = a
         y .~ Normal.(mu, sigma)
-    end, (:y,); conditioned = (:y,))
+    end, (:y, :seen); conditioned = (:y, :seen))
     @test only(a for a in plan.assignments if a.name === :phi).expr ==
         :(tanh(phi_raw))
     @test (validate_structure(plan); true)

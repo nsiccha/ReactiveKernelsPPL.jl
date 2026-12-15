@@ -7,7 +7,9 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
         z[1:K] .~ LogNormal.(location, 0.9)
         bounded[1:K] .~ Beta(2.0, 3.0)
         joint ~ Dirichlet(alpha)
-        y .~ Normal.(z[group], 0.7)
+        # The response reads `bounded` and `joint`, so each is a parameter
+        # with events for a unit to own.
+        y .~ Normal.(z[group] .+ bounded[group] .+ joint[1], 0.7)
     end
     raw = (; K = 3, alpha = [1.2, 2.1, 1.5], group = [1, 2, 1], y = [0.4, -0.1, 0.7])
     labels = [10, 21, 10]

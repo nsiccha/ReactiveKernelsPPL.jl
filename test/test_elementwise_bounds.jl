@@ -177,11 +177,13 @@ end
 end
 
 @testset "truncated and Uniform priors per element" begin
-    datasets = [(n = 0, lo = Float64[], hi = Float64[]),
-        (n = 3, lo = [0.0, -1.0, 2.0], hi = [1.0, 0.5, 3.5])]
+    # The observation `seen` reads `x`, so `x` is a parameter, and so is the
+    # `mu` its law reads.
+    datasets = [(n = 0, lo = Float64[], hi = Float64[], seen = 0.5),
+        (n = 3, lo = [0.0, -1.0, 2.0], hi = [1.0, 0.5, 3.5], seen = 0.5)]
     # Infinite entries leave that side of the element open; the normalizer
     # takes its one-sided mass there, never reading the infinite endpoint.
-    open = [(n = 4, lo = [-Inf, 0.0, 1.0, -Inf], hi = [0.5, Inf, 2.0, Inf])]
+    open = [(n = 4, lo = [-Inf, 0.0, 1.0, -Inf], hi = [0.5, Inf, 2.0, Inf], seen = 0.5)]
     function bounded(lo, hi, u)
         isfinite(lo) && isfinite(hi) && return lo + (hi - lo) * logistic(u),
             log(hi - lo) - log1pexp(-u) - log1pexp(u)
@@ -195,52 +197,65 @@ end
         x, jac = first.(cells), sum(last.(cells); init = 0.0)
         jacobian_only && return jac
         D.logpdf(D.Normal(), mu) + jac +
-            sum(D.logpdf.(D.truncated.(D.Normal(mu, 1), d.lo, d.hi), x); init = 0.0)
+            sum(D.logpdf.(D.truncated.(D.Normal(mu, 1), d.lo, d.hi), x); init = 0.0) +
+            D.logpdf(D.Normal(sum(x; init = 0.0), 1.0), d.seen)
     end
     inside(lo, hi) = isfinite(lo) && isfinite(hi) ? (lo + hi) / 2 :
         isfinite(lo) ? lo + 0.7 : isfinite(hi) ? hi - 0.7 : 0.4
     _elementwise_check(quote
         mu ~ Normal(0, 1)
         x[1:n] .~ truncated.(Normal.(mu, 1), lo, hi)
-    end, [datasets; open], d -> (mu = 0.3, x = inside.(d.lo, d.hi)), truncated_want)
+        seen ~ Normal(sum(x), 1.0)
+    end, [datasets; open], d -> (mu = 0.3, x = inside.(d.lo, d.hi)), truncated_want;
+        conditioned = (:seen,))
     function uniform_want(u, built, d; jacobian_only = false)
         x, jac = _interval(d.lo, d.hi, _coords(built, u, :x))
         jacobian_only && return jac
-        sum(D.logpdf.(D.Uniform.(d.lo, d.hi), x); init = 0.0) + jac
+        sum(D.logpdf.(D.Uniform.(d.lo, d.hi), x); init = 0.0) + jac +
+            D.logpdf(D.Normal(sum(x; init = 0.0), 1.0), d.seen)
     end
     _elementwise_check(quote
         x[1:n] .~ Uniform.(lo, hi)
-    end, datasets, d -> (x = d.lo .+ 0.2 .* (d.hi .- d.lo),), uniform_want)
+        seen ~ Normal(sum(x), 1.0)
+    end, datasets, d -> (x = d.lo .+ 0.2 .* (d.hi .- d.lo),), uniform_want;
+        conditioned = (:seen,))
     # A lower bound per element on a positive family intersects its support.
     function positive_want(u, built, d; jacobian_only = false)
         x, jac = _lower(max.(d.lo, 0.0), _coords(built, u, :x))
         jacobian_only && return jac
-        sum(D.logpdf.(D.Exponential(2), x); init = 0.0) + jac
+        sum(D.logpdf.(D.Exponential(2), x); init = 0.0) + jac +
+            D.logpdf(D.Normal(sum(x; init = 0.0), 1.0), d.seen)
     end
     _elementwise_check(quote
         x[1:n] .~ restricted.(Exponential.(2), lo, Inf)
-    end, [(n = 3, lo = [-1.0, 0.5, 2.0])], d -> (x = [0.3, 0.9, 2.5],), positive_want)
+        seen ~ Normal(sum(x), 1.0)
+    end, [(n = 3, lo = [-1.0, 0.5, 2.0], seen = 0.5)], d -> (x = [0.3, 0.9, 2.5],),
+        positive_want; conditioned = (:seen,))
 end
 
 @testset "two-axis arrays take a bound matrix of their size" begin
-    datasets = [(L = [0.0 1.0 -2.0; 0.5 0.25 3.0], U = [1.0 2.0 0.0; 1.5 4.0 3.5]),
-        (L = zeros(2, 0), U = ones(2, 0))]
+    # The observation `seen` reads `B`, so `B` is a parameter.
+    datasets = [(L = [0.0 1.0 -2.0; 0.5 0.25 3.0], U = [1.0 2.0 0.0; 1.5 4.0 3.5], seen = 0.5),
+        (L = zeros(2, 0), U = ones(2, 0), seen = 0.5)]
     function want(u, built, d; jacobian_only = false)
         x, jac = _interval(vec(d.L), vec(d.U), _coords(built, u, :B))
         jacobian_only && return jac
-        sum(D.logpdf.(D.truncated.(D.Normal(0, 2), vec(d.L), vec(d.U)), x); init = 0.0) + jac
+        sum(D.logpdf.(D.truncated.(D.Normal(0, 2), vec(d.L), vec(d.U)), x); init = 0.0) + jac +
+            D.logpdf(D.Normal(sum(x; init = 0.0), 1.0), d.seen)
     end
     _elementwise_check(quote
         B[axes(L, 1), axes(L, 2)] .~ truncated.(Normal.(0, 2), L, U)
-    end, datasets, d -> (B = (d.L .+ d.U) ./ 2,), want)
+        seen ~ Normal(sum(B), 1.0)
+    end, datasets, d -> (B = (d.L .+ d.U) ./ 2,), want; conditioned = (:seen,))
     function floor_want(u, built, d; jacobian_only = false)
         x, jac = _lower(vec(d.L), _coords(built, u, :B))
         jacobian_only && return jac
-        jac
+        jac + D.logpdf(D.Normal(sum(x), 1.0), d.seen)
     end
     _elementwise_check(quote
         B[axes(L, 1), axes(L, 2)] .~ restricted.(Flat.(), L, Inf)
-    end, datasets[1:1], d -> (B = d.L .+ 0.5,), floor_want)
+        seen ~ Normal(sum(B), 1.0)
+    end, datasets[1:1], d -> (B = d.L .+ 0.5,), floor_want; conditioned = (:seen,))
 end
 
 @testset "a bound per element computed from parameters" begin
@@ -272,9 +287,10 @@ end
     # each element has the scalar declaration's density and transform, and
     # one program serves every bound value without holding any of them. A
     # shared bound's finiteness picks its transform at binding, as a named
-    # bound's does, so each finiteness pattern is one program.
-    open_above = [(lo = -1.0, hi = Inf), (lo = 0.5, hi = Inf)]
-    interval = [(lo = 0.25, hi = 3.0), (lo = -1.0, hi = 2.0)]
+    # bound's does, so each finiteness pattern is one program. The
+    # observation `seen` reads each bounded site, so it is a parameter.
+    open_above = [(lo = -1.0, hi = Inf, seen = 0.5), (lo = 0.5, hi = Inf, seen = 0.5)]
+    interval = [(lo = 0.25, hi = 3.0, seen = 0.5), (lo = -1.0, hi = 2.0, seen = 0.5)]
     function bounded(lo, hi, u)
         isfinite(hi) && return lo + (hi - lo) * logistic(u),
             log(hi - lo) - log1pexp(-u) - log1pexp(u)
@@ -289,18 +305,20 @@ end
             cells = bounded.(lo, hi, _coords(built, u, :s))
             x, jac = first.(cells), sum(last.(cells))
             jacobian_only && return jac
-            sum(D.logpdf.(law(lo, hi), x)) + jac
+            sum(D.logpdf.(law(lo, hi), x)) + jac + D.logpdf(D.Normal(sum(x), 1.0), d.seen)
         end
         computed = map((open_above, interval)) do datasets
             _elementwise_check(quote
                 s[1:2] .~ $wrapper.(Normal(0, 2), max(0.0, lo), hi)
-            end, datasets, d -> (s = inside(d),), want)
+                seen ~ Normal(sum(s), 1.0)
+            end, datasets, d -> (s = inside(d),), want; conditioned = (:seen,))
         end
         named = map((open_above, interval)) do datasets
             _elementwise_check(quote
                 lower = max(0.0, lo)
                 s[1:2] .~ $wrapper.(Normal(0, 2), lower, hi)
-            end, datasets, d -> (s = inside(d),), want)
+                seen ~ Normal(sum(s), 1.0)
+            end, datasets, d -> (s = inside(d),), want; conditioned = (:seen,))
         end
         @test !occursin("0.25", string(computed[2].program))
         # The same density and gradient as one scalar declaration per
@@ -308,9 +326,10 @@ end
         scalar = quote
             s1 ~ $wrapper(Normal(0, 2), max(0.0, lo), hi)
             s2 ~ $wrapper(Normal(0, 2), max(0.0, lo), hi)
+            seen ~ Normal(s1 + s2, 1.0)
         end
         d = interval[1]
-        sb = bind_data(lower_rkppl(scalar, d), d)
+        sb = bind_data(lower_rkppl(scalar, d; conditioned = (:seen,)), d)
         sbuilt = build_kernel(sb)
         su = unconstrain(sbuilt.layout, (s1 = inside(d)[1], s2 = inside(d)[2]))
         vb, vbuilt = computed[2].bound[1], computed[2].builds[1]
@@ -324,27 +343,35 @@ end
         @test vg ≈ sg atol = 1e-12
     end
     # Inside a submodel whose arguments are the bounds, as BRM emits them.
+    # The observation `seen` reads the call's returned value `tau`.
     function group_want(u, built, d; jacobian_only = false)
         x, jac = _lower(fill(max(0.0, d.lo), 3), _coords(built, u, Symbol("g.tau")))
         jacobian_only && return jac
-        sum(D.logpdf.(D.Normal(0, 2), x)) + jac
+        sum(D.logpdf.(D.Normal(0, 2), x)) + jac + D.logpdf(D.Normal(sum(x), 1.0), d.seen)
     end
     _elementwise_check(quote
         g ~ _eb_group_scales(3, lo, Inf)
-    end, [(lo = -1.0,), (lo = 0.5,)],
+        seen ~ Normal(sum(g), 1.0)
+    end, [(lo = -1.0, seen = 0.5), (lo = 0.5, seen = 0.5)],
         d -> (g = (tau = max(0.0, d.lo) .+ [0.2, 0.4, 0.6],),), group_want;
-        mod = @__MODULE__)
+        conditioned = (:seen,), mod = @__MODULE__)
     # One bound per element computed from data or from parameters, and a
     # literal array of bounds, each inline as when named.
     limits = [(n = 3, limit = [0.5, 1.0, -0.3]), (n = 0, limit = Float64[])]
     function data_want(u, built, d; jacobian_only = false)
         x, jac = _upper(d.limit .+ 1, _coords(built, u, :x))
         jacobian_only && return jac
-        sum(D.logpdf.(D.Normal(0, 3), x); init = 0.0) + jac
+        sum(D.logpdf.(D.Normal(0, 3), x); init = 0.0) + jac +
+            D.logpdf(D.Normal(sum(x; init = 0.0), 1.0), d.seen)
     end
+    # A bound computed from data alone keeps the restriction's mass constant,
+    # so the restriction is no likelihood term: `x` is a parameter because
+    # the observation `seen` reads it.
     _elementwise_check(quote
         x[1:n] .~ restricted.(Normal.(0, 3), -Inf, limit .+ 1)
-    end, limits, d -> (x = d.limit .+ 0.5,), data_want)
+        seen ~ Normal(sum(x), 1.0)
+    end, [(; l..., seen = 0.5) for l in limits], d -> (x = d.limit .+ 0.5,), data_want;
+        conditioned = (:seen,))
     function parameter_want(u, built, d; jacobian_only = false)
         a = only(_coords(built, u, :a))
         x, jac = _upper(d.limit .+ exp(a), _coords(built, u, :x))
@@ -358,11 +385,12 @@ end
     function literal_want(u, built, d; jacobian_only = false)
         x, jac = _lower([0.0, 1.0], _coords(built, u, :x))
         jacobian_only && return jac
-        sum(D.logpdf.(D.Normal(0, 2), x)) + jac
+        sum(D.logpdf.(D.Normal(0, 2), x)) + jac + D.logpdf(D.Normal(sum(x), 1.0), d.seen)
     end
     _elementwise_check(quote
         x[1:2] .~ restricted.(Normal(0, 2), [0.0, 1.0], Inf)
-    end, [(;)], d -> (x = [0.5, 1.5],), literal_want)
+        seen ~ Normal(sum(x), 1.0)
+    end, [(seen = 0.5,)], d -> (x = [0.5, 1.5],), literal_want; conditioned = (:seen,))
 end
 
 @testset "a plate cell's own bounds" begin
@@ -440,21 +468,26 @@ end
         e isa Union{ContractValidationError,SurfaceLoweringError} || rethrow()
         sprint(showerror, e)
     end
+    # The bounds of a parameter are checked. An observation reads each site
+    # below (`seen`, or `y` in the cell), so each is a parameter.
     # The bound array has the declared shape.
     msg = refusal(quote
         x[1:n] .~ restricted.(Flat.(), -Inf, limit)
-    end, (n = 3, limit = [0.0, 1.0]))
+        seen ~ Normal(sum(x), 1.0)
+    end, (n = 3, limit = [0.0, 1.0], seen = 0.5); conditioned = (:seen,))
     @test msg !== nothing && occursin("needs the declared size (3,)", msg)
     # A vector per row of a two-axis array is Julia's broadcast, not built.
     msg = refusal(quote
         B[1:2, 1:3] .~ restricted.(Flat.(), lo, Inf)
-    end, (lo = [0.0, 1.0],))
+        seen ~ Normal(sum(B), 1.0)
+    end, (lo = [0.0, 1.0], seen = 0.5); conditioned = (:seen,))
     @test msg !== nothing && occursin("needs the declared size (2, 3)", msg)
     # A scalar parameter takes one bound: an undotted constructor is one
     # distribution, so its arguments are numbers (RKPPL 0.1.289, `e0a3bd496`).
     msg = refusal(quote
         x ~ restricted(Flat(), -Inf, limit)
-    end, (limit = [0.0, 1.0],))
+        seen ~ Normal(x, 1.0)
+    end, (limit = [0.0, 1.0], seen = 0.5); conditioned = (:seen,))
     @test msg !== nothing && occursin("parameter x: the constructor", msg) &&
         occursin("`limit` is not one", msg)
     # A cell's bound is its own row's (`upper[i]`), never a vector read whole:
@@ -471,6 +504,7 @@ end
     # Lower bounds below upper bounds, element by element.
     msg = refusal(quote
         x[1:n] .~ restricted.(Flat.(), lo, hi)
-    end, (n = 2, lo = [0.0, 2.0], hi = [1.0, 1.0]))
+        seen ~ Normal(sum(x), 1.0)
+    end, (n = 2, lo = [0.0, 2.0], hi = [1.0, 1.0], seen = 0.5); conditioned = (:seen,))
     @test msg !== nothing && occursin("no mass", msg)
 end

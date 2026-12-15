@@ -21,12 +21,15 @@ end
         tau ~ Exponential(1.4)
         z[1:2n] .~ Normal.(means, tau)
         b[1:n] .~ Uniform.(-2.0, 3.0)
+        seen ~ Normal(sum(z) + sum(b), 1.0)
     end
     bodies = Int[]
     nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
     for n in (3, 27)
         means = fill(0.4, 2n)
-        plan = bind_data(model(; n, means))
+        # The observation reads `z` and `b`, so they and `tau` are coordinates.
+        # The catalogue holds no event of an observation.
+        plan = model(; n, means) | (; seen = 0.5)
         built = build_kernel(plan)
         u = 0.1 .* sin.(1:built.layout.total)
         original = copy(u)
@@ -199,10 +202,12 @@ end
     # of sites. Their totals were added by one `+`, which Julia does not infer
     # past 32 operands, so the prepared program dispatched it at run time.
     sites = 40
+    # The observation `seen` reads every site, so each one is a parameter.
+    every_site = foldl((total, k) -> :($total + $(Symbol(:a_, k))), 2:sites; init = :a_1)
     ast = Expr(:block, (:($(Symbol(:a_, k)) ~ Normal(0.0, 1.0)) for k in 1:sites)...,
-        :(y .~ Normal.(a_1, 1.0)))
-    data = (; y = [0.1, -0.2])
-    plan = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        :(y .~ Normal.(a_1, 1.0)), :(seen ~ Normal($every_site, 1.0)))
+    data = (; y = [0.1, -0.2], seen = 0.5)
+    plan = bind_data(lower_rkppl(ast, data; conditioned = (:y, :seen), mod = @__MODULE__), data)
     built = build_kernel(plan)
     @test built.layout.total == sites
     u = 0.1 .* sin.(1:sites)

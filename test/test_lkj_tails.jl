@@ -36,8 +36,11 @@ const CELLS = @rkppl begin
         y[i] ~ Normal(C[i][2, 2], 1)
     end
 end
+# `seen` observes `C[1, 1]`, which is 1 at every point: `C` is a parameter, and
+# the observation adds the constant `-log(2pi) / 2` and no gradient.
 const PRIOR = @rkppl begin
     C ~ LKJCholesky(K, eta)
+    seen ~ Normal(C[1, 1], 1)
 end
 
 @testset "LKJ sampler at saturated partial correlations" begin
@@ -68,14 +71,14 @@ end
 
 @testset "Higher-dimensional LKJ tail density" begin
     for (K, eta) in ((4, 0.7), (8, 1.0))
-        bound = PRIOR(; K, eta)
+        bound = PRIOR(; K, eta) | (; seen = 1.0)
         built = build_kernel(bound)
         u = [(-1.0)^p * (19 + p) for p in 1:(K * (K - 1) ÷ 2)]
         sampler = prepare_sampler(built, bound, zero(u); backend = BACKEND)
         value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
         weights = [K - i + 2eta - 1 for j in 2:K for i in 1:(j - 1)]
         normalizer = lkj_corr_cholesky_logpdf(Matrix{Float64}(I, K, K), eta)
-        @test value ≈ normalizer + sum(weights .* logscale.(u)) atol = 2e-11
+        @test value ≈ normalizer + sum(weights .* logscale.(u)) - log(2pi) / 2 atol = 2e-11
         @test gradient ≈ -weights .* tanh.(u) atol = 2e-13
     end
 end
@@ -114,18 +117,25 @@ end
     end
 end
 
+# `seen` observes each level's `C[k][1, 1]`, which is 1 at every point: `C` is
+# a parameter, and the two observations add the constant `-log(2pi)` and no
+# gradient.
 const STACKS = @rkppl begin
     @plate for k in levels(s)
         C[k] ~ LKJCholesky(2, 2)
     end
+    @plate for k in levels(s)
+        corner[k] = C[k][1, 1]
+    end
+    seen .~ Normal.(corner[s], 1)
 end
 @testset "LKJ stack tail priors" begin
-    bound = bound_plan(STACKS(; s = [1, 2]))
+    bound = bound_plan(STACKS(; s = [1, 2]) | (; seen = [1.0, 1.0]))
     built = build_kernel(bound)
     sampler = prepare_sampler(built, bound, zeros(2); backend = BACKEND)
     u = [1000.0, -34.4]
     value, gradient = sampler_value_and_gradient!(sampler, zeros(2), u)
-    @test value ≈ 2log(0.75) + 4sum(logscale, u) atol = 1e-11
+    @test value ≈ 2log(0.75) + 4sum(logscale, u) - log(2pi) atol = 1e-11
     @test gradient ≈ -4tanh.(u) atol = 2e-13
     catalogue = density_factors(built, bound)
     for i in eachindex(u)

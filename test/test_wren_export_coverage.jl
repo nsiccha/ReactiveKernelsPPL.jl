@@ -2,9 +2,11 @@
 # own: latents drawn in a plate, recurrences, arrays declared over labels,
 # joint draws and submodels. Each translation is evaluated by Wren at several
 # data sets, against an independent density and against the program's own
-# density at the same values. Its source does not change with the sizes of
-# the data, empty data included, and Wren's ordinary reverse gradient of the
-# translated model agrees with central differences. Nothing here samples.
+# density at the same values; a program that draws a site no observation
+# reads is compared on a variant that reads it (`check`). Its source does not
+# change with the sizes of the data, empty data included, and Wren's ordinary
+# reverse gradient of the translated model agrees with central differences.
+# Nothing here samples.
 isdefined(@__MODULE__, :WrenTranslationTests) || include("test_wren_translation.jl")
 
 module WrenExportCoverageTests
@@ -45,6 +47,11 @@ normal(x, m, s) = D.logpdf(D.Normal(m, s), x)
 
 # Each case: the program bound to each data set (a bound plan), its values in
 # Wren's names and in the program's names, and the independent density.
+# The translation writes every sampled statement, so Wren scores each, while
+# the program's density holds a sampled site only where an observation's law
+# reads it. A program that draws a site no observation reads has `nothing`
+# for its values in the program's names, and its density is compared on a
+# variant whose observation `obs` reads the site.
 # `gradient = :broken` marks a translation Wren evaluates but Enzyme does not
 # differentiate.
 function check(case; gradient = true)
@@ -52,7 +59,8 @@ function check(case; gradient = true)
     for (data, wren_values, rkppl_values, reference) in case
         model = to_wren(data)
         @test agrees(wren_logjoint(model, wren_values), reference)
-        @test agrees(rkppl_logjoint(data, rkppl_values), reference)
+        rkppl_values === nothing ||
+            @test agrees(rkppl_logjoint(data, rkppl_values), reference)
         push!(sources, clean(wren_source(data)))
         isempty(wren_values) && continue
         if gradient === :broken
@@ -326,6 +334,16 @@ const JOINT = @rkppl begin
     y .~ Normal.(X * b, s)
 end
 
+# `JOINT` with an observation `obs` that reads both simplexes.
+const JOINT_OBS = @rkppl begin
+    s ~ Exponential(1.0)
+    b[1:K] ~ MvNormal(m, S)
+    p ~ Dirichlet(alpha)
+    q ~ Dirichlet(3, 2.0)
+    y .~ Normal.(X * b, s)
+    obs ~ Normal(p[1] + q[1], 1.0)
+end
+
 # One row of counts per observation, each with its own total.
 const COUNTS = @rkppl begin
     p ~ Dirichlet(alpha)
@@ -353,7 +371,9 @@ const SLOPES = @rkppl begin
 end
 
 @testset "joint draws" begin
-    case = map(((2, 0), (3, 5))) do (K, n)
+    # No observation of `JOINT` reads `p` or `q`, which it draws: its density
+    # is compared on `JOINT_OBS`.
+    cases = map(((2, 0), (3, 5))) do (K, n)
         X = [sin(i + j) for i in 1:n, j in 1:K]
         y = [0.1 * i for i in 1:n]
         m = collect(range(-0.5, 0.5; length = K))
@@ -365,9 +385,11 @@ end
             D.logpdf(D.Dirichlet(alpha), p) + D.logpdf(D.Dirichlet(3, 2.0), q) +
             sum(normal.(y, X * b, s); init = 0.0)
         values = (; s, b, p, q)
-        (JOINT(; K, m, S, alpha, X) | (; y), values, values, reference)
+        with_obs = reference + normal(0.5, p[1] + q[1], 1.0)
+        ((JOINT(; K, m, S, alpha, X) | (; y), values, nothing, reference),
+            (JOINT_OBS(; K, m, S, alpha, X) | (; y, obs = 0.5), values, values, with_obs))
     end
-    @test check(case) == clean(:(@wren function model(m, S, alpha, X, y)
+    @test check(first.(cases)) == clean(:(@wren function model(m, S, alpha, X, y)
         s ~ WrenDists.Exponential(1.0)
         b ~ WrenDists.MvNormalScale(m, (cholesky(Symmetric(S))).L)
         p ~ WrenDists.Dirichlet(alpha)
@@ -378,6 +400,7 @@ end
         end
         return nothing
     end))
+    check(last.(cases); gradient = false)
     counts = map((0, 4)) do n
         counts = [mod(i + k, 3) for i in 1:n, k in 1:3]
         c1, c2, c3 = counts[:, 1], counts[:, 2], counts[:, 3]
@@ -481,6 +504,17 @@ const SUBMODELS = @rkppl begin
     y .~ Normal.(k .+ m .+ e, sigma)
 end
 
+# `SUBMODELS` with an observation `obs` that reads `half_scale`'s local `b` of
+# both calls that draw it.
+const SUBMODELS_OBS = @rkppl begin
+    sigma ~ half_scale(1.0)
+    k ~ shifted(x, 2.0)
+    m ~ scaled_shift(x)
+    e ~ group_effects(g, 1.0)
+    y .~ Normal.(k .+ m .+ e, sigma)
+    obs ~ Normal(sigma.b + m.sd.b, 1.0)
+end
+
 # An observation stream: its body observes the response it returns.
 @rkppl stream(mu, s) = begin
     shift ~ Normal(0, 1)
@@ -518,11 +552,27 @@ const CALLS_ONLY = @rkppl begin
     y .~ Normal.(m .+ k .+ k.a, sigma)
 end
 
+# `CALLS_ONLY` with an observation `obs` that reads `m.sd.b`.
+const CALLS_ONLY_OBS = @rkppl begin
+    sigma ~ pinned_scale(1.0)
+    m ~ scaled_shift([0.1, 0.2, 0.3])
+    k ~ tight_shift([0.0, 0.5, 1.0], 2.0)
+    y .~ Normal.(m .+ k .+ k.a, sigma)
+    obs ~ Normal(m.sd.b, 1.0)
+end
+
 # A read of a local of a call made inside a call: `m.sd.t` is the draw `t` of
 # the call `sd` that `scaled_shift`'s body makes.
 const NESTED_READ = @rkppl begin
     m ~ scaled_shift(x)
     y .~ Normal.(m, m.sd.t)
+end
+
+# `NESTED_READ` with an observation `obs` that reads `m.sd.b`.
+const NESTED_READ_OBS = @rkppl begin
+    m ~ scaled_shift(x)
+    y .~ Normal.(m, m.sd.t)
+    obs ~ Normal(m.sd.b, 1.0)
 end
 
 # Variants that edit and pin locals of a call their body makes: `sd.t` and
@@ -535,6 +585,14 @@ const SCOPED_VARIANT = @rkppl begin
     m ~ scoped_variant(x)
     v ~ reading_variant(x)
     y .~ Normal.(m .+ v, 1.0)
+end
+
+# `SCOPED_VARIANT` with an observation `obs` that reads the edited `v.sd.b`.
+const SCOPED_VARIANT_OBS = @rkppl begin
+    m ~ scoped_variant(x)
+    v ~ reading_variant(x)
+    y .~ Normal.(m .+ v, 1.0)
+    obs ~ Normal(v.sd.b, 1.0)
 end
 
 # A submodel called once per plate cell. The program reads the calls'
@@ -550,9 +608,23 @@ const CELL_CALLS = @rkppl begin
     w ~ Normal(sum(col.b), 1.0)
 end
 
+# `CELL_CALLS` with an observation `obs` that reads `w`.
+const CELL_CALLS_OBS = @rkppl begin
+    s ~ Exponential(1.0)
+    @plate for i in eachindex(y)
+        col[i] ~ half_scale(s)
+        m[i] ~ shifted(x[i], 1.0)
+        y[i] ~ Normal(m[i] + col[i].b, col[i])
+    end
+    w ~ Normal(sum(col.b), 1.0)
+    obs ~ Normal(w, 1.0)
+end
+
 @testset "submodels" begin
     halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
-    case = map((["a", "b", "a"], ["q", "p", "q", "r", "p", "q"])) do g
+    # No observation of `SUBMODELS` reads `half_scale`'s local `b`: it draws
+    # `sigma.b` and `m.sd.b`, and its density is compared on `SUBMODELS_OBS`.
+    cases = map((["a", "b", "a"], ["q", "p", "q", "r", "p", "q"])) do g
         n = length(g)
         x, y = [0.2 * i for i in 1:n], [0.5 - 0.1 * i for i in 1:n]
         levels = sort(unique(g))
@@ -566,9 +638,11 @@ end
             D.logpdf(D.Exponential(1.0), e.tau) + sum(normal.(e.c, 0, e.tau)) +
             sum(normal.(y, (k.a .+ x) .+ (m.m.a .+ x) .+ e.c[position], sigma.t))
         values = (; sigma, k, m, e)
-        (SUBMODELS(; x, g) | (; y), values, values, reference)
+        with_obs = reference + normal(0.5, sigma.b + m.sd.b, 1.0)
+        ((SUBMODELS(; x, g) | (; y), values, nothing, reference),
+            (SUBMODELS_OBS(; x, g) | (; y, obs = 0.5), values, values, with_obs))
     end
-    @test check(case) == clean(quote
+    @test check(first.(cases)) == clean(quote
         @wren function half_scale(s)
             t ~ WrenDists.HalfNormal(0.0, s)
             b ~ WrenDists.Normal(0, 1)
@@ -602,6 +676,7 @@ end
             return nothing
         end
     end)
+    check(last.(cases); gradient = false)
     streams = map((0, 2, 6)) do n
         x, y = [0.2 * i for i in 1:n], [0.3 - 0.05 * i for i in 1:n]
         s, shift = 0.9, -0.2
@@ -684,15 +759,19 @@ end
     # The function of each call returns the path its caller reads beside its
     # value: `scaled_shift` returns `sd`'s `t` as the field `sd_t`.
     halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
-    case = map((0, 2, 5)) do n
+    # The observation of `NESTED_READ` reads `m.sd.t`, not `m.sd.b`, which it
+    # draws: its density is compared on `NESTED_READ_OBS`.
+    cases = map((0, 2, 5)) do n
         x, y = [0.2 * i - 0.1 for i in 1:n], [0.4 - 0.1 * i for i in 1:n]
         m = (; sd = (; t = 0.9, b = -0.3), m = (; a = 0.25))
         reference = halfnormal(m.sd.t, 2.0) + normal(m.sd.b, 0, 1) + normal(m.m.a, 0, m.sd.t) +
             sum(normal.(y, m.m.a .+ x, m.sd.t); init = 0.0)
         values = (; m)
-        (NESTED_READ(; x) | (; y), values, values, reference)
+        with_obs = reference + normal(0.5, m.sd.b, 1.0)
+        ((NESTED_READ(; x) | (; y), values, nothing, reference),
+            (NESTED_READ_OBS(; x) | (; y, obs = 0.5), values, values, with_obs))
     end
-    @test check(case) == clean(quote
+    @test check(first.(cases)) == clean(quote
         @wren function half_scale_with_t(s)
             t ~ WrenDists.HalfNormal(0.0, s)
             b ~ WrenDists.Normal(0, 1)
@@ -718,6 +797,7 @@ end
             return nothing
         end
     end)
+    check(last.(cases); gradient = false)
     x, y = [0.1, 0.4], [0.2, -0.3]
     @test wren_source(NESTED_READ | (; x, y)) == wren_source(NESTED_READ(; x) | (; y))
 end
@@ -726,7 +806,9 @@ end
     # The call `sd` calls the variant of `half_scale` the edits make; the edit
     # that reads `x` is passed `x`.
     halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
-    case = map((0, 2, 5)) do n
+    # No observation of `SCOPED_VARIANT` reads the edited `v.sd.b`, which it
+    # draws: its density is compared on `SCOPED_VARIANT_OBS`.
+    cases = map((0, 2, 5)) do n
         x, y = [0.2 * i - 0.1 for i in 1:n], [0.4 - 0.1 * i for i in 1:n]
         m = (; sd = (; t = 0.9), m = (; a = 0.25))
         v = (; sd = (; t = 1.3, b = 0.4), m = (; a = -0.15))
@@ -734,9 +816,11 @@ end
             halfnormal(v.sd.t, 2.0) + normal(v.sd.b, sum(x; init = 0.0), 1.0) +
             normal(v.m.a, 0, v.sd.t) + sum(normal.(y, (m.m.a .+ x) .+ (v.m.a .+ x), 1.0); init = 0.0)
         values = (; m, v)
-        (SCOPED_VARIANT(; x) | (; y), values, values, reference)
+        with_obs = reference + normal(0.5, v.sd.b, 1.0)
+        ((SCOPED_VARIANT(; x) | (; y), values, nothing, reference),
+            (SCOPED_VARIANT_OBS(; x) | (; y, obs = 0.5), values, values, with_obs))
     end
-    @test check(case) == clean(quote
+    @test check(first.(cases)) == clean(quote
         @wren function half_scale(s)
             b = 0.25
             t ~ WrenDists.HalfNormal(0.0, 1.0)
@@ -772,6 +856,7 @@ end
             return nothing
         end
     end)
+    check(last.(cases); gradient = false)
     x, y = [0.1, 0.4], [0.2, -0.3]
     @test wren_source(SCOPED_VARIANT | (; x, y)) == wren_source(SCOPED_VARIANT(; x) | (; y))
 end
@@ -780,7 +865,9 @@ end
     # Wren names each call's draws `col[i].t`, so `col` is an array of the
     # calls' records; the program holds them as columns, `col.t[i]`.
     halfnormal(x, s) = D.logpdf(D.truncated(D.Normal(0, s), 0, Inf), x)
-    case = map((0, 1, 4)) do n
+    # No observation of `CELL_CALLS` reads `w`, which it draws: its density is
+    # compared on `CELL_CALLS_OBS`.
+    cases = map((0, 1, 4)) do n
         x, y = [0.2 * i - 0.3 for i in 1:n], [0.5 - 0.15 * i for i in 1:n]
         s, w = 0.8, 0.1
         t, b = [0.5 + 0.1 * i for i in 1:n], [0.2 * i - 0.5 for i in 1:n]
@@ -790,9 +877,12 @@ end
             sum(normal.(y, (a .+ x) .+ b, t); init = 0.0) + normal(w, sum(b; init = 0.0), 1.0)
         wren = (; s, col = [vnt((; t = t[i], b = b[i])) for i in 1:n],
             m = [vnt((; a = a[i])) for i in 1:n], w)
-        (CELL_CALLS(; x) | (; y), wren, (; s, col = (; t, b), m = (; a), w), reference)
+        rkppl = (; s, col = (; t, b), m = (; a), w)
+        with_obs = reference + normal(0.5, w, 1.0)
+        ((CELL_CALLS(; x) | (; y), wren, nothing, reference),
+            (CELL_CALLS_OBS(; x) | (; y, obs = 0.5), wren, rkppl, with_obs))
     end
-    @test check(case) == clean(quote
+    @test check(first.(cases)) == clean(quote
         @wren function half_scale_with_b(s)
             t ~ WrenDists.HalfNormal(0.0, s)
             b ~ WrenDists.Normal(0, 1)
@@ -821,6 +911,7 @@ end
             return nothing
         end
     end)
+    check(last.(cases); gradient = false)
     x, y = [0.1, 0.4], [0.2, -0.3]
     @test wren_source(CELL_CALLS | (; x, y)) == wren_source(CELL_CALLS(; x) | (; y))
 end
@@ -836,7 +927,12 @@ end
     captured, plan = CALLS_ONLY | (; y), CALLS_ONLY() | (; y)
     @test captured isa ReactiveKernelsPPL.RKPPLModel
     @test plan isa ReactiveKernelsPPL.StructuralPlan
-    @test agrees(rkppl_logjoint(plan, values), reference)
+    # No observation of `CALLS_ONLY` reads `m.sd.b`, which it draws: its
+    # density is compared on `CALLS_ONLY_OBS`.
+    with_obs = reference + normal(0.5, m.sd.b, 1.0)
+    observed = CALLS_ONLY_OBS() | (; y, obs = 0.5)
+    @test agrees(rkppl_logjoint(observed, values), with_obs)
+    @test agrees(wren_logjoint(to_wren(observed), values), with_obs)
     for program in (captured, plan)
         @test agrees(wren_logjoint(to_wren(program), values), reference)
     end

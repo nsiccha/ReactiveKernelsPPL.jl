@@ -49,7 +49,6 @@ _program(b::RKPPLBoundModel) = _program(b.model, b.data)
 function _program(plan::StructuralPlan)
     source = plan.draw_source
     source === nothing && _refuse("this plan was not lowered from an `@rkppl` program")
-    isempty(source.generated.args) || _refuse("a program with `@generate` is not translated")
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
     # A conditioned declaration (`b[1:K] ~ MvNormal(…)` bound `| (; b)`) is stored
     # as `_rkppl_conditioned_b`, which the program reads as `b`: that column is

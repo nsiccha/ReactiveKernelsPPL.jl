@@ -1225,8 +1225,10 @@ const merge_factor_variant = Base.merge(merge_factor_law, :(@remove_factor t))
 const merge_factor_nested_variant = Base.merge(merge_factor_nested,
     :(@remove_factor inner.t))
 
+# Every model compared below states the observation `seen` of the field's sum,
+# so the field is a parameter whether or not a factor remains.
 function _merge_factor_compare(model, hand, data; output, oracle, same_plan = true)
-    bound, twin = bind_data(model(; data...)), bind_data(hand(; data...))
+    bound, twin = model(; data...) | (; seen = 0.5), hand(; data...) | (; seen = 0.5)
     built, other = build_kernel(bound), build_kernel(twin)
     same_plan && @test _plans_equal(bound, twin)
     @test coordinate_names(built.layout) == coordinate_names(other.layout)
@@ -1241,9 +1243,11 @@ function _merge_factor_compare(model, hand, data; output, oracle, same_plan = tr
     return bound, built
 end
 
+# The field's density and the term of the observation `seen = 0.5` of its sum.
 function _merge_field_logdensity(u)
     s, x = exp(u[1]), view(u, 2:length(u))
-    return logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal(0, s), x))
+    return logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal(0, s), x)) +
+        logpdf(Normal(sum(x), 1.0), 0.5)
 end
 
 @testset "merge distinguishes a definition from its scalar factor" begin
@@ -1252,23 +1256,27 @@ end
         x[1:n] .~ Normal.(0, s)
         t = sum(x)
         t ~ Normal(0, width)
+        seen ~ Normal(sum(x), 1.0)
     end
     broad = @rkppl begin
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
         t = sum(x)
         t ~ Normal(0, 2 * width)
+        seen ~ Normal(sum(x), 1.0)
     end
     doubled = @rkppl begin
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
         t = 2 * sum(x)
         t ~ Normal(0, width)
+        seen ~ Normal(sum(x), 1.0)
     end
     removed = @rkppl begin
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
         t = sum(x)
+        seen ~ Normal(sum(x), 1.0)
     end
     before = deepcopy(base.ast)
     for n in (0, 3, 8)
@@ -1289,6 +1297,7 @@ end
         x[1:n] .~ Normal.(0, s)
         t ~ Normal(0, width)
         t = sum(x)
+        seen ~ Normal(sum(x), 1.0)
     end
     # Decision 1c6l3c5. The unedited program still has a forward read.
     @test_throws "reads `t` before" lower_rkppl(reversed, (; n = 3, width = 0.4))
@@ -1299,6 +1308,7 @@ end
         s ~ Exponential(1)
         x[1:n] .~ Normal.(0, s)
         t = 0.25
+        seen ~ Normal(sum(x), 1.0)
     end
     # A supplied pin and a literal have different data ports but the same law.
     _merge_factor_compare(Base.merge(base, (; t = 0.25)), pinned_hand,
@@ -1307,11 +1317,11 @@ end
 end
 
 @testset "merge edits scoped factors and reusable variants" begin
-    base = @rkppl begin f ~ merge_factor_law(n, width) end
-    broad = @rkppl begin f ~ merge_factor_broad(n, width) end
-    doubled = @rkppl begin f ~ merge_factor_doubled(n, width) end
-    removed = @rkppl begin f ~ merge_factor_removed(n, width) end
-    variant = @rkppl begin f ~ merge_factor_variant(n, width) end
+    base = @rkppl begin f ~ merge_factor_law(n, width); seen ~ Normal(sum(f.x), 1.0) end
+    broad = @rkppl begin f ~ merge_factor_broad(n, width); seen ~ Normal(sum(f.x), 1.0) end
+    doubled = @rkppl begin f ~ merge_factor_doubled(n, width); seen ~ Normal(sum(f.x), 1.0) end
+    removed = @rkppl begin f ~ merge_factor_removed(n, width); seen ~ Normal(sum(f.x), 1.0) end
+    variant = @rkppl begin f ~ merge_factor_variant(n, width); seen ~ Normal(sum(f.x), 1.0) end
     before = deepcopy(merge_factor_law.body)
     for (edit, hand, mult, scale) in
         ((:(f.t ~ Normal(0, 2 * width)), broad, 1, 2),
@@ -1324,22 +1334,34 @@ end
     end
     _merge_factor_compare(variant, removed, (; n = 5, width = 0.4);
         output = :f, oracle = _merge_field_logdensity)
-    nested = @rkppl begin f ~ merge_factor_nested(n, width) end
-    nested_hand = @rkppl begin f ~ merge_factor_nested_removed(n, width) end
-    nested_variant = @rkppl begin f ~ merge_factor_nested_variant(n, width) end
+    nested = @rkppl begin
+        f ~ merge_factor_nested(n, width)
+        seen ~ Normal(sum(f.inner.x), 1.0)
+    end
+    nested_hand = @rkppl begin
+        f ~ merge_factor_nested_removed(n, width)
+        seen ~ Normal(sum(f.inner.x), 1.0)
+    end
+    nested_variant = @rkppl begin
+        f ~ merge_factor_nested_variant(n, width)
+        seen ~ Normal(sum(f.inner.x), 1.0)
+    end
     for model in (Base.merge(nested, :(@remove_factor f.inner.t)), nested_variant)
         _merge_factor_compare(model, nested_hand, (; n = 3, width = 0.4);
             output = :f, oracle = _merge_field_logdensity)
     end
     # Removing a statement before appending a local must keep the return last.
+    # The observation `near` reads the call's value, so the appended local
+    # `f.z` that the value reads is a parameter.
     with_local = Base.merge(base, quote
         @remove_factor f.t
         f.z ~ Normal(0, 1)
         f.t = sum(f.x) + f.z
+        near ~ Normal(f, 1.0)
     end)
-    @test build_kernel(with_local(; n = 3, width = 0.4)).layout.total == 5
+    @test build_kernel(with_local(; n = 3, width = 0.4) | (; seen = 0.5, near = 0.5)).layout.total == 5
     pinned = Base.merge(base, (; var"f.t" = 0.25))
-    p = bind_data(pinned(; n = 3, width = 0.4))
+    p = pinned(; n = 3, width = 0.4) | (; seen = 0.5)
     b = build_kernel(p)
     u = fill(0.1, b.layout.total)
     @test _query(b.spec, p, :f, u) == 0.25
@@ -1351,18 +1373,20 @@ end
 # A call made in a plate cell takes the removal as the cell reads the call
 # (`v[i].t`, any index name), and a variant's removal applies in every cell.
 # Each equals the plate whose cell calls the handwritten law without the factor.
+# The call's value reads the field through `t`, so the cell's observation
+# reads the field and it is a parameter with the factor removed too.
 @rkppl merge_cell_factor_law(n, width) = begin
     s ~ Exponential(1)
     x[1:n] .~ Normal.(0, s)
     t = sum(x)
     t ~ Normal(0, width)
-    return s
+    return s + t
 end
 @rkppl merge_cell_factor_removed(n, width) = begin
     s ~ Exponential(1)
     x[1:n] .~ Normal.(0, s)
     t = sum(x)
-    return s
+    return s + t
 end
 const merge_cell_factor_variant = Base.merge(merge_cell_factor_law, :(@remove_factor t))
 
@@ -1386,7 +1410,7 @@ const merge_cell_factor_variant = Base.merge(merge_cell_factor_law, :(@remove_fa
     cells = (view(u, 3:4), view(u, 5:7))
     @test expected ≈ sum(logpdf(Exponential(1), exp(u[k])) + u[k] +
         sum(logpdf.(Normal(0, exp(u[k])), cells[k])) +
-        logpdf(Normal(exp(u[k]), 1), observed.y[k]) for k in 1:2)
+        logpdf(Normal(exp(u[k]) + sum(cells[k]), 1), observed.y[k]) for k in 1:2)
     for edited in (Base.merge(law, :(@remove_factor v[i].t)),
                    Base.merge(law, :(@remove_factor v[j].t)),
                    model(:merge_cell_factor_variant))
@@ -1429,16 +1453,28 @@ const merge_factor_groups_variant = Base.merge(merge_factor_groups,
     :(@remove_factor totals))
 
 @testset "merge removes dotted factors on ragged component sums" begin
-    law = @rkppl begin f ~ merge_factor_groups(n, starts, sizes, width) end
-    hand = @rkppl begin f ~ merge_factor_groups_removed(n, starts, sizes, width) end
-    variant = @rkppl begin f ~ merge_factor_groups_variant(n, starts, sizes, width) end
-    broad = @rkppl begin f ~ merge_factor_groups_broad(n, starts, sizes, width) end
+    law = @rkppl begin
+        f ~ merge_factor_groups(n, starts, sizes, width)
+        seen ~ Normal(sum(f.x), 1.0)
+    end
+    hand = @rkppl begin
+        f ~ merge_factor_groups_removed(n, starts, sizes, width)
+        seen ~ Normal(sum(f.x), 1.0)
+    end
+    variant = @rkppl begin
+        f ~ merge_factor_groups_variant(n, starts, sizes, width)
+        seen ~ Normal(sum(f.x), 1.0)
+    end
+    broad = @rkppl begin
+        f ~ merge_factor_groups_broad(n, starts, sizes, width)
+        seen ~ Normal(sum(f.x), 1.0)
+    end
     for sizes in (Int[], [1, 3, 2], [2, 3, 4])
         starts = cumsum(vcat(1, sizes))[1:end-1]
         data = (; n = sum(sizes), starts, sizes, width = 0.4)
         # Returning a computed vector does not create an observation stream,
         # even when that vector carries a dotted factor.
-        bound = bind_data(law(; data...))
+        bound = law(; data...) | (; seen = 0.5)
         built = build_kernel(bound)
         @test built.layout.total == data.n + 1
         u = fill(0.1, built.layout.total)

@@ -36,9 +36,10 @@ function _host_fd(f, u, h)
     end)
 end
 
+# A model whose data holds `seen` observes it beside `y`.
 function _host_built(ast, data)
-    plan = bind_data(lower_rkppl(ast, data; mod = @__MODULE__,
-        conditioned = (:y,)), data)
+    conditioned = haskey(data, :seen) ? (:y, :seen) : (:y,)
+    plan = bind_data(lower_rkppl(ast, data; mod = @__MODULE__, conditioned), data)
     return build_kernel(plan).layout
 end
 
@@ -48,7 +49,9 @@ const _HOST_Y = [0.3, 0.2, -0.1, 1.0]
 # Built layout kinds: scalar supports with literal and sampled bounds,
 # elementwise arrays, ordered/simplex vectors, LKJ factors, slice arrays, LKJ
 # stacks, scans, plates and caller-owned geometry. Predictor coefficient
-# runs are hand-built below.
+# runs are hand-built below. Each sampled site is a parameter with its
+# transform: an observation, `y` or `seen`, reads it, or its caller-owned law
+# (`ShiftedExp`, with a geometry and no draw) is a density only.
 const _HOST_MODELS = [
     "scalar supports and sampled bounds" => (quote
         a ~ Normal(0, 5)
@@ -62,7 +65,8 @@ const _HOST_MODELS = [
         t ~ truncated(Weibull(2 + exp(a), 1), exp(a), 3 + exp(a))
         mu = a .+ w .* x
         y .~ Normal.(mu, sg)
-    end, Dict(:x => _HOST_X, :y => _HOST_Y)),
+        seen ~ Normal(p + f + c + b + t, 1.0)
+    end, Dict(:x => _HOST_X, :y => _HOST_Y, :seen => 0.5)),
     "arrays, ordered, simplex and LKJ" => (quote
         z[1:3] .~ Exponential.(1)
         Z[1:2, 1:3] .~ Normal.(0, 1)
@@ -73,16 +77,22 @@ const _HOST_MODELS = [
         U ~ LKJCholesky(3, 2.0, 'U')
         sigma ~ Exponential(1)
         y .~ Normal.(0.0, sigma)
-    end, Dict(:y => _HOST_Y)),
+        seen ~ Normal(sum(z) + sum(Z) + sum(q) + sum(c) + sum(phi) + sum(L) + sum(U), 1.0)
+    end, Dict(:y => _HOST_Y, :seen => 0.5)),
     "slice arrays and LKJ stacks" => (quote
         eachrow(P[levels(k), 1:3]) .~ Dirichlet([1.0, 2.0, 3.0])
         eachrow(C[levels(k), 1:3]) .~ Ordered(Normal(0, 2), 3)
         @plate for j in levels(s)
             L[j] ~ LKJCholesky(2, 1.0)
         end
+        z[levels(s), 1:2] .~ Normal.(0, 1)
+        @plate for i in eachindex(s)
+            r[i, 1:2] = L[s[i]] * z[s[i], :]
+        end
         sigma ~ Exponential(1)
         y .~ Normal.(P[k, 1] .+ C[k, 1], sigma)
-    end, Dict(:k => [1, 2, 2, 1], :s => [1, 1, 2, 2], :y => _HOST_Y)),
+        seen .~ Normal.(r[:, 2], 0.7)
+    end, Dict(:k => [1, 2, 2, 1], :s => [1, 1, 2, 2], :y => _HOST_Y, :seen => zeros(4))),
     "scans and plates" => (quote
         sigma ~ Exponential(1)
         T = length(y)
@@ -160,7 +170,8 @@ end
             z[1:3] .~ Exponential.(1)
             c ~ Ordered(Normal(0, 1), 3)
             y .~ Normal.(a, sg)
-        end, Dict(:y => _HOST_Y))
+            seen ~ Normal(p + w + b + t + sum(z) + sum(c), 1.0)
+        end, Dict(:y => _HOST_Y, :seen => 0.5))
         u = big.(0.4 .* cos.(1:layout.total))
         J = _host_fd(v -> _host_values(layout, v), u, h)
         @test abs(logabsdet(J)[1] - logjac(layout, u)) < big(1e-40)

@@ -82,15 +82,18 @@ function _ilv_build(ex, col)
 end
 
 @testset "inline latent values lower as their named twins" begin
+    # The law on `total` is a likelihood term that reads `a` and `b`, so they
+    # are parameters whichever of them the value under test reads.
+    reach() = (:(total = a + b), :(total ~ Normal(0, 1)))
     for (slot, col, response, resp_logpdf) in _ILV_SLOTS,
             (value, value_at) in _ILV_VALUES
         @testset "$slot: $value" begin
             q = _ILV_POINT
-            oracle = _ilv_base_logpdf(q, _ILV_DATA) +
+            oracle = _ilv_base_logpdf(q, _ILV_DATA) + D.logpdf(D.Normal(), q.a + q.b) +
                 _ilv_resp_logpdf(resp_logpdf, value_at(q, _ILV_DATA),
                     _ILV_DATA, q)
-            results = map((_ilv_model(response(value)),
-                    _ilv_model(:(w = $value), response(:w)))) do ex
+            results = map((_ilv_model(reach()..., response(value)),
+                    _ilv_model(reach()..., :(w = $value), response(:w)))) do ex
                 bound, built = _ilv_build(ex, col)
                 u = unconstrain(built.layout, q)
                 kernel = prepare_query(built, bound, :sampler)

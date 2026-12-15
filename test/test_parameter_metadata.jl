@@ -69,7 +69,11 @@ end
         var"sub.a" ~ Normal(0, 1)
         derived = s + 1
         y ~ Normal(s, 1)
-    end, (; y = 0.5); conditioned = (:y,))
+        # This observation reads every other sampled site, so each one is a
+        # parameter.
+        seen ~ Normal(sum(v) + sum(B) + sum(empty) + sum(empty_matrix) + sum(p) + sum(one) +
+            sum(L) + sum(L1) + sum(P) + sub.a + sum(sub.b) + var"sub.a", 1)
+    end, (; y = 0.5, seen = 0.5); conditioned = (:y, :seen))
     @test parameter_metadata(built) == parameter_metadata(built.layout)
     bypath = _metadata_check(built.layout)
     expected = Dict(:s => ((), 1), :v => ((4,), 4), :B => ((2, 3), 6),
@@ -96,12 +100,18 @@ end
             B[i] ~ _ParameterMetadataFixtures.Block(m[i])
             c[i] ~ _ParameterMetadataFixtures.Scalar()
             z[i] .~ Normal.(mu[i], 1)
+            near[i] ~ Normal(sum(B[i]) + c[i] + sum(z[i]), 1)
         end
+        seen ~ Normal(sum(v) + sum(block) + scalar, 1)
     end
     snapshots = []
     for m in ([2, 0, 3], Int[])
         mu = [zeros(k, 2) for k in m]
-        built = _metadata_build(ast, (; n = 2, m, mu))
+        # The observations `near` and `seen` read every sampled site between
+        # them, so each one is a parameter: a cell's values are ragged, and its
+        # own observation reads them.
+        built = _metadata_build(ast, (; n = 2, m, mu, near = zeros(length(m)), seen = 0.5);
+            conditioned = (:near, :seen))
         records = parameter_metadata(built)
         push!(snapshots, (built, records))
         _ParameterMetadataFixtures.forbid[] = true

@@ -114,17 +114,21 @@ end
     @test all(==(first(sources)), sources)
 end
 
+# The observation `seen` reads `b`, so the rows of `b` are parameters under
+# their multivariate prior. `y` is observed under the same sampled covariance.
 const NORMAL_MODEL = @rkppl begin
     s ~ Normal(0, 1)
     Sigma = exp(2s) .* base
     eachrow(b[1:n, 1:k]) .~ MvNormal(zeros(k), Sigma)
     y ~ MvNormal(zeros(k), Sigma)
+    seen ~ Normal(sum(b), 1.0)
 end
 const STUDENT_MODEL = @rkppl begin
     s ~ Normal(0, 1)
     Sigma = exp(2s) .* base
     eachrow(b[1:n, 1:k]) .~ MvTDist(nu, zeros(k), Sigma)
     y[1:k] ~ MvTDist(nu, zeros(k), Sigma)
+    seen ~ Normal(sum(b), 1.0)
 end
 
 @testset "multivariate covariance priors and observations" begin
@@ -136,13 +140,15 @@ end
             k = 2
             data = (; base=[2.0 0.3; 0.3 1.5], k, n, nu=5.0)
             y = [0.2, -0.5]
-            plan = model(; data...) | (; y)
+            seen = 0.5
+            plan = model(; data...) | (; y, seen)
             built = build_kernel(plan)
             u = [-0.2 + 0.1sin(i) for i in 1:built.layout.total]
             nt = constrain(built.layout, u)
             dist = law(zeros(k), exp(2nt.s) .* data.base)
             expected = D.logpdf(D.Normal(), nt.s) + D.logpdf(dist, y) +
-                sum((D.logpdf(dist, row) for row in eachrow(nt.b)); init=0.0)
+                sum((D.logpdf(dist, row) for row in eachrow(nt.b)); init=0.0) +
+                D.logpdf(D.Normal(sum(nt.b), 1.0), seen)
             query = prepare_query(built, plan, :sampler)
             @test query(u) ≈ expected
             g = gradient(query, backend, u)
@@ -156,7 +162,7 @@ end
             source = jax_source(built, plan)
             push!(sources, source.text)
             if rk_jax_available()
-                inputs = merge(data, (; y))
+                inputs = merge(data, (; y, seen))
                 names = first.(only(f for f in source.functions if f.name == "prepare_data").inputs)
                 raw = Tuple(getproperty(inputs, Symbol(name)) for name in names)
                 got = rk_jax_evaluate(source, "log_density", (u, raw...);

@@ -6,13 +6,15 @@ function _latent_axis_fixture(n; iterator=:eachindex, matrix=false, legacy=false
     data = (; observed=[3.2, 5.1], domain, y=[1.1, 1.3, 0.9])
     range = iterator === :literal ? :(1:$n) :
         iterator === :eachindex ? :(eachindex(domain)) : :(axes(domain, 2))
+    # `y` reads the latent cells through their sum, so each cell is a
+    # parameter. The sum has no length: the cells keep their authored axis.
     ast = quote
         a ~ Normal(0, 1)
         @plate for j in $range
             missing_value[j] ~ LogNormal(1.4, 0.4)
         end
         observed .~ LogNormal.(1.4, 0.4)
-        y .~ Normal.(a, 0.8)
+        y .~ Normal.(a + sum(missing_value), 0.8)
     end
     plan = lower_rkppl(ast, data; conditioned=(:observed, :y))
     if legacy
@@ -28,7 +30,7 @@ function _latent_axis_fixture(n; iterator=:eachindex, matrix=false, legacy=false
             sum(logpdf.(LogNormal(1.4, 0.4), p.missing_value); init=0.0) +
             sum(log, p.missing_value; init=0.0) +
             sum(logpdf.(LogNormal(1.4, 0.4), data.observed)) +
-            sum(logpdf.(Normal(p.a, 0.8), data.y))
+            sum(logpdf.(Normal(p.a + sum(p.missing_value; init=0.0), 0.8), data.y))
     end
     sampler = prepare_sampler(built, bound, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
     return (; data, bound, built, u, sampler, oracle, extent)
@@ -86,11 +88,14 @@ end
 end
 
 @testset "a plate range source can still carry an observation axis" begin
+    # `y1` reads `x` row by row and the sum of the latent cells, so each cell
+    # is a parameter. `x` also gives the cells their range.
     ast = quote
         @plate for j in eachindex(x)
             theta[j] ~ Normal(0, 1)
         end
-        y1 .~ Normal.(x, 1)
+        location = x .+ sum(theta)
+        y1 .~ Normal.(location, 1)
         y2 .~ Normal.(0, 1)
     end
     data = (; x=[0.2, 0.4, 0.6], y1=[0.1, 0.3, 0.5], y2=[0.7, 0.9])
