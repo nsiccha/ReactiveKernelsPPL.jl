@@ -867,6 +867,19 @@ const CPP_LAW = @rkppl begin
 end
 const CPP_LAW_Y = [1.2, 0.7, 1.9]
 
+# The scalar scale reaches Normal as a log scale. Its reciprocal can
+# overflow even when the target and its derivative are finite.
+const CPP_POS_SCALE = @rkppl begin
+    a ~ Normal(0.0, 1.0)
+    s = exp.(a)
+    y .~ Normal.(0, s)
+end
+const CPP_NEG_SCALE = @rkppl begin
+    a ~ Normal(0.0, 1.0)
+    s = exp.((-).(a))
+    y .~ Normal.(0, s)
+end
+
 # `gradient = :unconstrained` adds the value-and-gradient entry, which static
 # Enzyme differentiates (ReactiveKernels `docs/src/cpp-gradient.md`).
 @testset "cpp_source of a built @rkppl program: gradient entry" begin
@@ -915,6 +928,26 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
     @test_throws CppEmissionError cpp_source(built, bound; want = (:sampler, :prior),
         gradient = :unconstrained)
 
+    scales = ((CPP_POS_SCALE, 1, :pos_scale), (CPP_NEG_SCALE, -1, :neg_scale))
+    obs = [-0.3, 0.2, 1.1]
+    scale_sources = map(scales) do (model, _, name)
+        function emit(y)
+            b = model | (; y)
+            cpp_source(build_kernel(b), b; want = :sampler, name, gradient = :unconstrained)
+        end
+        src = emit(obs)
+        @test emit(repeat(obs, 17)) == src
+        @test emit(Float64[]) == src
+        # Check both signatures before calling either entry through a pointer.
+        args = "const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+            "const double* rk_y_data, int64_t rk_y_size, double* rk_result_data"
+        h = cpp_header(src)
+        occursin("int $name($args);", h) &&
+            occursin("int $(name)_gradient($args, double* rk_unconstrained_gradient);", h) ||
+            error("Unexpected Normal sampler signatures for $name:\n$h")
+        src
+    end
+
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -925,7 +958,7 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
         law_built = build_kernel(law)
         unit = join((source, cpp_source(built, bound; want = :data, name = :toy_data),
                      cpp_source(law_built, law; name = :law_lp, gradient = :unconstrained),
-                     cpp_source(law_built, law; want = :data, name = :law_data)), "\n")
+                     cpp_source(law_built, law; want = :data, name = :law_data), scale_sources...), "\n")
         mktempdir() do dir
             file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
             primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
@@ -979,6 +1012,40 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
                     @test toy_gradient(u, value, du) == 2
                     @test value[] == 7.0
                     @test du == zeros(length(u))
+                end
+
+                # Use one compiled pair per spelling across all sizes. A tiny
+                # residual keeps the standardized residual finite on both
+                # sides of the reciprocal overflow boundary. At 1500 the
+                # law uses sign and log(abs(delta)) for nonzero residuals.
+                cutoff = log(floatmax(Float64))
+                for (model, direction, name) in scales
+                    primal_lp = Libdl.dlsym(handle, name)
+                    grad_lp = Libdl.dlsym(handle, Symbol(name, :_gradient))
+                    for (y, ts) in ((obs, (0.25, 800.0, -800.0, 1500.0)), ([0.0], (-800.0,)),
+                                    ([1e-310], (-prevfloat(cutoff), -cutoff, -nextfloat(cutoff), -720.0)),
+                                    ([-1e-310], (-720.0,)),
+                                    (Float64[], (-800.0,)))
+                        b = model | (; y)
+                        bb = build_kernel(b)
+                        for t in ts
+                            u = [direction * t]
+                            result, value, du = Ref(NaN), Ref(NaN), [NaN]
+                            @test ccall(primal_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                                Ref{Cdouble}), u, length(u), y, length(y), result) == 0
+                            @test ccall(grad_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                                Ref{Cdouble}, Ptr{Cdouble}), u, length(u), y, length(y), value, du) == 0
+                            expected, g = cpp_native_gradient(bb, b, u)
+                            if y === obs && t == -800.0
+                                @test expected == -Inf && only(g) == direction * Inf
+                            else
+                                @test isfinite(expected) && isfinite(only(g))
+                            end
+                            @test result[] ≈ expected rtol = 1e-13
+                            @test value[] ≈ expected rtol = 1e-13
+                            @test only(du) ≈ only(g) rtol = 1e-12 atol = 1e-12
+                        end
+                    end
                 end
 
                 law_lp_gradient, law_data = (Libdl.dlsym(handle, s) for s in (:law_lp_gradient, :law_data))
