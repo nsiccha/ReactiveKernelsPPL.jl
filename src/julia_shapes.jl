@@ -114,9 +114,21 @@ struct _ShapeLookup
     bound::StructuralPlan
     data::Set{Symbol}
     calls::Dict{Expr,Symbol}
+    # The generated sampled sites, which have no stand-in
+    # (`_shape_declared_target`).
+    generated::Set{Symbol}
+    # A broadcast may use these axes without treating a draw as known.
+    domains::Dict{Symbol,CartesianIndices}
 end
 
 function _ShapeLookup(env, bound)
+    generated = Set{Symbol}(bound.draw_source.generated_sites)
+    domains = Dict{Symbol,CartesianIndices}()
+    if !isempty(generated)
+        for (n, v) in env
+            v isa AbstractArray && (domains[n] = CartesianIndices(axes(v)))
+        end
+    end
     # Binding also materializes observed definitions, including the input
     # to a caller-owned whole-event law. Reuse this binding's response
     # instead of calling its producer again during the shape walk.
@@ -134,11 +146,13 @@ function _ShapeLookup(env, bound)
         env[d.name] = _supplied(v) ? v : _SHAPE_UNKNOWN
         Meta.isexpr(d.expr, (:call, :ref, :.)) && (calls[d.expr] = d.name)
     end
-    return _ShapeLookup(env, bound, data, calls)
+    return _ShapeLookup(env, bound, data, calls, generated, domains)
 end
 
 (outer::_ShapeLookup)(n::Symbol) =
     haskey(outer.env, n) ? outer.env[n] : _shape_input(outer.bound, n)
+
+_shape_fixed(lookup, n) = !haskey(lookup.env, n) || n in lookup.data
 
 # Only substitute eager arguments in the same scope as the staged call.
 # The body of a lambda or a cell may use the same names for other values.
@@ -166,6 +180,10 @@ function _shape_statement!(env, st, authored, line, lookup, mod, names)
         name = st.args[1]
         lookup isa _ShapeLookup && name in lookup.data && return nothing
         env[name] = _shape_value(st.args[2], authored, line, lookup, mod, names)
+        if lookup isa _ShapeLookup && !isempty(lookup.generated) && _shape_known(env[name]) &&
+                all(n -> _shape_fixed(lookup, n), _expr_value_symbols(st.args[2]))
+            push!(lookup.data, name)
+        end
     elseif st isa Expr && _is_broadcast_sample(st)
         _shape_broadcast_sample(st, authored, line, lookup, mod, names)
     elseif st isa Expr
@@ -1324,6 +1342,8 @@ _shape_source(st) = sprint(Base.show_unquoted, st)
 function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
     lhs, rhs = sample.args[2], sample.args[3]
     target = _shape_value(lhs, st, line, lookup, mod, names)
+    declared = !_shape_known(target)
+    declared && (target = _shape_declared_target(lhs, st, line, lookup, mod, names))
     _shape_known(target) || return nothing
     # A packed mi() response stores only the rows selected by Jobs. The
     # laws broadcast on the full response axis before that selection.
@@ -1335,7 +1355,7 @@ function _shape_broadcast_sample(sample, st, line, lookup, mod, names)
             break
         end
     end
-    arguments = _shape_law_arguments(rhs, st, line, lookup, mod, names)
+    arguments = _shape_law_arguments(rhs, st, line, lookup, mod, names; declared)
     arguments === nothing && return nothing
     return _shape_check_broadcast_axes(target, arguments, st, line)
 end
@@ -1364,6 +1384,47 @@ function _shape_check_broadcast_axes(target, arguments, st, line)
         "shape, its scalars and singleton axes expanding (decision `0ydpxx9`)"))
 end
 
+# A stand-in (or a definition computed from it) can select a different
+# length from a real posterior draw. Evaluate only fixed operands here.
+function _shape_fixed_value(ex, st, line, lookup, mod, names)
+    all(n -> _shape_fixed(lookup, n), _expr_value_symbols(ex)) || return _SHAPE_UNKNOWN
+    return _shape_value(ex, st, line, lookup, mod, names)
+end
+
+# A generated site has no stand-in, and its `.~` draws the entries its left
+# side declares (`_draw_site`): its declared axes, or one entry per row or
+# column of a slice declaration. The same check then applies to it as to a
+# parameter, as when lowering refused it before generated statements were cut
+# (todo `1p2a0mh`). Unknown for any other site and for a left side that
+# declares no axes.
+function _shape_declared_target(lhs, st, line, lookup, mod, names)
+    lookup isa _ShapeLookup || return _SHAPE_UNKNOWN
+    slice = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
+    target = slice ? lhs.args[2] : lhs
+    Meta.isexpr(target, :ref) && target.args[1] isa Symbol &&
+        target.args[1] in lookup.generated || return _SHAPE_UNKNOWN
+    lengths = Int[]
+    for a in target.args[2:end]
+        v = _shape_fixed_value(_draw_axis_expr(a), st, line, lookup, mod, names)
+        _shape_known(v) || return _SHAPE_UNKNOWN
+        n = try
+            _draw_axis(v)
+        catch err
+            err isa MethodError || rethrow()
+            return _SHAPE_UNKNOWN
+        end
+        n isa Integer || return _SHAPE_UNKNOWN
+        push!(lengths, n)
+    end
+    if slice
+        length(lengths) == 2 || return _SHAPE_UNKNOWN
+        return CartesianIndices((lengths[lhs.args[1] === :eachrow ? 1 : 2],))
+    end
+    domain = CartesianIndices(Tuple(lengths))
+    lookup.domains[target.args[1]] = domain
+    return domain
+end
+
 _shape_combined(arguments) = try
     Base.Broadcast.combine_axes(arguments...)
 catch
@@ -1373,11 +1434,30 @@ end
 _shape_axes_text(ax::Tuple) = isempty(ax) ? "() (a scalar)" :
     "(" * join((string(length(a)) for a in ax), ", ") * (length(ax) == 1 ? ",)" : ")")
 
+# The axes of a fused broadcast come from its operands. Use declared
+# domains for sampled arrays, without evaluating a function of a draw.
+function _shape_draw_operands!(out, a, st, line, lookup, mod, names)
+    if a isa Symbol && haskey(lookup.domains, a)
+        push!(out, lookup.domains[a])
+    elseif _is_dotted_call(a) || _is_dotted_operator_call(a)
+        for arg in (_is_dotted_call(a) ? a.args[2].args : a.args[2:end])
+            Meta.isexpr(arg, (:parameters, :kw)) && continue
+            _shape_draw_operands!(out, arg, st, line, lookup, mod, names)
+        end
+    else
+        # A draw-dependent operand cannot make a known, incompatible
+        # axis fit the declaration. Check the remaining operands.
+        v = _shape_fixed_value(a, st, line, lookup, mod, names)
+        _shape_known(v) && push!(out, v)
+    end
+    return out
+end
+
 # The values a law broadcasts over: the arguments of a dotted law call and of
 # the dotted laws it wraps (`truncated.(Normal.(m, s), lo, hi)`). A law
 # written without a dot is one law for every entry. `nothing` when any
 # argument has no value here.
-function _shape_law_arguments(rhs, st, line, lookup, mod, names)
+function _shape_law_arguments(rhs, st, line, lookup, mod, names; declared = false)
     if !_is_dotted_call(rhs)
         law = _is_ref_call(rhs) ? rhs.args[2] : rhs
         _shape_shared_probabilities(law, st, line, lookup, mod, names)
@@ -1393,9 +1473,11 @@ function _shape_law_arguments(rhs, st, line, lookup, mod, names)
             _is_dotted_call(a) && first(a.args) === :vcat
         if components || (_is_dotted_call(a) &&
                 (first(rhs.args) === :vcat || _builtin_rhs_head(first(a.args))))
-            inner = _shape_law_arguments(a, st, line, lookup, mod, names)
+            inner = _shape_law_arguments(a, st, line, lookup, mod, names; declared)
             inner === nothing && return nothing
             append!(out, inner)
+        elseif declared
+            _shape_draw_operands!(out, a, st, line, lookup, mod, names)
         else
             v = _shape_value(a, st, line, lookup, mod, names)
             _shape_known(v) || return nothing

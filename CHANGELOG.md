@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.28
+
+- Lowering now reports an undefined name required by a generated statement
+  and identifies the quantity that reads it. Binding checks the known axes
+  of a generated `.~` against its declared dimensions.
+- **Breaking:** When a generated quantity fails at draw time, for example
+  because of a negative scale, `prepare_generated` now raises `ArgumentError`
+  with the quantity's name and Julia's original message. Update code that
+  catches the original exception type. A plate or scan reports the arrays
+  it draws together. Checks that depend on the draw stay at draw time.
+
 ## 0.2.27
 
 `prepare_generated` accepts `ReactiveKernelsPPL.RetainedRows` at a generated
