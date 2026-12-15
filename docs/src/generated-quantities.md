@@ -72,7 +72,11 @@ the program. `authored_roles(bound)` lists each authored name once under
 author path (`Symbol("z.x")`), without building anything.
 
 The analysis runs once, when the model lowers. The program the sampler fits
-is the authored program without its generated statements.
+is the authored program without its generated statements. Two checks of a
+parameter's statement apply to a generated one too. One that reads a name
+neither the model, its inputs nor its module defines is refused when the
+model lowers. A `.~` whose laws are wider than its declared left side, or
+do not broadcast with it, is refused when the data is bound.
 
 `marginalize` follows the same rule. A latent it names that reaches no
 likelihood term is a generated quantity: its sum is 1, so there is nothing to
@@ -143,8 +147,8 @@ q(Xoshiro(7), 4)
   `MixtureModel` or `interval_censored` response. A draw that supplies the
   site's value does not ask, and neither does `prepare_generated(bound, names)`
   when `names` read nothing of it.
-- A generated statement is checked when it is drawn, not when the model
-  lowers: a right side wider than its left side, a law argument outside its
-  domain or a name nothing defines fails that draw with Julia's error.
+- A value is checked when it is drawn: a law argument outside its domain,
+  or a drawn value an integer support does not take, fails that draw. The
+  error names the quantity, ``draw at `q`: …``, and keeps Julia's message.
 - The JAX and C++ sources hold the fitted program. They draw no generated
   quantity.

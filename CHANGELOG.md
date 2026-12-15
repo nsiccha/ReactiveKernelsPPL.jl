@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.21
+
+Generated statements are checked earlier. 0.2.20 cut them before lowering
+checked them, so their mistakes surfaced only when they were drawn, as
+Julia's bare error:
+
+- A generated statement that reads a name neither the model, its inputs nor
+  the model module defines is refused when the model lowers. The message
+  names the quantity, the statement and the name. A name the statement binds
+  for itself (a `let`, a loop, a lambda's or a generator's), a `@plate` or
+  `@scan` local, a keyword, field or property name, a quoted symbol and an
+  interpolated value are no such name.
+- A generated `.~` whose laws broadcast to more entries than its declared
+  left side, or do not broadcast with it, is refused when the data is bound,
+  with the message a parameter gets.
+- An error thrown while a generated quantity is drawn, such as a law
+  argument outside its domain or a drawn value an integer support does not
+  take, stays an error of that draw. It is now an `ArgumentError` that names
+  the quantity, ``draw at `q`: …``, followed by Julia's message. A `@plate`'s
+  error names the arrays its cells draw, and a `@scan`'s the arrays it
+  carries.
+
+A model in which nothing is generated lowers as before.
+
 ## 0.2.20
 
 **Breaking:** `@generate` is removed, and a model's generated quantities come
