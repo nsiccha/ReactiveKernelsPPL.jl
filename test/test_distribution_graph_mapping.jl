@@ -167,7 +167,10 @@ end
         @test !occursin("sampling_logdensity",string(source))
         replayed = ReactiveKernelsPPL._eval_kernel_def(source)
         replay = prepare_query((;spec=replayed,layout=built.layout),plan,:sampler)
-        position = [0.2,-0.3]
+        # A one-argument law leaves b for a generated draw.
+        @test authored_roles(plan).generated == (count == 1 ? [:b] : Symbol[])
+        position = count == 1 ? [0.2] : [0.2,-0.3]
+        saved_position = copy(position)
         sampler = prepare_sampler(built,plan,position;backend=DI.AutoEnzyme(;mode=Enzyme.Reverse))
         value,g = sampler_value_and_gradient!(sampler,similar(position),position)
         law(w) = count == 1 ? constructor(exp(w[1])) :
@@ -177,10 +180,13 @@ end
         @test value ≈ oracle(position)
         @test Base.invokelatest(replay,position) ≈ oracle(position)
         h=1e-5
-        fd=[(oracle(position .+ (1:2 .== i).*h)-oracle(position .- (1:2 .== i).*h))/(2h) for i in 1:2]
+        fd = map(eachindex(position)) do i
+            step = (eachindex(position) .== i) .* h
+            (oracle(position .+ step) - oracle(position .- step)) / (2h)
+        end
         @test g ≈ fd rtol=3e-6 atol=2e-8
         @test data == saved
-        @test position == [0.2,-0.3]
+        @test position == saved_position
     end
 end
 
