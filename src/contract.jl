@@ -10581,6 +10581,15 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === Symbol("'") && length(ex.args) == 1
         # Postfix `'` is Julia's `adjoint`.
         return adjoint(ev(ex.args[1]))
+    elseif h in (:generator, :flatten)
+        # Build the same native Julia closure as a kernel recipe. Julia
+        # scopes the iterators and infers the element type even for an
+        # empty result. Pass the free values as inputs on every binding.
+        names = _sorted_names(_expr_value_symbols(ex))
+        source = Expr(:->, Expr(:tuple, names...), _value_math_rewrite(ex))
+        scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
+        make = ReactiveKernels._constructor_source(source, scope)
+        return Base.invokelatest(make, map(lookup, names)...)
     elseif h === :-> && length(ex.args) == 2
         # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
         # arguments, and every other name as the definition does.

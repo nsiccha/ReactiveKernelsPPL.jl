@@ -4681,8 +4681,8 @@ end
 # A comprehension is always an array, while `map` over a tuple is a tuple:
 # `[f(x) for x in (a, b)]` is `collect(map(x -> f(x), (a, b)))`. `names` are the
 # tuples the model defines, so `t = (a, b); [f(x) for x in t]` reads the same.
-# Every other range keeps the `map` of `_julia_scope_form`, whose result is
-# already an array. A scan keeps its comprehensions (`_julia_surface_forms`).
+# Other single, unfiltered ranges keep the `map` of `_julia_scope_form`.
+# A scan keeps its comprehensions (`_julia_surface_forms`).
 _tuple_comprehensions(ast) = _tuple_comprehensions(ast, _tuple_definitions(ast))
 function _tuple_comprehensions(ex, names::Set{Symbol})
     ex isa Expr || return ex
@@ -4719,27 +4719,26 @@ function _collect_definitions!(out, ex::Expr)
     return out
 end
 
-# Outside scans, a one-iterator comprehension or generator uses map.
-# A rectangular comprehension collects a single Julia generator. Its
-# ranges are independent and its result keeps one axis per range.
+# Only a simple one-range comprehension uses map. Keep generator arguments
+# lazy, including both generators inside Julia's `:flatten` for nested `for`.
+# Julia's collect keeps rectangular axes and flattens filtered or nested ranges.
 # Lower each sequential let binding to a call around the remaining body.
 # Return nothing for other expressions.
 function _julia_scope_form(ex::Expr)
-    if ex.head in (:comprehension, :generator)
-        gen = ex.head === :comprehension ? only(ex.args) : ex
-        if Meta.isexpr(gen, :generator) && length(gen.args) >= 2 &&
-                all(c -> Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol, gen.args[2:end])
-            if length(gen.args) > 2
-                # Leave generator arguments to the enclosing function.
-                ex.head === :generator && return nothing
-                return Expr(:call, GlobalRef(Base, :collect), gen)
-            end
+    if ex.head === :comprehension
+        gen = only(ex.args)
+        if Meta.isexpr(gen, :generator, 2) && Meta.isexpr(gen.args[2], :(=), 2) &&
+                gen.args[2].args[1] isa Symbol
             x, itr = gen.args[2].args
             return Expr(:call, :map, Expr(:->, x, gen.args[1]), itr)
         end
-        _sfail("`$(repr(ex))` is a $(ex.head) with a filter, nested iteration or " *
-            "a compound binding. Use a simple name per range or define a function " *
-            "in the model's module.")
+        return Expr(:call, GlobalRef(Base, :collect), gen)
+    elseif ex.head === :generator
+        for it in ex.args[2:end], clause in _generator_clauses(it)
+            Meta.isexpr(clause, :(=), 2) && clause.args[1] isa Symbol ||
+                _sfail("`$(repr(ex))` is a generator with a compound binding. " *
+                    "Use a simple name per range or define a function in the model's module.")
+        end
     elseif ex.head === :let && length(ex.args) == 2
         names, values = _let_bindings(ex.args[1])
         body = _single_expression(ex.args[2])
@@ -4882,11 +4881,11 @@ _vocabulary_ref(f::Symbol) = GlobalRef(PPLGeneratedModels, f)
 
 # A built-in reduction's whole-column reading is its one-argument form
 # (`sum(x)`, `mean(z)`). Any other call — keywords (`sum(x; dims = 2)`,
-# `std(x; corrected = false)`) or a function argument (`sum(abs2, x)`) — is
+# `std(x; corrected = false)`), a generator or a function argument (`sum(abs2, x)`) — is
 # Julia's own function, exactly as the qualified `Base.sum(x; dims = 2)`:
 # a module call over whole values.
 _julia_reduction_call(fn, args) = fn isa Symbol && fn in REDUCTION_FNS &&
-    !(length(args) == 1 && !Meta.isexpr(args[1], (:parameters, :kw)))
+    (length(args) != 1 || Meta.isexpr(args[1], (:parameters, :kw, :generator, :flatten)))
 
 # The function the bare reduction names (`Base.sum`, `Statistics.mean`).
 function _julia_reduction_ref(fn::Symbol)
