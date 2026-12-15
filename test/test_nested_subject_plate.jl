@@ -132,23 +132,26 @@ end
 end
 
 @testset "Nested Normal scales follow their authored observation axes" begin
+    # Projecting location and scale used to assign to `subject` inside a cell.
+    # Also use the projection's two do-block argument names as model inputs.
+    signal = [[1., 2.], [3., 4.]]
+    picks = [[[1, 2], Int[]], [[2], [1, 2]]]
     data = (; readings=[[[0.1, 0.2], Float64[]], [[0.3], [0.4, 0.5]]],
-        signal=[[1., 2.], [3., 4.]], picks=[[[1, 2], Int[]], [[2], [1, 2]]],
-        widths=[0.7, 1.2])
+        subject=signal, group=picks, argument=[0.7, 1.2])
     offsets = [0.12, -0.42]
     sum_rows(x) = sum(row -> sum(row; init=0.0), x; init=0.0)
-    for (scale, widths) in ((1.0, ones(2)), (:(widths[e]), data.widths))
+    for (scale, widths) in ((1.0, ones(2)), (:(argument[e]), data.argument))
         model = quote
             @plate for e in eachindex(readings)
-                endpoint[e] ~ scaled_channel(readings[e], signal, picks[e], $scale)
+                endpoint[e] ~ scaled_channel(readings[e], subject, group[e], $scale)
             end
             fitted = endpoint.loc
         end
         plan = lower_rkppl(model, data; mod=@__MODULE__, conditioned=(:readings,))
         bound = bind_data(plan, data)
         built = build_kernel(bound)
-        fits = [[data.signal[s][j] .+ offsets[e] for (s, j) in pairs(p)]
-            for (e, p) in pairs(data.picks)]
+        fits = [[signal[s][j] .+ offsets[e] for (s, j) in pairs(p)]
+            for (e, p) in pairs(picks)]
         errors = [map(-, ys, ms) for (ys, ms) in zip(data.readings, fits)]
         expected = [[-0.5 .* ((r ./ w).^2 .+ log(2pi)) .- log(w) for r in group]
             for (group, w) in zip(errors, widths)]
@@ -161,7 +164,10 @@ end
         _, grad = Base.invokelatest(sampler_value_and_gradient!, sampler, similar(offsets), offsets)
         @test grad ≈ sum_rows.(errors) ./ widths.^2 .- offsets
         if scale isa Expr
-            @test_throws ContractValidationError bind_data(plan, merge(data, (; widths=[0.7, -1.0])))
+            parameters = query(:observations).readings
+            @test parameters.location == fits
+            @test parameters.scale == [fill(w, length(p)) for (w, p) in zip(widths, picks)]
+            @test_throws ContractValidationError bind_data(plan, merge(data, (; argument=[0.7, -1.0])))
         end
     end
 end

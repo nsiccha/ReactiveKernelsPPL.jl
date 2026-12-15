@@ -3110,14 +3110,16 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             _cell_value_types!(argument_cell, Set{Symbol}(aliases[v::Symbol] for v in sub))
             grouped_node = Symbol(argument_node, :_groups)
             push!(result, :($grouped_node = $(groupplate_on(sub, argument_cell, groupvalue))))
-            project(field) = nested ? :(plate($grouped_node) do group
-                subject = plate(group) do argument
+            function project(field)
+                entries = nested ? :group : grouped_node
+                column = :(plate($entries) do argument
                     getproperty(argument, $(QuoteNode(field)))
-                end
-                subject
-            end) : :(plate($grouped_node) do argument
-                getproperty(argument, $(QuoteNode(field)))
-            end)
+                end)
+                nested || return column
+                # Unlike a do-block argument, an assignment can capture a model name.
+                projected = ReactiveKernels._kernel_gensym(:_ppl_subjects)
+                return plate_expr((grouped_node,), (:group,), :($projected = $column), projected)
+            end
             arguments = [field => (grouped(value) ?
                 (length(fields) == 1 ? grouped_node : project(field)) : value)
                 for (field, value) in arguments]
