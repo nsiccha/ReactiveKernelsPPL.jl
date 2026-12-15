@@ -2459,6 +2459,8 @@ function _selected_cell_definition(plan::StructuralPlan, r::LikelihoodSpec, name
 end
 
 function _selected_cell_value(plan::StructuralPlan, r::LikelihoodSpec, value::Symbol)
+    # Only an indexed response has an authored iterator to match against a plate.
+    r.range isa Expr || return false
     _selected_cell_definition(plan, r, value) && return true
     i = findfirst(p -> p.name === value, plan.predictors)
     i === nothing && return false

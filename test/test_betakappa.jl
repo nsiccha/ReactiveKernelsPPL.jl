@@ -12,7 +12,7 @@ using Enzyme
 using LogExpFunctions: logaddexp
 using ReactiveKernels
 using ReactiveKernelsPPL
-using ReactiveKernelsPPL: LogitLink, LogLink
+using ReactiveKernelsPPL: IdentityLink, LogitLink, LogLink
 using Test
 
 # Lower + bind + build + query a Beta program; return
@@ -77,9 +77,8 @@ _bk_cols() = Dict{Symbol,AbstractVector}(:prop => copy(_BK_PROP),
         @test (r.family, r.scale) ===
             (BetaLogitFam, ScalePredictorRef(:lk, LogLink))
     end
-    @testset "bare predictor kappa fails closed" begin
-        # admitted: a link or value that can leave a slot's support; an out-of-support value has -Inf density (10gzbm9 support-links)
-        @test (lower_rkppl(quote
+    @testset "bare predictor kappa admitted" begin
+        plan = lower_rkppl(quote
                 a ~ Normal(0, 1)
                 b ~ Normal(0, 1)
                 c ~ Normal(0, 1)
@@ -87,7 +86,8 @@ _bk_cols() = Dict{Symbol,AbstractVector}(:prop => copy(_BK_PROP),
                 mu = a .+ b .* x
                 k = c .+ d .* z
                 prop .~ Beta.(logistic.(mu) .* k, (1 .- logistic.(mu)) .* k)
-            end, (:prop, :x, :z); conditioned = (:prop, :x, :z)); true)
+            end, (:prop, :x, :z); conditioned = (:prop, :x, :z))
+        @test only(plan.responses).scale == ScalePredictorRef(:k, IdentityLink)
     end
     @testset "logit-wrapped predictor kappa fails closed" begin
         # admitted: Beta precision under a positive non-log link (logistic.(lk) in (0,1))
@@ -245,7 +245,48 @@ function _bk_enzyme_check(prog::Expr, cols::Dict{Symbol,AbstractVector},
     return g
 end
 
+# BRM emits a matrix product in a submodel for each population predictor.
+@rkppl _bk_population(X, ncoef, loc, scale) = begin
+    beta_pop[1:ncoef] .~ Normal.(loc, scale)
+    return X * beta_pop
+end
+
 @testset "bk Enzyme gradients" begin
+    @testset "unsliced response with identity-linked population kappa" begin
+        data = (; x = [-0.7, -0.5, 0.0, 0.5, 1.0, 1.5], z = collect(0.1:0.1:0.6),
+            prop = [0.2, 0.7, 0.4, 0.6, 0.3, 0.8])
+        prog = quote
+            X_logit_mu = hcat(ones(length(x)), x)
+            pop_logit_mu ~ _bk_population(X_logit_mu, 2, 0.0, 1.0)
+            logit_mu = pop_logit_mu
+            mu = logistic.(logit_mu)
+            X_kappa = hcat(ones(length(z)), z)
+            pop_kappa ~ _bk_population(X_kappa, 2, 0.0, 1.0)
+            kappa = pop_kappa
+            prop .~ Beta.(mu .* kappa, (1 .- mu) .* kappa)
+        end
+        plan = lower_rkppl(prog, data; conditioned = (:prop,), mod = @__MODULE__)
+        bound = bind_data(plan, data)
+        @test only(bound.responses).range === nothing
+        built = build_kernel(bound)
+        function reference(v)
+            q = constrain(built.layout, v)
+            a, b = q.pop_logit_mu.beta_pop
+            c, d = q.pop_kappa.beta_pop
+            ll = sum(eachindex(data.prop)) do i
+                mu = inv(1 + exp(-(a + b * data.x[i])))
+                _bk_ref(data.prop[i], mu, c + d * data.z[i])
+            end
+            return ll + sum(logpdf.(Normal(), v))
+        end
+        u = [0.25, 0.27, 0.29, 0.31]
+        prep = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+        g = similar(u)
+        value, _ = sampler_value_and_gradient!(prep, g, u)
+        @test value ≈ reference(u) rtol = 1e-12
+        @test g ≈ _findiff_grad(reference, u) rtol = 1e-5 atol = 1e-7
+        @test Base.invokelatest(prepare_query(built, bound, :sampler), -u) == -Inf
+    end
     @testset "log-kappa submodel" begin
         _bk_enzyme_check(quote
                 a ~ Normal(0, 1)
