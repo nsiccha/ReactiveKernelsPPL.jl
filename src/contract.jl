@@ -9007,6 +9007,7 @@ function _split_data_definitions(plan::StructuralPlan, raw::Set{Symbol})
         taken = union(raw, _all_names(plan))
         rewritten = Dict{Symbol,Any}()
         added = AssignmentSpec[]
+        added_derived = VectorAssignmentSpec[]
         # Rebinding can pass a bound plan. Dependency order needs no values;
         # its bound validation must not run inside this structural cache.
         unbound = _with(plan; columns = Dict{Symbol,ColumnData}(), n_obs = 0)
@@ -9024,15 +9025,23 @@ function _split_data_definitions(plan::StructuralPlan, raw::Set{Symbol})
             rewritten[name] = ex
             for stmt in stmts
                 tmp, rhs = stmt.args
-                push!(added, AssignmentSpec(tmp, rhs, d.label))
+                # Naming a broadcast inside a column must preserve its row
+                # axis. Whole-value calls and scalar broadcasts stay assignments.
+                if d isa VectorAssignmentSpec &&
+                        (_is_dotted_call(rhs) || _is_dotted_operator_call(rhs)) &&
+                        _is_vector_valued(rhs, unbound)
+                    push!(added_derived, VectorAssignmentSpec(tmp, rhs, d.label))
+                else
+                    push!(added, AssignmentSpec(tmp, rhs, d.label))
+                end
                 push!(dataonly, tmp)
             end
         end
-        isempty(added) && return nothing
+        isempty(rewritten) && return nothing
         rewrite(d) = haskey(rewritten, d.name) ?
             _with(d; expr = rewritten[d.name]) : d
         (; assignments = [map(rewrite, plan.assignments); added],
-            derived = map(rewrite, plan.derived))
+            derived = [map(rewrite, plan.derived); added_derived])
     end
     return split === nothing ? plan : _with(plan; split...)
 end
