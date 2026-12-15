@@ -44,6 +44,17 @@ julia = `$(Base.julia_cmd()) --startup-file=no`
 libenzyme = joinpath(checkout, "deps", "dogfood-libenzyme")
 run(`$julia $(joinpath(libenzyme, "install.jl")) $env`)
 run(`$julia --project=$env $(joinpath(libenzyme, "canaries.jl"))`)
+# Refuse an older dogfood pin or mismatched native library before precompiling
+# the whole suite (see `enzyme-use`, "Stating a dogfood floor").
+run(`$julia --project=$env -e '
+    using Enzyme
+    isdefined(Enzyme, :require_dogfood_repairs) ||
+        error("ReactiveKernelsPPL test environment needs Enzyme dogfood c6520112 or later (repair shared_callee_roots_arguments)")
+    Enzyme.require_dogfood_repairs(
+        :frozen_constant_arguments,
+        :shared_callee_roots_arguments;
+        requester = "ReactiveKernelsPPL test environment")
+'`)
 run(`$julia --project=$env -e 'using Pkg; Pkg.precompile()'`)
 println("ReactiveKernelsPPL test environment: Julia ", VERSION, ", Enzyme ", enzyme["rev"])
 Pkg.status()

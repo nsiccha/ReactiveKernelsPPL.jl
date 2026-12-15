@@ -88,6 +88,16 @@ end
 
 shifted(i, n, z) = [z[j] + 0.1i for j in 1:n]
 
+# On Julia 1.12+, Reverse AD of a shared `@noinline` callee whose argument
+# passes a separate GC-roots array (such as `sum(W; dims=1)` over a reshaped
+# view) needs Enzyme dogfood repair `shared_callee_roots_arguments` (c6520112).
+VERSION < v"1.12" || @testset "dogfood Enzyme floor" begin
+    isdefined(Enzyme, :require_dogfood_repairs) ||
+        error("test_cell_call_index.jl needs Enzyme dogfood c6520112 or later (repair shared_callee_roots_arguments)")
+    @test Enzyme.require_dogfood_repairs(:shared_callee_roots_arguments;
+        requester = "test_cell_call_index.jl") === nothing
+end
+
 @testset "a call on the plate index reads shared vectors whole" begin
     # Only the index varies across calls. The result has one entry per latent.
     model = @rkppl begin
