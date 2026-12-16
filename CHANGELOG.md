@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.40
+
+- For flat responses such as `y .~ MyLaw.(a, b)`, `prepare_predictive` and
+  `predictive_draws(fit, rng)` use the caller's `sampling_draw(rng, d::MyLaw)`
+  method. The constructor can take shared or entry-specific numeric arguments.
+  `predictive_laws` returns the caller's laws.
+
 ## 0.2.39
 
 `prepare_generated` and `prepare_prior` now use frozen definitions for

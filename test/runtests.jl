@@ -10,6 +10,7 @@ using Test
 const _PPL_TEST_FILES = (
     "test_mixed_hcat.jl",
     "test_plate_law_shapes.jl",
+    "test_external_predictive.jl",
     "test_centering_metadata.jl",
     "test_warmuphmc_fit.jl",
     "test_plate_chart.jl",

@@ -716,7 +716,7 @@ function _external_observation_names(p)
     return sort!(collect(names))
 end
 
-function _external_density_statements(p; observation = p.name, present = nothing,
+function _external_density_statements(p; observation = p.name, present = nothing, law = nothing,
         node = Symbol(:_ppl_prior_, p.name), pointwise = Symbol(:_ppl_pw_prior_, p.name))
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
     graph_density = _external_graph_density(p.args)
@@ -866,6 +866,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
         end
     end
     keywords = _external_cell_keywords!(inputs, p.args)
+    lawstmt = law === nothing ? nothing : _external_law_statement(law, inputs, args, keywords)
     cell = if graph_density !== nothing
         _external_graph_density_call(graph_density,
             Any[_dovar(1), args[graph_density.first_argument:end]...], keywords)
@@ -891,5 +892,6 @@ function _external_density_statements(p; observation = p.name, present = nothing
     end
     stmts = _plate_sum_stmts(pointwise, node, inputs, cell)
     mv_bcast_sum === nothing || (stmts[end] = mv_bcast_sum)
+    lawstmt === nothing || push!(stmts, lawstmt)
     return vcat(pre, stmts)
 end
