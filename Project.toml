@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.33"
+version = "0.2.34"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -25,6 +25,7 @@ Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
@@ -39,6 +40,7 @@ ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", 
 ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
 ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
+ReactiveKernelsPPLOptimExt = "Optim"
 ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
@@ -69,6 +71,7 @@ Enzyme = "0.13"
 LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
 MutatingFunctions = "0.1.6"
+Optim = "2"
 SequentialMonteCarlo = "0.7"
 Treebars = "0.1.14"
 WarmupHMC = "0.2.21, 0.3"

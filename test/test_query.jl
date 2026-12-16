@@ -59,6 +59,45 @@ end
     @test_throws ArgumentError workflow_wants(:nonsense_preset)
 end
 
+@testset "weighted log scores reuse the model across bindings" begin
+    model = @rkppl begin
+        mu ~ Normal(0, 1)
+        location = mu .+ x
+        y .~ Normal.(location, 1.0)
+    end
+    bind(x, y) = model(; x) | (; y)
+    plan = bind([0.0], [1.0])
+    built = build_kernel(plan)
+    u = [0.25]
+    for bad in ((; prior = 1), (prior = 1, typo = 0), (prior = Inf, likelihood = 1),
+            (prior = 1, likelihood = 1, log_jacobian = 1))
+        @test_throws ArgumentError prepare_query(built, plan, bad)
+    end
+    for (a, b) in ((0, 0), (2, 0), (0, 0.5), (-1, 2))
+        score = prepare_query(built, plan, (prior = a, likelihood = b))
+        @test score(u) ≈ a * prepare_query(built, plan, :prior)(u) +
+            b * prepare_query(built, plan, :likelihood)(u)
+    end
+    weights = (prior = 1, likelihood = 2)
+    changing = prepare_query(built, plan, weights; inputs = :x)
+    @test changing(u, [0.5]) ≈ prepare_query(built, bind([0.5], [1.0]), weights)(u)
+
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    sizes = Int[]
+    for n in (0, 3, 37)
+        x = Float64.(1:n)
+        y = fill(1.0, n)
+        data = bind(x, y)
+        score = prepare_query(built, data, weights)
+        push!(sizes, nodes(code_expr(score)))
+        derivative = prepare_query_ad(prepare_ad, built, data, weights, _QUERY_BACKEND, u)
+        value, gradient = ad_value_and_gradient(derivative, u)
+        @test value ≈ score(u)
+        @test only(gradient) ≈ -only(u) + 2sum(y .- x .- only(u))
+    end
+    @test allequal(sizes)
+end
+
 @testset "prepare_query cuts" begin
     plan = _query_plan()
     built = build_kernel(plan)

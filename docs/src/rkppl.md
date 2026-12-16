@@ -30,7 +30,7 @@ density(u)
 The left side shapes `.~` even inside plates. Repeat observations explicitly
 with `y = fill(value, length(x))`.
 
-Pass named values or a packed vector. To reuse or edit the graph, call
+Supply named values or packed vectors. Reuse or edit the graph with
 `prepare_sampler(built, bound, u; backend)`.
 
 ```@example ppl
@@ -64,6 +64,7 @@ earlier use goes at the end of its scope, also within submodels and plate
 cells.
 
 See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
+For MAP and MLE, see [point estimates](point-estimates.md).
 
 ## Fitting by chain
 
@@ -112,7 +113,7 @@ without_sum_factor(; n=3, scale=1.0, sum_scale=0.1)
 
 ## Coordinates
 
-Use the layout to pack and unpack constrained parameters in the correct order.
+The layout orders parameters for packing and unpacking.
 
 ```@example ppl
 parameters = constrain(built.layout, u)

@@ -104,7 +104,7 @@ export prepare_query, prepare_sampler, SamplerQuery, sampler_value_and_gradient!
 # in every module that loads both (snag rkppl-export-ada-38f23f30).
 @compat public adaptive_centering_problem
 # Distributions exports its own fit.
-@compat public fit, WarmupFit
+@compat public fit, WarmupFit, point_estimate
 export QueryAD, prepare_query_ad, indexed_value
 export DensityFactor, DensityFactors, FactorSelection, density_factors, select_factors,
     factor_coordinates, factor_support, FactorQueryAD

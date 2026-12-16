@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.34
+
+- `ReactiveKernelsPPL.point_estimate(plan, Optim.LBFGS(); initial, objective=:map)`
+  fits named parameters on the model scale and returns the log score and
+  original solver result. Use `:mle` for likelihood alone. Both the estimator
+  and `prepare_query` / `prepare_query_ad` accept prior and likelihood weights
+  such as `(prior = 1.0, likelihood = 2.0)`. These scores omit the sampler's
+  log Jacobian.
+
 ## 0.2.33
 
 - `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps

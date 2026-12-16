@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernelsPPL" => "index.md"],
     "Guides" => [
         "Probabilistic graphs" => "rkppl.md",
+        "Point estimates" => "point-estimates.md",
         "Generated quantities" => "generated-quantities.md",
         "Laws chosen by a condition" => "rkppl-law-choice.md",
         "Laws passed to functions" => "rkppl-law-values.md",

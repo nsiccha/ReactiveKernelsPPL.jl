@@ -347,14 +347,14 @@ end
 # Prepare `want` with the `inputs` of `plan` left as call arguments, after the
 # integer state and the `given` values.
 function _prepare_wants_inputs(built, plan::StructuralPlan, want, inputs;
-        on_error = nothing, exemplars = nothing, given = ())
+        on_error = nothing, exemplars = nothing, given = (), extra = (;))
     derived = Base.invokelatest(_derived_inputs, built, plan, Any[x for x in inputs])
     inputs = Symbol[x for x in inputs]
     runtime = (derived.ports..., derived.passed...)
     state = _has_integer_parameters(plan) ? (:_ppl_discrete,) : ()
-    have = (:unconstrained, state..., given..., runtime...,
+    have = (:unconstrained, state..., given..., runtime..., keys(extra)...,
         (n for n in _query_have(plan)[2:end] if !(n in runtime) && !(n in state))...)
-    full = _query_bound(plan)
+    full = merge(_query_bound(plan), extra)
     names = Tuple(k for k in keys(full) if !(k in runtime))
     bound = NamedTuple{names}(Tuple(full[k] for k in names))
     examples = exemplars === nothing ? nothing : (exemplars...,

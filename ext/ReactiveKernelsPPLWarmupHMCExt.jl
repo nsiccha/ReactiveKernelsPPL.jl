@@ -6,15 +6,8 @@ import LogDensityProblems as LDP
 using Random: AbstractRNG, Xoshiro
 using PrecompileTools: @compile_workload
 
-function _default_backend()
-    ext = Base.get_extension(PPL, :ReactiveKernelsPPLEnzymePreparationExt)
-    ext === nothing && throw(ArgumentError(
-        "load Enzyme for the default fit backend or supply `backend`"))
-    return ext._fit_backend()
-end
-
 function PPL.fit(rng::AbstractRNG, source::Union{PPL.StructuralPlan,PPL._PlanSource};
-        chains = 4, backend = _default_backend(), initial = nothing,
+        chains = 4, backend = PPL._default_fit_backend(), initial = nothing,
         discrete = nothing, progress = nothing, kwargs...)
     chains isa Integer && !(chains isa Bool) && chains > 0 ||
         throw(ArgumentError("`chains` must be a positive integer"))
