@@ -12,6 +12,7 @@ const _PPL_TEST_FILES = (
     "test_plate_law_shapes.jl",
     "test_external_predictive.jl",
     "test_centering_metadata.jl",
+    "test_point_estimate.jl",
     "test_warmuphmc_fit.jl",
     "test_plate_chart.jl",
     "test_covariance_cholesky.jl",

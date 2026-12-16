@@ -1,3 +1,50 @@
+function _default_fit_backend()
+    ext = Base.get_extension(@__MODULE__, :ReactiveKernelsPPLEnzymePreparationExt)
+    ext === nothing && throw(ArgumentError(
+        "load Enzyme for the default fit backend or supply `backend`"))
+    return ext._fit_backend()
+end
+
+"""
+    ReactiveKernelsPPL.point_estimate(plan, solver; initial, objective=:map,
+                                      options, backend, progress=nothing)
+
+Maximize a model-scale log density with a first-order Optim solver such as
+`Optim.LBFGS()`. Load Optim and, for the default reverse-mode backend, Enzyme.
+Supply a complete named tuple of model parameters as `initial`. The solver
+starts at [`unconstrain`](@ref) of that point. Integer parameters stay fixed
+at their initial values.
+
+`:map` maximizes log prior plus log likelihood, `:mle` the log likelihood
+alone. A named tuple such as `(prior = 1.0, likelihood = 2.0)` weights these
+terms as in [`prepare_query`](@ref). Steps use unconstrained coordinates,
+but none of these objectives includes the sampler's log Jacobian.
+
+Return `(; estimate, logobjective, solution)` with named model parameters,
+the maximized log score including constants and the original Optim result.
+Check `Optim.converged(result.solution)` before relying on the estimate.
+`options` accepts `Optim.Options`, including iteration limits and callbacks.
+`progress` accepts a Treebars node.
+"""
+function point_estimate end
+
+_point_objective(weights::NamedTuple) = weights
+function _point_objective(objective)
+    objective === :map && return (prior = 1.0, likelihood = 1.0)
+    objective === :mle && return (prior = 0.0, likelihood = 1.0)
+    throw(ArgumentError("choose :map, :mle or (prior = a, likelihood = b) as objective"))
+end
+
+# Preserve nested parameter paths, without passing the continuous part of
+# the start as constant data to every evaluation.
+function _point_integers(layout, initial)
+    entries = filter(e -> e.kind === :integer, layout.entries)
+    isempty(entries) && return nothing
+    return _scoped_draw_values(layout, [
+        e.name => _integer_value(initial, get(layout.name_paths, e.name, (e.name,)), Tuple(e.dims))
+        for e in entries])
+end
+
 """
     ReactiveKernelsPPL.fit(rng, plan; chains=4, backend, initial=nothing,
                            discrete=nothing, progress=nothing, kwargs...) -> WarmupFit

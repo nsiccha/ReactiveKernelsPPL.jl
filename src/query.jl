@@ -334,6 +334,57 @@ function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error, exemplars, inputs, given = have)
 end
 
+# Compose on the existing density ports. Separate outputs let the planner
+# omit a zero-weight term altogether, even when its log density is -Inf.
+function _score_spec(spec)
+    # A marginalized model leaves its density ports unannotated. Composition
+    # requires matching port declarations even when both compute Float64.
+    P = ReactiveKernels.valtype(spec.ports[:prior])
+    L = ReactiveKernels.valtype(spec.ports[:likelihood])
+    fragment = @kernel begin
+        prior::P
+        likelihood::L
+        _ppl_prior_weight::Float64
+        _ppl_likelihood_weight::Float64
+        _ppl_weighted_prior = _ppl_prior_weight * prior
+        _ppl_weighted_likelihood = _ppl_likelihood_weight * likelihood
+        _ppl_model_score = _ppl_weighted_prior + _ppl_weighted_likelihood
+        return _ppl_model_score
+    end
+    return ReactiveKernels.compose(spec, fragment)
+end
+
+function _score_weights(weights::NamedTuple)
+    length(weights) == 2 && haskey(weights, :prior) && haskey(weights, :likelihood) &&
+        all(x -> x isa Real && isfinite(Float64(x)), weights) ||
+        throw(ArgumentError("supply finite log-density weights as (prior = a, likelihood = b)"))
+    return (; _ppl_prior_weight = Float64(weights.prior),
+              _ppl_likelihood_weight = Float64(weights.likelihood))
+end
+
+"""
+    prepare_query(built, plan, (prior = a, likelihood = b); kwargs...)
+
+Prepare the scalar model-scale score `a * prior + b * likelihood` at a
+packed unconstrained point. Both terms are log densities. The score omits
+the support-transform Jacobian and skips terms with zero weight. The finite
+weights are bound inputs. Use the same selection in [`prepare_query_ad`](@ref)
+to differentiate the score with respect to the packed coordinates.
+"""
+function prepare_query(built, plan::StructuralPlan, weights::NamedTuple;
+        on_error = nothing, exemplars = nothing, inputs = (), have = ())
+    extra = _score_weights(weights)
+    a, b = extra
+    want = if iszero(a)
+        iszero(b) ? :_ppl_prior_weight : :_ppl_weighted_likelihood
+    else
+        iszero(b) ? :_ppl_weighted_prior : :_ppl_model_score
+    end
+    spec = _score_spec(built.spec)
+    return _prepare_wants(merge(built, (; spec)), plan, want;
+        on_error, exemplars, inputs, given = have, extra)
+end
+
 """
     prepare_query(built, plan, values::Tuple{Vararg{Symbol}}; on_error = nothing,
                   exemplars = nothing, inputs = (), have = ())
@@ -368,23 +419,24 @@ end
 # are the values each call gives (`have`), after `u` and the integer state.
 function _prepare_wants(built, plan::StructuralPlan, want;
         on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing,
-        given = ())
+        given = (), extra = (;))
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     built = _query_build(_alias_build(built, plan), plan, inputs)
     _refuse_integer_conditional_values(plan, built.spec, want)
-    given = _given_values("[query]", built.spec, _boundary_names(_query_have(plan)), given)
+    boundary = (_query_have(plan)..., keys(extra)...)
+    given = _given_values("[query]", built.spec, _boundary_names(boundary), given)
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
-        on_error, exemplars, given)
+        on_error, exemplars, given, extra)
     # World-age barrier: `built.spec` holds closures eval'd at build time
     # (newer than any already-compiled caller), so partial evaluation must
     # run at the latest world. Same barrier guards every call below.
-    have = (_query_have(plan)..., given...)
+    have = (boundary..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
-            want, bound = _query_bound(plan), on_error, exemplars,
+            want, bound = merge(_query_bound(plan), extra), on_error, exemplars,
             _nonallocating = nonallocating)
     end
 end
@@ -1212,7 +1264,8 @@ for directional outputs; or `prepare_ad_third` with a nested backend and
 `ad_gradient_hvp_and_third`, whose third output is the gradient of `vᵀ H v`.
 
 Gradients, Hessian-vector products and third-order derivatives need a scalar
-preset (`:sampler`, `:likelihood`, `:prior`, `:log_jacobian`); pullbacks and
+preset (`:sampler`, `:likelihood`, `:prior`, `:log_jacobian`) or a weighted
+score such as `(prior = 1.0, likelihood = 2.0)`. Pullbacks and
 pushforwards also accept `:pointwise`, `:observations` and a tuple of authored
 value names (`(:h_out,)`, see `prepare_query`), whose seed has the shape of
 their values. Directions with
@@ -1229,7 +1282,7 @@ selections' (`density_factors`) and an indexed value's included; a vector of
 factor selections shows one child per selection under a counter.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
-        preset::Union{Symbol,Tuple{Vararg{Symbol}}}, backend, exemplars...;
+        preset::Union{Symbol,Tuple{Vararg{Symbol}},NamedTuple}, backend, exemplars...;
         on_error = nothing, discrete = nothing, progress = nothing)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
