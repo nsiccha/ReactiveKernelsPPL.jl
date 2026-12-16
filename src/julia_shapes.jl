@@ -114,6 +114,7 @@ struct _ShapeLookup
     bound::StructuralPlan
     data::Set{Symbol}
     calls::Dict{Expr,Symbol}
+    plate_locals::Dict{Expr,Dict{Symbol,Symbol}}
     # The generated sampled sites, which have no stand-in
     # (`_shape_declared_target`).
     generated::Set{Symbol}
@@ -153,7 +154,7 @@ function _ShapeLookup(env, bound)
         env[d.name] = _supplied(v) ? v : _SHAPE_UNKNOWN
         Meta.isexpr(d.expr, (:call, :ref, :.)) && (calls[d.expr] = d.name)
     end
-    return _ShapeLookup(env, bound, data, calls, generated, domains)
+    return _ShapeLookup(env, bound, data, calls, Dict(bound.plate_data_locals), generated, domains)
 end
 
 (outer::_ShapeLookup)(n::Symbol) =
@@ -296,6 +297,50 @@ struct _ShapePreparedAssign
     rhs::_ShapeExpr
     authored::Any
     line::Any
+end
+
+struct _ShapeColumn
+    name::Symbol
+    values::AbstractVector
+    present::Union{Nothing,AbstractVector}
+end
+
+# A retained data-only local has a named graph column. Read it through
+# the binding's ordinary evaluator, so a value already needed for metadata
+# is reused and one needed here first is available to query preparation.
+# Keep the authored RHS for scheduling and diagnostics. In particular a
+# uniform check must not turn a deferred column into a full binding pass.
+function _shape_columns!(prepared, loop, cells, lookup, full)
+    lookup isa _ShapeLookup || return
+    columns = get(lookup.plate_locals, loop, nothing)
+    columns === nothing && return
+    plan = lookup.bound
+    exprs, vectors = _definition_exprs(plan)
+    read = _definition_lookup(plan, plan.columns, exprs, vectors)
+    available(n) = _holds_bound_value(plan, plan.columns, n) &&
+        _supplied(_bound_value(plan, plan.columns, n))
+    for (j, st) in pairs(prepared)
+        st isa _ShapePreparedAssign || continue
+        name = get(columns, st.name, nothing)
+        name === nothing && continue
+        ex = get(exprs, name, nothing)
+        _is_plate_column_expr(ex) || continue
+        available(name) || (full && all(available, _plate_column_reads(ex))) || continue
+        # A skipped arm's placeholder is not an operand of the author's
+        # program. Propagate unknown for that row, without running the arm.
+        try
+            mask = _observation_argument_presence(name, _selected_plate_indices(ex),
+                plan, plan.columns)
+            present = mask === nothing ? nothing : _eval_value_expr(mask, read, name)
+            values = read(name)
+            values isa AbstractVector && length(values) == length(cells) || continue
+            prepared[j] = _ShapeColumn(st.name, values, present)
+        catch e
+            _shape_rejected(e, st.authored, st.line)
+            # A runtime error in one cell (e.g. BoundsError) cannot stop
+            # the ordinary walk from checking the remaining cells.
+        end
+    end
 end
 
 struct _ShapePreparedBroadcast
@@ -1045,10 +1090,17 @@ function _shape_eval_law_args(node::_ShapeLawArgNode, st, line, lookup, complete
 end
 
 function _shape_walk_prepared!(env::Dict{Symbol,Any}, stmts, lookup, mod, names,
-        complete::Ref{Bool})
+        complete::Ref{Bool}, position::Int)
     for st in stmts
         if st isa _ShapePreparedAssign
             env[st.name] = _shape_eval_prepared(st.rhs, st.authored, st.line, lookup, complete)
+        elseif st isa _ShapeColumn
+            if st.present === nothing || st.present[position]
+                env[st.name] = st.values[position]
+            else
+                env[st.name] = _SHAPE_UNKNOWN
+                complete[] = false
+            end
         elseif st isa _ShapePreparedBroadcast
             target = _shape_eval_prepared(st.lhs, st.authored, st.line, lookup, complete)
             _shape_known(target) || continue
@@ -1097,7 +1149,7 @@ function _shape_walk_keyed_tuple!(keys::Tuple, cells, locals, cell, prepared,
     can_be_unkeyable = any(k -> _shape_key_eltype(k) === Any, keys)
     verified = Set{K}()
     all_complete = true
-    for i in cells
+    for (position, i) in enumerate(cells)
         key = map(k -> _shape_extract_key(k, i), keys)
         keyable = !can_be_unkeyable || !any(isnothing, key)
         if keyable && key in verified
@@ -1106,7 +1158,7 @@ function _shape_walk_keyed_tuple!(keys::Tuple, cells, locals, cell, prepared,
         empty!(locals)
         cell.value = i
         cell_complete = Ref(true)
-        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
         if cell_complete[]
             keyable && push!(verified, key)
         else
@@ -1122,7 +1174,7 @@ function _shape_walk_keyed_vec!(keys::Vector{_ShapeCellKey}, cells, locals, cell
     verified = Set{Vector{Any}}()
     all_complete = true
     nkeys = length(keys)
-    for i in cells
+    for (position, i) in enumerate(cells)
         key = Vector{Any}(undef, nkeys)
         keyable = true
         for j in 1:nkeys
@@ -1139,7 +1191,7 @@ function _shape_walk_keyed_vec!(keys::Vector{_ShapeCellKey}, cells, locals, cell
         empty!(locals)
         cell.value = i
         cell_complete = Ref(true)
-        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
         if cell_complete[]
             keyable && push!(verified, key)
         else
@@ -1167,19 +1219,21 @@ function _shape_plate!(env, loop, line, lookup, mod, names, complete = nothing)
     locals = Dict{Symbol,Any}()
     cell = _ShapeCellLookup(index, first(cells), locals, lookup)
     if length(cells) == 1
+        _shape_columns!(prepared, loop, cells, lookup, true)
         cell_complete = Ref(true)
-        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, 1)
         complete !== nothing && !cell_complete[] && (complete[] = false)
         return nothing
     end
     mode, key_specs = _shape_plate_schedule(prepared, index, cells, lookup, mod, cellnames)
+    _shape_columns!(prepared, loop, cells, lookup, mode === :full)
     if mode === :uniform
         any_complete = false
-        for i in cells
+        for (position, i) in enumerate(cells)
             empty!(locals)
             cell.value = i
             cell_complete = Ref(true)
-            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
             if cell_complete[]
                 any_complete = true
                 break
@@ -1195,11 +1249,11 @@ function _shape_plate!(env, loop, line, lookup, mod, names, complete = nothing)
                 mod, cellnames, complete)
         end
     else
-        for i in cells
+        for (position, i) in enumerate(cells)
             empty!(locals)
             cell.value = i
             cell_complete = Ref(true)
-            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete)
+            _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
             complete !== nothing && !cell_complete[] && (complete[] = false)
         end
     end
