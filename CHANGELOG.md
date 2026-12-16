@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.34
+
+- Lowering now recognizes a named matrix such as `X = hcat(a, b)` when
+  its only use is a data-only call in a broadcast predictor. For example,
+  `center = center_of(X)` can supply the scalar offset in
+  `mu = center .+ beta .* x`.
+
 ## 0.2.33
 
 - `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps

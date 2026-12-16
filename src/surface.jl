@@ -2774,6 +2774,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     rawdata = data
     sample, det, matrix_values = _route_hcat_values(sample, det, data;
         resolve = a -> _resolve_module_calls(a, mod, model_names, "matrix value"))
+    # An aligned definition such as `center = center_of(X)` can be the
+    # only read of an hcat matrix. Keep its RHS in the matrix read scan
+    # even though its result becomes data for shape inference.
+    matrix_readers = det
     aligned = _aligned_module_data(sample, det, data)
     aligned_defs = Pair{Symbol,Any}[p for p in det if _symbol_in(first(p), aligned)]
     if !isempty(aligned)
@@ -2820,7 +2824,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # matrix `X`: its definition leaves `det`, its name joins `data`, and
     # `bind_data` builds it from its columns (`_value_design_matrices`).
     caller_data = data
-    value_mats = _hcat_value_reads(det, detmap, sample, data,
+    value_mats = _hcat_value_reads(matrix_readers, detmap, sample, data,
         union(dirichlet_names, ordered_names),
         union(plate_names, Set{Symbol}(st for s in scans for st in s.states)))
     value_mat_defs = Pair{Symbol,Any}[p for p in det if _symbol_in(first(p), value_mats)]
