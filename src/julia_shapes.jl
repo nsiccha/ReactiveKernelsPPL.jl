@@ -1285,12 +1285,48 @@ function _shape_value(ex, st, line, lookup, mod, names,
         st, line, lookup, complete, varies)
 end
 
+# Only bind arguments known from the row and its bound columns. Values
+# produced by the cell itself can depend on sampled stand-ins. They stay
+# live, just as they do when invoking the original kernel positionally.
+function _shape_child_call(ex, cell::_ShapeCellLookup{_ShapeLookup})
+    Meta.isexpr(ex, :call) && length(ex.args) > 2 || return nothing
+    spec = _sr_kernel_spec(first(ex.args))
+    spec === nothing && return nothing
+    args = ex.args[2:end]
+    _positional_kernel_call(spec, args) || return nothing
+    data = cell.outer.bound.data_values
+    data === nothing && return nothing
+    fixed(n) = n === cell.index ||
+        (!haskey(cell.locals, n) && _shape_fixed(cell.outer, n))
+    mask = [all(fixed, _expr_value_symbols(a)) for a in args]
+    any(mask) && !all(mask) || return nothing
+    values = Any[_eval_value_expr(a, cell, "shape") for a in args]
+    bound = NamedTuple{Tuple(spec.have_names[mask])}(Tuple(values[mask]))
+    live = values[.!mask]
+    child = try
+        lock(data.lock) do
+            data.child_cache === nothing && (data.child_cache = ReactiveKernels.BindingCache())
+            Base.invokelatest(prepare, spec; bound, binding_cache = data.child_cache)
+        end
+    catch e
+        e isa ReactiveKernels.PlanningError || rethrow()
+        # If this cut cannot be prepared, still check the author's call
+        # with its original arguments and ordinary Julia diagnostics.
+        return Some(Base.invokelatest(spec, values...))
+    end
+    return Some(Base.invokelatest(child, live...))
+end
+
 function _shape_eval_resolved(resolved, syms, st, line, lookup,
         complete, varies::Bool)
     for n in syms
         _shape_known(_shape_read(lookup, n)) || return _SHAPE_UNKNOWN
     end
     try
+        if lookup isa _ShapeCellLookup{_ShapeLookup}
+            result = _shape_child_call(resolved, lookup)
+            result === nothing || return something(result)
+        end
         return _eval_value_expr(resolved, lookup, "shape")
     catch e
         # A floating literal cannot index a Julia Array, regardless of the

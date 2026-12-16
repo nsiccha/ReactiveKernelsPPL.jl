@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.43
+
+When Julia shape checks run a positional child `@kernel` in a retained
+`@plate`, the first ordinary query preparation can reuse matching pure
+data-only calls and gathers. Sampled inputs stay live. Each `bind_data`
+starts fresh. This requires ReactiveKernels 0.2.44 or later.
+
 ## 0.2.42
 
 `prepare_generated` and `prepare_prior` now resolve bare `mean(x)`, `std(x)`

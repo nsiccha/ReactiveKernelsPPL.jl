@@ -140,7 +140,8 @@ end
 # One binding owns the interpreter's named values. Each graph owns its prefix
 # results, weakly keyed by the binding, so discarded catalogues release their
 # graphs and caches. Graph copies share authored data definitions through their
-# port names; anonymous values stay graph-local.
+# port names. The binding can also supply child results from shape validation
+# to the first ordinary preparation, across distinct graph identifiers.
 function _with_query_data(f, plan::StructuralPlan, spec, on_error)
     data = plan.data_values
     data === nothing && return f(nothing)
@@ -172,7 +173,13 @@ end
 
 function _prepare_cached(plan::StructuralPlan, spec; on_error = nothing, kwargs...)
     _with_query_data(plan, spec, on_error) do cache
-        prepare(spec; kwargs..., on_error, _data_cache = cache)
+        data = plan.data_values
+        binding_cache = on_error === nothing && data !== nothing ? data.child_cache : nothing
+        prepared = prepare(spec; kwargs..., on_error, _data_cache = cache, binding_cache)
+        # The prepared program owns its results. Release the validation
+        # operands only after successful preparation, under the binding lock.
+        binding_cache === nothing || (data.child_cache = nothing)
+        return prepared
     end
 end
 
