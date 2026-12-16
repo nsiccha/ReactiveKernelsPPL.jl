@@ -251,22 +251,21 @@ struct _FailureScan
     seen::Base.IdSet{Any}
     witness::Base.RefValue{Any}
     fallible::_FallibleEntries
-    # Whether the scan read a mutable value, whose contents can change in the
-    # same world: its answer is not kept (`_cached_part`).
+    # A mutable value can change in the same world. A recursive read depends
+    # on an unfinished answer. Neither answer can be kept.
     volatile::Base.RefValue{Bool}
+    active::Base.IdSet{Any}
 end
-_FailureScan(roots, seen, witness, fallible::_FallibleEntries = _fallible_entries()) =
-    _FailureScan(roots, seen, witness, fallible, Ref(false))
-_FailureScan(roots, fallible::_FallibleEntries = _fallible_entries()) =
-    _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing), fallible)
+_FailureScan(roots, fallible::_FallibleEntries = _fallible_entries(),
+             active::Base.IdSet{Any} = Base.IdSet{Any}()) =
+    _FailureScan(roots, Base.IdSet{Any}(), Ref{Any}(nothing), fallible, Ref(false), active)
 
 # What the check reads changes only with the world: the modules loaded, the
 # methods defined, the constant bindings (an RGF's expression never changes) —
 # except the contents of a mutable value, such as a constant `Vector{Any}` of
-# functions. So the roots are computed once per world, and so is each compiled
-# body's and each generated function's answer (`_cached_part`) whose reading
-# met no mutable value. A world that moves without changing any of these (a
-# method defined elsewhere) only reads them again.
+# functions. So the roots and reusable type answers are computed once per
+# world. A world that moves without changing any of these (a method defined
+# elsewhere) only reads them again.
 const _ROOTS_BY_WORLD = Ref{Union{Nothing,Tuple{UInt,Base.IdSet{Module}}}}(nothing)
 
 function _current_failure_free_roots()
@@ -280,27 +279,40 @@ function _current_failure_free_roots()
     end
 end
 
-# Type => (world, roots, fallible, witness): `nothing`, or `Some` of what keeps the handler.
-const _BODY_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
-const _METHOD_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
+# Every preparation of a shared build checks the same types of constants,
+# operations and buffers. A type's answer includes the compiled bodies and
+# generated methods it reaches, but never replaces the check of a value's fields.
+# The witness is `nothing`, or `Some` of what keeps the handler.
+const _TYPE_ANSWERS = IdDict{Any,Tuple{UInt,Base.IdSet{Module},_FallibleEntries,Any}}()
 
-# `read(scan)` checks one part (`key`) in a scan of its own; the answer is kept
-# for this world, these roots and these fallible entries unless the reading met
-# a mutable value.
-function _cached_part(read, scan::_FailureScan, answers::IdDict, @nospecialize(key))
+function _cached_type_answer(scan::_FailureScan, @nospecialize(T::DataType), generated)
     world = Base.get_world_counter()
-    cached = lock(() -> get(answers, key, nothing), _WORLD_ANSWERS_LOCK)
+    cached = lock(() -> get(_TYPE_ANSWERS, T, nothing), _WORLD_ANSWERS_LOCK)
     witness = if cached !== nothing && cached[1] == world &&
                  cached[2] === scan.roots && cached[3] === scan.fallible
         cached[4]
     else
-        own = _FailureScan(scan.roots, scan.fallible)
-        found = read(own) ? nothing :
-            own.witness[] === nothing ? Some{Any}(key) : own.witness[]
+        # A generated method can refer back to a type being checked. Finish
+        # that check in the outer scan, without caching a partial proof here.
+        if T in scan.active
+            scan.volatile[] = true
+            return true
+        end
+        own = _FailureScan(scan.roots, scan.fallible, scan.active)
+        push!(scan.active, T)
+        found = try
+            _read_type(own, T, generated) ? nothing :
+                own.witness[] === nothing ? Some{Any}(T) : own.witness[]
+        finally
+            delete!(scan.active, T)
+        end
         if own.volatile[]
             scan.volatile[] = true
         else
-            lock(() -> answers[key] = (world, scan.roots, scan.fallible, found), _WORLD_ANSWERS_LOCK)
+            lock(_WORLD_ANSWERS_LOCK) do
+                length(_TYPE_ANSWERS) >= _STRUCTURAL_CACHE_LIMIT && empty!(_TYPE_ANSWERS)
+                _TYPE_ANSWERS[T] = (world, scan.roots, scan.fallible, found)
+            end
         end
         found
     end
@@ -325,8 +337,14 @@ function _failure_free_type(scan::_FailureScan, @nospecialize(T))
     # where it travels as a type (a singleton in a tuple).
     (T <: ReactiveKernels.NumericalFailure || any(F -> T === F, _ODE_TYPES) ||
      T in scan.fallible.types) && return _rejects(scan, T)
-    _generated_scope(T.name.module) && !_failure_free_methods(scan, T) && return false
-    T <: _CompiledBody && return _failure_free_compiled_body(scan, T)
+    generated = _generated_scope(T.name.module)
+    !generated && isempty(T.parameters) && return true
+    return _cached_type_answer(scan, T, generated)
+end
+
+function _read_type(scan::_FailureScan, @nospecialize(T::DataType), generated)
+    generated && !_read_methods(scan, T) && return false
+    T <: _CompiledBody && return _read_compiled_body(scan, T)
     return all(p -> _failure_free_parameter(scan, p), T.parameters)
 end
 
@@ -346,13 +364,6 @@ const _CompiledBody = ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGenerated
 # qualified (RK's `_compile`). Such a body keeps the handler only if its
 # expression calls something of the caller's. Read from the type, so a body
 # counts wherever its type travels.
-function _failure_free_compiled_body(scan::_FailureScan, T::DataType)
-    T in scan.seen && return true
-    push!(scan.seen, T)
-    # Every preparation of a shared build holds the same compiled bodies.
-    return _cached_part(own -> _read_compiled_body(own, T), scan, _BODY_ANSWERS, T)
-end
-
 function _read_compiled_body(scan::_FailureScan, T::DataType)
     argnames, cache_tag, context_tag, id, B = T.parameters
     _failure_free_parameter(scan, argnames) && _failure_free_parameter(scan, id) &&
@@ -397,7 +408,7 @@ _failure_free(scan::_FailureScan, @nospecialize(k::ReactiveKernels.NonAllocating
     _failure_free_value(scan, k, (k.f, k.constants, k.callables, k.caches, k.cache_apply))
 
 # A compiled body keeps its expression in RuntimeGeneratedFunctions' cache, not
-# in a field: its type check reads it (`_failure_free_compiled_body`).
+# in a field: its type check reads it (`_read_compiled_body`).
 _failure_free(scan::_FailureScan, @nospecialize(f::_CompiledBody)) =
     _failure_free_type(scan, typeof(f))
 
@@ -420,13 +431,6 @@ end
 # is read as well. The build defines only such callables there.
 _generated_scope(m::Module) =
     m === PPLGeneratedModels || (p = parentmodule(m); p !== m && _generated_scope(p))
-
-function _failure_free_methods(scan::_FailureScan, @nospecialize(T::DataType))
-    T in scan.seen && return true
-    push!(scan.seen, T)
-    # Every preparation of a shared build holds the same model functions.
-    return _cached_part(own -> _read_methods(own, T), scan, _METHOD_ANSWERS, T)
-end
 
 function _read_methods(scan::_FailureScan, @nospecialize(T::DataType))
     matches = Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
