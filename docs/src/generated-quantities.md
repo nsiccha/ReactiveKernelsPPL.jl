@@ -1,11 +1,9 @@
 # Generated quantities
 
-A sampled site is a parameter when its value reaches a likelihood term
-through any chain of values. A site that reaches none is a generated
-quantity, and so is a definition that reads one. Nothing marks it: the role
-follows from the program and from what the call observes. A generated
-quantity has no sampler coordinate. The fitted density and its gradient
-compute nothing of it.
+An unobserved sampled site is a parameter if its value reaches a likelihood
+term, even indirectly. Otherwise it is a generated quantity, as is any
+definition that reads it. Generated quantities have no sampler coordinates
+and contribute nothing to the fitted density or gradient.
 
 ```@example generated
 using ReactiveKernelsPPL, Random, Distributions
@@ -20,8 +18,7 @@ fit = model(; x = [0.0, 1.0, 2.0]) | (; y = [0.1, 1.3, 1.9])
 authored_roles(fit)
 ```
 
-The replicate `yrep` is no coordinate of the fit. `prepare_generated` draws
-it at a parameter draw:
+Use `prepare_generated` to draw `yrep` at a given parameter value.
 
 ```@example generated
 built = build_kernel(fit)
@@ -29,16 +26,15 @@ u = unconstrain(built.layout, (; a = 0.2, sigma = 0.5))
 prepare_generated(fit)(u, Xoshiro(3))
 ```
 
-A call that omits the response observes nothing. Every site is then a
-generated quantity, and the model has no coordinates:
+Omit `y` here and every draw is generated. The model has no coordinates.
 
 ```@example generated
 prior = model(; x = [0.0, 1.0, 2.0])
 prepare_generated(prior)(Float64[], Xoshiro(4))
 ```
 
-To keep the fit's coordinates on a design without response values, condition
-on the response without a value, or rebind the fit:
+To keep the fit's coordinates, rebind the fit or condition on `y` without
+supplying values.
 
 ```@example generated
 design = (; x = [3.0, 4.0])
@@ -62,31 +58,23 @@ one of:
   method it is no latent's law: an unread site under it is generated, and
   only a draw that asks for it fails.
 
-A sampled site whose value reaches a likelihood term through any chain of
-values is a parameter. Every other sampled site is a generated quantity, and
-so is a definition that reads one. A definition that no likelihood term reads
-and that reads no draw is listed as `unreached`: a query computes it when it
-is asked for. The role of a statement does not depend on where it stands in
-the program. `authored_roles(bound)` lists each authored name once under
-`observed`, `fitted`, `generated` or `unreached`, a submodel's site by its
-author path (`Symbol("z.x")`), without building anything.
+Roles follow dependencies and observations, regardless of statement order.
+`authored_roles(bound)` lists each name once under `observed`, `fitted`,
+`generated` or `unreached` without building a kernel. Submodel names use
+dotted paths such as `Symbol("z.x")`. A definition that reads no draw and
+reaches no likelihood is `unreached`. Queries compute it on demand.
 
-The analysis runs once, when the model lowers. The program the sampler fits
-is the authored program without its generated statements. Lowering still
-checks the names a generated statement needs. For example, if nothing
-defines `spread` in `q ~ Normal(a, spread)`, the error names both `q` and
-`spread`. When you bind data, RKPPL checks that the known axes of a `.~`
-broadcast fit the declared left side.
+Lowering analyzes roles once and excludes generated statements from the
+fit. It still checks names. If `spread` is undefined in `q ~ Normal(a, spread)`,
+the error names both `q` and `spread`. Binding checks known `.~` broadcast
+axes against the declared left side.
 
-`marginalize` follows the same rule. A latent it names that reaches no
-likelihood term is a generated quantity: its sum is 1, so there is nothing to
-sum out, and `prepare_generated` draws it.
+If a latent named by `marginalize` reaches no likelihood, its probabilities
+sum to 1. There is nothing to sum out, and `prepare_generated` draws it.
 
 ## Which outputs need a draw?
 
-Two generated quantities can share a parameter while only one reads a new
-response. Ask on the model where the response is generated, before
-conditioning on it.
+Before conditioning on `ynew`, list the generated draws.
 
 ```@example generated
 forecast = @rkppl begin
@@ -101,29 +89,29 @@ source = forecast()
 sites = generated_sampled_sites(source)
 ```
 
-Only `b`, `ynew` and `gain` are draws. To replay them, pass this list to
-`prepare_generated(source, sites)` and supply the resulting draw to a later
-query. The definitions `baseline`, `doubled` and `scaled` can then be computed
-as needed. A submodel draw uses its dotted name, such as `Symbol("s.offset")`.
+The list contains only `b`, `ynew` and `gain`, in author order.
+To reuse these draws, call `prepare_generated(source, sites)((;), rng)`
+and pass the result to later queries. Each query recomputes only the
+definitions it needs.
 
-Ask about `ynew` to find out which quantities need the new response.
+Which outputs depend on the response?
 
 ```@example generated
 generated_dependents(source, :ynew)
 ```
 
 Only `doubled` and `scaled` need `ynew`. Starting at `b` also reaches
-`baseline` and the draw of `ynew` itself. For several omitted draws, pass
-their names together. The result lists each dependent once in author order
-and excludes the requested draws.
+`baseline` and `ynew` itself. To trace several draws, pass their names
+together.
 
 ```@example generated
 generated_dependents(source, (:b, :gain))
 ```
 
-The query follows the reads recorded by activity analysis. It accepts a
-binding or structural plan and uses the same dotted names as `authored_roles`.
-It does not run the generator.
+Each dependent appears once in author order, excluding the requested draws.
+Both queries accept a bound model or structural plan and use the dotted
+names of `authored_roles`, such as `Symbol("s.offset")`. They read the
+dependency analysis without running the generator.
 
 ## Draws
 
