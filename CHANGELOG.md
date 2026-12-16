@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.52
+
+`generated_sampled_sites(source)` lists the generated draws in author order,
+including omitted responses and dotted submodel sites. It excludes definitions
+so callers can reuse the draws and recompute only the outputs they need.
+
 ## 0.2.51
 
 `authored_roles` now lists every observed column of a joint response in
