@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.22"
+version = "0.2.53"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -25,6 +25,7 @@ Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
@@ -39,7 +40,8 @@ ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", 
 ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
 ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
-ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems"]
+ReactiveKernelsPPLOptimExt = "Optim"
+ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
 ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
 ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
@@ -54,8 +56,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "ce6167a7e49ff39786b0843bfb6bbc81f4fb550d"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "ce6167a7e49ff39786b0843bfb6bbc81f4fb550d", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -69,6 +71,7 @@ Enzyme = "0.13"
 LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
 MutatingFunctions = "0.1.6"
+Optim = "2"
 SequentialMonteCarlo = "0.7"
 Treebars = "0.1.14"
 WarmupHMC = "0.2.21, 0.3"
@@ -111,12 +114,16 @@ PrecompileTools = "1.2"
 # vector or row and multiplies it by a matrix on its right (0.2.5), transposes
 # and multiplies plate-cell matrices with per-member shapes (0.2.7), hoists
 # shared scalar rules behind per-entry guards (0.2.11), keeps compact padded
-# row sums under domain checks (0.2.15), and reads allocating read-only slices
+# row sums under domain checks (0.2.15), reads allocating read-only slices
 # in place inside non-allocating array-valued plate cells with
-# `code_expr(k; cells = true)` (0.2.24).
+# `code_expr(k; cells = true)` (0.2.24), elides proved-safe JAX domain checks
+# through copies/products under guards (0.2.26), and takes bound least-squares
+# statistics only for array-backed designs so lazy operators stay unread (0.2.27).
 # A covariance that cannot be factored is a FactorizationFailure there
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
-ReactiveKernels = "0.1.694, 0.2.24"
-ReactiveKernelsDistributionKernels = "0.1.27"
+# BindingCache shares child results with the enclosing plate at preparation.
+ReactiveKernels = "0.2.44"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
+ReactiveKernelsDistributionKernels = "0.1.37"
 SpecialFunctions = "2"
 julia = "1.10"

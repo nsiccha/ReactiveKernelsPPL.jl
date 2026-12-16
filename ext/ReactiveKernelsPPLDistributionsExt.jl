@@ -3,6 +3,7 @@ module ReactiveKernelsPPLDistributionsExt
 import Distributions
 import ReactiveKernelsPPL
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
+using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky
 using LogExpFunctions: logistic
 using PrecompileTools: @compile_workload
 
@@ -60,6 +61,12 @@ _circular_von_mises(mu, kappa, lo, hi) =
     _CircularLaw(Distributions.VonMises(mu, kappa), promote(lo, hi)...)
 ReactiveKernelsPPL.sampling_draw(rng, d::_CircularLaw) =
     d.lo + mod(rand(rng, d.law) - d.lo, d.hi - d.lo)
+function ReactiveKernelsPPL.sampling_logdensity(d::_CircularLaw, angle)
+    # VonMises checks its own interval, centered on the mean.
+    d.lo <= angle < d.hi || return -Inf
+    lo = minimum(d.law)
+    return Distributions.logpdf(d.law, lo + mod(angle - lo, 2pi))
+end
 ReactiveKernelsPPL._generation_constructor(::Val{:CircularVonMises}) = _circular_von_mises
 ReactiveKernelsPPL._generation_constructor(::Val{:weighted}) = _weighted
 ReactiveKernelsPPL._generation_constructor(::Val{:NegativeBinomial2}) = _negative_binomial2
@@ -78,6 +85,8 @@ function ReactiveKernelsPPL.sampling_draw(rng, d::_FactorLaw)
     F = rand(rng, d.law)
     return Matrix(d.law.uplo == 'L' ? F.L : F.U)
 end
+ReactiveKernelsPPL.sampling_logdensity(d::_FactorLaw, value) =
+    Distributions.logpdf(d.law, Cholesky(value, d.law.uplo, 0))
 
 function _mvnormal_cholesky(mu, L)
     ReactiveKernelsPPL._cholesky_factor_logdet(L, length(mu))
@@ -92,6 +101,55 @@ function _mvt_cholesky(nu, mu, L)
     return Distributions.MvTDist(nu, mu, L * L')
 end
 ReactiveKernelsPPL._generation_constructor(::Val{:MvTDistCholesky}) = _mvt_cholesky
+
+# Order the retained margins first. In this Cholesky factor, the leading
+# block recovers their standardized values, the lower left block shifts the
+# conditional mean and the trailing block colors the independent residual.
+function ReactiveKernelsPPL._row_drawer(d::Union{Distributions.MvNormal,Distributions.GenericMvTDist},
+        r, kept, fresh)
+    length(d) == size(r.values, 2) ||
+        throw(DimensionMismatch("row law and RetainedRows have different widths"))
+    student = d isa Distributions.GenericMvTDist
+    student || r.weights === nothing ||
+        throw(ArgumentError("RetainedRows weights apply only to Student-t rows"))
+    mu = Distributions.mode(d)
+    S = student ? Distributions.scale(d) : Distributions.cov(d)
+    order = vcat(kept, fresh)
+    L = cholesky(Symmetric(S[order, order])).L
+    a, b = 1:length(kept), length(kept)+1:length(d)
+    regression = L[b, a] / LowerTriangular(L[a, a])
+    residual = LowerTriangular(L[b, b])
+    center, offset = mu[kept], mu[fresh]
+    function draw(rng, i)
+        T = promote_type(eltype(d), eltype(r.values))
+        ismissing(i) && return Vector{T}(ReactiveKernelsPPL._draw_one(rng, d))
+        value = Vector{T}(undef, length(d))
+        value[kept] = r.values[i, kept]
+        isempty(fresh) && return value
+        # A fitted t mixture scales the covariance of the whole row. The
+        # common multiplier cancels from the regression, but not the noise.
+        scale = if d isa Distributions.GenericMvTDist
+            r.weights === nothing && throw(ArgumentError(
+                "partially retained Student-t rows need fitted variance weights"))
+            w = r.weights[i]
+            w isa Real && isfinite(w) && w > 0 ||
+                throw(ArgumentError("RetainedRows weight at row $i must be finite and positive"))
+            sqrt(w)
+        else
+            one(eltype(d))
+        end
+        location = offset + regression * (value[kept] - center)
+        stream = ReactiveKernelsPPL._draw_rng(rng)
+        value[fresh] = location + scale * (residual * randn(stream, eltype(d), length(fresh)))
+        if rng isa ReactiveKernelsPPL._ScoredDraw
+            # At a supplied variance weight the fresh Student-t coordinates
+            # are Gaussian too. Use the same conditional factor as the draw.
+            rng.logdensity[] += ReactiveKernelsPPL._ppl_mvnormal_cholesky_logdensity(
+                value[fresh], location, scale * residual)
+        end
+        return value
+    end
+end
 
 # Structural mappings consume authored arguments without evaluating them.
 # Defaults and Gamma's scale parameter follow the resolved Julia constructor.

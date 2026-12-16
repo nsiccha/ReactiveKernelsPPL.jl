@@ -529,7 +529,7 @@ end
     end), design; conditioned = (:y,))
     # refused: a conditioned name that the model assigns is no input. Observing
     # it observes the assigned value, so it too is read only after the
-    # assignment, in a model call as in an expression. From 0.2.10 to 0.2.21
+    # assignment, in a model call as in an expression. From 0.2.10 to 0.2.52
     # this lowered as if the assignment came first.
     assigned = @rkppl begin
         a ~ Normal(0, 1)

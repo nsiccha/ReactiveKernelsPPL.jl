@@ -375,7 +375,8 @@ end
     # The record's fields are the entries' inputs after `unconstrained`, in the
     # order `cpp_header` declares them (the first testset above).
     @test keys(data) == (:K, :cases, :hi, :lo, :x, :y, :lnrm)
-    @test keys(entry_data(ENTRY_TOY; derived = false)) == (:K, :cases, :hi, :lo, :x, :y)
+    inputs = entry_data(ENTRY_TOY; derived = false)
+    @test keys(inputs) == (:K, :cases, :hi, :lo, :x, :y)
     c = ENTRY_TOY.columns
     @test data.K == 3 && data.lo == 0.1 && data.hi == 2.0
     @test data.cases == c[:cases] && data.x == c[:x] && data.y == c[:y]
@@ -461,8 +462,11 @@ end
     @test renamed.have_names == [:unconstrained, :inputs]
     @test prepare(renamed)([0.3], entry_data(named)) ≈
           prepare_query(built, named, :sampler)([0.3]) rtol = 1e-13
-    # refused: the entries' data are those of a binding, as for `cpp_source`.
-    @test_throws ContractValidationError entry_data(CPP_TOY())
+    # The entries need a bound plan. Omitting all inputs fails even earlier,
+    # when lowering the generated draw of rho without lo and hi.
+    unbound = lower_rkppl(CPP_TOY, inputs; conditioned = (:y,))
+    @test_throws ContractValidationError entry_data(unbound)
+    @test_throws SurfaceLoweringError entry_data(CPP_TOY())
 end
 
 # Count likelihoods (todo `1v26o95`, decision `1s9rmz1`): native preparation

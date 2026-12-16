@@ -11,19 +11,27 @@ Base.size(v::DensityStructureReads) = size(v.values)
 Base.IndexStyle(::Type{DensityStructureReads}) = IndexLinear()
 Base.getindex(v::DensityStructureReads, i::Int) = (push!(v.reads, i); v.values[i])
 
-# `reads` are the coordinates the query reads: the support, unless an event's
-# value is a constant of coordinates its support names.
-function _check_density_structure(built, plan, selected, u, support, reference; reads = support)
-    @test factor_support(selected; u0 = u) == support
+# For these structures the compiler's bound is tight.
+function _check_density_structure(built, plan, selected, u, support, reference)
+    result = _check_density_query(built, plan, selected, u, reference)
+    @test result.support == support
+    @test result.reads == support
+    result
+end
+
+function _check_density_query(built, plan, selected, u, reference)
+    support = factor_support(selected; u0 = u)
     for event in selected
         @test factor_support(selected.catalogue, event; u0 = u) ⊆ support
     end
     q = prepare_query(built, plan, selected; u0 = u)
     recording = DensityStructureReads(u, Int[])
     @test q(recording) ≈ reference(u)
-    @test sort(unique(recording.reads)) == reads
+    reads = sort!(unique(recording.reads))
+    @test reads ⊆ support
     ad = prepare_query_ad(prepare_ad, built, plan, selected,
         _STRUCTURE_FACTOR_REVERSE, u; coordinates = :support)
+    @test ad.coordinates == support
     for shift in (0.0, 0.1)
         active = u[support] .+ shift
         point = copy(u)
@@ -39,7 +47,7 @@ function _check_density_structure(built, plan, selected, u, support, reference; 
         end
         @test gradient ≈ expected rtol = 1e-6 atol = 1e-8
     end
-    (; query = q, ad)
+    (; query = q, ad, support, reads)
 end
 
 _density_structure_nodes(x::Expr) = 1 + sum(_density_structure_nodes, x.args; init = 0)

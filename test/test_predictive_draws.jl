@@ -456,11 +456,13 @@ end
 _pd_cell_matrices(subject, a) = [fill(a + g, g, a > 0 ? 2 : 1) for g in subject]
 
 @testset "first predictive binding with a declared cell rank" begin
+    # Scaling by 1/8 is exact, so Normal's muladd gives the same seeded
+    # draw even if only one of the two calls fuses the multiply and add.
     source = quote
         a ~ Normal(0, 1)
         loc = _pd_cell_matrices(subject, a)
         @plate for i in eachindex(subject)
-            y[i] .~ Normal.(loc[i], 0.1)
+            y[i] .~ Normal.(loc[i], 0.125)
         end
     end
     data = (; subject = [2, 0, 1])
@@ -477,10 +479,12 @@ _pd_cell_matrices(subject, a) = [fill(a + g, g, a > 0 ? 2 : 1) for g in subject]
         for a in (-1.0, 1.0)
             loc = _pd_cell_matrices(d.subject, a)
             rng = Xoshiro(17)
-            expected = [map(m -> rand(rng, Normal(m, 0.1)), ms) for ms in loc]
-            draws = q([a], Xoshiro(17)).y
+            ref_rng = copy(rng)
+            expected = [map(m -> rand(ref_rng, Normal(m, 0.125)), ms) for ms in loc]
+            draws = q([a], rng).y
             @test size.(draws) == size.(loc)
             @test draws == expected
+            @test rng == ref_rng
         end
     end
     supplied = (; data..., y = _pd_cell_matrices(data.subject, 1.0))

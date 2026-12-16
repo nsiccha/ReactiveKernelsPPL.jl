@@ -20,6 +20,13 @@ using ReactiveKernels: _history_generator_env, _history_interval,
     _history_range_interval, _history_proves_earlier, _history_is_earlier,
     _history_is_slice, _history_lag_form, _history_foreach_read,
     _history_statement_reads, _history_has_reads, _history_fold_closure
+# In construction code, Base calls on heterogeneous values (for example
+# map over Expr.args) can record dependencies on methods such as similar
+# for an unknown result type. A package adding one then invalidates lowering
+# and binding. Use a typed collection for a known result or a generator for
+# splatted arguments. When the runtime type or a package's own method matters,
+# _untyped(f)(args...) dispatches f at run time, preserving those methods
+# without tying the surrounding construction code to the method table.
 using ReactiveKernels: _symbol_in, _symbol_haskey, _symbol_get, _untyped, _symbol_dict
 using Compat: @compat
 import DataAPI
@@ -61,7 +68,9 @@ export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, Assig
 export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
-export prepare_prior, prepare_generated, authored_roles, sampling_draw
+export prepare_prior, prepare_generated, authored_roles, generated_sampled_sites,
+    generated_dependents, sampling_draw
+@compat public RetainedRows
 export ContractValidationError, validate_plan, validate_structure, validate_data
 export topological_order, isbound, bind_data, COLUMN_ROLES
 export FrozenValues, frozen_values, LoweringCache
@@ -95,6 +104,8 @@ export prepare_query, prepare_sampler, SamplerQuery, sampler_value_and_gradient!
 # `adaptive_centering_problem`, and two exports of one name leave it undefined
 # in every module that loads both (snag rkppl-export-ada-38f23f30).
 @compat public adaptive_centering_problem
+# Distributions exports its own fit.
+@compat public fit, WarmupFit, point_estimate
 export QueryAD, prepare_query_ad, indexed_value
 export DensityFactor, DensityFactors, FactorSelection, density_factors, select_factors,
     factor_coordinates, factor_support, FactorQueryAD
@@ -189,6 +200,7 @@ include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
+include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
 include("julia_shapes.jl")

@@ -352,8 +352,7 @@ _density_factor_spec(plan, layout, sites) =
     Base.invokelatest(_density_factor_spec_latest, plan, layout, sites)
 
 function _density_factor_spec_latest(plan, layout, sites)
-    def = _kernel_expr_latest(plan, layout; density_sites = sites)
-    spec = _eval_kernel_def(_finish_kernel_expr(plan, def))
+    spec = _eval_kernel_def(_density_kernel_expr(plan, layout, sites))
     _register_packed_check!(spec, layout)
     spec
 end
@@ -494,7 +493,7 @@ creation, not from `factor_support` or numerical derivatives.
 
 For a set of fresh coordinates, select an event by these owned coordinates and
 retain it whole. If only part of an atomic block is fresh, that event cannot be
-split. Use `factor_support` separately to determine all inputs it reads.
+split. Use [`factor_support`](@ref) for an upper bound on the coordinates it may read.
 """
 function factor_coordinates(c::DensityFactors, event::DensityFactor)
     select_factors(c, (event,))
@@ -748,12 +747,18 @@ function _factor_exemplar(c::DensityFactors, u0)
 end
 
 """
+    factor_support(catalogue, event; u0 = nothing) -> Vector{Int}
     factor_support(selection; u0 = nothing) -> Vector{Int}
 
-Sorted structural packed-coordinate support of the selected factors, including
-hyperparameters and transform dependencies. This is a conservative compiler
-read footprint: numerical zeros do not remove coordinates. `u0` supplies only
-an exemplar; the support follows the bound indices and both branch arms.
+Return a sorted upper bound on the packed coordinates the query may read.
+A selection takes the union of its events' supports, including hyperparameters
+and transform inputs. Use [`factor_coordinates`](@ref) for ownership.
+
+The compiler follows bound indices and both branch arms. A Julia function
+that receives a view of a cell's coordinates may read any of them, so the
+support can include the whole block even when a caller's `logjac` returns a
+constant without indexing the view. `u0` supplies only an exemplar. A zero
+value or derivative there does not rule out a read at another point.
 """
 function factor_support(s::FactorSelection; u0 = nothing)
     c = s.catalogue

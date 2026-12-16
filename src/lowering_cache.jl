@@ -1,4 +1,4 @@
-# The cache sits after submodel expansion and all inspection of the current
+# The lowering cache sits after submodel expansion and all inspection of the current
 # inputs. Its key describes the actual arguments to the structural pass.
 # In particular a computed row partition is evaluated even on a hit.
 struct _LoweringEntry
@@ -230,17 +230,75 @@ function _replay_lowering(entry::_LoweringEntry, mod)
     return plan
 end
 
-function _cached_lowering(cache::LoweringCache, ast, data, mod;
-        submodel_scopes, conditioned, array_entries, observing)
-    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
-        array_entries, observing)
+function _lowering_key(ast, data, mod, conditioned, array_entries, observing)
     bindings = Dict{Union{Tuple{Module,Symbol},Symbol},Any}()
     syntax = _lowering_syntax(ast, mod, bindings)
-    syntax === _UNCACHEABLE_LOWERING && return lower()
+    syntax === _UNCACHEABLE_LOWERING && return nothing
     names = task_local_storage(ReactiveKernels._KERNEL_EXPANSION_NAMES)
     key = (syntax, bindings, copy(data), copy(conditioned), copy(array_entries), copy(observing),
         names.fingerprint, names.count,
         _lowering_named_module(mod) ? Base.fullname(mod) : nothing)
+    return (; key, names, bindings)
+end
+
+# A translated model can change while its owner stays the same. Compare the
+# actual syntax (including literal types) and re-read even previously absent
+# names. The snapshot also covers names introduced by the surface rewrites.
+function _matches_source(entry::_BindingSource, key, source, mod)
+    isequal(entry.key, key) && ReactiveKernels._exact_equal(entry.source, source) ||
+        return false
+    for (ref, guard) in entry.bindings
+        scope, name = ref isa Symbol ? (mod, ref) : ref
+        scope === _LoweringCaller && (scope = mod)
+        isequal(_lowering_global(scope, name), guard) || return false
+    end
+    return true
+end
+
+# Do not skip a caller's sampling_fragment hook, even one that returned
+# nothing last time. Dotted operators also consult their undotted binding
+# in _module_own_heads, even when the resulting syntax stays dotted.
+function _source_dependencies!(bindings, x, mod)
+    x isa Expr || return true
+    if _is_sample(x) || _is_broadcast_sample(x)
+        parts = _constructor_parts(x.args[3])
+        parts === nothing && return false
+        binding = ReactiveKernels._global_value(mod, parts.head)
+        if binding !== nothing
+            which(sampling_fragment, Tuple{Core.Typeof(something(binding))}) ===
+                which(sampling_fragment, Tuple{Any}) || return false
+        end
+    elseif x.head === :call && !isempty(x.args) && x.args[1] isa Symbol
+        op = _undotted_operator(x.args[1])
+        op === nothing || _lowering_syntax(op, mod, bindings) !== _UNCACHEABLE_LOWERING ||
+            return false
+    elseif x.head === :macrocall && !_is_block_macro(x)
+        return false
+    end
+    return all(a -> _source_dependencies!(bindings, a, mod), x.args)
+end
+
+function _remember_source!(cache, key, source, fitted, draws, next_name)
+    bindings = Dict{Union{Tuple{Module,Symbol},Symbol},Any}()
+    for ex in (source, draws.model)
+        _lowering_syntax(ex, draws.mod, bindings) === _UNCACHEABLE_LOWERING && return
+        _source_dependencies!(bindings, ex, draws.mod) || return
+    end
+    # Neither the first result nor any subsequent public draw may edit the
+    # template. Copy the programs together to preserve shared statements.
+    saved, fit, draw = deepcopy((source, fitted, draws))
+    entry = _BindingSource(key, saved, bindings, fit, draw, next_name)
+    lock(() -> cache.source = entry, cache.lock)
+    return nothing
+end
+
+function _cached_lowering(cache::LoweringCache, ast, data, mod;
+        submodel_scopes, conditioned, array_entries, observing)
+    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
+        array_entries, observing)
+    source = _lowering_key(ast, data, mod, conditioned, array_entries, observing)
+    source === nothing && return lower()
+    (; key, names, bindings) = source
     entry = lock(() -> get(cache.entries, key, nothing), cache.lock)
     if entry !== nothing
         names.count = entry.next_name
@@ -262,4 +320,86 @@ function _cached_lowering(cache::LoweringCache, ast, data, mod;
         end
     end
     return plan
+end
+
+# Only binding and internal builds see the private plan. Unlike LoweringCache,
+# which replays into a caller's module, a binding may reuse analyses of the
+# original plan only in that module and method world. Keep lexical scopes, temporary
+# namespaces and user labels in level maps out of long-lived entries.
+function _binding_lowering(cache::_BindingCache, ast, data, mod;
+        submodel_scopes, conditioned, array_entries, observing)
+    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
+        array_entries, observing)
+    isempty(submodel_scopes) && _lowering_named_module(mod) || return lower(), false
+    source = _lowering_key(ast, data, mod, conditioned, array_entries, observing)
+    source === nothing && return lower(), false
+    key = (mod, _caller_world(), source.key)
+    entry = lock(() -> cache.entry, cache.lock)
+    if entry !== nothing && isequal(entry.key, key)
+        source.names.count = entry.next_name
+        return entry.plan, true
+    end
+    plan = lower()
+    if isempty(plan.levelmaps) &&
+            _lowering_slots!(Tuple{Expr,Int}[], plan, mod, source.bindings)
+        # Detach from both the first public plan and its authored expressions.
+        template = _BindingLowering(key, deepcopy(plan), source.names.count)
+        lock(() -> cache.entry = template, cache.lock)
+    end
+    return plan, false
+end
+
+function _public_binding(bound::StructuralPlan, world, owner)
+    # Copy the structural containers together, preserving their aliases without
+    # copying the caller's data. Keep the original structure on the copy's weak
+    # cache, never a link from the shared lowering back to a public binding.
+    structure = _with(bound; columns = Dict{Symbol,ColumnData}(),
+        data_values = nothing, draw_source = nothing)
+    result = _with(deepcopy(structure); columns = bound.columns,
+        data_values = bound.data_values, draw_source = bound.draw_source)
+    cache = _structural_cache(result)
+    cache.model_builds = owner
+    cache.entries[:binding_structure] = (world, structure)
+    return result
+end
+
+# Only compare the closed set of syntax and records admitted by
+# _lowering_slots!. An edit, even to a nested literal's type, must take the
+# ordinary path. Do not call equality methods on caller-supplied objects.
+function _same_binding_field(a, b)::Bool
+    a === b && return true
+    typeof(a) === typeof(b) || return false
+    if a isa Expr
+        return a.head === b.head && _same_binding_field(a.args, b.args)
+    elseif a isa Union{Array,Dict,Set}
+        a isa Array && size(a) != size(b) && return false
+        length(a) == length(b) || return false
+        for (x, y) in zip(a, b)
+            _same_binding_field(x, y) || return false
+        end
+        return true
+    elseif a isa Union{QuoteNode,Pair,Tuple,NamedTuple} || parentmodule(typeof(a)) === @__MODULE__
+        for i in 1:nfields(a)
+            _same_binding_field(getfield(a, i), getfield(b, i)) || return false
+        end
+        return true
+    end
+    return false
+end
+
+# Build against the original analysis keys only while the detached copy
+# still describes that structure. Reattach the current binding for all
+# column, size and data-fact checks. The public plan owns the layout.
+function _build_analysis_plan(plan::StructuralPlan)
+    cache = _structural_cache(plan)
+    stored = lock(() -> get(cache.entries, :binding_structure, nothing), cache.lock)
+    stored === nothing && return plan
+    world, structure = stored
+    world == _caller_world() || return plan
+    _same_binding_field(plan.assignments, structure.assignments) &&
+        _same_binding_field(_structure_fields(plan), _structure_fields(structure)) ||
+        return plan
+    return _with(structure; columns = plan.columns, n_obs = plan.n_obs,
+        data_values = plan.data_values, draw_source = plan.draw_source,
+        documentation = plan.documentation, plate_data_locals = plan.plate_data_locals)
 end

@@ -1,16 +1,28 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL
-using LinearAlgebra: istril
+using Statistics
+using LinearAlgebra: istril, cholesky, Symmetric
 
 module DrawFixtures
 using ReactiveKernelsPPL
 using Random
+using Distributions: Normal
+mean(x) = first(x)
 shift_location(a) = a + 1
+make_basis(x) = hcat(x, x .^ 2)
+draw_geometry(x) = (; width=Int(x[1]), location=x[2])
+
+@rkppl weights(geometry, groups) = begin
+    z[1:length(groups), 1:geometry.width] .~ Normal.(geometry.location, 1)
+    return z
+end
 
 struct Shift{T}
     lower::T
 end
 ReactiveKernelsPPL.sampling_draw(rng, d::Shift) = d.lower + randexp(rng)
 ReactiveKernelsPPL.sampling_logdensity(d::Shift, x) = x > d.lower ? d.lower - x : -Inf
+struct DrawOnly end
+ReactiveKernelsPPL.sampling_draw(rng::AbstractRNG, ::DrawOnly) = rand(rng)
 ReactiveKernelsPPL.sampling_geometry(::Type{Shift}, args, shape) =
     ParameterGeometry(shape, 1; support=:lower_bounded,
         constrain=(u, shape, lo) -> lo + exp(only(u)),
@@ -29,6 +41,92 @@ ReactiveKernelsPPL.sampling_fragment(::typeof(foreign)) = fragment
     return inner
 end
 
+@rkppl effect(mu) = begin
+    z .~ Normal.(mu, 1)
+    return z
+end
+@rkppl member(mu) = begin
+    group ~ effect(mu)
+    return group
+end
+
+end
+
+@testset "score only the choices made in this generated draw" begin
+    model = @rkppl begin
+        flag ~ Bernoulli(0.25)
+        offset ~ Uniform(0, 4)
+        total = 2*flag + offset
+    end
+    plain = prepare_generated(model())
+    scored = prepare_generated(model(); with_logdensity=true)
+    selected = prepare_generated(model(), (:total,); with_logdensity=true)
+    @test !occursin("_ScoredDraw", string(code_expr(plain)))
+    @test count("_ScoredDraw", string(code_expr(scored))) == 1
+    for seed in (3, 7)
+        rng = Xoshiro(seed)
+        x = plain((;), rng)
+        r = scored((;), rng)
+        @test r.values == x
+        @test x.total == 2*x.flag + x.offset
+        @test r.logdensity ≈ logpdf(Bernoulli(0.25), x.flag) + logpdf(Uniform(0, 4), x.offset)
+        @test selected(Float64[], rng) == (; values=(; x.total), r.logdensity)
+        @test scored((; x.flag), rng).logdensity ≈ -log(4)
+        @test scored((; x.offset), rng).logdensity ≈ logpdf(Bernoulli(0.25), x.flag)
+        @test scored((; x.flag, x.offset), rng) == (; values=x, logdensity=0.0)
+        @test scored((;), rng) == r
+        @test rng == Xoshiro(seed)
+        # A separate likelihood uses the two drawn choices as observations.
+        observed = model() | (; x.flag, x.offset)
+        likelihood = prepare_query(build_kernel(observed), observed, :likelihood)
+        @test Base.invokelatest(likelihood, Float64[]) ≈ r.logdensity
+    end
+    empty = prepare_generated(model(), (); with_logdensity=true)
+    @test empty((;), Xoshiro(1)) == (; values=(;), logdensity=0.0)
+end
+
+@testset "generated log density respects the selected law and caller's names" begin
+    model = @rkppl begin
+        values ~ DrawFixtures.DrawOnly()
+        logdensity ~ DrawFixtures.Shift(lower)
+        other ~ Normal(0, -1)
+    end
+    m = model(; lower=2.0)
+    rng = Xoshiro(10)
+    @test prepare_generated(m, (:values,))((;), rng).values == rand(copy(rng))
+    both = prepare_generated(m, (:values, :logdensity); with_logdensity=true)
+    @test_throws "draw at `values`" both((;), rng)
+    @test_throws "no sampling_logdensity" both((;), rng)
+    r = both((; values=1.5), rng)
+    @test r.values.values == 1.5
+    @test r.values.logdensity == 2.0 + randexp(copy(rng))
+    @test r.logdensity == 2.0 - r.values.logdensity
+    @test prepare_generated(m, (:logdensity,); with_logdensity=true)((;), rng).logdensity == r.logdensity
+    choose = @rkppl begin
+        x ~ (good ? Normal(1, 2) : Normal(0, -1))
+    end
+    ok = prepare_generated(choose(; good=true); with_logdensity=true)((;), rng)
+    @test ok.logdensity ≈ logpdf(Normal(1, 2), ok.values.x)
+end
+
+@testset "whole events, broadcasts and factor matrices keep their own measures" begin
+    m = @rkppl begin
+        x[1:n] .~ Normal.(0, 1)
+        p ~ Dirichlet(alpha)
+        L ~ LKJCholesky(3, 1.5)
+        ordered ~ Ordered(Normal(0, 1), 3)
+    end
+    alpha = [2.0, 1.0, 4.0]
+    for n in (0, 1, 37)
+        bound = m(; n, alpha)
+        q = prepare_generated(bound; with_logdensity=true)
+        r = q((;), Xoshiro(3))
+        @test r.values == prepare_generated(bound)((;), Xoshiro(3))
+        x = r.values
+        @test r.logdensity ≈ sum(logpdf.(Normal(), x.x)) + logpdf(Dirichlet(alpha), x.p) +
+            lkj_corr_cholesky_logpdf(x.L, 1.5) + sum(logpdf.(Normal(), x.ordered)) + log(6)
+        @test count("_draw_elements", string(code_expr(q))) == 1
+    end
 end
 
 @testset "bound plan copies resolve draw code in the model module and own their data" begin
@@ -140,6 +238,9 @@ end
     end
     scoped = prepare_prior(nested(; location=2.0))(rng)
     @test scoped.branch.inner.b == 2.0 + randexp(copy(rng))
+    generated = prepare_generated(nested(; location=2.0); with_logdensity=true)((;), rng)
+    @test generated.values.branch.inner.b == scoped.branch.inner.b
+    @test generated.logdensity == 2.0 - scoped.branch.inner.b
 end
 
 @testset "structured and conditioned draws" begin
@@ -182,6 +283,228 @@ end
     d = prepare_prior(fit)(seed)
     @test keys(d) == (:child,)
     @test d.child == 1.8 + randexp(copy(seed))
+end
+
+@testset "generated and prior draws resolve whole-column reductions" begin
+    training = (; x=[1., 3., 8.], n=3)
+    changed = (; x=[2., 4., 7., 13.], n=5)
+    here = @__MODULE__
+    for (expr, reduction, mod) in ((:(mean(x)), mean, here), (:(std(x)), std, here),
+            (:(var(x)), var, here), (:(sum(x)), sum, here),
+            (:(Statistics.mean(x)), mean, here),
+            (:(std(x; corrected=false)), x -> std(x; corrected=false), here),
+            (:(mean(x)), DrawFixtures.mean, DrawFixtures))
+        source = quote
+            s = $expr
+            z[1:n] .~ Normal.(0, s)
+        end
+        fit = bind_data(lower_rkppl(source, training; mod, conditioned=()), training)
+        saved = frozen_values(fit, :s)
+        for (plan, scale, n) in ((fit, reduction(training.x), training.n),
+                (bind_data(fit, changed), reduction(changed.x), changed.n),
+                (bind_data(fit, changed; frozen=saved), reduction(training.x), changed.n))
+            rng = Xoshiro(7)
+            expected = [rand(rng, Normal(0, scale)) for _ in 1:n]
+            q = prepare_generated(plan, (:z,))
+            @test q((;), Xoshiro(7)).z ≈ expected
+            @test prepare_prior(plan)(Xoshiro(7)).z ≈ expected
+            @test count("_draw_elements", string(code_expr(q))) == 1
+        end
+    end
+
+    # Plate cells compile separately. Both reductions are inside the law.
+    model = @rkppl begin
+        @plate for i in eachindex(rows)
+            z[i] ~ Normal(mean(rows[i]), std(rows[i]))
+        end
+    end
+    rows = [training.x, changed.x]
+    q = prepare_generated(model(; rows), (:z,))
+    rng = Xoshiro(85)
+    @test q((;), Xoshiro(85)).z ≈ [rand(rng, Normal(mean(x), std(x))) for x in rows]
+end
+
+@testset "generated and prior draws reuse frozen definitions" begin
+    function bound(source, data; frozen=nothing)
+        plan = lower_rkppl(source, data; mod=DrawFixtures, conditioned=(), frozen)
+        bind_data(plan, data)
+    end
+    # A selected site's only read of the saved basis is in its declaration.
+    source = quote
+        basis = make_basis(x_fit)
+        z[1:length(groups), 1:size(basis, 2)] .~ Normal.(0, 1)
+    end
+    x_fit = [3., 1.5, 2.]
+    fit = bound(source, (; x_fit, groups=[1, 2]))
+    frozen = frozen_values(fit, :basis)
+    for n in (0, 1, 37)
+        groups = collect(1:n)
+        design = bound(source, (; groups); frozen)
+        q = prepare_generated(design, (:z,))
+        @test size(q((;), Xoshiro(2)).z) == (n, 2)
+        @test !haskey(q.inputs, :x_fit)
+        @test count("_draw_elements", string(code_expr(q))) == 1
+    end
+
+    # A whole value outside columns supplies both an axis and a law in a
+    # submodel. Supplying new raw data must not recompute the frozen value.
+    nested = quote
+        geometry = draw_geometry(x_fit)
+        block ~ weights(geometry, groups)
+    end
+    groups = [4, 5]
+    live = bound(nested, (; x_fit, groups))
+    frozen = frozen_values(live, :geometry)
+    site = Symbol("block.z")
+    rng = Xoshiro(3)
+    expected = [rand(rng, Normal(1.5, 1)) for i in groups, j in 1:3]
+    for design in (bound(nested, (; groups); frozen),
+                   bind_data(live, (; groups, x_fit=[1., -7.]); frozen))
+        @test !haskey(design.columns, :geometry)
+        @test prepare_generated(design, (site,))((;), Xoshiro(3)).block.z == expected
+        scored = prepare_generated(design, (site,); with_logdensity=true)((;), Xoshiro(3))
+        @test scored.values.block.z == expected
+        @test scored.logdensity ≈ sum(logpdf.(Normal(1.5, 1), expected))
+        @test prepare_generated(design)((;), Xoshiro(3)).block.z == expected
+        @test prepare_prior(design)(Xoshiro(3)).block.z == expected
+    end
+
+    # Binding checks broadcast axes against the same frozen width as the
+    # draw. An independent use of the identical expression reads current data.
+    axes_source = quote
+        width = x_fit[1]
+        saved[1:width] .~ Normal.(mu, 1)
+        direct[1:x_fit[1]] .~ Normal.(nu, 1)
+    end
+    mu = [0.1, 0.2, 0.3]
+    fit = bound(axes_source, (; x_fit=[3], mu, nu=mu))
+    widths = frozen_values(fit, :width)
+    changed = bind_data(fit, (; x_fit=[2], mu, nu=mu[1:2]); frozen=widths)
+    draw = prepare_generated(changed)((;), Xoshiro(3))
+    @test length(draw.saved) == 3
+    @test length(draw.direct) == 2
+
+    # The frozen_values contract permits omission only for inputs used
+    # exclusively through frozen definitions in the requested draw.
+    shared = quote
+        geometry = draw_geometry(x_fit)
+        saved ~ Normal(geometry.location, 1)
+        direct ~ Normal(x_fit[2], 1)
+    end
+    design = bound(shared, (;); frozen)
+    @test prepare_generated(design, (:saved,))((;), Xoshiro(3)).saved == first(expected)
+    @test_throws "absent input `x_fit`" prepare_generated(design, (:direct,))
+    both = bound(shared, (; x_fit=[1., -7.]); frozen)
+    @test prepare_generated(both, (:direct,))((;), Xoshiro(3)).direct ==
+        rand(Xoshiro(3), Normal(-7., 1))
+end
+
+@testset "conditional draws of physical rows" begin
+    retain = ReactiveKernelsPPL.RetainedRows
+    normal = @rkppl begin
+        eachrow(B[1:n, 1:length(mu)]) .~ MvNormalCholesky(mu, F)
+    end
+    student = @rkppl begin
+        eachrow(B[1:n, 1:length(mu)]) .~ MvTDistCholesky(nu, mu, F)
+    end
+    mu = [0.2, -0.5]
+    F = [2.0 0.0; -0.9 1.2]
+    S = F * F'
+    fitted = [1.25 -2.0; 0.7 1.5; 101.0 102.0]
+    rows = [2, missing, 1]
+    weights = [0.25, 4.0, 9.0]
+    original = deepcopy((fitted, rows, weights))
+    for (model, law, w) in ((normal(; n=3, mu, F), MvNormal(mu, S), nothing),
+            (student(; n=3, mu, F, nu=5.0), MvTDist(5.0, mu, S), weights))
+        q = prepare_generated(model)
+        scored = prepare_generated(model; with_logdensity=true)
+        for (k, j) in ((1, 2), (2, 1))
+            B = retain(fitted, rows, [k]; weights=w)
+            rng = Xoshiro(42)
+            actual = q((; B), rng).B
+            native = @inferred ReactiveKernelsPPL._draw_retained_rows(copy(rng), law, (3, 2), B)
+            @test actual == native
+            @test actual == q((; B), rng).B
+            @test rand(copy(rng)) == rand(Xoshiro(42))
+            oracle = copy(rng)
+            expected = 0.0
+            for (i, old) in enumerate(rows)
+                if ismissing(old)
+                    @test actual[i, :] == rand(oracle, law)
+                    expected += logpdf(law, actual[i, :])
+                else
+                    @test actual[i, k] === fitted[old, k]
+                    m = mu[j] + S[j,k] / S[k,k] * (fitted[old,k] - mu[k])
+                    v = S[j,j] - S[j,k]^2 / S[k,k]
+                    expected += logpdf(Normal(m, sqrt(v * (w === nothing ? 1 : w[old]))), actual[i,j])
+                    @test actual[i, j] ≈ m + sqrt(v * (w === nothing ? 1 : w[old])) * randn(oracle)
+                end
+            end
+            joint = scored((; B), rng)
+            @test joint.values.B == actual
+            @test joint.logdensity ≈ expected
+        end
+        # All maps and both column selections use a single draw program.
+        full = retain(fitted, [3, 1, missing], [2, 1])
+        r = scored((; B=full), Xoshiro(2))
+        @test r.logdensity ≈ logpdf(law, r.values.B[3, :])
+        @test q((; B=full), Xoshiro(2)).B == vcat(fitted[[3, 1], :], rand(Xoshiro(2), law)')
+        @test q((; B=retain(fitted, rows, Int[])), Xoshiro(3)) == q((;), Xoshiro(3))
+        @test length(q.variants) == 1
+        @test q((; B=fitted), Xoshiro(3)).B === fitted
+        @test length(q.variants) == 2
+    end
+    @test isequal(original, (fitted, rows, weights))
+
+    # Neither the row count nor the map determines the number of draw calls
+    # in the emitted program. The law also handles a joint residual block.
+    factor = [1. 0 0 0; 0.5 2 0 0; 0.3 -0.8 1 0; 0.2 0.4 0.9 1]
+    covariance = factor * factor'
+    keep, free = [4, 2], [1, 3]
+    old = [0.1 2.0 1.2 0.3]
+    beta = covariance[free, keep] / covariance[keep, keep]
+    C = covariance[free, free] - beta * covariance[keep, free]
+    for n in (0, 1, 37)
+        q = prepare_generated(normal(; n, mu=zeros(4), F=factor))
+        B = retain(old, ones(Int, n), keep)
+        result = q((; B), Xoshiro(4)).B
+        scored = prepare_generated(normal(; n, mu=zeros(4), F=factor); with_logdensity=true)
+        r = scored((; B), Xoshiro(4))
+        @test r.values.B == result
+        @test r.logdensity ≈ sum(i -> logpdf(MvNormal(beta * old[1, keep], Symmetric(C)),
+            result[i, free]), 1:n; init=0.0)
+        @test size(result) == (n, 4)
+        @test count("_draw_retained_rows", string(code_expr(only(values(q.variants))))) == 1
+        oracle = Xoshiro(4)
+        for i in 1:n
+            @test result[i, keep] == old[1, keep]
+            @test result[i, free] ≈ beta * old[1, keep] + cholesky(Symmetric(C)).L * randn(oracle, 2)
+        end
+    end
+
+    # A broadcast law has one location per design row.
+    varying = @rkppl begin
+        eachrow(B[1:n, 1:2]) .~ MvNormalCholesky.(eachrow(M), Ref(F))
+    end
+    M = [0.2 -1.0; 0.1 2.0]
+    q = prepare_generated(varying(; n=2, M, F))
+    values_in = retain(fitted, [1, 1], [1])
+    out = q((; B=values_in), Xoshiro(7)).B
+    rng = Xoshiro(7)
+    @test out[:, 2] ≈ [M[i,2] - 0.45 * (fitted[1,1] - M[i,1]) + 1.2 * randn(rng) for i in 1:2]
+    # A generated draw names the site and preserves the underlying shape error.
+    shape_error(msg) = ArgumentError("draw at `B`: " * sprint(showerror, DimensionMismatch(msg)))
+    bad_rows = shape_error("RetainedRows needs 2 row indices and a matrix with 2 columns")
+    @test_throws bad_rows q((; B=retain(fitted, rows, [1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 4], [1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1, 1])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [3])), rng)
+    @test_throws ArgumentError q((; B=retain(fitted, [1, 2], [1]; weights)), rng)
+    t = prepare_generated(student(; n=2, mu, F, nu=5.0))
+    @test_throws ArgumentError t((; B=values_in), rng)
+    bad_weights = shape_error("RetainedRows needs one weight per fitted row")
+    @test_throws bad_weights t((; B=retain(fitted, [2, 1], [2]; weights=[1.])), rng)
+    @test_throws ArgumentError t((; B=retain(fitted, [2, 1], [2]; weights=[1., 0., 1.])), rng)
 end
 
 @testset "generation eligibility" begin
@@ -262,6 +585,111 @@ end
         @test (draw.a, draw.b) == (a, b)
         @test draw.w ≈ [rand(oracle, Normal(r, 1)) for r in rate ./ sum(rate)]
     end
+end
+
+@testset "one stream per generated plate site and member" begin
+    model = @rkppl begin
+        @plate for i in eachindex(mu)
+            z[i] .~ Normal.(mu[i], 1)
+        end
+    end
+    query(mu) = prepare_generated(model(; mu), (:z,))
+    rng = Xoshiro(17)
+    streams = [Xoshiro(11), Xoshiro(23)]
+    calls = Tuple{Symbol,Int}[]
+    function choose(site, i)
+        push!(calls, (site, i))
+        return streams[i]
+    end
+    for n in (4, 1, 0)
+        mu = [zeros(n), zeros(3)]
+        q = query(mu)
+        oracle = copy(rng)
+        @test q((;), rng).z == [[rand(oracle, Normal(m, 1)) for m in row] for row in mu]
+        empty!(calls)
+        draw = q((;), rng; member_rng = choose)
+        @test calls == [(:z, 1), (:z, 2)]
+        @test draw.z == map(mu, [11, 23]) do row, seed
+            r = Xoshiro(seed)
+            [rand(r, Normal(m, 1)) for m in row]
+        end
+        @test draw.z isa Vector{Vector{Float64}}
+        scored = prepare_generated(model(; mu), (:z,); with_logdensity=true)
+        empty!(calls)
+        r = scored((;), rng; member_rng = choose)
+        @test r.values == draw
+        @test calls == [(:z, 1), (:z, 2)]
+        @test r.logdensity ≈ sum(sum(logpdf.(Normal(), row)) for row in draw.z)
+        @test rng == Xoshiro(17) && streams == [Xoshiro(11), Xoshiro(23)]
+    end
+    empty!(calls)
+    none = query(Vector{Float64}[])(Float64[], rng; member_rng = choose)
+    @test isempty(calls) && isempty(none.z) && eltype(none.z) == Vector{Float64}
+    missing_stream = (site, i) -> error("no stream for member $i")
+    @test_throws "draw at `z`: no stream for member 1" query([zeros(1)])((;), rng; member_rng = missing_stream)
+end
+
+@testset "generated dependencies, supplied sites and sequential fallback" begin
+    model = @rkppl begin
+        @plate for i in eachindex(x)
+            z[i] ~ Normal(x[i], 1)
+            w[i] ~ Normal(z[i], 1)
+            total[i] = w[i] + z[i]
+            unused[i] ~ Normal(0, 1)
+        end
+        extra ~ Normal(0, 1)
+    end
+    x = [0.5, 1.0]
+    q = prepare_generated(model(; x), (:total, :extra))
+    calls = Tuple{Symbol,Int}[]
+    function choose(site, i)
+        push!(calls, (site, i))
+        return site === :z ? Xoshiro(i) : nothing
+    end
+    z = [rand(Xoshiro(i), Normal(x[i], 1)) for i in eachindex(x)]
+    oracle = Xoshiro(9)
+    total = [v + rand(oracle, Normal(v, 1)) for v in z]
+    extra = rand(oracle, Normal(0, 1))
+    @test q(Float64[], Xoshiro(9); member_rng = choose) == (; total, extra)
+    @test calls == [(:z, 1), (:w, 1), (:z, 2), (:w, 2)]
+    empty!(calls)
+    @test q((; z), Xoshiro(9); member_rng = choose) == (; total, extra)
+    @test calls == [(:w, 1), (:w, 2)]
+    # A cached variant also takes the lookup from the current invocation.
+    seeded = q((; z), Xoshiro(9); member_rng = (site, i) -> Xoshiro(10 + i))
+    @test seeded.total == [z[i] + rand(Xoshiro(10 + i), Normal(z[i], 1)) for i in eachindex(z)]
+    @test seeded.extra == rand(Xoshiro(9), Normal(0, 1))
+
+    scored = prepare_generated(model(; x), (:total, :extra); with_logdensity=true)
+    r = scored(Float64[], Xoshiro(9); member_rng = choose)
+    @test r.values == (; total, extra)
+    fresh = sum(logpdf.(Normal.(z, 1), total .- z)) + logpdf(Normal(), extra)
+    @test r.logdensity ≈ sum(logpdf.(Normal.(x, 1), z)) + fresh
+    empty!(calls)
+    supplied = scored((; z), Xoshiro(9); member_rng = choose)
+    @test calls == [(:w, 1), (:w, 2)]
+    @test supplied.values == r.values
+    @test supplied.logdensity ≈ fresh
+end
+
+@testset "a repeated submodel identifies its site by authored path" begin
+    model = @rkppl begin
+        @plate for i in eachindex(mu)
+            sensors[i] ~ DrawFixtures.member(mu[i])
+        end
+    end
+    path = Symbol("sensors.group.z")
+    function effects(mu, ids, position)
+        bound = model(; mu)
+        @test path in authored_roles(bound).generated
+        q = prepare_generated(bound, (path,))
+        streams = Dict(path => [Xoshiro(100id + position) for id in ids])
+        draw = q((;), Xoshiro(9); member_rng = (site, i) -> streams[site][i])
+        return draw.sensors.group.z
+    end
+    first_draw = effects([zeros(4), ones(3)], [1, 2], 7)
+    @test effects([ones(3), zeros(0)], [2, 1], 7)[1] == first_draw[2]
+    @test effects([zeros(1), ones(3)], [1, 2], 8)[2] != first_draw[2]
 end
 
 # `@generate` was removed: generated quantities are what activity analysis

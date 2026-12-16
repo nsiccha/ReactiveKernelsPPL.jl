@@ -133,10 +133,8 @@ _make_range(x::AbstractVector{<:Real}) = 1:length(x)
 end
 
 @testset "custom AbstractMatrix data-only definition never calls getindex through bind, query, AD, and entry_kernel" begin
-    # Non-Gaussian / nonlinear-link likelihood exercises default RK preparation
-    # end-to-end (including Enzyme Reverse AD and _MatMulStep -> LinearAlgebra.mul!)
-    # without triggering RK's linear-Gaussian bound-statistics QR path (tracked
-    # separately in ReactiveKernels snag bound-statistics-2b55a7be).
+    # Nonlinear-link likelihood exercises default RK preparation end-to-end
+    # (including Enzyme Reverse AD and _MatMulStep -> LinearAlgebra.mul!).
     m_def = @rkppl begin
         A = _make_no_getindex(x, m)
         beta[1:m] .~ Normal.(0.0, 1.0)
@@ -186,8 +184,10 @@ end
     @test lp_direct ≈ lp_dense atol = 1e-12
     @test g_direct ≈ g_dense atol = 1e-12
 
-    # Linear-Gaussian Normal likelihood also runs with 0 getindex calls when RK
-    # bound least-squares statistics are disabled.
+    # Linear-Gaussian Normal likelihood runs with default RK bound least-squares
+    # statistics enabled and 0 getindex calls on the lazy operator (both from a
+    # data-only definition and passed directly as data), matching the dense
+    # reference where array-backed least-squares statistics apply (RK 0.2.27).
     m_lin = @rkppl begin
         A = _make_no_getindex(x, m)
         beta[1:m] .~ Normal.(0.0, 1.0)
@@ -202,18 +202,26 @@ end
         y .~ Normal.(f, s)
     end
     b_lin = m_lin(; x, m) | (; y)
+    b_lin_direct = m_lin_dense(; A = op, m) | (; y)
     b_lin_dense = m_lin_dense(; A = _dense_ref(op), m) | (; y)
+    @test typeof(b_lin.columns[:A]) === _NoGetIndexOp
+    @test typeof(b_lin_direct.columns[:A]) === _NoGetIndexOp
     built_lin = build_kernel(b_lin)
+    built_lin_direct = build_kernel(b_lin_direct)
     built_lin_dense = build_kernel(b_lin_dense)
-    s_lin, s_lin_dense = ReactiveKernels.with_bound_statistics(false) do
-        (prepare_sampler(built_lin, b_lin, u; backend),
-         prepare_sampler(built_lin_dense, b_lin_dense, u; backend))
-    end
-    g_lin, g_lin_dense = similar(u), similar(u)
+    s_lin = prepare_sampler(built_lin, b_lin, u; backend)
+    s_lin_direct = prepare_sampler(built_lin_direct, b_lin_direct, u; backend)
+    s_lin_dense = prepare_sampler(built_lin_dense, b_lin_dense, u; backend)
+    g_lin, g_lin_direct, g_lin_dense = similar(u), similar(u), similar(u)
     lp_lin, _ = Base.invokelatest(sampler_value_and_gradient!, s_lin, g_lin, u)
+    lp_lin_direct, _ = Base.invokelatest(sampler_value_and_gradient!, s_lin_direct, g_lin_direct, u)
     lp_lin_dense, _ = Base.invokelatest(sampler_value_and_gradient!, s_lin_dense, g_lin_dense, u)
+    @test Base.invokelatest(s_lin, u) ≈ lp_lin_dense atol = 1e-12
+    @test Base.invokelatest(s_lin_direct, u) ≈ lp_lin_dense atol = 1e-12
     @test lp_lin ≈ lp_lin_dense atol = 1e-12
     @test g_lin ≈ g_lin_dense atol = 1e-12
+    @test lp_lin_direct ≈ lp_lin_dense atol = 1e-12
+    @test g_lin_direct ≈ g_lin_dense atol = 1e-12
 
     # Same built entry_kernel serves a second binding with different runtime n and m.
     ek = ReactiveKernels.prepare(entry_kernel(built_def, b_def; want = :sampler))
@@ -260,6 +268,61 @@ end
     lp_dense, _ = Base.invokelatest(sampler_value_and_gradient!, s_dense, g_dense, u)
     @test lp_adj ≈ lp_dense atol = 1e-12
     @test g_adj ≈ g_dense atol = 1e-12
+
+    # Linear-Gaussian Normal likelihood with a tall adjoint (`6 × 3`, n_obs > n_param)
+    # runs with default RK bound least-squares statistics enabled and 0 getindex
+    # calls on the wrapped operator, matching both dense Matrix and dense Adjoint
+    # references.
+    m_adj_lin = @rkppl begin
+        At = _make_no_getindex(x, m)'
+        alpha[1:length(x)] .~ Normal.(0.0, 1.0)
+        s ~ Exponential(1.0)
+        g = At * alpha
+        y .~ Normal.(g, s)
+    end
+    m_adj_lin_dense = @rkppl begin
+        alpha[1:length(x)] .~ Normal.(0.0, 1.0)
+        s ~ Exponential(1.0)
+        g = At * alpha
+        y .~ Normal.(g, s)
+    end
+    x_lin = [0.25, -0.6, 1.1]
+    m_lin_rows = 6
+    y_lin = [0.4, -0.3, 0.9, -0.1, 0.5, -0.2]
+    op_lin = _make_no_getindex(x_lin, m_lin_rows)
+    b_adj_lin = m_adj_lin(; x = x_lin, m = m_lin_rows) | (; y = y_lin)
+    b_adj_lin_direct = m_adj_lin_dense(; x = x_lin, At = op_lin') | (; y = y_lin)
+    b_adj_lin_dense = m_adj_lin_dense(; x = x_lin, At = Matrix(_dense_ref(op_lin)')) | (; y = y_lin)
+    b_adj_lin_dense_adj = m_adj_lin_dense(; x = x_lin, At = _dense_ref(op_lin)') | (; y = y_lin)
+    @test typeof(b_adj_lin.columns[:At]) === Adjoint{Float64,_NoGetIndexOp}
+    @test typeof(b_adj_lin_direct.columns[:At]) === Adjoint{Float64,_NoGetIndexOp}
+    @test typeof(entry_data(b_adj_lin).At) === Adjoint{Float64,_NoGetIndexOp}
+    @test typeof(entry_data(b_adj_lin_direct).At) === Adjoint{Float64,_NoGetIndexOp}
+
+    built_adj_lin = build_kernel(b_adj_lin)
+    built_adj_lin_direct = build_kernel(b_adj_lin_direct)
+    built_adj_lin_dense = build_kernel(b_adj_lin_dense)
+    built_adj_lin_dense_adj = build_kernel(b_adj_lin_dense_adj)
+    u_lin = [0.2, -0.35, 0.55, -0.1]
+
+    s_adj_lin = prepare_sampler(built_adj_lin, b_adj_lin, u_lin; backend)
+    s_adj_lin_direct = prepare_sampler(built_adj_lin_direct, b_adj_lin_direct, u_lin; backend)
+    s_adj_lin_dense = prepare_sampler(built_adj_lin_dense, b_adj_lin_dense, u_lin; backend)
+    s_adj_lin_dense_adj = prepare_sampler(built_adj_lin_dense_adj, b_adj_lin_dense_adj, u_lin; backend)
+    g_adj_lin, g_adj_lin_direct = similar(u_lin), similar(u_lin)
+    g_adj_lin_dense, g_adj_lin_dense_adj = similar(u_lin), similar(u_lin)
+    lp_adj_lin, _ = Base.invokelatest(sampler_value_and_gradient!, s_adj_lin, g_adj_lin, u_lin)
+    lp_adj_lin_direct, _ = Base.invokelatest(sampler_value_and_gradient!, s_adj_lin_direct, g_adj_lin_direct, u_lin)
+    lp_adj_lin_dense, _ = Base.invokelatest(sampler_value_and_gradient!, s_adj_lin_dense, g_adj_lin_dense, u_lin)
+    lp_adj_lin_dense_adj, _ = Base.invokelatest(sampler_value_and_gradient!, s_adj_lin_dense_adj, g_adj_lin_dense_adj, u_lin)
+    @test Base.invokelatest(s_adj_lin, u_lin) ≈ lp_adj_lin_dense atol = 1e-12
+    @test Base.invokelatest(s_adj_lin_direct, u_lin) ≈ lp_adj_lin_dense atol = 1e-12
+    @test lp_adj_lin ≈ lp_adj_lin_dense atol = 1e-12
+    @test g_adj_lin ≈ g_adj_lin_dense atol = 1e-12
+    @test lp_adj_lin_direct ≈ lp_adj_lin_dense atol = 1e-12
+    @test g_adj_lin_direct ≈ g_adj_lin_dense atol = 1e-12
+    @test lp_adj_lin ≈ lp_adj_lin_dense_adj atol = 1e-12
+    @test g_adj_lin ≈ g_adj_lin_dense_adj atol = 1e-12
 end
 
 @testset "dense-backed wrappers normalize while sparse and structured matrices stay preserved" begin

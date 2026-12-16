@@ -29,6 +29,31 @@ struct _ModelBuildEntry
     public_graphs::WeakKeyDict{Graph,Tuple{Int,Dict{Symbol,Value}}}
 end
 
+# A translated definition also keeps its most recent unbound plan for binding.
+# Only this private plan reuses the analyses keyed by its assignments table.
+struct _BindingLowering
+    key::Any
+    plan::StructuralPlan
+    next_name::Int
+end
+
+# The syntax pass ends before values (including computed partitions) are
+# inspected. Keep it separate from the plan, which can change on those values.
+struct _BindingSource
+    key::Any
+    source::Expr
+    bindings::Dict{Union{Tuple{Module,Symbol},Symbol},Any}
+    fitted::Expr
+    draws::_DrawSource
+    next_name::Int
+end
+mutable struct _BindingCache
+    const lock::ReentrantLock
+    source::Union{Nothing,_BindingSource}
+    entry::Union{Nothing,_BindingLowering}
+end
+_BindingCache() = _BindingCache(ReentrantLock(), nothing, nothing)
+
 # A captured model owns its most recent reusable build. The structural cache of
 # each lowering of the model holds the owner too (`lower_rkppl`), so a plan
 # rebuilds from it while the plan lives, also once the caller has dropped the
@@ -38,8 +63,9 @@ end
 mutable struct _ModelBuilds
     const lock::ReentrantLock
     entry::Union{Nothing,_ModelBuildEntry}
+    const bindings::Union{Nothing,_BindingCache}
 end
-_ModelBuilds() = _ModelBuilds(ReentrantLock(), nothing)
+_ModelBuilds() = _ModelBuilds(ReentrantLock(), nothing, nothing)
 # A copied model is an independent owner, including after the original built.
 Base.deepcopy_internal(::_ModelBuilds, ::IdDict) = _ModelBuilds()
 
@@ -130,7 +156,9 @@ function _shared_owner(anchor, key)
         owners = _weak_lookup(_SHARED_OWNERS, anchor)
         owners === nothing &&
             (owners = _weak_insert!(_SHARED_OWNERS, anchor, Dict{Any,_ModelBuilds}()))
-        get!(_ModelBuilds, owners, key)
+        get!(owners, key) do
+            _ModelBuilds(ReentrantLock(), nothing, _BindingCache())
+        end
     end
 end
 
@@ -142,7 +170,7 @@ _sorted_names(names) = Tuple(sort!(collect(Symbol, names); by = objectid))
 # interns the fields it rebuilds (`_interned`), so equal ones are identical.
 @generated function _structure_fields(plan::StructuralPlan)
     Expr(:tuple, (:(getfield(plan, $(QuoteNode(f)))) for f in fieldnames(StructuralPlan)
-        if f ∉ (:assignments, :columns, :n_obs, :data_values, :draw_source, :documentation))...)
+        if f ∉ (:assignments, :columns, :n_obs, :data_values, :draw_source, :documentation, :plate_data_locals))...)
 end
 
 # A set of names, or a column table's names with each value's type, as an

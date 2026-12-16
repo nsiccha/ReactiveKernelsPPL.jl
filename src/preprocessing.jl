@@ -19,7 +19,7 @@ _observation_rows(values...) =
 
 # First-axis lengths broadcast when each is one or a common length.
 function _observation_rows_compatible(values)
-    lengths = unique!([size(v, 1) for v in values])
+    lengths = unique!(Int[size(v, 1) for v in values])
     return length(filter(!=(1), lengths)) <= 1
 end
 

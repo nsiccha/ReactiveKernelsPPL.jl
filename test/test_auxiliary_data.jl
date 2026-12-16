@@ -1,11 +1,12 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+using Random: Xoshiro
 # Run through runtests.jl (`RKPPL_TEST_FILES=test_auxiliary_data.jl`): this file
 # reuses `_student_plan` and `_zip_plan` (test_contract.jl) and
 # `_distributional_check` (test_distributional_links.jl), which earlier files
 # define at top level.
 
-# The legacy raw IR fixtures retain every authored prior, including an
-# auxiliary parameter whose response slot is replaced by fixed data.
+# Raw plans retain their explicit parameters. On the surface the response
+# reads x instead of nu or zi, so activity analysis generates that draw.
 function _aux_data_fixture(family, n; surface=false)
     student = family === :StudentT
     plan = student ? _student_plan(n) : _zip_plan(n)
@@ -35,27 +36,30 @@ function _aux_data_fixture(family, n; surface=false)
     end
     validate_plan(plan)
     built = build_kernel(plan)
-    values = student ? (surface ? (; a=0.2,b=-0.3,sigma=0.7,nu=2.3) :
+    values = student ? (surface ? (; a=0.2,b=-0.3,sigma=0.7) :
         (; mu=[0.2,-0.3],sigma=0.7,nu=2.3)) :
-        (surface ? (; a=0.2,b=-0.3,zi=0.4) : (; eta=[0.2,-0.3],zi=0.4))
+        (surface ? (; a=0.2,b=-0.3) : (; eta=[0.2,-0.3],zi=0.4))
     u = unconstrain(built.layout,values)
     function parts(w)
         q = constrain(built.layout,w)
         coefs = surface ? [q.a,q.b] : (student ? q.mu : q.eta)
         mu = coefs[1] .+ coefs[2] .* data.x
         prior = sum(logpdf.(Normal(),coefs))
+        jacobian = student ? log(q.sigma) : 0.0
+        if !surface
+            prior += student ? logpdf(Gamma(2,0.1),q.nu) : logpdf(Beta(2,2),q.zi)
+            jacobian += student ? log(q.nu) : log(q.zi)+log1p(-q.zi)
+        end
         likelihood = if student
-            prior += logpdf(Exponential(),q.sigma) + logpdf(Gamma(2,0.1),q.nu)
+            prior += logpdf(Exponential(),q.sigma)
             sum(logpdf.(LocationScale.(mu,q.sigma,TDist.(data.x)),data.y))
         else
-            prior += logpdf(Beta(2,2),q.zi)
             sum(eachindex(data.y)) do i
                 p, rate, y = data.x[i], exp(mu[i]), data.y[i]
                 y == 0 ? log(p + (1-p)*pdf(Poisson(rate),0)) :
                     log1p(-p)+logpdf(Poisson(rate),y)
             end
         end
-        jacobian = student ? log(q.sigma)+log(q.nu) : log(q.zi)+log1p(-q.zi)
         (; likelihood, prior, jacobian)
     end
     oracle = w -> begin p=parts(w); p.likelihood+p.prior+p.jacobian end
@@ -93,7 +97,7 @@ function _aux_cell_scale_fixture(n)
     (; plan,built,u,kernel,prior,oracle)
 end
 
-@testset "raw auxiliary data slots preserve response and unused priors" begin
+@testset "fixed auxiliary data leave unused priors fitted only in raw plans" begin
     for family in (:StudentT,:ZIP), surface in (false,true)
         f=_aux_data_fixture(family,9; surface)
         _distributional_check(f,f.oracle,f.u)
@@ -103,8 +107,16 @@ end
             k=prepare_query(f.built,f.plan,query)
             @test Base.invokelatest(k,f.u) ≈ expected
         end
-        @test f.built.layout.total == (family === :StudentT ? 4 : 3)
-        if !surface
+        if surface
+            @test f.built.layout.total == (family === :StudentT ? 3 : 2)
+            draw = prepare_generated(f.plan)(f.u, Xoshiro(42))
+            if family === :StudentT
+                @test draw == (; nu=rand(Xoshiro(42), Gamma(2,0.1)))
+            else
+                @test draw == (; zi=rand(Xoshiro(42), Beta(2,2)))
+            end
+        else
+            @test f.built.layout.total == (family === :StudentT ? 4 : 3)
             r=only(f.plan.responses)
             @test (family === :StudentT ? r.nu : r.zi) === :x
             # Binding an unbound raw IR slot resolves the column directly.

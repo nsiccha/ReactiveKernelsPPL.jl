@@ -108,7 +108,8 @@ function _query_columns(plan::StructuralPlan)
     # still denotes its source node in the graph, so binding both names
     # would designate the same port twice. Keep the supplied source once.
     aliases = Set{Symbol}(d.name for d in plan.derived if d.expr isa Symbol &&
-        haskey(plan.columns, d.expr) && _supplied(plan.columns[d.expr]))
+        !haskey(plan.frozen.values, d.name) && haskey(plan.columns, d.expr) &&
+        _supplied(plan.columns[d.expr]))
     return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
 end
 
@@ -133,14 +134,15 @@ end
 
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
-    return merge(NamedTuple{Tuple(names)}(Tuple(plan.columns[k] for k in names)),
+    return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),
         _frozen_graph_values(plan))
 end
 
 # One binding owns the interpreter's named values. Each graph owns its prefix
 # results, weakly keyed by the binding, so discarded catalogues release their
 # graphs and caches. Graph copies share authored data definitions through their
-# port names; anonymous values stay graph-local.
+# port names. The binding can also supply child results from shape validation
+# to the first ordinary preparation, across distinct graph identifiers.
 function _with_query_data(f, plan::StructuralPlan, spec, on_error)
     data = plan.data_values
     data === nothing && return f(nothing)
@@ -172,7 +174,13 @@ end
 
 function _prepare_cached(plan::StructuralPlan, spec; on_error = nothing, kwargs...)
     _with_query_data(plan, spec, on_error) do cache
-        prepare(spec; kwargs..., on_error, _data_cache = cache)
+        data = plan.data_values
+        binding_cache = on_error === nothing && data !== nothing ? data.child_cache : nothing
+        prepared = prepare(spec; kwargs..., on_error, _data_cache = cache, binding_cache)
+        # The prepared program owns its results. Release the validation
+        # operands only after successful preparation, under the binding lock.
+        binding_cache === nothing || (data.child_cache = nothing)
+        return prepared
     end
 end
 
@@ -322,8 +330,59 @@ have, want)` emits the same cut.
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
-    return _prepare_wants(_query_build(built, plan, inputs), plan, workflow_wants(preset);
+    return _prepare_wants(built, plan, workflow_wants(preset);
         on_error, exemplars, inputs, given = have)
+end
+
+# Compose on the existing density ports. Separate outputs let the planner
+# omit a zero-weight term altogether, even when its log density is -Inf.
+function _score_spec(spec)
+    # A marginalized model leaves its density ports unannotated. Composition
+    # requires matching port declarations even when both compute Float64.
+    P = ReactiveKernels.valtype(spec.ports[:prior])
+    L = ReactiveKernels.valtype(spec.ports[:likelihood])
+    fragment = @kernel begin
+        prior::P
+        likelihood::L
+        _ppl_prior_weight::Float64
+        _ppl_likelihood_weight::Float64
+        _ppl_weighted_prior = _ppl_prior_weight * prior
+        _ppl_weighted_likelihood = _ppl_likelihood_weight * likelihood
+        _ppl_model_score = _ppl_weighted_prior + _ppl_weighted_likelihood
+        return _ppl_model_score
+    end
+    return ReactiveKernels.compose(spec, fragment)
+end
+
+function _score_weights(weights::NamedTuple)
+    length(weights) == 2 && haskey(weights, :prior) && haskey(weights, :likelihood) &&
+        all(x -> x isa Real && isfinite(Float64(x)), weights) ||
+        throw(ArgumentError("supply finite log-density weights as (prior = a, likelihood = b)"))
+    return (; _ppl_prior_weight = Float64(weights.prior),
+              _ppl_likelihood_weight = Float64(weights.likelihood))
+end
+
+"""
+    prepare_query(built, plan, (prior = a, likelihood = b); kwargs...)
+
+Prepare the scalar model-scale score `a * prior + b * likelihood` at a
+packed unconstrained point. Both terms are log densities. The score omits
+the support-transform Jacobian and skips terms with zero weight. The finite
+weights are bound inputs. Use the same selection in [`prepare_query_ad`](@ref)
+to differentiate the score with respect to the packed coordinates.
+"""
+function prepare_query(built, plan::StructuralPlan, weights::NamedTuple;
+        on_error = nothing, exemplars = nothing, inputs = (), have = ())
+    extra = _score_weights(weights)
+    a, b = extra
+    want = if iszero(a)
+        iszero(b) ? :_ppl_prior_weight : :_ppl_weighted_likelihood
+    else
+        iszero(b) ? :_ppl_weighted_prior : :_ppl_model_score
+    end
+    spec = _score_spec(built.spec)
+    return _prepare_wants(merge(built, (; spec)), plan, want;
+        on_error, exemplars, inputs, given = have, extra)
 end
 
 """
@@ -351,7 +410,7 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "[query] $name is a workflow preset, not an authored value; query it as " *
             "`prepare_query(built, plan, :$name)`"))
     end
-    return _prepare_wants(_query_build(built, plan, inputs), plan, values;
+    return _prepare_wants(built, plan, values;
         on_error, exemplars, inputs, given = have)
 end
 
@@ -360,22 +419,24 @@ end
 # are the values each call gives (`have`), after `u` and the integer state.
 function _prepare_wants(built, plan::StructuralPlan, want;
         on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing,
-        given = ())
+        given = (), extra = (;))
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
+    built = _query_build(_alias_build(built, plan), plan, inputs)
     _refuse_integer_conditional_values(plan, built.spec, want)
-    given = _given_values("[query]", built.spec, _boundary_names(_query_have(plan)), given)
+    boundary = (_query_have(plan)..., keys(extra)...)
+    given = _given_values("[query]", built.spec, _boundary_names(boundary), given)
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
-        on_error, exemplars, given)
+        on_error, exemplars, given, extra)
     # World-age barrier: `built.spec` holds closures eval'd at build time
     # (newer than any already-compiled caller), so partial evaluation must
     # run at the latest world. Same barrier guards every call below.
-    have = (_query_have(plan)..., given...)
+    have = (boundary..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
-            want, bound = _query_bound(plan), on_error, exemplars,
+            want, bound = merge(_query_bound(plan), extra), on_error, exemplars,
             _nonallocating = nonallocating)
     end
 end
@@ -402,6 +463,7 @@ end
 # build was made with. The same positions and labels keep the build itself.
 function _binding_build(built, plan::StructuralPlan)
     (built isa NamedTuple && hasproperty(built, :layout) && isbound(plan)) || return built
+    built = _alias_build(built, plan)
     layout = assign_layout(plan)
     _same_layout(layout, built.layout) && return built
     return merge(built, (; layout))
@@ -449,7 +511,7 @@ end
 # its absent inputs typed as in `program`, the build's.
 function _binding_program(plan::StructuralPlan, program::Expr)
     typed = _absent_typed_as(plan, program)
-    return _program_identity(kernel_expr(typed, assign_layout(typed)))
+    return _program_identity(_kernel_definition(typed, assign_layout(typed); aliases = ()))
 end
 
 # A binding generates its program from its own fields and bound values, which
@@ -1202,7 +1264,8 @@ for directional outputs; or `prepare_ad_third` with a nested backend and
 `ad_gradient_hvp_and_third`, whose third output is the gradient of `vᵀ H v`.
 
 Gradients, Hessian-vector products and third-order derivatives need a scalar
-preset (`:sampler`, `:likelihood`, `:prior`, `:log_jacobian`); pullbacks and
+preset (`:sampler`, `:likelihood`, `:prior`, `:log_jacobian`) or a weighted
+score such as `(prior = 1.0, likelihood = 2.0)`. Pullbacks and
 pushforwards also accept `:pointwise`, `:observations` and a tuple of authored
 value names (`(:h_out,)`, see `prepare_query`), whose seed has the shape of
 their values. Directions with
@@ -1219,7 +1282,7 @@ selections' (`density_factors`) and an indexed value's included; a vector of
 factor selections shows one child per selection under a counter.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
-        preset::Union{Symbol,Tuple{Vararg{Symbol}}}, backend, exemplars...;
+        preset::Union{Symbol,Tuple{Vararg{Symbol}},NamedTuple}, backend, exemplars...;
         on_error = nothing, discrete = nothing, progress = nothing)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable

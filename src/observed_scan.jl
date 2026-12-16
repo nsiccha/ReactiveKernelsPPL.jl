@@ -128,7 +128,7 @@ _observed_scan_density(call, x, what, translate) =
 
 function _observed_scan_law_density(family, args, support, x, translate)
     args = Any[translate(a) for a in args]
-    support = support isa Tuple ? (support[1], map(translate, support[2:end])...) : support
+    support = support isa Tuple ? (support[1], map(translate, Base.tail(support))...) : support
     pre = Expr[]
     density = _scan_density!(pre, (; family, args, support), identity, x,
         :_rkppl_scan_tail)

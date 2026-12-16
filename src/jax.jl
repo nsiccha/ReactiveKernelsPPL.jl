@@ -1252,14 +1252,26 @@ function _jax_data_definitions(plan::StructuralPlan, names)
     # The native binder supplies these cell counts without evaluating a
     # sampled value. Export the same shape calculation over the raw data so
     # Python callers do not have to supply an internal binding column.
-    for (_, iterator) in _value_plate_iterators(plan)
-        input = _value_extent_input(iterator)
-        input in available || continue
+    function extent(input, iterator)
+        input in available || return
         shape = _value_axes(plan, iterator.args[2]; symbolic_data = true)
-        shape === nothing && continue
+        shape === nothing && return
         sizes = map(_array_axis_read, shape)
         found[input] = length(iterator.args) == 2 ? foldl(_read_mul, sizes; init = 1) :
             iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
+    end
+    for (_, iterator) in _value_plate_iterators(plan)
+        extent(_value_extent_input(iterator), iterator)
+    end
+    # A latent over an observation axis also has a binding-time count, so
+    # native replay can omit the observation. When the module already takes
+    # that observation, its axes supply the count for the packed layout.
+    for p in plan.plate_parameters
+        input = _plate_extent_input(p.name)
+        input in available && _plate_observation_extent(plan, p) || continue
+        iterator = p.range isa Symbol ? Expr(:call, :eachindex, p.range) : p.range
+        _plate_count_range(iterator) && continue
+        iterator.args[2] in available && extent(input, iterator)
     end
     # Binding holds a response's own indices so native queries can reuse the
     # selected range. A Python caller supplies the raw response; reconstruct
@@ -1284,6 +1296,7 @@ function _jax_data_definitions(plan::StructuralPlan, names)
               nm => :($_rkppl_fill_missing($nm, $(one(eltype(plan.columns[nm]))))))
     end
     for nm in available
+        haskey(plan.frozen.values, nm) && continue
         str = String(nm)
         if startswith(str, "_rkppl_value_")
             # The bound copy of a data value is that value, which the caller
@@ -2051,7 +2064,7 @@ end
 #
 # A dotted `@plate` cell latent, `v[i] .~ D.(args…)`, adds data-only values to
 # the program: each index's dimensions, the packed offsets and block table,
-# and the arguments' entries in packed order. `prepare_data` computes them in
+# and any data-only argument entries in packed order. `prepare_data` computes them in
 # host NumPy from the data (snag jax-source-of-a-30375424). The functions read
 # a cell's block through the table, padded rows of packed positions, as a
 # gather that reductions mask by the row's length.
@@ -2252,23 +2265,63 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     last(args)
 end
 
-# Entries of a cell latent's argument that read sampled per-index arrays are
-# computed by the functions, per cell, and joined in packed order: that has
-# no JAX translation yet (an argument of data and scalar parameters has).
-_jax_cell_entries_unsupported(ctx) = ReactiveKernels._jax_error(
-    "a dotted cell latent whose argument reads a sampled array at the index ",
-    "(`b[i] .~ Normal.(a[i], 1)` with `a[i]` a cell latent, `Normal.(m[rows[i]], 1)` ",
-    "with `m` sampled) has no JAX translation yet; arguments computed from data alone, ",
-    "beside scalar parameters, translate", ReactiveKernels._jax_where(ctx))
+# A sampled argument stays in the plate. Read its column-major vector at
+# the destinations of the broadcast, repeating each singleton axis. Only
+# the rank is structural. Both sets of sizes can vary between members.
+const _JAX_CELL_ENTRIES = """
+def _rkppl_cell_entries(x, sizes, dims, width):
+    x = jnp.asarray(x)
+    if not x.size:
+        return jnp.zeros((width,), dtype=x.dtype)
+    pos = jnp.arange(width)
+    if len(dims) == len(sizes) == 1:
+        return x[jnp.where(pos < sizes[0], pos, 0)]
+    index = jnp.zeros_like(pos)
+    stride = 1
+    for n, target in zip(sizes, dims):
+        divisor = jnp.maximum(target, 1)
+        index = index + stride * jnp.where(n == 1, 0, pos % divisor)
+        stride = stride * n
+        pos = pos // divisor
+    return x[index]
+"""
+
+function _jax_cell_entries(ctx, x, dims, block, rank)
+    RK = ReactiveKernels
+    width = RK._py_atom(block.code) * ".shape[0]"
+    n = RK._jax_call(ctx, length, [block]).code
+    if RK._jax_is_scalar(x.T)
+        return RK._PyVal("jnp.full((" * width * ",), " * x.code * ")", Vector{x.T}, false, n)
+    end
+    RK._jax_is_array(x.T) && eltype(x.T) <: Number && ndims(x.T) <= rank ||
+        RK._jax_error("a cell latent argument of type `", x.T, "` in a ", rank,
+            "-dimensional value", RK._jax_where(ctx))
+    x = RK._jax_bind!(ctx, :argument, x)
+    sizes = RK._jax_call(ctx, size, [x])
+    message = RK._PyVal(repr("DimensionMismatch: cell latent argument cannot broadcast to the draw"),
+                        DimensionMismatch)
+    for axis in 1:ndims(x.T)
+        d = RK._jax_literal(axis)
+        actual = RK._jax_tuple_element(ctx, sizes, d)
+        expected = RK._jax_tuple_element(ctx, dims, d)
+        singleton = RK._jax_call(ctx, ==, [actual, RK._jax_literal(1)])
+        matches = RK._jax_call(ctx, ==, [actual, expected])
+        RK._jax_call(ctx, RK._runtime_check, [RK._jax_call(ctx, |, [singleton, matches]), message])
+    end
+    entries = _jax_row_array(ctx, RK._jax_call(ctx, vec, [x]))
+    f = RK._jax_helper!(ctx, "_rkppl_cell_entries", _JAX_CELL_ENTRIES)
+    code = f * "(" * join((entries.code, sizes.code, dims.code, width), ", ") * ")"
+    RK._PyVal(code, Vector{eltype(x.T)}, false, n)
+end
 
 # One index's entries of an argument, broadcast to its dimensions, in
 # column-major order (NumPy broadcasts trailing dimensions, Julia leading
 # ones, so the value takes trailing singleton dimensions first).
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ppl_cell_latent_entries), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing && _jax_cell_entries_unsupported(ctx)
-    x, dims = args
+    x, dims, block = args
     N = _jax_cell_dims_rank(ctx, dims.T, "a cell latent argument")
+    ctx.host === nothing && return _jax_cell_entries(ctx, x, dims, block, N)
     shape = N == 0 ? "()" : dims.code
     if ReactiveKernels._jax_is_array(x.T) && !ReactiveKernels._jax_ragged(x.T)
         E = eltype(x.T)
@@ -2291,15 +2344,38 @@ end
 # Every index's entries, in plate order, in one vector.
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ppl_cell_latent_flatten), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing && _jax_cell_entries_unsupported(ctx)
-    cells = only(args)
+    cells, count = args
     C = ReactiveKernels._jax_eltype(cells.T)
     E = C isa Type && C <: AbstractArray && eltype(C) <: Number ? eltype(C) : Float64
+    if ctx.host === nothing
+        RK = ReactiveKernels
+        rows = RK._jax_bind!(ctx, :cells, cells)
+        lengths = RK._jax_row_lengths(rows)
+        isempty(lengths) && return RK._PyVal("jnp.ravel(" * rows.code * ")", Vector{E})
+        total = count.code
+        if ctx.mod.layout === :chains
+            RK._jax_helper!(ctx, "_RKChainRows", RK._JAX_CHAIN_ROWS)
+            code = "_rk_join_rows(" * join((rows.code, lengths, total), ", ") * ")"
+            return RK._PyVal(code, Vector{E})
+        end
+        mask = "(jnp.arange(" * rows.code * ".shape[1])[None, :] < " * lengths * "[:, None])"
+        return _jax_pack_entries(ctx, rows.code, mask, total, E)
+    end
     dtype = ReactiveKernels._host_dtype(E)
     code = "np.concatenate([np.zeros(0, dtype=" * dtype * ")] + [np.ravel(np.asarray(c, dtype=" *
         dtype * ")) for c in " * cells.code * "])"
     ReactiveKernels._jax_bind!(ctx, :entries, ReactiveKernels._PyVal(code, Vector{E}, true))
 end
+
+# Each packed matrix occupies the prefix of one storage row, already in
+# Julia column order. Skip the padding between members without building a
+# mask over every padded entry. Empty members contribute no positions.
+const _JAX_CHART_MATRIX_POSITIONS = """
+def _rkppl_chart_matrix_positions(sizes, stride, total):
+    starts = jnp.cumsum(sizes) - sizes
+    skipped = jnp.arange(sizes.size) * stride - starts
+    return jnp.arange(total) + jnp.repeat(skipped, sizes, total_repeat_length=total)
+"""
 
 # A chart endpoint can be computed inside the plate, e.g. fill(log(s), n).
 # Its rows need not come from a ragged input with a known total. The selected
@@ -2317,10 +2393,28 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     expected = RK._py_atom(dims.code) * "[0]"
     lengths = RK._jax_row_lengths(rows)
     height = rows.code * ".shape[1]"
-    actual = isempty(lengths) ? height : lengths
     total = RK._jax_call(ctx, length, [block]).code
-    matches = "(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
-        "jnp.all(" * actual * " == " * expected * ")"
+    member_count = "(" * rows.code * ".shape[0] == " * expected * ".shape[0])"
+    valid_shape(matches, count) = RK._PyVal(
+        member_count * " & " * matches * " & (" * count * " == " * total * ")", Bool)
+    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    if rank == 2 && rows.origin isa RK._JaxMatrixCells && rows.origin.packed
+        # RK carries a (rows, columns) pair for every member. Equal products
+        # alone would accept a reshape, even for an empty matrix.
+        matches = "jnp.array_equal(" * lengths * ", jnp.stack(" * dims.code * ", axis=1))"
+        m, n = RK._jax_length_pair(dims.code)
+        sizes = RK._jax_bind!(ctx, :cell_sizes, RK._PyVal(m * " * " * n, Vector{Int})).code
+        valid = valid_shape(matches, "jnp.sum(" * sizes * ")")
+        RK._jax_call(ctx, RK._runtime_check, [valid, message])
+        helper = RK._jax_helper!(ctx, "_rkppl_chart_matrix_positions", _JAX_CHART_MATRIX_POSITIONS)
+        positions = helper * "(" * sizes * ", " * height * ", " * total * ")"
+        E = RK._jax_eltype(RK._jax_eltype(rows.T))
+        return RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * rows.code * ")[" *
+            positions * "]", Vector{E}))
+    end
+
+    actual = isempty(lengths) ? height : lengths
+    matches = "jnp.all(" * actual * " == " * expected * ")"
     count = "jnp.sum(" * expected * ")"
     values = rows.code
     mask = "(jnp.arange(" * height * ")[None, :] < " * expected * "[:, None])"
@@ -2333,11 +2427,17 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         values = "jnp.swapaxes(" * rows.code * ", 1, 2)"
         mask = "jnp.broadcast_to(" * mask * "[:, None, :], " * values * ".shape)"
     end
-    valid = RK._PyVal(matches * " & (" * count * " == " * total * ")", Bool)
-    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    valid = valid_shape(matches, count)
     RK._jax_call(ctx, RK._runtime_check, [valid, message])
-    positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
     E = RK._jax_eltype(RK._jax_eltype(rows.T))
+    _jax_pack_entries(ctx, values, mask, total, E)
+end
+
+# Gather valid entries in plate order, including empty members. The packed
+# size comes from the prepared layout, so it remains static under jit.
+function _jax_pack_entries(ctx, values, mask, total, E)
+    RK = ReactiveKernels
+    positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
     RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * values * ")[" *
         positions * "]", Vector{E}))
 end

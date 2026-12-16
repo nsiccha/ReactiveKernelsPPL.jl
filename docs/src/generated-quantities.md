@@ -4,8 +4,8 @@ A sampled site is a parameter when its value reaches a likelihood term
 through any chain of values. A site that reaches none is a generated
 quantity, and so is a definition that reads one. Nothing marks it: the role
 follows from the program and from what the call observes. A generated
-quantity has no sampler coordinate and no density, and the density and its
-gradient compute nothing of it.
+quantity has no sampler coordinate. The fitted density and its gradient
+compute nothing of it.
 
 ```@example generated
 using ReactiveKernelsPPL, Random, Distributions
@@ -72,11 +72,58 @@ the program. `authored_roles(bound)` lists each authored name once under
 author path (`Symbol("z.x")`), without building anything.
 
 The analysis runs once, when the model lowers. The program the sampler fits
-is the authored program without its generated statements.
+is the authored program without its generated statements. Lowering still
+checks the names a generated statement needs. For example, if nothing
+defines `spread` in `q ~ Normal(a, spread)`, the error names both `q` and
+`spread`. When you bind data, RKPPL checks that the known axes of a `.~`
+broadcast fit the declared left side.
 
 `marginalize` follows the same rule. A latent it names that reaches no
 likelihood term is a generated quantity: its sum is 1, so there is nothing to
 sum out, and `prepare_generated` draws it.
+
+## Which outputs need a draw?
+
+Two generated quantities can share a parameter while only one reads a new
+response. Ask on the model where the response is generated, before
+conditioning on it.
+
+```@example generated
+forecast = @rkppl begin
+    b ~ Normal(0, 1)
+    baseline = 2 * b
+    ynew ~ Normal(b, 1)
+    doubled = 2 * ynew
+    gain ~ Exponential(1)
+    scaled = gain * ynew
+end
+source = forecast()
+sites = generated_sampled_sites(source)
+```
+
+Only `b`, `ynew` and `gain` are draws. To replay them, pass this list to
+`prepare_generated(source, sites)` and supply the resulting draw to a later
+query. The definitions `baseline`, `doubled` and `scaled` can then be computed
+as needed. A submodel draw uses its dotted name, such as `Symbol("s.offset")`.
+
+Ask about `ynew` to find out which quantities need the new response.
+
+```@example generated
+generated_dependents(source, :ynew)
+```
+
+Only `doubled` and `scaled` need `ynew`. Starting at `b` also reaches
+`baseline` and the draw of `ynew` itself. For several omitted draws, pass
+their names together. The result lists each dependent once in author order
+and excludes the requested draws.
+
+```@example generated
+generated_dependents(source, (:b, :gain))
+```
+
+The query follows the reads recorded by activity analysis. It accepts a
+binding or structural plan and uses the same dotted names as `authored_roles`.
+It does not run the generator.
 
 ## Draws
 
@@ -111,6 +158,116 @@ draws from the unweighted law. A `restricted(...)` whose mass is a constant
 draws from the truncated law too. One whose mass moves with a sampled value
 is a likelihood term, so what it reads is fitted.
 
+## Independent streams for plate members
+
+By default, every draw advances the same private copy of `rng`. If one
+member needs a longer array, the next member starts later in that stream.
+To reproduce the second member's draws across designs, give each member
+its own generator.
+
+```@example generated
+effects = @rkppl begin
+    @plate for i in eachindex(mu)
+        z[i] .~ Normal.(mu[i], 1)
+    end
+end
+streams = Dict(:z => [Xoshiro(11), Xoshiro(23)])
+function redraw(n)
+    bound = effects(; mu = [zeros(n), zeros(3)])
+    q = prepare_generated(bound, (:z,))
+    q((;), Xoshiro(17); member_rng = (site, i) -> streams[site][i]).z
+end
+long, short = redraw(4), redraw(0)
+@assert long[2] == short[2]
+(long, short)
+```
+
+Both `q(draw, rng; member_rng = choose)` and `q(u, rng; member_rng = choose)`
+call `choose(site, i)` once per required sampled site and member, even for
+an empty array. The query draws the whole value from a copy of the returned
+generator. Return `nothing` to use the shared stream for that draw. Supplied
+values and sites the query never reads skip the lookup.
+
+`site` is the symbol listed by `authored_roles`, including a repeated
+submodel's dotted name such as `Symbol("sensors.group.z")`. The index `i`
+is the value of the plate loop variable. If members can change order, use
+`i` to look up a stable member identifier. Include the site, identifier
+and draw number in your choice of stream to distinguish repeated draws.
+
+The lookup applies to `~` and `.~` directly inside one layer of `@plate`.
+Top-level draws, nested plates and `@scan` recurrences keep the shared stream.
+
+## Scoring a forward draw
+
+Pass `with_logdensity=true` when preparing the query. The same draw comes
+back under `values`. Its `logdensity` sums each sampled choice's log mass
+or log density on the scale of the model. The sum includes draws from
+both the shared stream and any streams chosen by `member_rng`.
+
+```@example forward
+using ReactiveKernelsPPL, Random, Distributions
+m = @rkppl begin
+    flag ~ Bernoulli(0.25)
+    offset ~ Uniform(0, 4)
+    total = 2*flag + offset
+end
+q = prepare_generated(m(); with_logdensity=true)
+r = q((;), Xoshiro(7))
+@assert r.values == prepare_generated(m())((;), Xoshiro(7))
+@assert r.logdensity ≈ log(r.values.flag ? 1/16 : 3/16)
+r
+```
+
+Even `prepare_generated(m(), (:total,); with_logdensity=true)` draws and
+scores both inputs. Computing `total` adds nothing. Its marginal density
+would combine all the ways to get that total.
+
+Supplying `flag` leaves only the offset's density. Supplying both inputs
+gives zero. With `RetainedRows`, fresh columns contribute their density
+conditional on the retained values. A weight on a fitted density leaves
+the draw law unchanged. A custom law needs `sampling_logdensity(law, value)`
+only when asked to score a draw.
+
+## Keeping part of a correlated row
+
+Suppose a fit has one pair of effects per level A, B and D. The design
+uses A, B and C. The matrices have the same size, but copying the fitted
+matrix would assign D's effects to C.
+
+Use the physical row law on a design with the responses unconditioned.
+Supply the fitted scales and correlation factor. Give each design row its
+fitted row index or `missing` for a new level. Here we retain the first
+effect for A and B and draw their second effects given the first.
+
+```@example retained
+using ReactiveKernelsPPL, Distributions, Random
+effects = @rkppl begin
+    tau[1:2] .~ Exponential.(1)
+    L ~ LKJCholesky(2, 2.0)
+    eachrow(b[1:n, 1:2]) .~ MvNormalCholesky(zeros(2), tau .* L)
+    second = b[index, 2]
+end
+q = prepare_generated(effects(; n=3, index=[2, 3, 3]), (:b, :second))
+bfit = [0.4 -0.5; -1.0 0.3; 1.2 0.8]
+b = ReactiveKernelsPPL.RetainedRows(bfit, [1, 2, missing], [1])
+draw = q((; tau=[1.0, 2.0], L=[1.0 0.0; 0.6 0.8], b), Xoshiro(311))
+@assert draw.b[1:2, 1] == bfit[1:2, 1]
+@assert draw.second == draw.b[[2, 3, 3], 2]
+draw
+```
+
+Both reads of C use the same fresh joint row. Omit `b` to redraw every
+level, including A and B. For a non-centred fit, query its computed `b`
+at the fitted point with `prepare_query`. Apply the map to this physical
+matrix where the design samples `b`. The fitted model's standardized
+coordinates have different conditional laws.
+
+For `MvTDistCholesky(nu, mu, F)`, pass `weights=wfit` to `RetainedRows`.
+Each partially retained row uses its fitted variance multiplier from
+`wfit` in fitted row order. Given that weight, the row is Gaussian with
+mean `mu` and covariance `wfit[i] * F * F'`. A new row draws jointly from
+the Student-t law with one fresh multiplier shared by all columns.
+
 ## Prior draws
 
 `prepare_prior(bound)` draws every unobserved sampled site of a bound model
@@ -143,8 +300,7 @@ q(Xoshiro(7), 4)
   `MixtureModel` or `interval_censored` response. A draw that supplies the
   site's value does not ask, and neither does `prepare_generated(bound, names)`
   when `names` read nothing of it.
-- A generated statement is checked when it is drawn, not when the model
-  lowers: a right side wider than its left side, a law argument outside its
-  domain or a name nothing defines fails that draw with Julia's error.
+- A scale, length or branch can depend on the draw. If the draw fails,
+  `prepare_generated` reports the quantity's name and Julia's error message.
 - The JAX and C++ sources hold the fitted program. They draw no generated
   quantity.

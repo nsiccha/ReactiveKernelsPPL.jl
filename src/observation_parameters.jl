@@ -153,8 +153,8 @@ function _observation_parameter_stmts(r::LikelihoodSpec, stmts::Vector{Expr})
         else
             raw = Symbol(node, :_plate)
             operands = deepcopy(lanes[selected])
-            axes = [Symbol(node, :_axis_, j) for j in eachindex(selected)]
-            for (axis, operand) in zip(axes, operands)
+            axes = Symbol[Symbol(node, :_axis_, j) for j in eachindex(selected)]
+            for (axis, operand) in zip(axes::Vector{Symbol}, operands)
                 push!(result, :($axis = $(GlobalRef(@__MODULE__, :_ppl_parameter_axis))($operand)))
             end
             cell = Expr(:block, LineNumberNode(0, :generator), statements..., node)

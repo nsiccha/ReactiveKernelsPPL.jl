@@ -136,4 +136,37 @@ end
     bound = bind_data(lower_rkppl(scalar, (:s,); mod=@__MODULE__, conditioned=(:y,)), (; s=0.1))
     @test predictive_targets(build_kernel(bound), bound).y.dims == (4,)
 end
+
+@testset "a named scale follows the inferred indices of an absent response" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(t)
+            loc[i] = t[i] .+ a
+        end
+        width = 1.25
+        @plate for i in eachindex(y)
+            y[i] .~ Normal.(loc[i], width)
+        end
+        @plate for i in eachindex(t)
+            z[i] .~ Normal.(loc[i], width)
+        end
+    end
+    lower(data) = lower_rkppl(ast, data; mod=@__MODULE__, conditioned=(:y,))
+    training = (; t=[[0., 1.], [2.]], y=[[0.1, -0.2], [2.1]])
+    fit = bind_data(lower(training), training)
+    for t in (Vector{Float64}[], [[1.]], [[1.], [2., 3., 4.]], [[1.], Float64[], [-3., 4.]])
+        design = (; t)
+        rng = Xoshiro(12)
+        expected = [[rand(rng, Normal(x + 0.5, 1.25)) for x in cell] for cell in t]
+        for bound in (bind_data(lower(design), design; response_cell_ranks=(; y=1)),
+                      bind_data(fit, design))
+            @test bound.n_obs == length(t)
+            @test length(bound.columns[:y]) == length(t)
+            roles = authored_roles(bound)
+            @test :y in roles.observed && :a in roles.fitted && :z in roles.generated
+            draw = prepare_generated(bound, (:z,))
+            @test draw((; a=0.5), Xoshiro(12)).z == expected
+        end
+    end
+end
 end

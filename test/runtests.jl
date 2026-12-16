@@ -8,7 +8,13 @@ using Test
 # Every test file, in execution order. Later files reuse helper functions,
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
+    "test_generated_dependents.jl",
+    "test_mixed_hcat.jl",
+    "test_plate_law_shapes.jl",
+    "test_external_predictive.jl",
     "test_centering_metadata.jl",
+    "test_point_estimate.jl",
+    "test_warmuphmc_fit.jl",
     "test_plate_chart.jl",
     "test_covariance_cholesky.jl",
     "test_cell_dirichlet.jl",
@@ -20,6 +26,7 @@ const _PPL_TEST_FILES = (
     "test_bound_data_aliases.jl",
     "test_input_names.jl",
     "test_plate_local_names.jl",
+    "test_plate_data_locals.jl",
     "test_repeated_data_definitions.jl",
     # These extension tests are self-contained modules and can run without
     # loading the helper definitions of the other package tests.
@@ -104,6 +111,7 @@ const _PPL_TEST_FILES = (
     "test_jax_source.jl",
     "test_jax_matrix_cells.jl",
     "test_cpp_source.jl",
+    "test_cpp_level_axes.jl",
     "test_cut_given_values.jl",
     "test_law_branches.jl",
     "test_jax_plate_layout.jl",
@@ -226,6 +234,7 @@ const _PPL_TEST_FILES = (
     "test_mixture_builtin_numeric_ports.jl",
     "test_gaussian_constructor_domains.jl",
     "test_repeated_observed_arguments.jl",
+    "test_omitted_submodel_responses.jl",
     "test_nested_broadcast_replanning.jl",
     "test_scoped_submodels.jl",
     "test_submodel_return_values.jl",
@@ -391,6 +400,7 @@ const _PPL_TEST_FILES = (
     "test_array_cell_rows.jl",
     "test_cell_broadcast_arrays.jl",
     "test_plate_link_folding.jl",
+    "test_gathered_link_folding.jl",
     "test_cell_index_gathers.jl",
     "test_dotted_cell_gather_footprints.jl",
     "test_cell_composed_gathers.jl",
@@ -414,6 +424,7 @@ const _PPL_TEST_FILES = (
     "test_structural_cache.jl",
     "test_absent_observations.jl",
     "test_frozen_definitions.jl",
+    "test_frozen_matrices.jl",
     "test_lowering_cache.jl",
     "test_bound_data_reuse.jl",
     "test_bind_time_normalizers.jl",

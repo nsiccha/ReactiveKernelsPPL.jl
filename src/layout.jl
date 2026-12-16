@@ -1273,6 +1273,14 @@ function _coefficient_groups(layout::LayoutTable)
     return groups
 end
 
+function _constrain_segment(e, T, seg)
+    out = Vector{_entry_eltype(e, T)}(undef, length(seg))
+    for (k, x) in enumerate(seg)
+        out[k] = _constrain_elt(e, convert(T, x), k)
+    end
+    return out
+end
+
 # One predictor's constrained coefficient vector from its entries:
 # identity runs copy through, interval runs constrain per element.
 function _constrain_coefficient(entries::Vector{LayoutEntry}, u)
@@ -1287,7 +1295,9 @@ function _constrain_coefficient(entries::Vector{LayoutEntry}, u)
         if e.transform === :identity
             append!(out, convert.(T, seg))
         else
-            append!(out, [_constrain_elt(e, convert(T, x), k) for (k, x) in enumerate(seg)])
+            for (k, x) in enumerate(seg)
+                push!(out, _constrain_elt(e, convert(T, x), k))
+            end
         end
     end
     return out
@@ -1305,7 +1315,7 @@ function _scope_namedtuple(items)
         end
         push!(groups[name::Symbol], (Base.tail(path), value))
     end
-    values = map(names) do name
+    values = map!(Vector{Any}(undef, length(names)), names) do name
         group = groups[name]
         leaves = filter(item -> isempty(first(item)), group)
         if !isempty(leaves)
@@ -1318,9 +1328,12 @@ function _scope_namedtuple(items)
     return NamedTuple{Tuple(names)}(Tuple(values))
 end
 
+_draw_namedtuple(pairs) =
+    NamedTuple{Tuple(Symbol[first(p) for p in pairs])}(Tuple(Any[last(p) for p in pairs]))
+
 function _scoped_draw_values(layout::LayoutTable, pairs)
     isempty(layout.name_paths) &&
-        return NamedTuple{Tuple(first.(pairs))}(Tuple(last.(pairs)))
+        return _draw_namedtuple(pairs)
     return _scope_namedtuple(Any[(get(layout.name_paths, name, (name,)), value)
         for (name, value) in pairs])
 end
@@ -1351,7 +1364,7 @@ function _flat_draw_values(layout::LayoutTable, nt::NamedTuple)
             (value = _cell_latent_flat(layout, name, value))
         push!(pairs, name => value)
     end
-    return NamedTuple{Tuple(first.(pairs))}(Tuple(last.(pairs)))
+    return _draw_namedtuple(pairs)
 end
 
 # Bounds read the same constrained values and ordinary definitions as the
@@ -1496,13 +1509,13 @@ function constrain(layout::LayoutTable, u::AbstractVector{<:Real}, discrete::Nam
             push!(seen_coef, p)
             push!(pairs, p => _constrain_coefficient(coef_groups[p], u))
         elseif e.kind === :plate
-            v = _entry_eltype(e, T)[_constrain_elt(e, convert(T, x), k) for (k, x) in enumerate(seg)]
+            v = _constrain_segment(e, T, seg)
             push!(pairs, e.name => v)
         elseif e.kind === :scan
             push!(pairs, e.name => (isempty(e.scan_blocks) ? Vector{T}(seg) :
-                vcat([_entry_eltype(b, T)[_constrain_elt(b, convert(T, u[i]))
-                    for i in b.offset:(b.offset + b.size - 1)]
-                    for b in e.scan_blocks]...)))
+                vcat((_untyped(collect)(_entry_eltype(b, T),
+                    (_constrain_elt(b, convert(T, u[i])) for i in b.offset:(b.offset + b.size - 1)))
+                    for b in e.scan_blocks)...)))
         elseif e.kind === :vector
             push!(pairs, e.name => _vector_constrain(e, seg))
         elseif e.kind === :array && _is_lkj_stack(e.transform)
@@ -1510,15 +1523,15 @@ function constrain(layout::LayoutTable, u::AbstractVector{<:Real}, discrete::Nam
         elseif e.kind === :array && _is_slice_transform(e.transform)
             push!(pairs, e.name => _array_slices_constrain(e, seg))
         elseif e.kind === :array && haskey(layout.cell_latents, e.name)
-            v = _entry_eltype(e, T)[_constrain_elt(e, convert(T, x), k) for (k, x) in enumerate(seg)]
+            v = _constrain_segment(e, T, seg)
             push!(pairs, e.name => _cell_latent_nested(layout, e.name, v))
         elseif e.kind === :array
-            v = _entry_eltype(e, T)[_constrain_elt(e, convert(T, x), k) for (k, x) in enumerate(seg)]
+            v = _constrain_segment(e, T, seg)
             push!(pairs, e.name =>
                 (length(e.dims) == 1 ? v : reshape(v, e.dims...)))
         elseif e.kind === :cholesky_corr
             L = lkj_chol_constrain(seg, _lkj_dim(e.size))
-            push!(pairs, e.name => (_is_upper_lkj(e.transform) ? permutedims(L) : L))
+            push!(pairs, e.name => (_is_upper_lkj(e.transform) ? _untyped(permutedims)(L) : L))
         else
             v = _constrain_elt(e, convert(T, only(seg)))
             push!(pairs, e.name => v)
@@ -1758,7 +1771,8 @@ end
 _vector_constrain(e::LayoutEntry, seg) =
     e.transform === :identity ? Vector{_host_eltype(seg)}(seg) :
     e.transform === :ordered ? ordered_constrain(seg) :
-    e.transform === :exp ? _host_eltype(seg)[_constrain_value(:exp, _host_real(x)) for x in seg] :
+    e.transform === :exp ? _untyped(collect)(_host_eltype(seg),
+        (_constrain_value(:exp, _host_real(x)) for x in seg)) :
     simplex_constrain(seg)
 _vector_unconstrain(e::LayoutEntry, v) =
     e.transform === :identity ? Vector{_host_eltype(v)}(v) :
@@ -2022,6 +2036,13 @@ end
 function _array_dim_read(plan::StructuralPlan, tests, d, value::Int)
     d isa Int && return d
     d isa Symbol && haskey(plan.columns, d) && !(plan.columns[d] isa Integer) && return value
+    if _is_axis_dim(d) && d.args[3] == 2 && !haskey(plan.columns, d.args[2])
+        m = _find_matrix(plan, d.args[2])
+        if m !== nothing
+            read = _matrix_width(m, plan.columns, (c, _) -> _read_size(c, 2))
+            return _checked_read(tests, read, value)
+        end
+    end
     return _checked_read(tests, _array_axis_read(d), value)
 end
 

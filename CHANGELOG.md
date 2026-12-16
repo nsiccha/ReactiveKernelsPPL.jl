@@ -16,16 +16,264 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.22
+## 0.2.53
 
 - A statement that reads a name before the model assigns it is refused again
   when `conditioned` names it, as Julia's `UndefVarError` would be (decision
   `1c6l3c5`): `ys ~ LogDensity(f, m)` above `ys = log.(raw)` with
   `conditioned = (:ys,)` fails with "reads `ys` before line … defines it".
-  From 0.2.10 to 0.2.21 that model lowered and observed `log.(raw)`, as if the
+  From 0.2.10 to 0.2.52 that model lowered and observed `log.(raw)`, as if the
   assignment came first. A conditioned name that the model only declares with
   `~` or `.~` is still an input before it has a value, as in
   `@plate for i in eachindex(y)` with `y[i] .~ …` (0.2.10).
+
+## 0.2.52
+
+`generated_sampled_sites(source)` lists the generated draws in author order,
+including omitted responses and dotted submodel sites. It excludes definitions
+so callers can reuse the draws and recompute only the outputs they need.
+
+## 0.2.51
+
+`authored_roles` now lists every observed column of a joint response in
+authoring order. For example, `eachrow(hcat(y1, y2))` contributes both
+`:y1` and `:y2` to `observed` before and after binding data.
+
+## 0.2.50
+
+`generated_dependents(source, sites)` lists which generated quantities
+read one or more specified draws. It follows both definitions and later
+draws without running the generator. Names follow the author order and
+submodel paths of `authored_roles`.
+
+## 0.2.49
+
+When a model defines `rate = exp.(eta)` and observes
+`count .~ Poisson.(rate[group])`, the likelihood now reads `eta[group]`
+on the log scale. A log rate of −800 keeps its finite contribution for a
+positive count. Overflow of the rate or a positive infinite log rate gives
+a log density of `-Inf`. Queries for `rate` still return the exponentiated
+values. The same indexing rule applies to other supported elementwise
+inverse links, including `logistic.(eta)` for Bernoulli probabilities.
+
+## 0.2.48
+
+- `ReactiveKernelsPPL.point_estimate(plan, Optim.LBFGS(); initial, objective=:map)`
+  fits named parameters on the model scale and returns the log score and
+  original solver result. Use `:mle` for likelihood alone. Both the estimator
+  and `prepare_query` / `prepare_query_ad` accept prior and likelihood weights
+  such as `(prior = 1.0, likelihood = 2.0)`. These scores omit the sampler's
+  log Jacobian.
+
+## 0.2.47
+
+- With `prepare_generated(bound; with_logdensity=true)`, each call returns
+  the usual draw under `values` and the joint log density of the choices
+  it sampled under `logdensity`. Selecting output names still counts each
+  newly drawn dependency once. The default result and fitted density stay
+  the same.
+
+## 0.2.46
+
+Freezing an alias such as `m = prior_x` now keeps the saved `m` when new
+data changes `prior_x`. Other uses of `prior_x` see the new data.
+`prepare_query` and `prepare_sampler` can reuse the fit build. For direct
+`ReactiveKernels.prepare`, use `build_kernel` on the frozen binding and
+pass its columns and frozen values. Apply graph edits to that build.
+
+## 0.2.45
+
+- For flat responses such as `y .~ MyLaw.(a, b)`, `prepare_predictive` and
+  `predictive_draws(fit, rng)` use the caller's `sampling_draw(rng, d::MyLaw)`
+  method. The constructor can take shared or entry-specific numeric arguments.
+  `predictive_laws` returns the caller's laws.
+
+## 0.2.44
+
+When a prediction design omits `y`, a plate over `eachindex(y)` now binds
+`y[i] .~ Normal.(loc[i], width)` with a named shared scale just as it does
+with a literal scale. The scale column follows the row count inferred from
+`loc`, including when rebinding a fit to a different number of rows.
+
+## 0.2.43
+
+When Julia shape checks run a positional child `@kernel` in a retained
+`@plate`, the first ordinary query preparation can reuse matching pure
+data-only calls and gathers. Sampled inputs stay live. Each `bind_data`
+starts fresh. This requires ReactiveKernels 0.2.44 or later.
+
+## 0.2.42
+
+`prepare_generated` and `prepare_prior` now resolve bare `mean(x)`, `std(x)`
+and `var(x)` when drawing from live data, including inside plate cells.
+Rebinding uses the new column unless the definition was frozen.
+
+## 0.2.41
+
+`jax_source(built, plan; cells)` now reads matrix locations and log-scales
+stored as one flat row per plate member. It checks both dimensions of each
+matrix and packs the entries in Julia column order, including when members
+have different column counts. This fixes an `IndexError` when evaluating a
+chart whose log-scale broadcasts over a prepared matrix.
+
+## 0.2.40
+
+`jax_source` now exports dotted array draws inside a plate whose distribution
+arguments read sampled values at the current index. For example, the scale
+in `beta[i][1:2] .~ Normal.(0.0, [1.0, r[i]])` can depend on a draw `r[i]`.
+The draw's dimensions still come from data. Both plain and charted models
+recompute the arguments when the parameters change.
+
+**Breaking:** When a latent plate iterates over an observation axis such
+as `eachindex(y)`, the exported `prepare_data` now derives the plate length
+from `y`. If you supplied the internal `_rkppl_cells_<name>` argument for
+that axis, omit it when you regenerate the module.
+
+## 0.2.39
+
+`prepare_generated` and `prepare_prior` now use frozen definitions for
+distribution arguments and array dimensions. A saved fit can omit training
+inputs used only by those definitions, even when selecting a single site
+inside a submodel. Binding checks broadcast dimensions against the same
+frozen values when replacement data is present.
+
+## 0.2.38
+
+- Moves the `ReactiveKernels` and `ReactiveKernelsDistributionKernels` source
+  pins across `Project.toml`, `test/Project.toml` and `docs/Project.toml` from
+  `ce6167a7e` (RK 0.2.25 / DK 0.1.35) to `1a1d12b4d` (RK 0.2.30 / DK 0.1.36) and
+  raises the `ReactiveKernels` 0.2-line compat floor to `0.2.27` (`0.1.694`
+  stays compatible on the 0.1 line).
+- With `ReactiveKernels` 0.2.27, `prepare_sampler` with default bound
+  least-squares statistics keeps the authored product for lazy or custom
+  `AbstractMatrix` designs (and their adjoints) without calling `getindex` or
+  densifying, while array-backed designs keep least-squares statistics.
+- Also brings in `ReactiveKernels` 0.2.26 (eliding proved-safe JAX domain
+  checks through copies and products under scale guards), 0.2.28 (construction
+  and gradient-preparation invalidation immunity when packages add `Base`
+  methods) and 0.2.29–0.2.30 / `ReactiveKernelsDistributionKernels` 0.1.36
+  (C++ `sign(x)`, Normal log-scale far tail and `enumerate`/`get!`
+  first-position dictionaries).
+- Updates `test/test_custom_bound_arrays.jl` to exercise linear-Gaussian
+  `prepare_sampler` with default statistics enabled for both a zero-`getindex`
+  custom operator and a tall linear adjoint, checking zero scalar reads and
+  agreement of values and Enzyme reverse gradients against dense references.
+
+## 0.2.37
+
+`KernelBuildCache` again reuses construction instructions for direct calls
+inside generated `@recipe` assignments. Each build uses the current Julia
+function or child kernel, and a supplied input still takes precedence.
+
+## 0.2.36
+
+- A named design such as `X = hcat(A, x)` accepts data matrices alongside
+  vectors, including when a submodel reads `X`. Each matrix contributes
+  all its columns in order. Rebinding with a different width updates
+  coefficients sized by `axes(X, 2)`.
+
+## 0.2.35
+
+- `frozen_values(bound, :X)` now saves a named matrix built at binding
+  from `X = hcat(a, b)`. Rebinding can omit columns used only to build
+  `X`. A column also read directly still takes its current value, including
+  when passed to a prepared query at each call.
+
+## 0.2.34
+
+- Lowering now recognizes a named matrix such as `X = hcat(a, b)` when
+  its only use is a data-only call in a broadcast predictor. For example,
+  `center = center_of(X)` can supply the scalar offset in
+  `mu = center .+ beta .* x`.
+
+## 0.2.33
+
+- `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps
+  the conditioned model with the sampler results and completion report.
+  `restore_draws(fit, (:name,))` reads parameters and definitions by name.
+  `predictive_draws(fit, rng)` simulates responses. Both preserve the
+  original chain indices and draw counts.
+
+## 0.2.32
+
+Binding preserves the observation axis of a data-only broadcast nested in
+a parameter-dependent column. For example, `m = v[1] .* hypot.(loc, x)`
+now computes the inner broadcast once per binding and uses it for each draw.
+
+## 0.2.31
+
+- Fixed a binding error for dotted observations such as
+  `y[i] .~ LogDensity.(score, mu[i], scale)` inside a `@plate`. Shape checks
+  preserve the constructor's module and still check each argument against
+  the observation's axes.
+
+## 0.2.30
+
+Queries from `prepare_generated` accept
+`member_rng = (site, i) -> streams[site][i]`. Giving each plate member its
+own stream keeps its draws reproducible when another member's array changes
+length. Omit the keyword or return `nothing` to use the shared stream.
+
+## 0.2.29
+
+- A submodel may sample an omitted, unconditioned response argument with
+  `~` or `.~`. For example, with `members[i] ~ sensor(x[i], y[i])`,
+  `prepare_generated(bound, (Symbol("members.z"),))` can draw a local `z`
+  without `y` when its dependencies are available. Conditioning on `y`
+  still retains the fitted parameters.
+
+## 0.2.28
+
+- Lowering now reports an undefined name required by a generated statement
+  and identifies the quantity that reads it. Binding checks the known axes
+  of a generated `.~` against its declared dimensions.
+- **Breaking:** When a generated quantity fails at draw time, for example
+  because of a negative scale, `prepare_generated` now raises `ArgumentError`
+  with the quantity's name and Julia's original message. Update code that
+  catches the original exception type. A plate or scan reports the arrays
+  it draws together. Checks that depend on the draw stay at draw time.
+
+## 0.2.27
+
+`prepare_generated` accepts `ReactiveKernelsPPL.RetainedRows` at a generated
+`eachrow` site. Keep selected columns of matching rows and draw the others
+conditionally under a multivariate normal or Student-t law. New rows get
+fresh joint draws. Partially retained Student-t rows use fitted variance
+weights.
+
+## 0.2.26
+
+- Fixes kernel construction for a full response with a computed, identity-linked
+  scale, including Beta regression with a concentration returned by a submodel.
+  Only indexed responses check whether a plate already selected the requested rows.
+
+## 0.2.25
+
+Model values accept filtered and nested comprehensions again. For example,
+`[x[i] for i in 1:n if i > 1]` skips the first entry and
+`[x[i] * x[j] for i in 1:n for j in 1:i]` returns a vector in Julia's
+iteration order. A generator passed to a function stays lazy, so the
+function can stop without evaluating the remaining entries.
+
+## 0.2.24
+
+The C++ sampler now reads `levels(g)` from plain numeric input vectors at
+run time. A grouped effect such as `z[1:length(levels(g))]` can use
+the same entry when the labels or the number of groups change.
+
+## 0.2.23
+
+- Mixtures of `Normal` components now promote integer and `Float32`
+  locations, scales and observations at the density call. A marginalized
+  integer can supply a component's location while retaining its integer
+  type in posterior states and draws.
+
+## 0.2.22
+
+`build_kernel` now accepts a model input named `subject` when a repeated
+submodel observes ragged arrays. When several distribution parameters
+varied by group, the generated code used `subject` for an intermediate
+result and ReactiveKernels rejected the assignment.
 
 ## 0.2.21
 

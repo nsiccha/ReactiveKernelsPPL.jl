@@ -254,7 +254,7 @@ function _integer_cell_expr(ex, dependent, elementwise, localvalue, operand)
                 body = _substitute_expr(body, :($name[$(first(params))]), localvalue(name))
             end
         end
-        for (param, arg) in zip(params, args)
+        for (param, arg) in zip(params, args::Vector{Any})
             body = _substitute_name(body, param, scalar(arg))
         end
         return body
@@ -316,7 +316,7 @@ function _integer_score_plate(plan, added, table, x, roots, statements, prior, l
     for st in statements
         n = _assigned_name(st)
         _symbol_in(n, needed) && _symbol_in(n, dependent) && !_symbol_in(n, roots) || continue
-        flat = length(roots) > 1 && _gibbs_reads(st.args[2], Set(roots[2:end]))
+        flat = length(roots) > 1 && _gibbs_reads(st.args[2], Set{Symbol}(Base.tail(roots)))
         lane(a) = operand(flat && !(a isa Number) ?
             :($(GlobalRef(@__MODULE__, :_integer_shaped_operand))($a, $dims)) : a)
         rhs = _integer_cell_expr(st.args[2], dependent, elementwise, localvalue, lane)
@@ -335,7 +335,7 @@ function _integer_score_plate(plan, added, table, x, roots, statements, prior, l
         end
         push!(scores, Expr(:(=), localvalue(n), rhs))
     end
-    total = _sum_terms(map(localvalue, terms))
+    total = _sum_terms(Any[localvalue(t) for t in terms])
     component_lanes, component_params = Any[], Symbol[]
     if shared
         # Work that depends only on the candidate (such as its prior or
@@ -482,7 +482,7 @@ _integer_linear_index(dims::Tuple{Vararg{Int}}, idx...) = LinearIndices(dims)[id
 function _integer_access_map(statements, roots, dependent, positions, dims)
     accesses = Dict{Symbol,_IntegerAccess}()
     accesses[first(roots)] = _IntegerAccess(:direct, nothing, true)
-    for f in roots[2:end]
+    for f in Base.tail(roots)
         accesses[f] = _IntegerAccess(:flat, nothing, true)
     end
     for st in statements
@@ -584,7 +584,7 @@ function _integer_ref_access(base, idxs, accesses, dependent, positions, dims)
         if length(idxs) == 1
             return acc_of(idxs[1])
         end
-        dep_pos = findall(a -> !free(a), idxs)
+        dep_pos = Int[i for i in eachindex(idxs) if !free(idxs[i])]
         length(dep_pos) == 1 || return nothing
         k = only(dep_pos)
         all(i -> i == k || idxs[i] isa Integer, eachindex(idxs)) || return nothing
@@ -878,7 +878,7 @@ function _integer_array_marginal_program(plan, p, def)
     owner_vars = Dict{Symbol,Any}()
     owner_by_expr = Dict{Any,Any}()
     if fast_one_to_one
-        masses = [Symbol(:_ppl_array_mass_, x, :_, k) for k in 0:length(likelihoods)]
+        masses = Symbol[Symbol(:_ppl_array_mass_, x, :_, k) for k in 0:length(likelihoods)]
         score(k; kwargs...) = _integer_score_plate(plan, added, Symbol(masses[k+1], :_components),
             x, roots, statements, plates[:prior], likelihoods[1:k], dependent, elementwise,
             dims, support, values, value, shared; kwargs...)
@@ -895,7 +895,7 @@ function _integer_array_marginal_program(plan, p, def)
             :($(Symbol(:_ppl_integer_element_, x)) = (; values = plate($values) do value
                 value
             end, probabilities = $probabilities)))
-        points = [:(plate($(masses[k+1]), $(masses[k])) do current, previous
+        points = Expr[:(plate($(masses[k+1]), $(masses[k])) do current, previous
             previous == -Inf ? -Inf : current - previous
         end) for k in eachindex(order)]
         isempty(points) || push!(added, :($pointwise_name = ($(points...),)))

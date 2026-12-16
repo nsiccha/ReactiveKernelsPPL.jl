@@ -3,8 +3,8 @@
 # The graph computes, for every observation, the arguments of the law it is
 # drawn from: a value of the parameters and the design like any other, with
 # no randomness in it. The draw happens at the query boundary, in ordinary
-# Julia: the Distributions.jl extension builds each observation's law from
-# those arguments and `rand(rng, law)` draws it (user decision
+# Julia: `sampling_draw` draws each reconstructed law. For built-ins the
+# Distributions.jl extension uses `rand(rng, law)` (user decision
 # `ReactiveKernels:snag.predictive-rng-f-f51c6561/decisions/2026-10-21T10-08-19-848-05ameuz`,
 # option 1; generation may reuse Distributions.jl, principle `0vu7yfd`).
 # No RNG enters an RK kernel, and the sampler's coordinates, density and
@@ -57,7 +57,7 @@ end
 # names such a branch. Both arms are one law, so a reader of the cell's law
 # takes the link-space arm: it holds wherever the cell does, and it is the
 # cell a predictor per row has.
-_converted_cell_arguments(params, lanes) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
+_converted_cell_arguments(params::Vector, lanes::Vector) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
     if p isa Symbol && _is_converted_name(_cell_argument_name(lane)))
 _link_space_arms(ex, converted::Set{Symbol}) = ex
 function _link_space_arms(ex::Expr, converted::Set{Symbol})
@@ -176,6 +176,37 @@ function _law_statement(r::LikelihoodSpec, stmts::Vector{Expr})
     return Expr(:(=), _law_name(r.label), plate_call)
 end
 
+# A flat dotted observation has one event per entry. Use the same test for
+# a draw method as generation, preserving the caller's constructor binding.
+function _external_predictive_constructor(plan, p)
+    p.args.broadcast && !_cell_broadcast_observation(plan, p.name) || return nothing
+    get(p.args, :observation, p.name) === p.name || return nothing
+    _external_call(p.args) || return nothing
+    head = _external_constructor(p.args)
+    _is_constructor_head(head) || return nothing
+    ctor = _call_head_value(head)
+    return ctor isa Type && _supplies_draw(ctor) ? ctor : nothing
+end
+
+# Reuse the density's argument lanes before it adds the presence mask. As
+# for built-ins, replace the response by a singleton anchor. Only numeric
+# columns cross a vectorized cut, in positional then keyword order. Keep
+# the names in the target so even a keyword named `law` is unambiguous.
+function _external_law_statement(name, inputs, args, keywords)
+    lanes = copy(inputs)
+    lanes[1] = :(fill(false, 1))
+    values = Any[args..., (kw.args[end] for kw in keywords)...]
+    isempty(values) && push!(values, _dovar(1)) # shape for a zero-argument law
+    fields = _law_fields(Expr(:call, :external, values...))
+    plate = _plate_closure(lanes, Expr[Expr(:tuple, fields...)])
+    return Expr(:(=), name, plate)
+end
+
+function _external_law_builder(::Type{D}, ::Val{N}, ::Val{K}) where {D,N,K}
+    return args -> D(ntuple(i -> args[i], Val(N))...;
+        NamedTuple{K}(ntuple(i -> args[N + i], Val(length(K))))...)
+end
+
 # A dotted `@plate` cell draws one array per index only when its response
 # holds arrays: the bound value, or, for a response the binding leaves
 # absent, the value the built program types it as (`_absent_typed_as`).
@@ -287,14 +318,12 @@ function _predictive_statement(points::Vector{Pair{Symbol,Any}},
 end
 
 _ppl_predictive_unsupported(names::Tuple) = throw(ContractValidationError(
-    "[query] predictive draws cover responses whose density is one RK " *
-    "distribution object (Normal, LogNormal, Student t, Gamma, Poisson, " *
-    "Binomial, …), plain, censored or truncated, observed through a flat, " *
-    "ranged or in-cell plate. This program has no law to draw " *
-    join(names, ", ") * " from. Not covered yet: densities that are not one " *
-    "such object (mixtures, hurdle models, Beta, …), joint multivariate " *
+    "[query] This program has no law to draw " * join(names, ", ") *
+    " from. For a flat caller-owned response like `y .~ MyLaw.(a, b)`, " *
+    "define `sampling_draw(rng, d::MyLaw)` alongside `sampling_logdensity`. " *
+    "Not covered yet: mixtures, hurdle models, Beta, joint multivariate " *
     "observations (`MvNormal` / `MvNormalCholesky` vectors, in a `@plate` " *
-    "cell or whole), caller-owned sampling laws (`LogDensity`), scalar `~` " *
+    "cell or whole), raw `LogDensity`, scalar `~` " *
     "observations and conditioned declarations. Weighted, interval-censored " *
     "and packed (`mi`) responses define no single draw"))
 
@@ -322,17 +351,18 @@ leave its responses absent (a prediction design): the laws read only the
 values the observations' distributions receive, and each draw takes the
 shape the response would have.
 
-The graph computes each observation's law arguments; drawing happens in
-ordinary Julia, so it needs `using Distributions` (the package extension
-that builds each law). Every response's family maps to its Distributions.jl
-law, with `censored` and `truncated` evidence wrapped as RKPPL observes it
-(the clamp law and the renormalized law). Mixtures, weighted,
-interval-censored and packed responses, caller-owned sampling laws and
-conditioned declarations are refused, naming them.
+The graph computes each observation's law arguments. Drawing happens in
+ordinary Julia. Load Distributions for built-in laws, including `censored`
+and `truncated` wrappers. For a flat response `y .~ MyLaw.(a, b)` with
+numeric arguments, define [`sampling_draw`](@ref) on the caller's law type
+alongside `sampling_logdensity`. Each entry gets its own draw even when
+all arguments are shared. Raw `LogDensity`, general mixtures, weighted,
+interval-censored and packed responses and conditioned declarations are
+refused, naming them.
 
 Call the prepared query with a packed point and an explicit random-number
 generator. [`predictive_draws!`](@ref) fills existing response storage, and
-[`predictive_laws`](@ref) exposes the corresponding Distributions laws.
+[`predictive_laws`](@ref) exposes the corresponding laws.
 """
 function prepare_predictive(built, plan::StructuralPlan; on_error = nothing)
     kernel = _prepare_wants(built, plan, predictive_node(built); on_error)
@@ -397,14 +427,27 @@ function predictive_targets(built, plan::StructuralPlan)
         end
         return (kind = :array, dims = size(column), eltype = eltype(column))
     end
-    return NamedTuple{Tuple(names)}(Tuple(targets))
+    builtin = NamedTuple{Tuple(names)}(Tuple(targets))
+    extra = Pair{Symbol,Any}[]
+    for p in plan.external_observations
+        ctor = _external_predictive_constructor(plan, p)
+        ctor === nothing && continue
+        column = plan.columns[p.name]
+        dims = column isa _Absent ? nothing : size(column)
+        n = length(_external_arguments(p.args))
+        keywords = Tuple(kw.args[1] for kw in _external_keywords(p.args))
+        builder = _external_law_builder(ctor, Val(n), Val(keywords))
+        push!(extra, _observation_name(plan, p.name) =>
+            (kind = :array, dims = dims, eltype = eltype(column), builder = builder))
+    end
+    return (; builtin..., extra...)
 end
 
 """
     PredictiveLaws
 
 The laws of one response's entries, shaped like the response
-([`predictive_laws`](@ref)). Indexing builds that entry's Distributions.jl
+([`predictive_laws`](@ref)). Indexing builds that entry's
 law from the arguments the graph computed; nothing is stored per entry.
 """
 struct PredictiveLaws{T,N,S,P} <: AbstractArray{T,N}
@@ -449,7 +492,11 @@ function Base.getindex(L::PredictiveLaws{T,N}, I::Vararg{Int,N}) where {T,N}
     return _entry_law(L.source, I, L.positions)
 end
 
-_entry_law(source, I, positions) = _predictive_law(_law_cell(source, I, positions))
+function _entry_law(source, I, positions)
+    cell = _law_cell(source, I, positions)
+    hasproperty(source, :builder) && return source.builder(Base.tail(values(cell)))
+    return _predictive_law(cell)
+end
 
 # The law plate position entry `I` reads: a ranged response's own position,
 # or Julia's broadcast of the plate's shape over the response's.
@@ -683,7 +730,9 @@ function _response_laws(entry, target)
         return laws
     end
     indices = hasproperty(entry, :indices) ? entry.indices : nothing
-    return PredictiveLaws(entry, target.dims, indices)
+    source = hasproperty(target, :builder) ? (; entry..., target.builder) : entry
+    dims = target.dims === nothing ? _law_shape(entry) : target.dims
+    return PredictiveLaws(source, dims, indices)
 end
 
 # Index `i`'s columns of a response holding one array per index: its plate
@@ -719,7 +768,7 @@ _draws(rng, laws::NamedTuple, targets::NamedTuple) =
 
 # An empty response draws nothing, and keeps its element type.
 _draw(rng, L::AbstractArray, T) = isempty(L) ? Array{T}(undef, size(L)) :
-    [rand(rng, L[I]) for I in CartesianIndices(L)]
+    [sampling_draw(rng, L[I]) for I in CartesianIndices(L)]
 _draw(rng, L::AbstractVector{<:PredictiveLaws}, T) = [_draw(rng, Li, T) for Li in L]
 
 """
@@ -749,7 +798,7 @@ function _draw!(rng, out::AbstractArray, L::AbstractArray)
     size(out) == size(L) || throw(DimensionMismatch("[query] the output has " *
         "shape $(size(out)), the response $(size(L))"))
     for I in CartesianIndices(L)
-        out[I] = rand(rng, L[I])
+        out[I] = sampling_draw(rng, L[I])
     end
     return out
 end

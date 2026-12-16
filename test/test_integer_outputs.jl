@@ -148,12 +148,19 @@ end
     q = prepare_discrete_latents(built,plan)
     value = q(Float64[])
     @test size(value._conditional.y.probabilities) == (2,2,2)
+    @test eltype(value.parameters.values.k) === Int
+    joint = Float64[]
     for state in 1:2
         expected = [w * pdf(Normal(mu,1), yy) for yy in [0.2,1.1],
             (w,mu) in [(0.4,state-1),(0.6,3.0)]]
-        @test value._conditional.y.probabilities[:,:,state] ≈ expected ./ sum(expected;dims=2)
+        masses = sum(expected; dims=2)
+        @test value._conditional.y.probabilities[:,:,state] ≈ expected ./ masses
+        push!(joint, pdf(Bernoulli(0.4), state-1) * prod(masses))
     end
+    @test prepare_query(built,plan,:sampler)(Float64[]) ≈ log(sum(joint))
+    @test vec(value.parameters.probabilities) ≈ joint ./ sum(joint)
     draw = discrete_latent_draws(q,Float64[],Xoshiro(12))
+    @test draw.parameters.k isa Int
     @test draw.parameters.k in 0:1
     @test length(draw.observations.y)==2
 end

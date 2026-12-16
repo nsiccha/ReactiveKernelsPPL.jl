@@ -62,10 +62,16 @@ Validate, assign layout, emit, and evaluate a self-contained `@kernel`
 program for `plan`. `spec` is the `KernelSpec` (callable after `prepare`
 with `have=(:unconstrained, data…)`); `layout` is its
 [`LayoutTable`](@ref) (R10 read API for the sampler side). `program` is the
-generated program the graph evaluates: [`prepare_query`](@ref) accepts any
+generated model program: [`prepare_query`](@ref) accepts any
 bound plan that generates the same program, with other row counts and data
 values or an equivalent lowering in another gensym-created isolation module,
 and refuses one that generates another.
+
+Freezing an alias (`m = x`) gives `m` its own input on `spec` and leaves
+`program` unchanged. Queries on the fit build select that graph automatically.
+For direct `ReactiveKernels.prepare`, build the binding with the desired frozen
+aliases and supply their values alongside its columns. If you edit a graph,
+build with the desired aliases before applying the edits.
 
 Repeated bindings of a retained `@rkppl` model can reuse the construction
 of its most recent eligible program. Each build has fresh public ports and
@@ -103,15 +109,19 @@ _build_kernel_private(plan::StructuralPlan) =
 
 # A bound plan is a finished binding, so its structural analyses are computed
 # once here too, and the ones `bind_data` computed for this plan are reused
-# (`_with_build_structural_cache`). The plan is validated once: `_kernel_definition`
+# (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=true)
-    validate_plan(plan)
+    analysis = public ? plan : _build_analysis_plan(plan)
+    validate_plan(analysis)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    def = _kernel_definition(plan, layout; validated = true)
-    program = _program_identity(def)
+    source = _kernel_expr(analysis, layout; validated = true, aliases = ())
+    ordinary = _declare_alternative_producers(source)
+    program = _program_identity(ordinary)
+    aliases = _frozen_aliases(plan)
+    def = isempty(aliases) ? ordinary : _alias_definition(source, aliases)
     # This build generated `program` from `plan`, so the first query of the
     # build need not generate it again to check it (`_check_built_program`).
     _record_checked_program!(plan, program)
@@ -119,18 +129,93 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
-        return (; spec, layout, program)
+    else
+        owner = _structural_cache(plan).model_builds
+        # A package-image workload prepares its example in that image's evaluation
+        # module. Keep the example graph out of the model's runtime lookup.
+        spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
+            _model_build_spec(owner, def, layout; public) :
+            _fresh_build_spec(def, layout)
     end
-    owner = _structural_cache(plan).model_builds
-    # A package-image workload prepares its example in that image's evaluation
-    # module. Keep the example graph out of the model's runtime lookup.
-    spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
-        _model_build_spec(owner, def, layout; public) :
-        _fresh_build_spec(def, layout)
+    if public && any(d -> d.expr isa Symbol, _definitions(plan))
+        _record_alias_build!(spec, source, aliases)
+    end
     return (; spec, layout, program)
 end
 
 _fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
+
+# Cut only the assignment to a saved name. Its consumers (including further
+# aliases) still read it, and every other use of its source remains live.
+# A materialized column already has an argument. An unmaterialized alias
+# takes the supplied Julia value without a conversion or a shape literal.
+function _alias_inputs(def, aliases)
+    isempty(aliases) && return def
+    names = Set{Symbol}(aliases)
+    sig, body = def.args
+    args = copy(sig.args)
+    supplied = Set{Symbol}()
+    for arg in sig.args[2:end]
+        union!(supplied, _bound_target_names(arg))
+    end
+    statements = Any[]
+    for st in body.args
+        name = _assigned_name(st)
+        if name !== nothing && name in names && st.args[2] isa Symbol
+            name in supplied || push!(args, st.args[1])
+        else
+            push!(statements, st)
+        end
+    end
+    Expr(:(=), Expr(:call, args...), Expr(:block, statements...))
+end
+
+_alias_definition(source, aliases) =
+    _declare_alternative_producers(_alias_inputs(source, aliases))
+
+# Keep the actual definition, including its lexical bindings: the normalized
+# program used for comparison cannot be evaluated. Only a public build that
+# can be rebound across an alias cut needs this record. As with the model
+# owner, retain only the last alternate graph, never a binding or its values.
+mutable struct _AliasBuild
+    const source::Expr
+    const aliases::Tuple
+    const revision
+    const lock::ReentrantLock
+    alternate::Union{Nothing,NamedTuple}
+end
+const _ALIAS_BUILDS = _WeakIdentityTable{_AliasBuild}()
+
+function _record_alias_build!(spec, source, aliases)
+    record = _AliasBuild(source, aliases, kernel_revision(spec), ReentrantLock(), nothing)
+    lock(_ALIAS_BUILDS.lock) do
+        _weak_insert!(_ALIAS_BUILDS, spec.graph, record)
+    end
+end
+
+function _alias_build(built, plan)
+    _has_spec(built) || return built
+    record = lock(_ALIAS_BUILDS.lock) do
+        _weak_lookup(_ALIAS_BUILDS, built.spec.graph)
+    end
+    record === nothing && return built
+    aliases = _frozen_aliases(plan)
+    aliases == record.aliases && return built
+    _check_built_program(built, plan)
+    kernel_revision(built.spec) == record.revision || throw(ContractValidationError(
+        "[query] changing the frozen aliases would discard edits to this graph. " *
+        "Call `build_kernel(plan)` for the new binding and apply the edits there."))
+    spec = lock(record.lock) do
+        alt = record.alternate
+        alt !== nothing && alt.aliases == aliases &&
+            kernel_revision(alt.spec) == alt.revision && return alt.spec
+        def = _alias_definition(record.source, aliases)
+        graph = Base.invokelatest(_fresh_build_spec, def, built.layout)
+        record.alternate = (; aliases, spec = graph, revision = kernel_revision(graph))
+        graph
+    end
+    merge(built, (; spec))
+end
 
 # The program must consist of package code and scalar literals. In particular,
 # a missingness mask, a caller's global or a captured callable gets an ordinary
@@ -269,8 +354,14 @@ function _build_template(def)
     statements = Any[]
     calls = Tuple{Expr,Any}[]
     for stmt in body.args
-        if Meta.isexpr(stmt, :(=), 2)
-            stmt = Expr(:(=), stmt.args[1], _build_call_template(stmt.args[2], calls; nested=false))
+        # _declare_alternative_producers wraps an assignment in @recipe.
+        # Its right-hand side is still a top-level producer call.
+        recipe = Meta.isexpr(stmt, :macrocall, 3) && stmt.args[1] === Symbol("@recipe")
+        assignment = recipe ? stmt.args[3] : stmt
+        if Meta.isexpr(assignment, :(=), 2)
+            lhs, rhs = assignment.args
+            assignment = Expr(:(=), lhs, _build_call_template(rhs, calls; nested=false))
+            stmt = recipe ? Expr(:macrocall, stmt.args[1], stmt.args[2], assignment) : assignment
         end
         push!(statements, stmt)
     end
@@ -594,10 +685,7 @@ _has_spec(built) = built isa NamedTuple && haskey(built, :spec) && built.spec is
 # one made there. A query with runtime `inputs` keeps the caller's build: it
 # derives ports of its own from it.
 function _query_build(built, plan, inputs)
-    _has_spec(built) && inputs isa Tuple && isempty(inputs) || return built
-    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
-    shared === nothing && (shared = _replayed_sampler_spec(built.spec))
-    shared === nothing ? built : merge(built, (; spec = shared))
+    inputs isa Tuple && isempty(inputs) ? _sampler_build(built, plan) : built
 end
 
 _owner_sampler_spec(owner, spec) = nothing
@@ -632,13 +720,14 @@ _kernel_definition(plan, layout; kwargs...) =
 
 # `validated`: the caller has run `validate_plan(plan)` on this plan.
 function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model,
-        validated::Bool = false)
+        validated::Bool = false, aliases = _frozen_aliases(plan))
     def = ReactiveKernels._within_kernel_names(name) do
         Base.invokelatest(_kernel_expr_latest, plan, layout; name, validated)
     end
     # The finishing passes read the model's bindings too (the callee of a
     # call they type): behind the same barrier.
-    return Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
+    source = Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
+    return _alias_inputs(source, aliases)
 end
 
 function _finished_kernel_expr(plan::StructuralPlan, def::Expr)
@@ -650,6 +739,13 @@ function _finish_kernel_expr(plan, def)
     def = _elide_named_location_aliases(plan, def)
     def = _pointwise_arithmetic_plates(plan, def)
     _name_plate_cells(def, _location_value_aliases(plan, def))
+end
+
+# Factor and conditional queries record the separate density events and
+# choose which of them to aggregate. They need the same frozen inputs.
+function _density_kernel_expr(plan, layout, sites)
+    def = _kernel_expr_latest(plan, layout; density_sites = sites)
+    _alias_inputs(_finish_kernel_expr(plan, def), _frozen_aliases(plan))
 end
 
 function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
@@ -1680,7 +1776,7 @@ _bound_target_names(x::Symbol) = Symbol[x]
 function _bound_target_names(x::Expr)
     Meta.isexpr(x, :(::), 2) && x.args[1] isa Symbol && return Symbol[x.args[1]]
     Meta.isexpr(x, :tuple) || return nothing
-    parts = map(_bound_target_names, x.args)
+    parts = Union{Nothing,Vector{Symbol}}[_bound_target_names(a) for a in x.args]
     any(isnothing, parts) && return nothing
     return reduce(vcat, parts; init = Symbol[])
 end
@@ -2088,7 +2184,7 @@ function _predictor_plate_addition(plan::StructuralPlan, pred::PredictorSpec,
         if _response_uses_predictor(r, pred.name)])
     length(located) == 1 || return false
     n = only(located)
-    axes = map(pred.terms) do t
+    axes = map!(Vector{Any}(undef, length(pred.terms)), pred.terms) do t
         t.kind === InterceptTerm && return Any[]
         t.kind in (OffsetTerm, FactorTerm) && length(t.columns) == 1 &&
             return _value_axes(plan, only(t.columns); data_axes = true)
@@ -2570,8 +2666,8 @@ function _response_rows_anchors(plan::StructuralPlan, r::LikelihoodSpec)
         reads = _response_reads(plan, r, perobs)
         values = r.range isa Expr ?
             _response_reads(plan, _with(r; range = nothing), perobs) : reads
-        return Any[head; [_column_anchor(plan, c)
-            for c in sort!(collect(setdiff(reads, (r.response,)))) if c in values]]
+        return Any[head, (_column_anchor(plan, c)
+            for c in sort!(collect(setdiff(reads, (r.response,)))) if c in values)...]
     end
     r.range isa Expr && return Any[_selection_anchor(plan, r)]
     r.mi_jobs === nothing && haskey(plan.columns, r.response) &&
@@ -2675,7 +2771,13 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             present = Symbol(:_ppl_external_present_, p.name)
             push!(selection, :($present = $(Expr(:ref, mask, observation.args[2:end]...))))
         end
-        ps = _external_density_statements(p; observation=selected, present)
+        public_name = _observation_name(plan, p.name)
+        law = _external_predictive_constructor(plan, p) === nothing ? nothing : _law_name(p.label)
+        ps = _external_density_statements(p; observation=selected, present, law)
+        if law !== nothing
+            columns = GlobalRef(@__MODULE__, :_ppl_law_columns)
+            push!(laws, public_name => :($columns($law, $(QuoteNode(p.name)))))
+        end
         # Select the authored observation axis before entering a grouped
         # cell. Its inner observations must not reuse those outer indices.
         append!(stmts, selection)
@@ -2684,7 +2786,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         _hidden_state_entry!(stmts, latents, uncovered_latents, plan, p)
         push!(terms, Symbol(:_ppl_prior_, p.name))
         # An undotted observation is one whole-event density.
-        push!(points, _observation_name(plan, p.name) => Symbol(
+        push!(points, public_name => Symbol(
             p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
     end
     observed = _density_selection(plan, n -> n in plan.conditioned)
@@ -2890,7 +2992,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         argument_node::Symbol = :_ppl_unused_observation_arguments,
         pointstmts = Expr[], pointvalue = pw, law::Union{Nothing,Symbol} = nothing,
         selection::Union{Nothing,LikelihoodSpec} = nothing)
-    k = findall(st -> Meta.isexpr(st, :(=), 2) && st.args[1] == :($node::Float64), stmts)
+    k = _untyped(findall)(st -> Meta.isexpr(st, :(=), 2) && st.args[1] == :($node::Float64), stmts)
     (length(k) == 1 && stmts[only(k)].args[2] == :(sum($pw))) ||
         throw(ContractValidationError("[generator] $what have no summed " *
             "pointwise plate to run per index"))
@@ -3110,14 +3212,16 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             _cell_value_types!(argument_cell, Set{Symbol}(aliases[v::Symbol] for v in sub))
             grouped_node = Symbol(argument_node, :_groups)
             push!(result, :($grouped_node = $(groupplate_on(sub, argument_cell, groupvalue))))
-            project(field) = nested ? :(plate($grouped_node) do group
-                subject = plate(group) do argument
+            function project(field)
+                entries = nested ? :group : grouped_node
+                column = :(plate($entries) do argument
                     getproperty(argument, $(QuoteNode(field)))
-                end
-                subject
-            end) : :(plate($grouped_node) do argument
-                getproperty(argument, $(QuoteNode(field)))
-            end)
+                end)
+                nested || return column
+                # Unlike a do-block argument, an assignment can capture a model name.
+                projected = ReactiveKernels._kernel_gensym(:_ppl_subjects)
+                return plate_expr((grouped_node,), (:group,), :($projected = $column), projected)
+            end
             arguments = [field => (grouped(value) ?
                 (length(fields) == 1 ? grouped_node : project(field)) : value)
                 for (field, value) in arguments]
@@ -3508,7 +3612,7 @@ function _response_likelihood_stmts(r::LikelihoodSpec, plan::StructuralPlan)
             _response_rows(plan, r) > 0 && !_has_observed_response(plan, r)
         obs = _observation_axes(plan)
         shape = obs !== nothing && hasproperty(obs, :domains) ?
-            length.(obs.domains[r.label]) :
+            _untyped(broadcast)(length, obs.domains[r.label]) :
             r.range isa Expr ? size(_selected_response_column(plan, r)) : size(plan.columns[r.response])
         stmts = Expr[
         :($(_pw_name(r.label)) = zeros($shape)),
@@ -3905,7 +4009,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # masks, packed rows, ranges and arrays per index have no membership
     # plate, and the query refuses them by name.
     memberships = if _mixture_memberships(r, plan)
-        member_terms = threaded === nothing ? terms : map(1:K) do k
+        member_terms = threaded === nothing ? terms : map!(Vector{Expr}(undef, K), 1:K) do k
             kind = r.evidence.kind === :truncated ? :truncation_window : r.evidence.kind
             evidence = _wrap_evidence!(r, plan, pre, inputs, densities[k];
                 cdf=b -> component_tail(k, b, false),
@@ -3953,7 +4057,7 @@ function _mixture_graph_component_call(component, inputs, y)
         # Owned distribution kernels use Float64 ports, just like scalar
         # priors. Promote only at this endpoint boundary: the authored
         # inputs and caller-owned graph components retain their types.
-        ports = _float64_port.(ports)
+        ports = Any[_float64_port(p) for p in ports]
         y = _float64_port(y)
         head = component.builtin::Symbol
         family = _PARAM_FAMILIES[head]
@@ -4054,7 +4158,10 @@ function _mixture_component_lpdf(f::LikelihoodFamily, r::LikelihoodSpec,
     if f === GaussianFam
         s = _scale_use_plate_arg(r, plan, pre, r.mixture_scales[k], klab)
         sv = _thread_ref!(inputs, s)
-        return :($sv > 0 ? normal($v, $sv).logpdf($yv) : -Inf)
+        # Promote only the Normal endpoint's inputs. Other readers of an
+        # integer location (including the state draw) keep the integer.
+        density = _family_logpdf_expr(law, (v, sv), yv)
+        return :($sv > 0 ? $density : -Inf)
     end
     aux = f === GammaLogFam ? :shape : f === BetaLogitFam ? :precision : :phi
     aux_port, aux_value = _scale_coordinate!(pre, r, plan, law, aux, r.mixture_scales[k], klab)
@@ -4528,7 +4635,12 @@ _is_plate_do(ex) = Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
 
 _name_plate_cells(x, aliases) = x
 function _name_plate_cells(ex::Expr, aliases)
-    ex = Expr(ex.head, Any[_name_plate_cells(a, aliases) for a in ex.args]...)
+    args = ex.args
+    ex = Expr(ex.head)
+    resize!(ex.args, length(args))
+    for i in eachindex(args)
+        ex.args[i] = _name_plate_cells(args[i], aliases)
+    end
     _is_plate_do(ex) || return ex
     return _name_plate_cell(ex, (p, input) ->
         _cell_argument_name(input isa Symbol ? get(aliases, input, input) : input))
@@ -4609,7 +4721,7 @@ function _name_plate_cell(ex::Expr, choose)
             Symbol[a for a in params.args if a isa Symbol]),
         filter(!_is_dovar, params.args))
     names = Dict{Symbol,Symbol}()
-    for (p, input) in zip(params.args, inputs)
+    for (p, input) in zip(params.args, inputs::Vector{Any})
         _is_dovar(p) || continue
         base = choose(p, input)
         base === nothing && continue
@@ -4899,8 +5011,8 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     port(value) = owned ? _float64_port(value) : value
     bindings = map(p -> first(values[p]) =>
         (p in unported ? last(values[p]) : port(last(values[p]))), law.ports)
-    object = if first.(bindings) == law.ports
-        Expr(:call, ctor, last.(bindings)...)
+    object = if map(first, bindings) == law.ports
+        Expr(:call, ctor, (last(b) for b in bindings)...)
     else
         _law_object(ctor, bindings...)
     end
@@ -6011,7 +6123,7 @@ _bind_plate_prior_arg!(stmts::Vector{Expr}, name::Symbol, v::Vector{Any}) =
 # literals) give one element per row.
 function _plate_prior_lane(rows::Vector{PopulationPrior}, field::Symbol,
         what::String)
-    vals = map(r -> getfield(r, field), rows)
+    vals = Any[getfield(r, field) for r in rows]
     all(v -> v isa Real, vals) &&
         return Float64[v for v in vals]
     all(v -> v isa Symbol, vals) && allequal(vals) &&
@@ -6141,7 +6253,7 @@ function _mixed_wide_block_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
     what = "$(b.kind) block $tag of $pname"
     loc = _plate_prior_lane(elrows, :location, what)
     sca = _plate_prior_lane(elrows, :scale, what)
-    nus = [Float64(r.nu) for r in elrows]
+    nus = Float64[r.nu for r in elrows]
     _append_coef_plate!(stmts, slice, node, pw, mut, sdt, nut, loc, sca,
         nus, fam)
     push!(terms, node)
@@ -6189,7 +6301,7 @@ function _parameter_prior_statements!(stmts, terms, plan, layout;
     for ps in (group_scalars ? _parameter_prior_groups(plan) : Vector{SampledParameter}[])
         family = first(ps).family
         _, li, si, ni = _COEF_SHAPES[family]
-        args = [collect(values(p.args)) for p in ps]
+        args = Tuple[values(p.args) for p in ps]
         loc = Float64[a[li] for a in args]
         sca = Float64[a[si] for a in args]
         nus = ni == 0 ? fill(NaN, length(ps)) : Float64[a[ni] for a in args]
@@ -6308,9 +6420,9 @@ function _prior_statements(plan::StructuralPlan, layout::LayoutTable;
         if all(==(fams[1]), fams) && fams[1] !== :flat && alllit
             # Homogeneous fast path: today's exact plate, family cell.
             nut = Symbol(:_ppl_prnu_, pred.name)
-            loc = [Float64(s.location) for s in specs]
-            sca = [Float64(s.scale) for s in specs]
-            nus = [Float64(s.nu) for s in specs]
+            loc = Float64[s.location for s in specs]
+            sca = Float64[s.scale for s in specs]
+            nus = Float64[s.nu for s in specs]
             _append_coef_plate!(stmts, block_name(pred.name), node, pw,
                 mut, sdt, nut, loc, sca, nus, fams[1])
             push!(terms, node)
@@ -6484,7 +6596,7 @@ function _vector_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
         (i == 1 && x.head === :call ? a : thread(a) for (i, a) in enumerate(x.args))...) :
         _thread_ref!(inputs, x)
     threaded_support = support isa Tuple ?
-        (support[1], map(thread, support[2:end])...) : support
+        (support[1], map(thread, Base.tail(support))...) : support
     pre = Expr[]
     corr = _support_correction(family, threaded_support, argvals; pre, stem = name,
         open_bounds)
@@ -6701,7 +6813,7 @@ function _branch_prior_expr(p::SampledParameter; conditioned = false, float64_ar
     end
     (_, fallback) = last(p.arms)
     expr = density(fallback)
-    for (condition, law) in Iterators.reverse(p.arms[1:end-1])
+    for (condition, law) in Iterators.reverse(Base.front(p.arms))
         expr = Expr(:if, condition, density(law), expr)
     end
     return expr
@@ -6896,7 +7008,7 @@ _scan_where(s::ScanSpec) = "[generator] scan $(join(s.states, ", "))"
 function _scan_density!(pre::Vector{Expr}, st, translate, x, stem::Symbol)
     args = Any[translate(a) for a in st.args]
     support = st.support isa Tuple ?
-        (st.support[1], map(translate, st.support[2:end])...) : st.support
+        (st.support[1], map(translate, Base.tail(st.support))...) : st.support
     base = _family_logpdf_expr(st.family, args, x)
     corr = _support_correction(st.family, support, args; pre, stem)
     return corr === nothing ? base : :($base + $corr)

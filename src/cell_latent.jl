@@ -183,7 +183,7 @@ function _check_cell_distributions(st, numbers::Union{Nothing,_CellNumbers} = no
                 one = _is_sample(st), whole, numbers))
     end
     st.head in (:quote, :inert) && return st
-    return Expr(st.head, map(a -> _check_cell_distributions(a; at), st.args)...)
+    return Expr(st.head, (_check_cell_distributions(a; at) for a in st.args)...)
 end
 
 # An authored `@plate` at `line`: check each cell statement's constructor.
@@ -195,7 +195,7 @@ function _check_cell_plate(plate::Expr, scalars::Set{Symbol}, data::Set{Symbol},
     body = loop.args[2]
     numbers = _cell_numbers(loop.args[1].args[1], body, scalars, data)
     check(st) = _check_cell_distributions(st, numbers; at)
-    body = Meta.isexpr(body, :block) ? Expr(:block, map(check, body.args)...) : check(body)
+    body = Meta.isexpr(body, :block) ? Expr(:block, (check(a) for a in body.args)...) : check(body)
     return Expr(plate.head, plate.args[1:end-1]..., Expr(:for, loop.args[1], body))
 end
 
@@ -846,10 +846,11 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             cell_dims = Expr(:ref, dims, position)
             values = shared ?
                 Expr(:call, GlobalRef(Base, :fill), leaf, Expr(:call, GlobalRef(Base, :prod), cell_dims)) :
-                Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_entries), leaf, cell_dims)
+                Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_entries), leaf, cell_dims,
+                    Expr(:ref, blocks, position))
             push!(prelude, Expr(:(=), entries, column(values)))
             push!(prelude, Expr(:(=), flat, Expr(:call,
-                GlobalRef(@__MODULE__, :_ppl_cell_latent_flatten), entries)))
+                GlobalRef(@__MODULE__, :_ppl_cell_latent_flatten), entries, count)))
             if row
                 # The existing cell packing is row-major; Julia's declared
                 # array has its iteration axis first. Reshape and permute
@@ -1280,10 +1281,12 @@ end
 
 # One index's entries of an argument, broadcast to that index's dimensions
 # (column-major), in one fresh vector.
-_ppl_cell_latent_entries(x::Number, dims::Tuple) = fill(x, prod(dims))
-function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple)
+# Use the same block as the draw. Its length is prod(dims), and a batched
+# backend can also read its storage width without specializing on the data.
+_ppl_cell_latent_entries(x::Number, dims::Tuple, block) = fill(x, length(block))
+function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple, block)
     Base.Broadcast.check_broadcast_axes(map(Base.OneTo, dims), x)
-    out = Vector{eltype(x)}(undef, prod(dims))
+    out = Vector{eltype(x)}(undef, length(block))
     for (k, I) in enumerate(CartesianIndices(dims))
         # A singleton dimension of `x` stretches, as broadcasting does.
         out[k] = x[ntuple(d -> size(x, d) == 1 ? 1 : I[d], Val(ndims(x)))...]
@@ -1292,11 +1295,7 @@ function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple)
 end
 
 # Every index's entries, in plate order, in one fresh vector.
-function _ppl_cell_latent_flatten(cells::AbstractVector)
-    n = 0
-    for c in cells
-        n += length(c)
-    end
+function _ppl_cell_latent_flatten(cells::AbstractVector, n::Int)
     T = isempty(cells) ? Float64 : mapreduce(eltype, promote_type, cells)
     out = Vector{T}(undef, n)
     k = 0
@@ -1432,7 +1431,7 @@ function _cell_latent_flat(layout, site::Symbol, value)
     value isa AbstractVector && length(value) == length(dims) || throw(
         ContractValidationError("[layout] cell latent $name needs one value per " *
             "index ($(length(dims)))"))
-    for (k, (x, d)) in enumerate(zip(value, dims))
+    for (k, (x, d)) in enumerate(zip(value::AbstractVector, dims))
         size(x) == d || throw(ContractValidationError("[layout] cell latent " *
             "$name[$k] has size $(size(x)), want $d"))
     end
@@ -1464,8 +1463,8 @@ function _cell_geometry_frame(layout, site::Symbol, values)
     lookup = _layout_lookup(layout, values)
     shapes, offsets = lookup(g.shapes), lookup(g.offsets)
     read((kind, v)) = kind === :cells ? lookup(v) : _eval_value_expr(v, lookup, g.name)
-    args = map(read, g.arguments)
-    keywords = map(k -> first(k) => read(last(k)), g.keywords)
+    args = Any[read(a) for a in g.arguments]
+    keywords = Pair{Symbol,Any}[first(k) => read(last(k)) for k in g.keywords]
     at(k) = (Tuple(kind === :cells ? x[k] : x for ((kind, _), x) in zip(g.arguments, args)),
         (; (first(kw) => (first(last(kw)) === :cells ? last(v)[k] : last(v))
             for (kw, v) in zip(g.keywords, keywords))...))
@@ -1483,7 +1482,7 @@ function _cell_geometry_constrain(layout, site::Symbol, seg::AbstractVector, val
         _ppl_cell_joint_check(v, shapes[k], k)
         push!(out, v)
     end
-    return isempty(out) ? out : [x for x in out]
+    return isempty(out) ? out : _untyped(map)(identity, out)
 end
 
 function _cell_geometry_unconstrain(layout, site::Symbol, value, values)

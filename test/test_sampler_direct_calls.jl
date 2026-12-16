@@ -389,6 +389,7 @@ end
 @testset "the program check compiles nothing per value type" begin
     nest(tag, depth) = foldl((acc, i) -> (acc, Val((tag, i)), :leaf), 1:depth; init = ())
     scan_functions = (all, any, ntuple, PPL._failure_free, PPL._failure_free_value,
+                      PPL._failure_free_type, PPL._cached_type_answer, PPL._read_type,
                       PPL._failure_free_fields, PPL._latest_failure_witness)
     instances() = sum(f -> sum(m -> count(_ -> true, Base.specializations(m)), methods(f);
                                init = 0), scan_functions)

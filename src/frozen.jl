@@ -18,8 +18,9 @@
 The values of the data-only definitions `names` (a `Symbol` or a collection
 of them) in the binding `bound`, as [`bind_data`](@ref)'s `frozen` keyword
 takes them. A definition is data-only when it reads data alone, never a
-parameter: one binding evaluates (a fitted mean, a level set) or one RK
-preparation folds (a whole value a parameter-dependent call reads, such as an
+parameter: one binding evaluates (a fitted mean, a level set, a matrix
+bound from `X = hcat(a, b)`) or one RK preparation folds (a whole value
+a parameter-dependent call reads, such as an
 HSGP interval), which `bound.columns` does not hold. Each uses the binding's
 existing result or is evaluated on first demand from `bound`'s data;
 a definition `bound` itself
@@ -35,11 +36,8 @@ function frozen_values(plan::StructuralPlan, names)
     isbound(plan) || throw(ContractValidationError(
         "[frozen] frozen_values reads a bound plan (bind_data first)"))
     want = sort!(unique!(names isa Symbol ? Symbol[names] : collect(Symbol, names)))
-    exprs, vector_defs = _definition_exprs(plan)
-    for nm in want
-        _check_frozen_definition(plan, exprs, nm)
-    end
-    lookup = _definition_lookup(plan, plan.columns, exprs, vector_defs)
+    sources = _frozen_sources(plan, want)
+    lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
     values = map(want) do nm
         v = try
             lookup(nm)
@@ -53,28 +51,41 @@ function frozen_values(plan::StructuralPlan, names)
             "leaves absent, so it has no value to freeze"))
         v
     end
-    inputs = Dict{Symbol,Any}()
+    order = sort!([k for k in sources if haskey(plan.columns, k)])
+    return FrozenValues(NamedTuple{Tuple(want)}(Tuple(values)),
+        NamedTuple{Tuple(order)}(Tuple(_frozen_input_info(plan.columns[k]) for k in order)))
+end
+
+# Dependencies of named definitions. A value matrix is already a column at
+# evaluation time, but its operands are the inputs a saved binding describes.
+# Matrix terms instead read their columns directly in the predictor.
+_binding_definition_reads(plan::StructuralPlan) =
+    _structural(plan, (:binding_definition_reads,); columns = :none, fresh = false) do
+        defs = _binding_dependencies(plan, _value_design_matrix_names(plan))
+        Dict{Symbol,Set{Symbol}}(name => _definition_reads(ex) for (name, ex) in defs)
+    end
+
+# Capture and replay must agree on the raw inputs behind a frozen name.
+function _frozen_sources(plan::StructuralPlan, names)
+    reads = _binding_definition_reads(plan)
+    for nm in names
+        _check_frozen_definition(plan, reads, nm)
+    end
     seen = Set{Symbol}()
     function reach(nm)
         nm in seen && return nothing
         push!(seen, nm)
-        if haskey(exprs, nm)
-            foreach(reach, _definition_reads(exprs[nm]))
-        elseif haskey(plan.columns, nm)
-            inputs[nm] = _frozen_input_info(plan.columns[nm])
-        end
+        haskey(reads, nm) && foreach(reach, reads[nm])
         return nothing
     end
-    foreach(reach, want)
-    order = sort!(collect(keys(inputs)))
-    return FrozenValues(NamedTuple{Tuple(want)}(Tuple(values)),
-        NamedTuple{Tuple(order)}(Tuple(inputs[k] for k in order)))
+    foreach(reach, names)
+    return setdiff!(seen, keys(reads))
 end
 
 # Only a definition reading data alone can be frozen: one reading a
 # parameter has no value apart from the parameter.
-function _check_frozen_definition(plan::StructuralPlan, exprs::AbstractDict, nm::Symbol)
-    haskey(exprs, nm) || _fail(:frozen, "the model defines no `$nm`, so " *
+function _check_frozen_definition(plan::StructuralPlan, reads::AbstractDict, nm::Symbol)
+    haskey(reads, nm) || _fail(:frozen, "the model defines no `$nm`, so " *
         "there is no definition to freeze")
     _reads_data_only(plan, nm, _all_name_set(plan), Set{Symbol}()) ||
         _fail(:frozen, "`$nm` reads a parameter: only a definition that " *
@@ -144,22 +155,12 @@ function _bind_frozen!(plan::StructuralPlan, columns::AbstractDict{Symbol},
         frozen::FrozenValues)
     stubs = Set{Symbol}()
     isempty(frozen) && return stubs
-    exprs, _ = _definition_exprs(plan)
     names = Set{Symbol}(keys(frozen.values))
     for nm in sort!(collect(names))
         haskey(columns, nm) && _fail(:bind, "`$nm` is frozen and also " *
             "supplied as data — drop it from the data")
-        _check_frozen_definition(plan, exprs, nm)
     end
-    # The inputs the frozen definitions read, through definitions they read.
-    reached = Set{Symbol}()
-    function reach(nm)
-        nm in reached && return nothing
-        push!(reached, nm)
-        haskey(exprs, nm) && foreach(reach, _definition_reads(exprs[nm]))
-        return nothing
-    end
-    foreach(reach, names)
+    reached = _frozen_sources(plan, keys(frozen.values))
     live = _live_names(plan, names, Set{Symbol}(keys(frozen.inputs)))
     for (input, info) in pairs(frozen.inputs)
         # An input another value reads stays required, and an omitted one
@@ -178,21 +179,21 @@ end
 _live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol}) =
     _structural(plan, (:live_names, _sorted_names(given), _sorted_names(inputs));
             columns = :none) do
-        exprs, _ = _definition_exprs(plan)
-        candidates = union(Set{Symbol}(keys(exprs)), inputs)
+        reads = _binding_definition_reads(plan)
+        candidates = union(Set{Symbol}(keys(reads)), inputs)
         free = copy(candidates)
         for f in fieldnames(StructuralPlan)
-            f in (:assignments, :derived, :columns, :roles, :n_obs,
+            f in (:assignments, :derived, :matrices, :columns, :roles, :n_obs,
                 :submodel_scopes, :frozen, :data_values, :draw_source, :documentation,
-                :number_arguments, :observation_names) && continue
+                :number_arguments, :observation_names, :plate_data_locals) && continue
             _drop_held_names!(free, getfield(plan, f))
         end
         live = setdiff(candidates, free)
         queue = collect(live)
         while !isempty(queue)
             nm = pop!(queue)
-            (haskey(exprs, nm) && nm ∉ given) || continue
-            for s in _definition_reads(exprs[nm])
+            (haskey(reads, nm) && nm ∉ given) || continue
+            for s in reads[nm]
                 s in live && continue
                 push!(live, s)
                 push!(queue, s)
@@ -201,8 +202,17 @@ _live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol}) =
         live
     end
 
-# Frozen definitions the graph computes (RK preparation folds them): each is
-# a HAVE value of every preparation, with its frozen value bound.
+# An alias has no recipe to cut at: RK would identify its port with its
+# source's. Freeze the name before building the graph, including when binding
+# has already materialized the alias as a column.
+function _frozen_aliases(plan::StructuralPlan)
+    isempty(plan.frozen) && return ()
+    exprs, _ = _definition_exprs(plan)
+    _sorted_names(n for n in keys(plan.frozen.values) if get(exprs, n, nothing) isa Symbol)
+end
+
+# Frozen definitions without columns are extra HAVE values of every
+# preparation, with their frozen values bound.
 _frozen_graph_names(plan::StructuralPlan) =
     sort!([k for k in keys(plan.frozen.values) if !haskey(plan.columns, k)])
 

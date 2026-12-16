@@ -4,6 +4,26 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 
 call(f, args...) = Base.invokelatest(f, args...)
 
+@testset "a saved index column has its own input" begin
+    source = quote
+        c[levels(g)] .~ Normal.(0, 2)
+        k = g
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(c[k[i]], 1)
+        end
+    end
+    data = (; g = [1, 2, 1], y = [0.2, 0.3, -0.5])
+    fit = bind_data(lower_rkppl(source, data; conditioned = (:y,), mod = @__MODULE__), data)
+    built = build_kernel(fit)
+    changed = (; g = [1, 1, 2], data.y)
+    b = bind_data(fit, changed; frozen = frozen_values(fit, :k))
+    u = [-0.2, 0.4]
+    @test b.columns[:k] == data.g
+    @test call(prepare_query(built, b, (:g, :k)), u) == (changed.g, data.g)
+    @test call(prepare_query(built, b, :sampler), u) ≈ call(prepare_query(built, fit, :sampler), u)
+    @test entry_data(built, b; derived = false).k == data.g
+end
+
 @testset "bound data aliases remain queryable and usable as partition keys" begin
     source = quote
         c[levels(g)] .~ Normal.(0, 2)

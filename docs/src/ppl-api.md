@@ -43,6 +43,8 @@ Private = false
 Import these explicitly, for example
 `using ReactiveKernelsPPL: adaptive_centering_problem`, or call them qualified.
 On Julia 1.11 and later their docstrings appear in the sections above.
+This includes `ReactiveKernelsPPL.point_estimate`,
+`ReactiveKernelsPPL.fit` and its result type `WarmupFit`.
 The link enum `LinkFunction` and its values `IdentityLink`, `LogitLink`,
 `LogLink`, `ProbitLink` and `CloglogLink` are public in the same way.
 
@@ -51,6 +53,10 @@ Modules = [ReactiveKernelsPPL]
 Public = false
 Private = true
 Filter = f -> f === Main.ReactiveKernelsPPL.adaptive_centering_problem ||
+    f === Main.ReactiveKernelsPPL.fit ||
+    f === Main.ReactiveKernelsPPL.point_estimate ||
+    f === Main.ReactiveKernelsPPL.WarmupFit ||
+    f === Main.ReactiveKernelsPPL.RetainedRows ||
     f === Main.ReactiveKernelsPPL.LinkFunction
 ```
 

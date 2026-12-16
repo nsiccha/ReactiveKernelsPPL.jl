@@ -27,10 +27,10 @@ density = prepare_query(built, bound, :sampler)
 density(u)
 ```
 
-The left side sets the shape of `.~`, even within a plate cell. To repeat
-one observation explicitly, supply `y = fill(value, length(x))`.
+The left side shapes `.~` even inside plates. Repeat observations explicitly
+with `y = fill(value, length(x))`.
 
-Pass named values or a packed vector. To reuse or edit the graph, call
+Supply named values or packed vectors. Reuse or edit the graph with
 `prepare_sampler(built, bound, u; backend)`.
 
 ```@example ppl
@@ -46,11 +46,10 @@ value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
 (; value, gradient)
 ```
 
-Bind inputs with `model(; inputs...)`; observe with `| (; y)`. Sites that
-reach no observation are [generated quantities](generated-quantities.md).
-A model-call keyword pins a declared variable, removing its
-declaration and density. For responses supporting `missing`, one program
-masks absent entries across all patterns.
+Bind inputs with `model(; inputs...)` and observations with `| (; y)`.
+Sites reaching no observation are [generated quantities](generated-quantities.md).
+Pinning a variable by keyword removes its declaration and density.
+Supported responses share one program across `missing` patterns.
 
 ```@example ppl
 builds = KernelBuildCache()
@@ -65,6 +64,34 @@ earlier use goes at the end of its scope, also within submodels and plate
 cells.
 
 See [stratified vector laws](stratified-laws.md) for per-group laws and non-centred overlays.
+For MAP and MLE, see [point estimates](point-estimates.md).
+
+## Fitting by chain
+
+Fit the same regression to 60 simulated observations.
+
+```@example ppl
+using Random, WarmupHMC, Distributions
+import Enzyme
+
+xfit = repeat(x, 20)
+yfit = 1 .+ 2 .* xfit .+ 0.3 .* randn(Xoshiro(7), length(xfit))
+plan = model(; x=xfit, prior_location=0.0, prior_scale=2.0, noise_scale=1.0) | (; y=yfit)
+f = ReactiveKernelsPPL.fit(Xoshiro(1), plan; chains=4, n_draws=1000)
+draws = restore_draws(f, (:sigma, :mu))
+replicas = predictive_draws(f, Xoshiro(2))
+
+for (r, d, p) in zip(f.results, draws, replicas)
+    @assert r.chain_index == d.chain_index == p.chain_index # hide
+    @assert length(d.values.sigma) == r.n_samples # hide
+    @assert size(d.values.mu) == size(p.values.y) == (length(xfit), r.n_samples) # hide
+    @show r.chain_index r.n_samples r.n_divergent_samples
+end
+```
+
+Each retained chain pairs positive `d.values.sigma[j]` and location
+`d.values.mu[:,j]` with simulated `p.values.y[:,j]`. Check `f.completion`
+for omitted slots when lowering `min_completed`. Keep bound data unchanged.
 
 ## Editing density factors
 
@@ -86,7 +113,7 @@ without_sum_factor(; n=3, scale=1.0, sum_scale=0.1)
 
 ## Coordinates
 
-The layout maps structured constrained parameters to a packed unconstrained vector. Convert through the layout rather than assuming an ordering.
+The layout orders parameters for packing and unpacking.
 
 ```@example ppl
 parameters = constrain(built.layout, u)
@@ -325,10 +352,9 @@ The filter requires Normal observations. Nested plates, missing entries or gathe
 
 ## Adaptive partial centering
 
-Select affine cells when setting up WarmupHMC. Declare their location and
-log-scale as named model values, then pass those names to
-`adaptive_centering_problem`, which is public but not exported
-(BayesianRegressionModels exports another function of that name); import it:
+Pass named locations and log-scales to WarmupHMC's affine cells.
+Import `adaptive_centering_problem` explicitly because BayesianRegressionModels
+exports a different function with that name.
 
 ```@example adaptive_centering
 using ReactiveKernelsPPL, WarmupHMC, LogDensityProblems, Enzyme

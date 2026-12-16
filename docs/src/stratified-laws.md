@@ -75,3 +75,16 @@ matrices, and t degrees of freedom, with ordinary Julia broadcast pairing.
 `Ref(F)` shares one matrix. Row assembly and factor construction retain runtime
 iteration; strict likelihood partitions select the needed group and stratum
 before their matrix work.
+
+## Which coordinates does a cell need?
+
+For a prior or log-Jacobian event selected from `density_factors(built, bound)`,
+`factor_coordinates(selection)` lists the packed coordinates the event owns.
+`factor_support(selection)` gives an upper bound on the coordinates its query
+may read, including shared parameters. Compact derivatives with
+`coordinates = :support` use that bound.
+
+For example, a caller-defined Julia `logjac` can receive a view of one
+ragged cell's block and return `0.0` without indexing it. The compiler sees
+the view passed to the function, so the block can appear in the support
+even though changing its entries leaves the Jacobian unchanged.

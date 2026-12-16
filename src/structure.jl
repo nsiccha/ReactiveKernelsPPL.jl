@@ -826,14 +826,19 @@ _sr_kernel_positional(::ReactiveKernels._KernelCallSignature{P,K}, have) where {
 _sr_kernel_positional(::Nothing, have) = true
 _sr_kernel_positional(signature, have) = false
 
+function _positional_kernel_call(spec, args)
+    have = spec.have_names
+    return !isempty(args) && length(args) == length(have) &&
+        !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), args) &&
+        _sr_kernel_positional(spec.call_signature, have)
+end
+
 # The value of `spec(args...)`, or `nothing` when the call is not followed:
 # every argument is data (the call is then the data value it computes), or the
 # call or the function has a form the rules below do not read.
 function _sr_kernel_call(ctx::_SRContext, spec::ReactiveKernels.KernelSpec, args)
     have, want = spec.have_names, spec.want_names
-    length(want) == 1 && !isempty(args) && length(args) == length(have) || return nothing
-    any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args) && return nothing
-    _sr_kernel_positional(spec.call_signature, have) || return nothing
+    length(want) == 1 && _positional_kernel_call(spec, args) || return nothing
     vals = [_sr_expr(ctx, a) for a in args]
     all(_sr_isdata, vals) && return nothing
     # An argument that reads no parameter must have a data expression: the
