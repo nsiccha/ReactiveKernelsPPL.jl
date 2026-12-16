@@ -1018,7 +1018,7 @@ end
                 # residual keeps the standardized residual finite on both
                 # sides of the reciprocal overflow boundary. At 1500 the
                 # law uses sign and log(abs(delta)) for nonzero residuals.
-                cutoff = log(floatmax(Float64))
+                cutoff = Base.log(floatmax(Float64))
                 for (model, direction, name) in scales
                     primal_lp = Libdl.dlsym(handle, name)
                     grad_lp = Libdl.dlsym(handle, Symbol(name, :_gradient))
