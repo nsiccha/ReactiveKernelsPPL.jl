@@ -6,7 +6,8 @@ const PPL = ReactiveKernelsPPL
 
 @rkppl basis(n) = begin
     s ~ Exponential(1.0)
-    z[1:n] .~ Normal.(0, 1)
+    # Both the prior and the chart depend on this member's sampled scale.
+    z[1:n] .~ Normal.(0, s)
     ls = fill(log(s), n)
     return sum(z) * s
 end

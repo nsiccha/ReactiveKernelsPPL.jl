@@ -624,6 +624,40 @@ const _JAX_CASES = (
            off = [[0.1, 0.0], [0.2], [0.0, 0.1, -0.1]], x = [0.3, -0.2, 0.1],
            rows = [[1, 3], [2], [2, 2, 1]], shared = [0.1, 0.2], level = [0.1, -0.1, 0.4]) |
         (; y = [[0.1, 0.7], [-0.6], [-0.5, 0.4, 1.1]]),
+    # The scale vector is assembled on the device from this member's draw.
+    cell_sampled_scale = () -> (@rkppl(begin
+        @plate for i in eachindex(y)
+            r[i] ~ Exponential(1.0)
+            beta[i][1:2] .~ Normal.(0.0, [1.0, r[i]])
+            y[i] ~ Normal(sum(beta[i]), 1.0)
+        end
+    end))() | (; y = [0.1, -0.2]),
+    # An earlier draw can have a different length at each member.
+    cell_sampled_location = () -> (@rkppl(begin
+        s ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            a[i] .~ Normal.(loc[i], 1)
+            b[i] .~ Normal.(a[i], 0.5)
+            y[i] .~ Normal.(b[i], s)
+        end
+    end))(; loc = [[0.1, 0.2], Float64[], [0.3]]) | (; y = [[0.1, -0.2], Float64[], [0.3]]),
+    # Repeated indices accumulate derivatives. An empty row contributes none.
+    cell_sampled_gather = () -> (@rkppl(begin
+        m[1:3] .~ Normal.(0, 1)
+        @plate for i in eachindex(y)
+            r[i] ~ Exponential(1.0)
+            b[i] .~ Normal.(m[rows[i]], r[i])
+            y[i] ~ Normal(sum(b[i]), 1.0)
+        end
+    end))(; rows = [[1, 2], Int[], [1, 3, 1]]) | (; y = [0.1, 0.2, -0.3]),
+    # Repeat a singleton row or column in the earlier matrix, in Julia order.
+    cell_sampled_matrix = () -> (@rkppl(begin
+        @plate for i in eachindex(y)
+            a[i] .~ Normal.(loc[i], 1)
+            b[i][1:2, 1:3] .~ Normal.(a[i], 0.5)
+            y[i] ~ Normal(sum(b[i]), 0.8)
+        end
+    end))(; loc = [[0.1 0.2 0.3], reshape([0.3, -0.2], 2, 1)]) | (; y = [0.1, -0.2]),
     # The position of every row in the concatenation of two row lists, and
     # ranks with ties and signed zeros: `invperm` and `sortperm` of data run
     # in `prepare_data` (RK 0.1.237, snag jax-host-transla-e885b100).
@@ -882,14 +916,15 @@ end
     end
 end
 
-# A dotted cell latent's helper values are data-only: `prepare_data` computes
-# them, so the module takes only the bound data, the same module whether or
+# A dotted cell latent's layout is data-only. Even when its arguments read
+# samples, the module takes only the bound data, the same module whether or
 # not a native query filled the binding's values first (snag
 # jax-source-of-a-30375424: on a fresh binding `_ppl_cell_blocks` had no
 # translation, and after a query the block table was an input the caller
 # cannot supply).
-@testset "jax_source(built, plan): dotted cell latents are data-only in prepare_data" begin
-    for name in (:cell_latent_steps, :cell_latent_shapes)
+@testset "jax_source(built, plan): prepare_data computes the dotted cell layout" begin
+    for name in (:cell_latent_steps, :cell_latent_shapes, :cell_sampled_scale,
+                 :cell_sampled_location, :cell_sampled_gather, :cell_sampled_matrix)
         cold, warm = _JAX_CASES[name](), _JAX_CASES[name]()
         built = build_kernel(warm)
         query = prepare_query(built, warm, :sampler)
@@ -899,27 +934,30 @@ end
         @test occursin("UNTRANSLATED = {}", texts[1])
         src = jax_source(build_kernel(cold), cold)
         inputs = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
-        @test !any(n -> startswith(n, "_rkppl_latent_"), inputs)
+        @test !any(n -> startswith(n, "_rkppl_"), inputs)
+        name === :cell_sampled_scale && @test inputs == ["y"]
         @test occursin("def prepare_data", texts[1]) && occursin("_blocks_lengths", texts[1])
     end
-    # Joining an argument that reads a sampled array at the index in packed
-    # order is still unsupported.
-    sampled = (@rkppl(begin
-        s ~ Exponential(1.0)
+end
+
+@testset "jax_source: a sampled argument must broadcast to the declared dimensions" begin
+    plan = (@rkppl(begin
         @plate for i in eachindex(y)
-            a[i] .~ Normal.(loc[i], 1)
-            b[i] .~ Normal.(a[i], 0.5)
-            y[i] .~ Normal.(b[i], s)
+            a[i][1:2] .~ Normal.(0.0, 1.0)
+            b[i][1:3] .~ Normal.(a[i], 0.5)
+            y[i] ~ Normal(sum(b[i]), 1.0)
         end
-    end))(; loc = [[0.1, 0.2], [0.3]]) | (; y = [[0.1, -0.2], [0.3]])
-    err = try
-        jax_source(build_kernel(sampled), sampled)
-        nothing
-    catch e
-        e
+    end))() | (; y = [0.1, -0.2])
+    built = build_kernel(plan)
+    u = zeros(built.layout.total)
+    @test_throws DimensionMismatch prepare_query(built, plan, :sampler)(u)
+    if rk_jax_available()
+        src = jax_source(built, plan)
+        @test_throws "DimensionMismatch: cell latent argument" rk_jax_evaluate(
+            src, "log_density", (u, jax_raw_data(plan, src)...); prepare = :arguments)
+    else
+        @test_skip "RK_JAX_PYTHON not set"
     end
-    @test err isa ReactiveKernels.JAXEmissionError
-    @test err !== nothing && occursin("reads a sampled array at the index", err.message)
 end
 
 @testset "jax_source(built, plan): ICAR priors ($name)" for name in keys(_JAX_ICAR_CASES)

@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.40
+
+`jax_source` now exports dotted array draws inside a plate whose distribution
+arguments read sampled values at the current index. For example, the scale
+in `beta[i][1:2] .~ Normal.(0.0, [1.0, r[i]])` can depend on a draw `r[i]`.
+The draw's dimensions still come from data. Both plain and charted models
+recompute the arguments when the parameters change.
+
+**Breaking:** When a latent plate iterates over an observation axis such
+as `eachindex(y)`, the exported `prepare_data` now derives the plate length
+from `y`. If you supplied the internal `_rkppl_cells_<name>` argument for
+that axis, omit it when you regenerate the module.
+
 ## 0.2.39
 
 `prepare_generated` and `prepare_prior` now use frozen definitions for

@@ -75,9 +75,8 @@ inventories = {}
 for n in (0, 3, 40):
     detections = np.arange(n) % 4
     counts = detections + np.arange(n) % 3
-    # A latent plate over an observation's axis takes its cell count as the
-    # internal input `_rkppl_cells_N`, for every latent so placed (todo `1qx4wgw`).
-    data = m.prepare_data(detections=detections, _rkppl_cells_N=n)
+    # The observed axis supplies the latent plate's cell count.
+    data = m.prepare_data(detections=detections)
     value, gradient = jax.jit(jax.value_and_grad(m.log_density))(u, {"N": counts}, **data)
     expected = (prior + np.sum(poisson(counts, lam))
                 + np.sum(binomial(detections, counts, p)))
