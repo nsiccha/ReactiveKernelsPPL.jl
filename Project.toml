@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.52"
+version = "0.2.53"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -121,6 +121,7 @@ PrecompileTools = "1.2"
 # statistics only for array-backed designs so lazy operators stay unread (0.2.27).
 # A covariance that cannot be factored is a FactorizationFailure there
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
+# WarmupFit batches retained draws of custom Julia structs (0.2.41).
 # BindingCache shares child results with the enclosing plate at preparation.
 ReactiveKernels = "0.2.44"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
