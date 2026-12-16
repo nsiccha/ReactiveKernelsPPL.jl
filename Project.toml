@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.56"
+version = "0.2.57"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -56,8 +56,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d2f0d164f07b4b1aad2b0e4d2d663ba17487776b"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d2f0d164f07b4b1aad2b0e4d2d663ba17487776b", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -123,7 +123,8 @@ PrecompileTools = "1.2"
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
 # WarmupFit batches retained draws of custom Julia structs (0.2.41).
 # BindingCache shares child results with the enclosing plate at preparation.
-ReactiveKernels = "0.2.44"
+# Float32 jax_source casts literal values of branches that assign a local (0.2.52).
+ReactiveKernels = "0.2.52"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
 ReactiveKernelsDistributionKernels = "0.1.37"
 SpecialFunctions = "2"
