@@ -68,11 +68,18 @@ entries of the first member followed by the four of the second. Empty members
 contribute no entries.
 
 For a matrix draw such as `z[1:n, 1:2] .~ Normal.(0, 1)`, use the same
-`cells` and define `ls = fill(log(s), n, 2)`. Each matrix endpoint must
-match its member's shape. Members can have different row counts and must
-share a column count. With `k = [3, 4]`, a flat chart has 14 entries.
+`cells` and define `ls = fill(log(s), n, 2)`. You can also broadcast over
+a prepared matrix, as in `zeroes = zeros(n, 2)` followed by
+`ls = zeroes .+ log(s)`. Each matrix endpoint must match both dimensions
+of its member's draw, even when one dimension is zero.
+With `k = [3, 4]`, a flat chart has 14 entries.
 The first six cover the first matrix, down its first column and then down
 its second. The next eight cover the second matrix in the same order.
+
+When the program uses a list of matrices, both dimensions can vary by
+member. For example, a 2×2 location followed by a 1×3 location contributes
+four entries and then three. Operations that require a rectangular array
+still need a shared column count.
 
 ## The chart
 
