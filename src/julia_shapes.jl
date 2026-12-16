@@ -639,12 +639,12 @@ function _shape_prepare_one_law(law, mod, names, varying::Set{Symbol})
         end
         if _shape_probability_law(f, length(args))
             if _shape_probability_law(f, length(law.args) - 1)
-                return (:probability, f, [_shape_prepare_expr(last(law.args), mod, names, varying)])
+                return (:probability, f, _ShapeExpr[_shape_prepare_expr(last(law.args), mod, names, varying)])
             end
             return (:none, :none, _ShapeExpr[])
         end
         f in _SHAPE_SCALAR_LAWS || return (:none, :none, _ShapeExpr[])
-        return (:scalar, f, [_shape_prepare_expr(a, mod, names, varying) for a in args])
+        return (:scalar, f, _ShapeExpr[_shape_prepare_expr(a, mod, names, varying) for a in args])
     end
 end
 

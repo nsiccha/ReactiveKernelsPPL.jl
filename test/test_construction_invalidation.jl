@@ -33,7 +33,10 @@ using ReactiveKernelsPPL, Test
             :_concrete_guarded_numeric_storage, :_prepare_missing_responses!,
             :_lower_mixture_weights, :_materialize_derived_responses!,
             :_standard_binding, :_shape_standard,
-            :_linear_extent, :_response_rows, :_observation_axes, :_largest_observed_level)
+            :_linear_extent, :_response_rows, :_observation_axes, :_largest_observed_level,
+            # The bind-time plate shape check and plate-cell pin expansion
+            # (snag rkppl-constructi-d72e3e81).
+            :_shape_prepare_one_law, :_cell_pins, :_expand_cell_stmt!)
         construction(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
             mi.def.module === ReactiveKernelsPPL && mi.def.name in watched
         function probe(name, ex)
