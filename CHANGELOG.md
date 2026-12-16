@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.44
+
+When a prediction design omits `y`, a plate over `eachindex(y)` now binds
+`y[i] .~ Normal.(loc[i], width)` with a named shared scale just as it does
+with a literal scale. The scale column follows the row count inferred from
+`loc`, including when rebinding a fit to a different number of rows.
+
 ## 0.2.43
 
 When Julia shape checks run a positional child `@kernel` in a retained
