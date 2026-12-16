@@ -14,6 +14,7 @@
 # `_throw_ppl_test_failures` then fails the run and lists every recorded failure.
 
 using TOML
+isdefined(@__MODULE__, :PPLConstructionChecks) || include("constructor_checks.jl")
 
 function _ppl_test_shard(spec::AbstractString)
     isempty(spec) && return nothing
@@ -120,6 +121,7 @@ function _run_ppl_test_files(all_files, env)
     for i in 1:(isempty(selected) ? 0 : last(selected))
         path = joinpath(@__DIR__, files[i])
         label = "test file $i/$(length(files)): $(files[i])"
+        before = PPLConstructionChecks.count_generated()
         try
             if i in selected
                 println("RKPPL ", label)
@@ -133,6 +135,10 @@ function _run_ppl_test_files(all_files, env)
             # The rest of this file did not run; later files may miss its definitions.
             println("RKPPL $label stopped: ", sprint(showerror, err))
             push!(failures, label => err)
+        finally
+            # Include setup-only files too. A fixture can build a model at
+            # top level. Keep this failure even when the file also threw.
+            PPLConstructionChecks.check_file!(failures, label, before)
         end
     end
     return failures
