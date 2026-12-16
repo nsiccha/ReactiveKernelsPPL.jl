@@ -133,6 +133,13 @@ function _ShapeLookup(env, bound)
     # to a caller-owned whole-event law. Reuse this binding's response
     # instead of calling its producer again during the shape walk.
     data = union(_module_data_names(bound), _derived_response_names(bound))
+    # A value matrix was already built (or supplied frozen) at binding.
+    # Its original operands can be absent or have different shapes now.
+    for m in bound.matrices
+        haskey(bound.columns, m.name) || continue
+        push!(data, m.name)
+        env[m.name] = _shape_input(bound, m.name)
+    end
     calls = Dict{Expr,Symbol}()
     for d in _definitions(bound)
         d.name in data || continue

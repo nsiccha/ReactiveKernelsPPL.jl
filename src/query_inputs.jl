@@ -293,7 +293,8 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     exprs, vector_defs = _definition_exprs(plan)
     frozen = _sorted_names(keys(plan.frozen.values))
     matrices = DesignMatrix[m for m in plan.matrices
-        if haskey(plan.columns, m.name) && any(c -> c in ports, m.columns)]
+        if m.name ∉ frozen && haskey(plan.columns, m.name) &&
+            _supplied(plan.columns[m.name]) && any(c -> c in ports, m.columns)]
     roots = Set{Symbol}(ports)
     union!(roots, (m.name for m in matrices))
     affected = Set{Symbol}(nm for (nm, order) in _definition_read_orders(plan, frozen)
