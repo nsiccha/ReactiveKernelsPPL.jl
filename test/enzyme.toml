@@ -10,4 +10,4 @@
 # dependency's [sources], so a pin there would hand this Enzyme, without its
 # native build, to every environment that adds ReactiveKernelsPPL.
 url = "https://github.com/nsiccha/Enzyme.jl"
-rev = "25d88b9b74a993718dfcb596cdbcfa2d093401e0"
+rev = "21ff6dbd45457d606ed8e154b448e50c9ffdc45e"
