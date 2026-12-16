@@ -3,7 +3,7 @@ module ReactiveKernelsPPLDistributionsExt
 import Distributions
 import ReactiveKernelsPPL
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
-using LinearAlgebra: LowerTriangular, Symmetric, cholesky
+using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky
 using LogExpFunctions: logistic
 using PrecompileTools: @compile_workload
 
@@ -61,6 +61,12 @@ _circular_von_mises(mu, kappa, lo, hi) =
     _CircularLaw(Distributions.VonMises(mu, kappa), promote(lo, hi)...)
 ReactiveKernelsPPL.sampling_draw(rng, d::_CircularLaw) =
     d.lo + mod(rand(rng, d.law) - d.lo, d.hi - d.lo)
+function ReactiveKernelsPPL.sampling_logdensity(d::_CircularLaw, angle)
+    # VonMises checks its own interval, centered on the mean.
+    d.lo <= angle < d.hi || return -Inf
+    lo = minimum(d.law)
+    return Distributions.logpdf(d.law, lo + mod(angle - lo, 2pi))
+end
 ReactiveKernelsPPL._generation_constructor(::Val{:CircularVonMises}) = _circular_von_mises
 ReactiveKernelsPPL._generation_constructor(::Val{:weighted}) = _weighted
 ReactiveKernelsPPL._generation_constructor(::Val{:NegativeBinomial2}) = _negative_binomial2
@@ -79,6 +85,8 @@ function ReactiveKernelsPPL.sampling_draw(rng, d::_FactorLaw)
     F = rand(rng, d.law)
     return Matrix(d.law.uplo == 'L' ? F.L : F.U)
 end
+ReactiveKernelsPPL.sampling_logdensity(d::_FactorLaw, value) =
+    Distributions.logpdf(d.law, Cholesky(value, d.law.uplo, 0))
 
 function _mvnormal_cholesky(mu, L)
     ReactiveKernelsPPL._cholesky_factor_logdet(L, length(mu))
@@ -114,7 +122,7 @@ function ReactiveKernelsPPL._row_drawer(d::Union{Distributions.MvNormal,Distribu
     center, offset = mu[kept], mu[fresh]
     function draw(rng, i)
         T = promote_type(eltype(d), eltype(r.values))
-        ismissing(i) && return Vector{T}(ReactiveKernelsPPL.sampling_draw(rng, d))
+        ismissing(i) && return Vector{T}(ReactiveKernelsPPL._draw_one(rng, d))
         value = Vector{T}(undef, length(d))
         value[kept] = r.values[i, kept]
         isempty(fresh) && return value
@@ -131,7 +139,14 @@ function ReactiveKernelsPPL._row_drawer(d::Union{Distributions.MvNormal,Distribu
             one(eltype(d))
         end
         location = offset + regression * (value[kept] - center)
-        value[fresh] = location + scale * (residual * randn(rng, eltype(d), length(fresh)))
+        stream = ReactiveKernelsPPL._draw_rng(rng)
+        value[fresh] = location + scale * (residual * randn(stream, eltype(d), length(fresh)))
+        if rng isa ReactiveKernelsPPL._ScoredDraw
+            # At a supplied variance weight the fresh Student-t coordinates
+            # are Gaussian too. Use the same conditional factor as the draw.
+            rng.logdensity[] += ReactiveKernelsPPL._ppl_mvnormal_cholesky_logdensity(
+                value[fresh], location, scale * residual)
+        end
         return value
     end
 end
