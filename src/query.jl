@@ -108,7 +108,8 @@ function _query_columns(plan::StructuralPlan)
     # still denotes its source node in the graph, so binding both names
     # would designate the same port twice. Keep the supplied source once.
     aliases = Set{Symbol}(d.name for d in plan.derived if d.expr isa Symbol &&
-        haskey(plan.columns, d.expr) && _supplied(plan.columns[d.expr]))
+        !haskey(plan.frozen.values, d.name) && haskey(plan.columns, d.expr) &&
+        _supplied(plan.columns[d.expr]))
     return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
 end
 
@@ -322,7 +323,7 @@ have, want)` emits the same cut.
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
-    return _prepare_wants(_query_build(built, plan, inputs), plan, workflow_wants(preset);
+    return _prepare_wants(built, plan, workflow_wants(preset);
         on_error, exemplars, inputs, given = have)
 end
 
@@ -351,7 +352,7 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "[query] $name is a workflow preset, not an authored value; query it as " *
             "`prepare_query(built, plan, :$name)`"))
     end
-    return _prepare_wants(_query_build(built, plan, inputs), plan, values;
+    return _prepare_wants(built, plan, values;
         on_error, exemplars, inputs, given = have)
 end
 
@@ -364,6 +365,7 @@ function _prepare_wants(built, plan::StructuralPlan, want;
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
+    built = _query_build(_alias_build(built, plan), plan, inputs)
     _refuse_integer_conditional_values(plan, built.spec, want)
     given = _given_values("[query]", built.spec, _boundary_names(_query_have(plan)), given)
     inputs isa Symbol && (inputs = (inputs,))
@@ -402,6 +404,7 @@ end
 # build was made with. The same positions and labels keep the build itself.
 function _binding_build(built, plan::StructuralPlan)
     (built isa NamedTuple && hasproperty(built, :layout) && isbound(plan)) || return built
+    built = _alias_build(built, plan)
     layout = assign_layout(plan)
     _same_layout(layout, built.layout) && return built
     return merge(built, (; layout))
@@ -449,7 +452,7 @@ end
 # its absent inputs typed as in `program`, the build's.
 function _binding_program(plan::StructuralPlan, program::Expr)
     typed = _absent_typed_as(plan, program)
-    return _program_identity(kernel_expr(typed, assign_layout(typed)))
+    return _program_identity(_kernel_definition(typed, assign_layout(typed); aliases = ()))
 end
 
 # A binding generates its program from its own fields and bound values, which

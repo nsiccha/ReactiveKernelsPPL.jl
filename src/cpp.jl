@@ -281,7 +281,7 @@ end
 # from another binding. `_entry_boundary` adds the normalizer sums.
 function _cpp_boundary(plan::StructuralPlan, base)
     exprs, _ = _definition_exprs(plan)
-    frozen = Set{Symbol}(_frozen_graph_names(plan))
+    frozen = Set{Symbol}(keys(plan.frozen.values))
     conditioned = _conditioned_inputs(plan)
     internal = Set{Symbol}(_observed_mask_name(nm) for nm in base)
     for (_, iterator) in _value_plate_iterators(plan)

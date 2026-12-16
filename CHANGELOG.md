@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.40
+
+Freezing an alias such as `m = prior_x` now keeps the saved `m` when new
+data changes `prior_x`. Other uses of `prior_x` see the new data.
+`prepare_query` and `prepare_sampler` can reuse the fit build. For direct
+`ReactiveKernels.prepare`, use `build_kernel` on the frozen binding and
+pass its columns and frozen values. Apply graph edits to that build.
+
 ## 0.2.39
 
 `prepare_generated` and `prepare_prior` now use frozen definitions for

@@ -1284,6 +1284,7 @@ function _jax_data_definitions(plan::StructuralPlan, names)
               nm => :($_rkppl_fill_missing($nm, $(one(eltype(plan.columns[nm]))))))
     end
     for nm in available
+        haskey(plan.frozen.values, nm) && continue
         str = String(nm)
         if startswith(str, "_rkppl_value_")
             # The bound copy of a data value is that value, which the caller

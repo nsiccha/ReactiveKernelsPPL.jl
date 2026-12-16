@@ -75,10 +75,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
     # Record individual prior/Jacobian events, so independent scalar priors
     # are not grouped into a single aggregate before selecting conditionals.
     sites = _DensitySite[]
-    def = Base.invokelatest(_kernel_expr_latest, plan, layout; density_sites=sites)
-    def = _elide_named_location_aliases(plan, def)
-    def = _pointwise_arithmetic_plates(plan, def)
-    def = _name_plate_cells(def, _location_value_aliases(plan, def))
+    def = Base.invokelatest(_density_kernel_expr, plan, layout, sites)
     # As `kernel_expr` does: marginalized integers are summed out of `prior`
     # and `likelihood` by one runtime plate over their joint states.
     isempty(plan.marginalized_integers) || (def = _integer_marginal_program(plan, def))

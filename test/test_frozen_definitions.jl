@@ -28,6 +28,101 @@ const _FZ_Y = 0.3 .* _FZ_X .+ 1 .+ 0.1 .* sin.(1:12)
 const _FZ_XNEW = [2.5, 7.0, 13.0]
 const _FZ_YNEW = [1.6, 3.0, 5.2]
 
+# Use the public spec and the data a consumer can publish from the binding,
+# including absent columns. No filtering of aliases or absent inputs here.
+function _fz_direct(built, b, u, want)
+    inputs = merge((; b.columns...), b.frozen.values)
+    q = ReactiveKernels.prepare(built.spec;
+        have = (:unconstrained, keys(inputs)...), want = (want,), bound = inputs)
+    only(_fz_eval(q, u))
+end
+function _fz_check_three(u)
+    length(u) == 3 || throw(ArgumentError("expected three coordinates"))
+    nothing
+end
+
+@testset "frozen definitions: a saved alias and its live source" begin
+    src = quote
+        prior_x = copy(x_fit)
+        m = prior_x
+        z[1:3] .~ Normal.(m, 0.8)
+        y .~ Normal.(z .+ prior_x, 0.7)
+    end
+    x, y = [0.6, 0.2, 0.9], [-0.1, 0.3, 1.0]
+    train = (; x_fit = x, y)
+    u = [0.17, 0.26, -0.41]
+    fit = bind_data(lower_rkppl(src, train; mod = @__MODULE__, conditioned = (:y,)), train)
+    cache = KernelBuildCache()
+    built = build_kernel(fit; cache)
+    state = frozen_values(fit, :m)
+    # The likelihood still reads the source, independently of m.
+    @test _fz_refused(() -> bind_data(fit, (; y); frozen = state), "x_fit")
+    design = bind_data(fit, train; frozen = state)
+    own = build_kernel(design; cache)
+    @test own.program == built.program
+    prior = sum(logpdf.(Normal.(x, 0.8), u))
+    for current in (x, -x, x)
+        b = bind_data(design, (; x_fit = current, y))
+        score = prior + sum(logpdf.(Normal.(u .+ current, 0.7), y))
+        for graph in (built, own)
+            @test _fz_eval(prepare_query(graph, b, (:prior_x, :m)), u) == (current, x)
+            @test _fz_eval(prepare_query(graph, b, :sampler), u) ≈ score atol = 1e-12
+        end
+        @test _fz_direct(own, b, u, :posterior) ≈ score atol = 1e-12
+        @test frozen_values(b, :m).values.m == x
+        g = similar(u)
+        sampler = prepare_sampler(built, b, u; backend = _FZ_BACKEND)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        @test value ≈ score atol = 1e-12
+        @test g ≈ (x .- u) ./ 0.8^2 .+ (y .- u .- current) ./ 0.7^2 atol = 1e-12
+        @test entry_data(built, b; derived = false).m == x
+        entry = prepare(entry_kernel(built, b))
+        @test Base.invokelatest(entry, u, entry_data(built, b)) ≈ score atol = 1e-12
+    end
+    changed = (; x_fit = -x, y)
+    b = bind_data(design, changed)
+    runtime = prepare_query(built, b, (:prior_x, :m); inputs = (:x_fit,))
+    @test Base.invokelatest(runtime, u, 2x) == (2x, x)
+    selected = select_factors(density_factors(built, b); kind = :prior)
+    @test _fz_eval(prepare_query(built, b, selected; u0 = u), u) ≈ prior atol = 1e-12
+    @test "m" in first.(jax_source(built, b).functions[1].inputs)
+    cleared = bind_data(design, changed; frozen = nothing)
+    @test _fz_eval(prepare_query(own, cleared, (:prior_x, :m)), u) == (-x, -x)
+    source = bind_data(fit, changed; frozen = frozen_values(fit, :prior_x))
+    @test _fz_eval(prepare_query(own, source, (:prior_x, :m)), u) == (x, x)
+    # Switching graphs cannot carry caller edits across the change of ports.
+    ReactiveKernels.input_check!(built.spec, :unconstrained, _fz_check_three, :unconstrained)
+    @test _fz_eval(prepare_query(built, fit, (:m,)), u) == (x,)
+    @test _fz_refused(() -> prepare_query(built, design, :sampler), "discard edits")
+end
+
+@testset "frozen definitions: aliases downstream of the saved name" begin
+    src = quote
+        prior_x = copy(x_fit)
+        m = prior_x
+        nested = m
+        z[1:3] .~ Normal.(nested, 0.8)
+        y .~ Normal.(z, 0.7)
+    end
+    x = [0.6, 0.2, 0.9]
+    train = (; x_fit = x, y = zeros(3))
+    u = [0.17, 0.26, -0.41]
+    fit = bind_data(lower_rkppl(src, train; mod = @__MODULE__, conditioned = (:y,)), train)
+    built = build_kernel(fit)
+    prior = sum(logpdf.(Normal.(x, 0.8), u))
+    for name in (:prior_x, :m, :nested)
+        state = frozen_values(fit, name)
+        own = build_kernel(bind_data(fit, train; frozen = state))
+        for data in ((;), (; x_fit = x), (; x_fit = -x))
+            b = bind_data(fit, data; frozen = state)
+            @test _fz_direct(own, b, u, :prior) ≈ prior atol = 1e-12
+            @test _fz_eval(prepare_query(built, b, :prior), u) ≈ prior atol = 1e-12
+            @test _fz_eval(prepare_query(built, b, (:nested,)), u) == (x,)
+            @test frozen_values(b, name).values[name] == x
+        end
+    end
+end
+
 # Bind-time fits (`bind_data` evaluates them and binds them as data).
 const _FZ_STANDARDIZED = quote
     x_mean = _fz_fit_mean(x_fit)
