@@ -269,8 +269,14 @@ function _build_template(def)
     statements = Any[]
     calls = Tuple{Expr,Any}[]
     for stmt in body.args
-        if Meta.isexpr(stmt, :(=), 2)
-            stmt = Expr(:(=), stmt.args[1], _build_call_template(stmt.args[2], calls; nested=false))
+        # _declare_alternative_producers wraps an assignment in @recipe.
+        # Its right-hand side is still a top-level producer call.
+        recipe = Meta.isexpr(stmt, :macrocall, 3) && stmt.args[1] === Symbol("@recipe")
+        assignment = recipe ? stmt.args[3] : stmt
+        if Meta.isexpr(assignment, :(=), 2)
+            lhs, rhs = assignment.args
+            assignment = Expr(:(=), lhs, _build_call_template(rhs, calls; nested=false))
+            stmt = recipe ? Expr(:macrocall, stmt.args[1], stmt.args[2], assignment) : assignment
         end
         push!(statements, stmt)
     end

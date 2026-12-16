@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.37
+
+`KernelBuildCache` again reuses construction instructions for direct calls
+inside generated `@recipe` assignments. Each build uses the current Julia
+function or child kernel, and a supplied input still takes precedence.
+
 ## 0.2.36
 
 - A named design such as `X = hcat(A, x)` accepts data matrices alongside

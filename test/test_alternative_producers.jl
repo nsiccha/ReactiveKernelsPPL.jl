@@ -8,6 +8,7 @@
 module AlternativeProducersTests
 using Test, ReactiveKernelsPPL
 using Distributions: LogNormal, Normal, Uniform, logpdf
+import ReactiveKernels as RK
 const R = ReactiveKernelsPPL
 
 statements(def) = filter(s -> !(s isa LineNumberNode), def.args[2].args)
@@ -39,6 +40,63 @@ declared(s) = Meta.isexpr(s, :macrocall) && s.args[1] === Symbol("@recipe")
         y = x
     end)
     @test R._declare_alternative_producers(plain) === plain
+end
+
+@testset "alternative producers replay with the current helpers" begin
+    cache = KernelBuildCache()
+    entry = graph = nothing
+    for (delta, literal, reuse) in ((1.0, 2.0, false), (-2.0, 2.0, true), (-2.0, 5.0, false))
+        mod = Module(gensym(:Helpers))
+        Core.eval(mod, :(using ReactiveKernels))
+        Core.eval(mod, quote
+            adjust(x) = x + $delta
+            @kernel scale_value(x::Float64) = x * $delta
+        end)
+        adjust, scale = GlobalRef(mod, :adjust), GlobalRef(mod, :scale_value)
+        raw = :(f(x::Float64, y::Float64, z::Float64, bias::Float64) = begin
+            y = $adjust(x)
+            z = $scale(y)
+            bias = $adjust($literal)
+            out = z + bias
+            return out
+        end)
+        def = R._declare_alternative_producers(raw)
+        spec, replay = R._cached_build_spec(cache, def)
+        @test replay !== nothing
+        @test (cache.entry === entry) == reuse
+        @test spec.graph !== graph
+        entry, graph = cache.entry, spec.graph
+        computed = RK.prepare(spec; have=(:x,), want=:out)
+        supplied = RK.prepare(spec; have=(:x, :y), want=:out)
+        @test Base.invokelatest(computed, 3.0) == (3.0 + delta) * delta + literal + delta
+        @test Base.invokelatest(supplied, 3.0, 7.0) == 7.0 * delta + literal + delta
+    end
+end
+
+@testset "only direct calls in recipe assignments get native call slots" begin
+    mod = Module(gensym(:Helpers))
+    Core.eval(mod, :(adjust(x) = x + 1))
+    adjust = GlobalRef(mod, :adjust)
+    raw = :(f(x, y) = begin
+        a = $adjust(x)
+        y = $adjust(a)
+        b = $adjust(y)
+        @other c = $adjust(b)
+    end)
+    # Declaring the alternative preserves both the wrapper and the call order.
+    plain, calls = R._build_template(raw)
+    template, wrapped = R._build_template(R._declare_alternative_producers(raw))
+    @test template == R._declare_alternative_producers(plain)
+    @test wrapped == calls
+    @test length(wrapped) == 3
+
+    # A computed argument still needs expansion with the current operands.
+    def = R._declare_alternative_producers(:(f(x, y) = begin
+        y = $adjust(x + 1)
+    end))
+    template, calls = R._build_template(def)
+    @test isempty(calls)
+    @test !R._stage_source!(Dict{Tuple{Module,Symbol},Any}(), template)
 end
 
 # The two statements RKPPL generates for a supplied name: a number bound to a
