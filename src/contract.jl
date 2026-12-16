@@ -10278,9 +10278,7 @@ function _scalar_responses_as_observations!(plan::StructuralPlan,
     return columns
 end
 
-function _materialize_module_data!(plan::StructuralPlan,
-        columns::Dict{Symbol,ColumnData}; already = Set{Symbol}(),
-        frozen::NamedTuple = (;))
+function _module_data_to_bind(plan::StructuralPlan, columns, already)
     names = setdiff(_module_data_names(plan, Set{Symbol}(keys(columns))), already)
     isempty(names) && return names
     for nm in sort!(collect(names))
@@ -10288,9 +10286,18 @@ function _materialize_module_data!(plan::StructuralPlan,
             "[bind] column $nm is computed by the model (`$nm = ...` calls " *
             "a module function on data) — drop it from bind_data"))
     end
-    names = setdiff(_module_data_names(plan, Set{Symbol}(keys(columns));
+    return setdiff(_module_data_names(plan, Set{Symbol}(keys(columns));
         bind_only = true), already)
-    isempty(names) && return names
+end
+
+function _materialize_module_data!(plan::StructuralPlan,
+        columns::Dict{Symbol,ColumnData}; already = Set{Symbol}(),
+        frozen::NamedTuple = (;), size_responses::Bool = false)
+    names = _module_data_to_bind(plan, columns, already)
+    if isempty(names)
+        size_responses && _size_absent_responses!(plan, columns)
+        return names
+    end
     exprs, vector_defs = _definition_exprs(plan)
     # A frozen definition has its value: every definition reading it reads
     # that value, and nothing it reads is evaluated for it.
@@ -10305,7 +10312,7 @@ function _materialize_module_data!(plan::StructuralPlan,
     for r in plan.responses
         r.range isa Expr && union!(range_inputs, _expr_value_symbols(r.range.args[2]))
     end
-    for nm in sort!(collect(names); by = nm -> (nm ∉ range_inputs, nm))
+    function materialize(nm)
         source = get(absent, nm, nothing)
         v = try
             haskey(frozen, nm) ? frozen[nm] :
@@ -10332,11 +10339,28 @@ function _materialize_module_data!(plan::StructuralPlan,
         else
             # Other Julia values stay graph assignments, where preparation
             # can fold them without imposing a column type.
-            v isa ColumnData || continue
+            v isa ColumnData || return
         end
         columns[nm] = _bound_column_value(v)
         memo[nm] = columns[nm]
     end
+    # A plate over eachindex(y) needs y's inferred extent even when its
+    # cell only captures a shared value (e.g. a named scale). Its absent
+    # stand-in cannot supply that extent. Bind independent data first,
+    # then evaluate the plate once over the final indices.
+    deferred = Symbol[]
+    for nm in sort!(collect(names); by = nm -> (nm ∉ range_inputs, nm))
+        if size_responses && haskey(absent, nm)
+            it = _value_plate_iterator(nm, exprs[nm]; include_generated = true)
+            if it !== nothing && get(columns, it.args[2], nothing) isa _Absent
+                push!(deferred, nm)
+                continue
+            end
+        end
+        materialize(nm)
+    end
+    size_responses && _size_absent_responses!(plan, columns)
+    foreach(materialize, deferred)
     return names
 end
 
@@ -11018,8 +11042,8 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # Value matrices bind next, as data: every later step reads them
     # exactly like a caller-supplied matrix.
     _materialize_value_matrices!(plan, columns)
-    computed = _materialize_module_data!(plan, columns; frozen = frozen.values)
-    _size_absent_responses!(plan, columns)
+    computed = _materialize_module_data!(plan, columns; frozen = frozen.values,
+        size_responses = true)
     _materialize_derived_responses!(plan, columns)
     _check_response_cell_ranks(ranks, columns)
     # A derived response that evaluates to a number is one observation,
