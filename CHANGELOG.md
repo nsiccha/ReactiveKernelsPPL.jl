@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.56
+
+**Breaking:** When a requested value is a generated quantity of the current
+binding, `prepare_query` now raises `ContractValidationError` and shows how to
+draw it with `prepare_generated`. Code that catches `KeyError` for that case
+should catch `ContractValidationError` instead. Unknown names in a tuple still
+raise `KeyError`.
+
 ## 0.2.55
 
 - A statement that reads a name before the model assigns it is refused again

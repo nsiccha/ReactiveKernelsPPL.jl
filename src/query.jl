@@ -400,6 +400,24 @@ name is refused (query it with the `Symbol` method). The same tuple is a
 `inputs` leaves data values as call arguments, `q(u, xx)`, and `have` takes
 values of the program as given, `q(u, k)`, exactly as for a preset (see
 "Runtime inputs" and "Given values" there).
+
+Querying a name in `authored_roles(plan).generated` raises
+`ContractValidationError`. Use [`prepare_generated`](@ref) to draw it.
+In this example, observing `y` makes `mu` a function of the fitted
+parameter `a`.
+
+```julia
+using ReactiveKernelsPPL, Distributions, Random
+m = @rkppl begin
+    a ~ Normal(0, 1)
+    mu = 2 * a
+    y ~ Normal(mu, 1)
+end
+design = m()
+prepare_generated(design, (:mu,))((;), Xoshiro(1)).mu
+fit = design | (; y = 1.0)
+prepare_query(build_kernel(fit), fit, (:mu,))([0.5])  # 1.0
+```
 """
 function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}};
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
@@ -425,6 +443,7 @@ function _prepare_wants(built, plan::StructuralPlan, want;
     _check_built_program(built, plan)
     built = _query_build(_alias_build(built, plan), plan, inputs)
     _refuse_integer_conditional_values(plan, built.spec, want)
+    want isa Tuple && _refuse_generated_values(plan, built.spec, want)
     boundary = (_query_have(plan)..., keys(extra)...)
     given = _given_values("[query]", built.spec, _boundary_names(boundary), given)
     inputs isa Symbol && (inputs = (inputs,))
@@ -439,6 +458,23 @@ function _prepare_wants(built, plan::StructuralPlan, want;
             want, bound = merge(_query_bound(plan), extra), on_error, exemplars,
             _nonallocating = nonallocating)
     end
+end
+
+# Consult the binding's public names (including submodel paths) only on a
+# missing port. Leave the first unknown name to the kernel's usual diagnostic.
+function _refuse_generated_values(plan, spec, names)
+    src = plan.draw_source
+    (src === nothing || isempty(src.generated)) && return nothing
+    for name in names
+        haskey(spec.ports, name) && continue
+        name in authored_roles(plan).generated || return nothing
+        throw(ContractValidationError(
+            "[query] `$name` is a generated quantity for this binding. " *
+            "Sampler coordinates alone do not determine it. " *
+            "Use `prepare_generated(plan, $(repr((name,))))(draw, rng)` " *
+            "with a parameter draw and a random number generator."))
+    end
+    return nothing
 end
 
 # Elimination moves dependent definitions into the state loop. These no
@@ -1202,6 +1238,7 @@ function prepare_query(built, plan::StructuralPlan, target::_IndexedValue;
     plan = _fixed_integer_query(plan, built.layout, discrete)
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, target.name)
+    _refuse_generated_values(plan, built.spec, (target.name,))
     selected = collect(Int, coordinates)
     _check_compact_cell_indices(base, selected, selected, built.layout.total)
     slots = _fixed_cell_slots(length(base), selected)
