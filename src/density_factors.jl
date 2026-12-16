@@ -352,8 +352,7 @@ _density_factor_spec(plan, layout, sites) =
     Base.invokelatest(_density_factor_spec_latest, plan, layout, sites)
 
 function _density_factor_spec_latest(plan, layout, sites)
-    def = _kernel_expr_latest(plan, layout; density_sites = sites)
-    spec = _eval_kernel_def(_finish_kernel_expr(plan, def))
+    spec = _eval_kernel_def(_density_kernel_expr(plan, layout, sites))
     _register_packed_check!(spec, layout)
     spec
 end

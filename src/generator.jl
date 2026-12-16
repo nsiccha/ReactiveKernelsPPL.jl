@@ -62,10 +62,16 @@ Validate, assign layout, emit, and evaluate a self-contained `@kernel`
 program for `plan`. `spec` is the `KernelSpec` (callable after `prepare`
 with `have=(:unconstrained, data…)`); `layout` is its
 [`LayoutTable`](@ref) (R10 read API for the sampler side). `program` is the
-generated program the graph evaluates: [`prepare_query`](@ref) accepts any
+generated model program: [`prepare_query`](@ref) accepts any
 bound plan that generates the same program, with other row counts and data
 values or an equivalent lowering in another gensym-created isolation module,
 and refuses one that generates another.
+
+Freezing an alias (`m = x`) gives `m` its own input on `spec` and leaves
+`program` unchanged. Queries on the fit build select that graph automatically.
+For direct `ReactiveKernels.prepare`, build the binding with the desired frozen
+aliases and supply their values alongside its columns. If you edit a graph,
+build with the desired aliases before applying the edits.
 
 Repeated bindings of a retained `@rkppl` model can reuse the construction
 of its most recent eligible program. Each build has fresh public ports and
@@ -103,15 +109,18 @@ _build_kernel_private(plan::StructuralPlan) =
 
 # A bound plan is a finished binding, so its structural analyses are computed
 # once here too, and the ones `bind_data` computed for this plan are reused
-# (`_with_build_structural_cache`). The plan is validated once: `_kernel_definition`
+# (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=true)
     validate_plan(plan)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    def = _kernel_definition(plan, layout; validated = true)
-    program = _program_identity(def)
+    source = _kernel_expr(plan, layout; validated = true, aliases = ())
+    ordinary = _declare_alternative_producers(source)
+    program = _program_identity(ordinary)
+    aliases = _frozen_aliases(plan)
+    def = isempty(aliases) ? ordinary : _alias_definition(source, aliases)
     # This build generated `program` from `plan`, so the first query of the
     # build need not generate it again to check it (`_check_built_program`).
     _record_checked_program!(plan, program)
@@ -119,18 +128,93 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
-        return (; spec, layout, program)
+    else
+        owner = _structural_cache(plan).model_builds
+        # A package-image workload prepares its example in that image's evaluation
+        # module. Keep the example graph out of the model's runtime lookup.
+        spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
+            _model_build_spec(owner, def, layout; public) :
+            _fresh_build_spec(def, layout)
     end
-    owner = _structural_cache(plan).model_builds
-    # A package-image workload prepares its example in that image's evaluation
-    # module. Keep the example graph out of the model's runtime lookup.
-    spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
-        _model_build_spec(owner, def, layout; public) :
-        _fresh_build_spec(def, layout)
+    if public && any(d -> d.expr isa Symbol, _definitions(plan))
+        _record_alias_build!(spec, source, aliases)
+    end
     return (; spec, layout, program)
 end
 
 _fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
+
+# Cut only the assignment to a saved name. Its consumers (including further
+# aliases) still read it, and every other use of its source remains live.
+# A materialized column already has an argument. An unmaterialized alias
+# takes the supplied Julia value without a conversion or a shape literal.
+function _alias_inputs(def, aliases)
+    isempty(aliases) && return def
+    names = Set{Symbol}(aliases)
+    sig, body = def.args
+    args = copy(sig.args)
+    supplied = Set{Symbol}()
+    for arg in sig.args[2:end]
+        union!(supplied, _bound_target_names(arg))
+    end
+    statements = Any[]
+    for st in body.args
+        name = _assigned_name(st)
+        if name !== nothing && name in names && st.args[2] isa Symbol
+            name in supplied || push!(args, st.args[1])
+        else
+            push!(statements, st)
+        end
+    end
+    Expr(:(=), Expr(:call, args...), Expr(:block, statements...))
+end
+
+_alias_definition(source, aliases) =
+    _declare_alternative_producers(_alias_inputs(source, aliases))
+
+# Keep the actual definition, including its lexical bindings: the normalized
+# program used for comparison cannot be evaluated. Only a public build that
+# can be rebound across an alias cut needs this record. As with the model
+# owner, retain only the last alternate graph, never a binding or its values.
+mutable struct _AliasBuild
+    const source::Expr
+    const aliases::Tuple
+    const revision
+    const lock::ReentrantLock
+    alternate::Union{Nothing,NamedTuple}
+end
+const _ALIAS_BUILDS = _WeakIdentityTable{_AliasBuild}()
+
+function _record_alias_build!(spec, source, aliases)
+    record = _AliasBuild(source, aliases, kernel_revision(spec), ReentrantLock(), nothing)
+    lock(_ALIAS_BUILDS.lock) do
+        _weak_insert!(_ALIAS_BUILDS, spec.graph, record)
+    end
+end
+
+function _alias_build(built, plan)
+    _has_spec(built) || return built
+    record = lock(_ALIAS_BUILDS.lock) do
+        _weak_lookup(_ALIAS_BUILDS, built.spec.graph)
+    end
+    record === nothing && return built
+    aliases = _frozen_aliases(plan)
+    aliases == record.aliases && return built
+    _check_built_program(built, plan)
+    kernel_revision(built.spec) == record.revision || throw(ContractValidationError(
+        "[query] changing the frozen aliases would discard edits to this graph. " *
+        "Call `build_kernel(plan)` for the new binding and apply the edits there."))
+    spec = lock(record.lock) do
+        alt = record.alternate
+        alt !== nothing && alt.aliases == aliases &&
+            kernel_revision(alt.spec) == alt.revision && return alt.spec
+        def = _alias_definition(record.source, aliases)
+        graph = Base.invokelatest(_fresh_build_spec, def, built.layout)
+        record.alternate = (; aliases, spec = graph, revision = kernel_revision(graph))
+        graph
+    end
+    merge(built, (; spec))
+end
 
 # The program must consist of package code and scalar literals. In particular,
 # a missingness mask, a caller's global or a captured callable gets an ordinary
@@ -600,10 +684,7 @@ _has_spec(built) = built isa NamedTuple && haskey(built, :spec) && built.spec is
 # one made there. A query with runtime `inputs` keeps the caller's build: it
 # derives ports of its own from it.
 function _query_build(built, plan, inputs)
-    _has_spec(built) && inputs isa Tuple && isempty(inputs) || return built
-    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
-    shared === nothing && (shared = _replayed_sampler_spec(built.spec))
-    shared === nothing ? built : merge(built, (; spec = shared))
+    inputs isa Tuple && isempty(inputs) ? _sampler_build(built, plan) : built
 end
 
 _owner_sampler_spec(owner, spec) = nothing
@@ -638,13 +719,14 @@ _kernel_definition(plan, layout; kwargs...) =
 
 # `validated`: the caller has run `validate_plan(plan)` on this plan.
 function _kernel_expr(plan::StructuralPlan, layout::LayoutTable; name::Symbol = :ppl_model,
-        validated::Bool = false)
+        validated::Bool = false, aliases = _frozen_aliases(plan))
     def = ReactiveKernels._within_kernel_names(name) do
         Base.invokelatest(_kernel_expr_latest, plan, layout; name, validated)
     end
     # The finishing passes read the model's bindings too (the callee of a
     # call they type): behind the same barrier.
-    return Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
+    source = Base.invokelatest(_finished_kernel_expr, plan, def)::Expr
+    return _alias_inputs(source, aliases)
 end
 
 function _finished_kernel_expr(plan::StructuralPlan, def::Expr)
@@ -656,6 +738,13 @@ function _finish_kernel_expr(plan, def)
     def = _elide_named_location_aliases(plan, def)
     def = _pointwise_arithmetic_plates(plan, def)
     _name_plate_cells(def, _location_value_aliases(plan, def))
+end
+
+# Factor and conditional queries record the separate density events and
+# choose which of them to aggregate. They need the same frozen inputs.
+function _density_kernel_expr(plan, layout, sites)
+    def = _kernel_expr_latest(plan, layout; density_sites = sites)
+    _alias_inputs(_finish_kernel_expr(plan, def), _frozen_aliases(plan))
 end
 
 function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;

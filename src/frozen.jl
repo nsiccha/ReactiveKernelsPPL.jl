@@ -202,8 +202,17 @@ _live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol}) =
         live
     end
 
-# Frozen definitions the graph computes (RK preparation folds them): each is
-# a HAVE value of every preparation, with its frozen value bound.
+# An alias has no recipe to cut at: RK would identify its port with its
+# source's. Freeze the name before building the graph, including when binding
+# has already materialized the alias as a column.
+function _frozen_aliases(plan::StructuralPlan)
+    isempty(plan.frozen) && return ()
+    exprs, _ = _definition_exprs(plan)
+    _sorted_names(n for n in keys(plan.frozen.values) if get(exprs, n, nothing) isa Symbol)
+end
+
+# Frozen definitions without columns are extra HAVE values of every
+# preparation, with their frozen values bound.
 _frozen_graph_names(plan::StructuralPlan) =
     sort!([k for k in keys(plan.frozen.values) if !haskey(plan.columns, k)])
 

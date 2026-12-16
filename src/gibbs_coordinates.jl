@@ -353,10 +353,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         "coordinate conditional position has the wrong dimension"))
 
     sites = _DensitySite[]
-    def = Base.invokelatest(_kernel_expr_latest, plan, layout; density_sites=sites)
-    def = _elide_named_location_aliases(plan, def)
-    def = _pointwise_arithmetic_plates(plan, def)
-    def = _name_plate_cells(def, _location_value_aliases(plan, def))
+    def = Base.invokelatest(_density_kernel_expr, plan, layout, sites)
     statements = Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return]
     terms = Any[]
     for name in (:prior, :likelihood, :log_jacobian)
