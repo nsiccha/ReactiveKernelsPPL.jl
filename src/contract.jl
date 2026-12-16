@@ -1202,10 +1202,13 @@ mutable struct _BindingData
     const graphs::WeakKeyDict{Graph,WeakRef}
     const cache_owner::ReactiveKernels._GraphBindingOwner
     const response_cell_ranks::Dict{Symbol,Int}
+    # Populated only by validation of a child with both fixed and live inputs.
+    # A new binding (including a copy) always starts with its own cache.
+    child_cache::Union{Nothing,ReactiveKernels.BindingCache}
 end
 _BindingData(ranks = Dict{Symbol,Int}(), values = Dict{Symbol,Any}()) =
     _BindingData(ReentrantLock(), values, WeakKeyDict{Graph,WeakRef}(),
-        ReactiveKernels._GraphBindingOwner(), ranks)
+        ReactiveKernels._GraphBindingOwner(), ranks, nothing)
 
 # Only named values and response shapes belong to the copy. Query preparation
 # registers its graphs with a fresh owner. Copying either weak table directly
