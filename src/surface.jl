@@ -14640,11 +14640,24 @@ end
 # Only peel the outer call: its argument is still the original value, and
 # other readers keep the definition itself.
 function _definition_link(value, family, ctx)
-    value isa Symbol || return value
-    target = _alias_target(value, ctx)
+    indexed = Meta.isexpr(value, :ref) && length(value.args) >= 2
+    name = indexed ? value.args[1] : value
+    name isa Symbol || return value
+    target = _alias_target(name, ctx)
     link = _inverse_link_call(get(ctx.detmap, target, nothing), ctx.mod)
     link === nothing && return value
     haskey(_link_names(family), link.head) || return value
+    if indexed
+        # A gather commutes with an elementwise link, never a whole-array
+        # call such as exp(matrix). Split a computed operand once, so the
+        # gather and any other readers can share its original definition.
+        link.dotted || return value
+        if !(link.arg isa Symbol)
+            push!(ctx.linked_defs, target)
+            return value
+        end
+        return Expr(:call, link.head, Expr(:ref, link.arg, value.args[2:end]...))
+    end
     if !link.dotted
         # A module call can return a whole array even when shape analysis
         # classifies it as a model-level scalar. exp(matrix) reads it whole.

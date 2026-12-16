@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.48"
+version = "0.2.49"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -123,6 +123,7 @@ PrecompileTools = "1.2"
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
 # BindingCache shares child results with the enclosing plate at preparation.
 ReactiveKernels = "0.2.44"
-ReactiveKernelsDistributionKernels = "0.1.27"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
+ReactiveKernelsDistributionKernels = "0.1.37"
 SpecialFunctions = "2"
 julia = "1.10"
