@@ -20,6 +20,7 @@ const SITE_PAGES = [
     "Examples" => [
         "Eight schools" => "eight-schools.md",
         "Conditional latent states" => "discrete-latents.md",
+        "Dirichlet process mixture" => "dirichlet-process-mixture.md",
     ],
     "Reference" => [
         "PPL API" => "ppl-api.md",

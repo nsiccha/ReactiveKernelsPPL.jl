@@ -16,6 +16,34 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.58
+
+`marginalize(plan, :z)` sums finite integer parameters out of a bound plan,
+the result of `model(; inputs...) | (; y)` or of `from_wren`, as
+`marginalize(model(; inputs...), :z) | (; y)` does: the same density,
+gradient, layout, `:pointwise` terms and recovered assignments, and observing
+other data keeps the marginal. Before, every bound plan was refused, so a
+translated Wren mixture needed a round trip through `rkppl_source` and
+`@rkppl` before its assignments could be summed out. A linear-Gaussian
+recurrence is still rewritten before lowering and needs the model or binding,
+as do the `predictive` and `filtered` keywords; on a bound plan they are
+refused with that instruction, as is a name that is not a free integer
+parameter of the plan.
+
+`initialize_gibbs` starts its warm-up kernel at the supplied `u0` with a unit
+diagonal scale, as the SMC pilot does. Before, it ran Pathfinder from `u0` on
+the continuous conditional of the initial integer state, which the first
+sweep replaces, and started from a Pathfinder draw.
+
+The new example page "Dirichlet process mixture" fits a truncated
+stick-breaking mixture with its labels summed out (`@scan` weights,
+`marginalize(model, :z)`, WarmupHMC's quorum completion sampler) and recovers
+the number of occupied clusters, co-clustering probabilities and the mass in
+the last stick; `test/test_dirichlet_process_mixture.jl` checks its density
+against plain Julia and against every assignment of a short series, its
+Enzyme gradient against central differences, and that `K` and the number of
+observations change no generated code.
+
 ## 0.2.57
 
 When a sampled parameter falls outside its law’s domain, a truncated

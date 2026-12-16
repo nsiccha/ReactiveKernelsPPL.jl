@@ -157,9 +157,12 @@ with `_rkppl`, a name given twice, and a call naming values for recurrences
 that different statements observe are refused: call `marginalize` once per
 recurrence, `marginalize(marginalize(model, :x; …), :z; …)`.
 
-Marginalize the model or its binding before observing it:
+Marginalize a recurrence in the model or its binding before observing it:
 `marginalize(model(; inputs...), :x) | (; y)`. A bound plan (the result of
-`|`) is already lowered and is refused.
+`|`, or of [`from_wren`](@ref)) is already lowered, so it integrates out
+only finite integer parameters: `marginalize(plan, :z)` is the plan of
+`marginalize(binding, :z) | (; y)`, with the same data and observations. A
+recurrence, or `predictive`/`filtered` values, on a bound plan are refused.
 """
 function marginalize(m::RKPPLModel, names::Symbol...; predictive = (;), filtered = (;))
     isempty(names) && throw(ArgumentError(
@@ -178,10 +181,35 @@ function marginalize(m::RKPPLModel, names::Symbol...; predictive = (;), filtered
 end
 marginalize(m::RKPPLBoundModel, names::Symbol...; kwargs...) =
     RKPPLBoundModel(marginalize(m.model, names...; kwargs...), copy(m.data))
-marginalize(::StructuralPlan, names::Symbol...; kwargs...) = _sfail("marginalize(" *
-    join(("`$x`" for x in names), ", ") * "): a bound plan is already lowered. " *
-    "Marginalize the model or its binding before observing it: " *
-    "`marginalize(model(; inputs...), :x) | (; y)`")
+# Integer marginalization is no rewrite of the source: lowering records the
+# names (`marginalized_integers`) and the build sums them out. A bound plan
+# therefore takes it as a lowering of its model would have. A recurrence is
+# rewritten into its filter before lowering, so it needs the model.
+function marginalize(plan::StructuralPlan, names::Symbol...; predictive = (;), filtered = (;))
+    isempty(names) && throw(ArgumentError(
+        "marginalize needs the latent array to integrate out: `marginalize(plan, :z)`"))
+    call = "marginalize(" * join(("`$x`" for x in names), ", ") * ")"
+    isempty(predictive) && isempty(filtered) || _sfail("$call: `predictive` and " *
+        "`filtered` name values of a recurrence's filter, which a bound plan, " *
+        "already lowered, cannot add. Marginalize the model or its binding before " *
+        "observing it: `marginalize(model(; inputs...), :x; …) | (; y)`")
+    aliases = Dict(Symbol(join(path, ".")) => nm for (nm, path) in
+        _scope_name_paths(plan.submodel_scopes))
+    integers = Set{Symbol}(p.name for p in _integer_parameters(plan))
+    out = copy(plan.marginalized_integers)
+    for x in names
+        name = get(aliases, x, x)
+        name in out && _sfail("marginalize(`$x`): `$x` is already marginalized")
+        name in plan.conditioned && throw(ArgumentError("marginalize(`$x`): `$x` is " *
+            "observed, so it has no integer state to sum out"))
+        name in integers || _sfail("$call: `$x` is not a finite integer parameter " *
+            "of this bound plan, which is already lowered. Marginalize a recurrence in " *
+            "the model or its binding before observing it: " *
+            "`marginalize(model(; inputs...), :$x) | (; y)`")
+        push!(out, name)
+    end
+    return _with(plan; marginalized_integers = out)
+end
 
 # ── Named filter values ───────────────────────────────────────────────────
 #

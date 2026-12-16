@@ -38,6 +38,7 @@ const _PPL_TEST_FILES = (
     "test_wren_followup_ad.jl",
     "test_wren_translation.jl",
     "test_wren_export_coverage.jl",
+    "test_marginalize_bound_plan.jl",
     # These scalar-broadcast regressions have their own fixtures and helpers.
     "test_dotted_tilde_constructors.jl",
     "test_array_prior_broadcast_shapes.jl",
@@ -73,6 +74,7 @@ const _PPL_TEST_FILES = (
     "test_gibbs_slice.jl",
     "test_integer_array_marginal.jl",
     "test_integer_shared_marginal.jl",
+    "test_dirichlet_process_mixture.jl",
     "test_parameter_metadata.jl",
     "test_host_transform_numbers.jl",
     "test_preprocessing.jl",

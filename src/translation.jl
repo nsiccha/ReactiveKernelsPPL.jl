@@ -26,7 +26,9 @@ arguments and observe what the Wren model observes: its `@observe` statements
 and its conditioned values. The result is what
 `program(; inputs...) | (; observations...)` returns: a bound plan, or the
 binding when the model observes nothing. `build_kernel` and the `prepare_*`
-queries take either. The program is [`rkppl_source`](@ref). A top-level
+queries take either, and [`marginalize`](@ref) sums finite integer parameters
+out of either (`marginalize(from_wren(model), :z)`). The program is
+[`rkppl_source`](@ref). A top-level
 `@addloglikelihood value` is `score = value; score ~ LogDensity(identity)`; a
 `value` reading a parameter makes `score` a density factor, which the plan
 conditions by name (as `lower_rkppl(...; conditioned)` would), so it counts in
