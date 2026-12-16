@@ -2366,6 +2366,16 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._jax_bind!(ctx, :entries, ReactiveKernels._PyVal(code, Vector{E}, true))
 end
 
+# Each packed matrix occupies the prefix of one storage row, already in
+# Julia column order. Skip the padding between members without building a
+# mask over every padded entry. Empty members contribute no positions.
+const _JAX_CHART_MATRIX_POSITIONS = """
+def _rkppl_chart_matrix_positions(sizes, stride, total):
+    starts = jnp.cumsum(sizes) - sizes
+    skipped = jnp.arange(sizes.size) * stride - starts
+    return jnp.arange(total) + jnp.repeat(skipped, sizes, total_repeat_length=total)
+"""
+
 # A chart endpoint can be computed inside the plate, e.g. fill(log(s), n).
 # Its rows need not come from a ragged input with a known total. The selected
 # latent supplies both the expected lengths and the exact packed size for the
@@ -2382,10 +2392,28 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     expected = RK._py_atom(dims.code) * "[0]"
     lengths = RK._jax_row_lengths(rows)
     height = rows.code * ".shape[1]"
-    actual = isempty(lengths) ? height : lengths
     total = RK._jax_call(ctx, length, [block]).code
-    matches = "(" * rows.code * ".shape[0] == " * expected * ".shape[0]) & " *
-        "jnp.all(" * actual * " == " * expected * ")"
+    member_count = "(" * rows.code * ".shape[0] == " * expected * ".shape[0])"
+    valid_shape(matches, count) = RK._PyVal(
+        member_count * " & " * matches * " & (" * count * " == " * total * ")", Bool)
+    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    if rank == 2 && rows.origin isa RK._JaxMatrixCells && rows.origin.packed
+        # RK carries a (rows, columns) pair for every member. Equal products
+        # alone would accept a reshape, even for an empty matrix.
+        matches = "jnp.array_equal(" * lengths * ", jnp.stack(" * dims.code * ", axis=1))"
+        m, n = RK._jax_length_pair(dims.code)
+        sizes = RK._jax_bind!(ctx, :cell_sizes, RK._PyVal(m * " * " * n, Vector{Int})).code
+        valid = valid_shape(matches, "jnp.sum(" * sizes * ")")
+        RK._jax_call(ctx, RK._runtime_check, [valid, message])
+        helper = RK._jax_helper!(ctx, "_rkppl_chart_matrix_positions", _JAX_CHART_MATRIX_POSITIONS)
+        positions = helper * "(" * sizes * ", " * height * ", " * total * ")"
+        E = RK._jax_eltype(RK._jax_eltype(rows.T))
+        return RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * rows.code * ")[" *
+            positions * "]", Vector{E}))
+    end
+
+    actual = isempty(lengths) ? height : lengths
+    matches = "jnp.all(" * actual * " == " * expected * ")"
     count = "jnp.sum(" * expected * ")"
     values = rows.code
     mask = "(jnp.arange(" * height * ")[None, :] < " * expected * "[:, None])"
@@ -2398,8 +2426,7 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         values = "jnp.swapaxes(" * rows.code * ", 1, 2)"
         mask = "jnp.broadcast_to(" * mask * "[:, None, :], " * values * ".shape)"
     end
-    valid = RK._PyVal(matches * " & (" * count * " == " * total * ")", Bool)
-    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    valid = valid_shape(matches, count)
     RK._jax_call(ctx, RK._runtime_check, [valid, message])
     E = RK._jax_eltype(RK._jax_eltype(rows.T))
     _jax_pack_entries(ctx, values, mask, total, E)

@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.41
+
+`jax_source(built, plan; cells)` now reads matrix locations and log-scales
+stored as one flat row per plate member. It checks both dimensions of each
+matrix and packs the entries in Julia column order, including when members
+have different column counts. This fixes an `IndexError` when evaluating a
+chart whose log-scale broadcasts over a prepared matrix.
+
 ## 0.2.40
 
 `jax_source` now exports dotted array draws inside a plate whose distribution
