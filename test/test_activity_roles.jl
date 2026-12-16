@@ -232,7 +232,9 @@ end
     @test Base.invokelatest(prepare_query(build_kernel(fitted), fitted, (:mu,)),
         [0.1, 0.2, 0.3]) ≈ 0.1 .+ 0.2 .* x
     draw = prepare_generated(prior)(Float64[], Xoshiro(6))
-    @test prepare_generated(prior, (:mu,))((;), Xoshiro(6)).mu == draw.mu
+    # The call the refusal names recomputes mu from a draw's a and b.
+    @test prepare_generated(prior, (:mu,))((; draw.a, draw.b), Xoshiro(0)) ==
+        (; mu = draw.mu)
     oracle = Xoshiro(6)
     a = rand(oracle, Normal(0, 5))
     b = rand(oracle, Normal(0, 2))
