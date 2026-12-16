@@ -2681,7 +2681,13 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             present = Symbol(:_ppl_external_present_, p.name)
             push!(selection, :($present = $(Expr(:ref, mask, observation.args[2:end]...))))
         end
-        ps = _external_density_statements(p; observation=selected, present)
+        public_name = _observation_name(plan, p.name)
+        law = _external_predictive_constructor(plan, p) === nothing ? nothing : _law_name(p.label)
+        ps = _external_density_statements(p; observation=selected, present, law)
+        if law !== nothing
+            columns = GlobalRef(@__MODULE__, :_ppl_law_columns)
+            push!(laws, public_name => :($columns($law, $(QuoteNode(p.name)))))
+        end
         # Select the authored observation axis before entering a grouped
         # cell. Its inner observations must not reuse those outer indices.
         append!(stmts, selection)
@@ -2690,7 +2696,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         _hidden_state_entry!(stmts, latents, uncovered_latents, plan, p)
         push!(terms, Symbol(:_ppl_prior_, p.name))
         # An undotted observation is one whole-event density.
-        push!(points, _observation_name(plan, p.name) => Symbol(
+        push!(points, public_name => Symbol(
             p.args.broadcast ? :_ppl_pw_prior_ : :_ppl_prior_, p.name))
     end
     observed = _density_selection(plan, n -> n in plan.conditioned)
