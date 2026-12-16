@@ -90,8 +90,11 @@ end
 ```
 
 Each retained chain pairs positive `d.values.sigma[j]` and location
-`d.values.mu[:,j]` with simulated `p.values.y[:,j]`. Check `f.completion`
-for omitted slots when lowering `min_completed`. Keep bound data unchanged.
+`d.values.mu[:,j]` with simulated `p.values.y[:,j]`. A definition returning
+a custom struct `T` (such as `entry = Reading(mu)`) yields an independent
+`Vector{T}` under `d.values.entry`, alone or beside numeric draws, including
+nested arrays. Check `f.completion` for omitted slots when lowering
+`min_completed`; keep bound data unchanged.
 
 ## Editing density factors
 
@@ -177,7 +180,7 @@ point and its packing inputs.
 
 ## Integrating out a linear-Gaussian recurrence
 
-A latent `@scan` linear in its previous state with Normal innovations, observed through a Normal law affine in it, integrates out exactly. `marginalize(model, :x)` keeps the source as written and lowers the recurrence and its observation into a Kalman filter. The sampler then has no coordinates for `x` or its innovations, and the likelihood is the exact marginal density of the observations given the other parameters.
+A linear-Gaussian latent `@scan` observed through an affine Normal law integrates out exactly. `marginalize(model, :x)` keeps the source and lowers the recurrence and observation into a Kalman filter, removing `x` and its innovations from the sampler while scoring the exact marginal density.
 
 ```@example marginal
 using ReactiveKernelsPPL, Random
@@ -214,7 +217,7 @@ latents = prepare_marginalized_latents(built, plan)
 marginalized_latent_draws(latents, u, Xoshiro(1)).x
 ```
 
-Named in the call, the filter's own values become program values: each observation's one-step-ahead predictive location, variance or scale given earlier observations, and the state's filtered mean and variance up to each step. They are queried by name and emitted by `jax_source(built, plan; values = …)` like any other value. The density is unchanged:
+Named in the call, the filter exposes one-step-ahead predictive location, variance or scale and filtered state mean and variance as program values, queryable by name and emitted by `jax_source(built, plan; values = …)` without changing the density:
 
 ```@example marginal
 named = marginalize(model(; gap, T = length(y)), :x;

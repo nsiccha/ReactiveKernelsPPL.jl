@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.53
+
+`restore_draws(f, names)` documents its result for a definition that returns
+a custom Julia struct: a vector of objects, alone or alongside numeric draws.
+Each retained draw owns its object, including any arrays it contains. This
+has worked since 0.2.40, whose ReactiveKernels 0.2.44 floor includes the
+struct batching added in ReactiveKernels 0.2.41; older releases raise an
+`ArgumentError` for such a definition.
+
 ## 0.2.52
 
 `generated_sampled_sites(source)` lists the generated draws in author order,

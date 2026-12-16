@@ -103,8 +103,10 @@ end
 
 Read parameters on their model supports and definitions by name, as in
 [`prepare_query`](@ref). Return one `(; chain_index, values)` per retained
-chain in `f.results` order, with the original chain index. The last axis of
-each array indexes draws. Even a single name stays keyed, so
+chain in `f.results` order, with the original chain index. Numbers and arrays
+gain a final draw axis. A definition returning a custom Julia struct `T`
+gives a `Vector{T}` of independent snapshots, including arrays held inside
+each object. Even a single name stays keyed, so
 `restore_draws(f, (:mu,))[1].values.mu` reads the first retained chain.
 """
 function restore_draws(f::WarmupFit, names::Tuple{Vararg{Symbol}})
