@@ -373,6 +373,36 @@ end
     @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
 end
 
+@testset "repeated bindings own their draw programs and roles" begin
+    binding = from_wren(draws(3))
+    cache = binding.model.builds.bindings
+    first_plan = bind_data(binding)
+    entry = cache.source
+    @test entry !== nothing
+    expected = deepcopy(first_plan.draw_source.model)
+    empty!(first_plan.draw_source.generated)
+    empty!(first_plan.draw_source.generated_readers)
+    empty!(first_plan.draw_source.model.args)
+    again = bind_data(from_wren(draws(5)))
+    @test cache.source === entry
+    @test again.draw_source.model == expected
+    @test authored_roles(again).generated == [:x, :y]
+    @test generated_dependents(again, :x) == [:y]
+    empty!(again.draw_source.generated)
+    empty!(again.draw_source.draws.args)
+    rebound = bind_data(binding)
+    @test rebound.draw_source.draws == expected
+    @test authored_roles(rebound).generated == [:x, :y]
+
+    # Condition the translated binding itself, keeping the very same owner.
+    observed = binding | (; y = [0.3, -0.2, 1.1])
+    @test cache.source !== entry
+    @test authored_roles(observed).observed == [:y]
+    @test authored_roles(observed).fitted == [:x]
+    @test isempty(authored_roles(observed).generated)
+    @test authored_roles(binding).generated == [:x, :y]
+end
+
 # Translating a model again builds on the preparation an earlier translation of
 # its `@wren` definition made, as an `@rkppl` model's bindings do: one owner
 # per loop spelling and set of conditioned names (`_shared_owner`, decision
@@ -506,6 +536,9 @@ end
     # Reuse of the lowering must leave each translation's mutable syntax,
     # binding, and sizes independent, including after a caller edits a copy.
     other = from_wren(model)
+    cache = ReactiveKernelsPPL._structural_cache(other).model_builds.bindings
+    source = cache.source
+    @test source !== nothing
     @test other.columns !== original.columns
     @test other.columns[:X] === original.columns[:X] === model.args.X
     @test other.data_values !== original.data_values
@@ -517,6 +550,7 @@ end
     larger = multinomial(X, classes, 4) | (; y = classes)
     larger_point = (; W = [point.W; 0.1 -0.5], b = [point.b; 0.4])
     changed = from_wren(larger)
+    @test cache.source === source
     @test assign_layout(changed).total == 9
     @test agrees(rkppl_logjoint(changed, larger_point), wren_logjoint(larger, larger_point))
     @test assign_layout(original).total == 6

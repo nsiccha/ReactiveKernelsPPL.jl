@@ -1398,6 +1398,70 @@ function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
         [_doc_record(d; definition=sm.name) for d in model.documentation])
 end
 
+# Through activity analysis, flat programs use only the names and scalar/array
+# distinction of the supplied columns. Scoped edits can introduce actual values.
+function _prepare_model_source(m, values, observing, scoped_values, documentation, used, cache)
+    scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
+        if _untyped(occursin)('.', String(k)) && !_symbol_in(k, observing))
+    scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
+        if _untyped(occursin)('.', String(k)) && _symbol_in(k, observing))
+    data = Set{Symbol}(keys(values))
+    source, _ = _documentation_source(m.ast)
+    scalars = Set{Symbol}(k for (k, v) in values if v isa Number)
+    reusable = cache isa _BindingCache && isempty(scoped) && isempty(scoped_observed) &&
+        isempty(m.rewrites) && isempty(m.marginalized) && isempty(m.marginal_values) &&
+        _lowering_named_module(m.mod)
+    if reusable
+        names = task_local_storage(ReactiveKernels._KERNEL_EXPANSION_NAMES)
+        key = (m.mod, _caller_world(), copy(data), copy(observing), scalars,
+            names.fingerprint, names.count)
+        entry = lock(() -> cache.source, cache.lock)
+        if entry !== nothing && _matches_source(entry, key, source, m.mod)
+            names.count = entry.next_name
+            fitted, draws = deepcopy((entry.fitted, entry.draws))
+            return fitted, draws, draws.scopes, nothing, copy(draws.inputs), copy(draws.observed)
+        end
+    end
+    ast = _authored_statements(source, union(data, observing), m.mod)
+    ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
+        observed = union(data, observing), scalar_data = scalars)
+    ast = _normalize_scalar_sampling(ast, data, m.mod; observing, scalars,
+        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
+    # Observations the call leaves without a value bind absent.
+    primitive = _conditioned_parameters(ast, observing, m.mod)
+    union!(data, _conditioned_without_value(ast, observing, data, primitive))
+    unsupplied = _unsupplied_responses(ast, data)
+    union!(data, unsupplied)
+    union!(observing, unsupplied)
+    ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
+    response_args = _ResponseArguments()
+    ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true, response_args,
+        rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation,
+        scalar_data = scalars, broadcasts)
+    merge!(values, scoped_values)
+    _all_symbols!(used, ast)
+    ctx = _ScopeExpansion(scopes, Dict(s.binding => s for s in scopes),
+        _scope_name_paths(scopes), used)
+    for (path, value) in scoped_observed
+        parts = Symbol[Symbol(s) for s in _untyped(split)(String(path), '.')]
+        nm = _resolve_scope_properties(foldl((a,b) -> Expr(:., a, QuoteNode(b)), parts), ctx)
+        nm isa Symbol || _sfail("condition `$path` matches no scoped statement")
+        values[nm] = value
+        push!(observing, nm)
+        push!(data, nm)
+    end
+    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
+        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
+        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
+    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
+    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
+        omitted = unsupplied, response_args)
+    if reusable && isempty(draw_source.scopes) && isempty(scoped_values)
+        _remember_source!(cache, key, source, ast, draw_source, names.count)
+    end
+    return ast, draw_source, scopes, ctx, data, observing
+end
+
 # Julia 1.12 also versions global bindings. A builder may eval a named
 # KernelSpec or import a submodel immediately before lowering; resolve the
 # complete program in one latest-world scope, without a caller-side barrier.
@@ -1421,51 +1485,11 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     frozen === nothing ||
         (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
     observing = _observing_names(conditioned)
-    scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if _untyped(occursin)('.', String(k)) && !_symbol_in(k, observing))
-    scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
-        if _untyped(occursin)('.', String(k)) && _symbol_in(k, observing))
-    data = Set{Symbol}(keys(values))
-    source, _ = _documentation_source(m.ast)
     documentation = copy(m.documentation)
-    ast = _authored_statements(source, union(data, observing), m.mod)
-    ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
-        observed = union(data, observing),
-        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number))
-    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
-        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
-        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
-    # Observations the call leaves without a value bind absent.
-    primitive = _conditioned_parameters(ast, observing, m.mod)
-    union!(data, _conditioned_without_value(ast, observing, data, primitive))
-    unsupplied = _unsupplied_responses(ast, data)
-    union!(data, unsupplied)
-    union!(observing, unsupplied)
-    ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
     scoped_values = Dict{Symbol,ColumnData}()
-    response_args = _ResponseArguments()
-    ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true, response_args,
-        rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation,
-        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number), broadcasts)
-    merge!(values, scoped_values)
     used = Set{Symbol}()
-    _all_symbols!(used, ast)
-    ctx = _ScopeExpansion(scopes, Dict(s.binding => s for s in scopes),
-        _scope_name_paths(scopes), used)
-    for (path, value) in scoped_observed
-        parts = Symbol[Symbol(s) for s in _untyped(split)(String(path), '.')]
-        nm = _resolve_scope_properties(foldl((a,b) -> Expr(:., a, QuoteNode(b)), parts), ctx)
-        nm isa Symbol || _sfail("condition `$path` matches no scoped statement")
-        values[nm] = value
-        push!(observing, nm)
-        push!(data, nm)
-    end
-    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
-        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
-        arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
-    ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
-    ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
-        omitted = unsupplied, response_args)
+    ast, draw_source, scopes, ctx, data, observing = _prepare_model_source(
+        m, values, observing, scoped_values, documentation, used, cache)
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)

@@ -36,11 +36,23 @@ struct _BindingLowering
     plan::StructuralPlan
     next_name::Int
 end
+
+# The syntax pass ends before values (including computed partitions) are
+# inspected. Keep it separate from the plan, which can change on those values.
+struct _BindingSource
+    key::Any
+    source::Expr
+    bindings::Dict{Union{Tuple{Module,Symbol},Symbol},Any}
+    fitted::Expr
+    draws::_DrawSource
+    next_name::Int
+end
 mutable struct _BindingCache
     const lock::ReentrantLock
+    source::Union{Nothing,_BindingSource}
     entry::Union{Nothing,_BindingLowering}
 end
-_BindingCache() = _BindingCache(ReentrantLock(), nothing)
+_BindingCache() = _BindingCache(ReentrantLock(), nothing, nothing)
 
 # A captured model owns its most recent reusable build. The structural cache of
 # each lowering of the model holds the owner too (`lower_rkppl`), so a plan

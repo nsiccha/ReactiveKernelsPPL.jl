@@ -1,4 +1,4 @@
-# The cache sits after submodel expansion and all inspection of the current
+# The lowering cache sits after submodel expansion and all inspection of the current
 # inputs. Its key describes the actual arguments to the structural pass.
 # In particular a computed row partition is evaluated even on a hit.
 struct _LoweringEntry
@@ -239,6 +239,57 @@ function _lowering_key(ast, data, mod, conditioned, array_entries, observing)
         names.fingerprint, names.count,
         _lowering_named_module(mod) ? Base.fullname(mod) : nothing)
     return (; key, names, bindings)
+end
+
+# A translated model can change while its owner stays the same. Compare the
+# actual syntax (including literal types) and re-read even previously absent
+# names. The snapshot also covers names introduced by the surface rewrites.
+function _matches_source(entry::_BindingSource, key, source, mod)
+    isequal(entry.key, key) && ReactiveKernels._exact_equal(entry.source, source) ||
+        return false
+    for (ref, guard) in entry.bindings
+        scope, name = ref isa Symbol ? (mod, ref) : ref
+        scope === _LoweringCaller && (scope = mod)
+        isequal(_lowering_global(scope, name), guard) || return false
+    end
+    return true
+end
+
+# Do not skip a caller's sampling_fragment hook, even one that returned
+# nothing last time. Dotted operators also consult their undotted binding
+# in _module_own_heads, even when the resulting syntax stays dotted.
+function _source_dependencies!(bindings, x, mod)
+    x isa Expr || return true
+    if _is_sample(x) || _is_broadcast_sample(x)
+        parts = _constructor_parts(x.args[3])
+        parts === nothing && return false
+        binding = ReactiveKernels._global_value(mod, parts.head)
+        if binding !== nothing
+            which(sampling_fragment, Tuple{Core.Typeof(something(binding))}) ===
+                which(sampling_fragment, Tuple{Any}) || return false
+        end
+    elseif x.head === :call && !isempty(x.args) && x.args[1] isa Symbol
+        op = _undotted_operator(x.args[1])
+        op === nothing || _lowering_syntax(op, mod, bindings) !== _UNCACHEABLE_LOWERING ||
+            return false
+    elseif x.head === :macrocall && !_is_block_macro(x)
+        return false
+    end
+    return all(a -> _source_dependencies!(bindings, a, mod), x.args)
+end
+
+function _remember_source!(cache, key, source, fitted, draws, next_name)
+    bindings = Dict{Union{Tuple{Module,Symbol},Symbol},Any}()
+    for ex in (source, draws.model)
+        _lowering_syntax(ex, draws.mod, bindings) === _UNCACHEABLE_LOWERING && return
+        _source_dependencies!(bindings, ex, draws.mod) || return
+    end
+    # Neither the first result nor any subsequent public draw may edit the
+    # template. Copy the programs together to preserve shared statements.
+    saved, fit, draw = deepcopy((source, fitted, draws))
+    entry = _BindingSource(key, saved, bindings, fit, draw, next_name)
+    lock(() -> cache.source = entry, cache.lock)
+    return nothing
 end
 
 function _cached_lowering(cache::LoweringCache, ast, data, mod;
