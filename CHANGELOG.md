@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.51
+
+`authored_roles` now lists every observed column of a joint response in
+authoring order. For example, `eachrow(hcat(y1, y2))` contributes both
+`:y1` and `:y2` to `observed` before and after binding data.
+
 ## 0.2.50
 
 `generated_dependents(source, sites)` lists which generated quantities

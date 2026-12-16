@@ -1710,7 +1710,7 @@ function _statement_lhs_names!(out::Set{Symbol}, ex)
     return out
 end
 
-function _lhs_base_names!(out::Set{Symbol}, lhs)
+function _lhs_base_names!(out, lhs)
     if lhs isa Symbol
         push!(out, lhs)
     elseif lhs isa Expr && lhs.head === :ref && !isempty(lhs.args)
@@ -5581,8 +5581,9 @@ function _bind_module_calls(bind, ex)
 end
 
 # The names a statement's left-hand side observes or declares, including
-# the count columns of `eachrow(hcat(c1, c2))`.
-function _sampled_lhs_names!(out::Set{Symbol}, lhs)
+# the columns of `eachrow(hcat(c1, c2))`. Activity collects a set, while
+# authored queries collect a vector to retain the order of the columns.
+function _sampled_lhs_names!(out, lhs)
     Meta.isexpr(lhs, :call) && !isempty(lhs.args) &&
         _symbol_in(lhs.args[1], (:eachrow, :eachcol, :hcat)) ||
         return _lhs_base_names!(out, lhs)

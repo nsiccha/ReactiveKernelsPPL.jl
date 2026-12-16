@@ -99,9 +99,12 @@ function _authored_names!(names::Vector{Symbol}, definitions, stmts,
         elseif (st.head === :(=) && length(st.args) == 2) ||
                 (st.head === :call && length(st.args) == 3 && _symbol_in(st.args[1], (:~, :.~)))
             lhs = st.head === :(=) ? st.args[1] : st.args[2]
-            written = Set{Symbol}()
-            _collect_lhs_binders!(written, lhs)
-            for n in sort!(collect(written))
+            written = if st.head === :(=)
+                sort!(collect(_collect_lhs_binders!(Set{Symbol}(), lhs)))
+            else
+                _sampled_lhs_names!(Symbol[], lhs)
+            end
+            for n in written
                 n in seen && continue
                 push!(seen, n)
                 push!(names, n)
