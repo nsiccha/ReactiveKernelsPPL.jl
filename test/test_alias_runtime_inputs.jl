@@ -32,7 +32,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
         b = bind_data(saved, (; raw = x, scale = 3.0))
         expected = 3(sum(x) + 2sum(data.raw))
         @test split(x, data.raw, 3.0) == expected
-        @test Base.invokelatest(prepare_query(built, b, (:total,)), [0.0]) == (expected,)
+        @test Base.invokelatest(prepare_query(built, b, (:total,)), [0.0]) == expected
         @test ReactiveKernelsPPL._program_identity(kernel_expr(b, assign_layout(b))) ==
             ReactiveKernelsPPL._program_identity(program)
         @test x == Float64.(1:n)

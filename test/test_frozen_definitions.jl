@@ -34,7 +34,7 @@ function _fz_direct(built, b, u, want)
     inputs = merge((; b.columns...), b.frozen.values)
     q = ReactiveKernels.prepare(built.spec;
         have = (:unconstrained, keys(inputs)...), want = (want,), bound = inputs)
-    only(_fz_eval(q, u))
+    _fz_eval(q, u)
 end
 function _fz_check_three(u)
     length(u) == 3 || throw(ArgumentError("expected three coordinates"))
@@ -92,7 +92,7 @@ end
     @test _fz_eval(prepare_query(own, source, (:prior_x, :m)), u) == (x, x)
     # Switching graphs cannot carry caller edits across the change of ports.
     ReactiveKernels.input_check!(built.spec, :unconstrained, _fz_check_three, :unconstrained)
-    @test _fz_eval(prepare_query(built, fit, (:m,)), u) == (x,)
+    @test _fz_eval(prepare_query(built, fit, (:m,)), u) == x
     @test _fz_refused(() -> prepare_query(built, design, :sampler), "discard edits")
 end
 
@@ -117,7 +117,7 @@ end
             b = bind_data(fit, data; frozen = state)
             @test _fz_direct(own, b, u, :prior) ≈ prior atol = 1e-12
             @test _fz_eval(prepare_query(built, b, :prior), u) ≈ prior atol = 1e-12
-            @test _fz_eval(prepare_query(built, b, (:nested,)), u) == (x,)
+            @test _fz_eval(prepare_query(built, b, (:nested,)), u) == x
             @test frozen_values(b, name).values[name] == x
         end
     end
