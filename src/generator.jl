@@ -112,11 +112,12 @@ _build_kernel_private(plan::StructuralPlan) =
 # (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=true)
-    validate_plan(plan)
+    analysis = public ? plan : _build_analysis_plan(plan)
+    validate_plan(analysis)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    source = _kernel_expr(plan, layout; validated = true, aliases = ())
+    source = _kernel_expr(analysis, layout; validated = true, aliases = ())
     ordinary = _declare_alternative_producers(source)
     program = _program_identity(ordinary)
     aliases = _frozen_aliases(plan)
@@ -4634,7 +4635,12 @@ _is_plate_do(ex) = Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
 
 _name_plate_cells(x, aliases) = x
 function _name_plate_cells(ex::Expr, aliases)
-    ex = Expr(ex.head, Any[_name_plate_cells(a, aliases) for a in ex.args]...)
+    args = ex.args
+    ex = Expr(ex.head)
+    resize!(ex.args, length(args))
+    for i in eachindex(args)
+        ex.args[i] = _name_plate_cells(args[i], aliases)
+    end
     _is_plate_do(ex) || return ex
     return _name_plate_cell(ex, (p, input) ->
         _cell_argument_name(input isa Symbol ? get(aliases, input, input) : input))

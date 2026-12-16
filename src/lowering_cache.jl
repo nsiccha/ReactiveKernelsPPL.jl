@@ -271,9 +271,9 @@ function _cached_lowering(cache::LoweringCache, ast, data, mod;
     return plan
 end
 
-# The private plan never leaves binding. Unlike LoweringCache, which replays
-# into a caller's module, a binding may reuse analyses of the original plan
-# only in that module and method world. Keep lexical scopes, temporary
+# Only binding and internal builds see the private plan. Unlike LoweringCache,
+# which replays into a caller's module, a binding may reuse analyses of the
+# original plan only in that module and method world. Keep lexical scopes, temporary
 # namespaces and user labels in level maps out of long-lived entries.
 function _binding_lowering(cache::_BindingCache, ast, data, mod;
         submodel_scopes, conditioned, array_entries, observing)
@@ -298,11 +298,57 @@ function _binding_lowering(cache::_BindingCache, ast, data, mod;
     return plan, false
 end
 
-function _public_binding(bound::StructuralPlan)
-    # Binding just made these per-call fields. Copy the structural containers
-    # together, preserving their aliases without copying the caller's data.
-    structure = deepcopy(_with(bound; columns = Dict{Symbol,ColumnData}(),
-        data_values = nothing, draw_source = nothing))
-    return _with(structure; columns = bound.columns, data_values = bound.data_values,
-        draw_source = bound.draw_source)
+function _public_binding(bound::StructuralPlan, world, owner)
+    # Copy the structural containers together, preserving their aliases without
+    # copying the caller's data. Keep the original structure on the copy's weak
+    # cache, never a link from the shared lowering back to a public binding.
+    structure = _with(bound; columns = Dict{Symbol,ColumnData}(),
+        data_values = nothing, draw_source = nothing)
+    result = _with(deepcopy(structure); columns = bound.columns,
+        data_values = bound.data_values, draw_source = bound.draw_source)
+    cache = _structural_cache(result)
+    cache.model_builds = owner
+    cache.entries[:binding_structure] = (world, structure)
+    return result
+end
+
+# Only compare the closed set of syntax and records admitted by
+# _lowering_slots!. An edit, even to a nested literal's type, must take the
+# ordinary path. Do not call equality methods on caller-supplied objects.
+function _same_binding_field(a, b)::Bool
+    a === b && return true
+    typeof(a) === typeof(b) || return false
+    if a isa Expr
+        return a.head === b.head && _same_binding_field(a.args, b.args)
+    elseif a isa Union{Array,Dict,Set}
+        a isa Array && size(a) != size(b) && return false
+        length(a) == length(b) || return false
+        for (x, y) in zip(a, b)
+            _same_binding_field(x, y) || return false
+        end
+        return true
+    elseif a isa Union{QuoteNode,Pair,Tuple,NamedTuple} || parentmodule(typeof(a)) === @__MODULE__
+        for i in 1:nfields(a)
+            _same_binding_field(getfield(a, i), getfield(b, i)) || return false
+        end
+        return true
+    end
+    return false
+end
+
+# Build against the original analysis keys only while the detached copy
+# still describes that structure. Reattach the current binding for all
+# column, size and data-fact checks. The public plan owns the layout.
+function _build_analysis_plan(plan::StructuralPlan)
+    cache = _structural_cache(plan)
+    stored = lock(() -> get(cache.entries, :binding_structure, nothing), cache.lock)
+    stored === nothing && return plan
+    world, structure = stored
+    world == _caller_world() || return plan
+    _same_binding_field(plan.assignments, structure.assignments) &&
+        _same_binding_field(_structure_fields(plan), _structure_fields(structure)) ||
+        return plan
+    return _with(structure; columns = plan.columns, n_obs = plan.n_obs,
+        data_values = plan.data_values, draw_source = plan.draw_source,
+        documentation = plan.documentation, plate_data_locals = plan.plate_data_locals)
 end

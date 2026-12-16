@@ -239,6 +239,44 @@ end
     reference = wren_logjoint(model, point)
     @test agrees(rkppl_logjoint(from_wren(model), point), reference)
     @test agrees(wren_logjoint(to_wren(from_wren(model)), point), reference)
+
+    # Internal builds can use the private lowering's analyses, but a caller
+    # can still change its own translation before building it.
+    ppl = ReactiveKernelsPPL
+    @test !ppl._same_binding_field(:(x + 1), :(x + 1.0))
+    function translated_copy()
+        from_wren(model)
+        p = from_wren(model)
+        @test Base.invokelatest(ppl._build_analysis_plan, p) !== p
+        return p
+    end
+    detached = translated_copy()
+    analysis = Base.invokelatest(ppl._build_analysis_plan, detached)
+    @test analysis.assignments !== detached.assignments
+    @test analysis.columns === detached.columns
+    @test analysis.data_values === detached.data_values
+
+    # Change the method world immediately after establishing a hit. Building
+    # a kernel or reporting an invalid program can already change the world.
+    @eval _translation_world_marker() = nothing
+    @test Base.invokelatest(ppl._build_analysis_plan, detached) === detached
+
+    original = translated_copy()
+    built = ppl._build_kernel_private(original)
+    @test ppl._same_program(built.program, ppl._program_identity(kernel_expr(original, built.layout)))
+
+    edited = translated_copy()
+    mu = only(d for d in ppl._definitions(edited) if d.name === :mu)
+    mu.expr.args[end] = :(-beta)
+    @test Base.invokelatest(ppl._build_analysis_plan, edited) === edited
+    changed = ppl._build_kernel_private(edited)
+    @test !ppl._same_program(changed.program, built.program)
+    @test ppl._same_program(changed.program, ppl._program_identity(kernel_expr(edited, changed.layout)))
+    @test ppl._same_program(ppl._build_kernel_private(from_wren(model)).program, built.program)
+
+    invalid = translated_copy()
+    only(d for d in ppl._definitions(invalid) if d.name === :mu).expr.args[end] = :undeclared
+    @test_throws ContractValidationError ppl._build_kernel_private(invalid)
 end
 
 # A loop counted by an argument is not written as a dotted statement, even
