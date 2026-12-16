@@ -523,8 +523,12 @@ _check_col(k, v) = v isa _SuppliedColumn ? v :
     _sfail("data value $k must be a number or an array, got $(typeof(v))")
 
 function _bind_model(m::RKPPLModel, cols::Dict{Symbol,ColumnData})
-    plan, values = _lower_model(m, cols)
-    return bind_data(plan, values)
+    plan, values, shared = _lower_model(m, cols; cache = m.builds.bindings)
+    bound = bind_data(plan, values)
+    shared || return bound
+    result = _public_binding(bound)
+    _structural_cache(result).model_builds = m.builds
+    return result
 end
 
 # ── Model merge (StanBlocks-style program composition) ─────────────────────
@@ -1412,7 +1416,7 @@ _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
 
 function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
         frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,Nothing} = nothing)
+        cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
     values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
     # Each input the frozen record describes and no value supplies is data of
     # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
@@ -1499,19 +1503,28 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # The cache sits where it sits for `lower_rkppl(ast, data; cache)`: after
     # submodel expansion (here with the model's deferred scoped edits) and
     # every inspection of the current values.
-    plan = if cache === nothing
-        _lower_rkppl_once(ast, data, m.mod; submodel_scopes = scopes,
-            conditioned = observed_parameters, array_entries, observing)
+    opts = (; submodel_scopes = scopes, conditioned = observed_parameters,
+        array_entries, observing)
+    shared = false
+    if cache isa _BindingCache && isempty(integer_marginals)
+        plan, shared = _binding_lowering(cache, ast, data, m.mod; opts...)
+    elseif cache isa LoweringCache
+        plan = _cached_lowering(cache, ast, data, m.mod; opts...)
     else
-        _cached_lowering(cache, ast, data, m.mod; submodel_scopes = scopes,
-            conditioned = observed_parameters, array_entries, observing)
+        plan = _lower_rkppl_once(ast, data, m.mod; opts...)
     end
     # A conditioned declaration the call gives no value binds absent.
     for name in _conditioned_inputs(plan)
         haskey(values, name) && (values[_conditioned_input(name)] = pop!(values, name))
     end
+    # Register only a public plan. Registering the private one would root its
+    # own weak cache key through the owner. Preserve its empty marginal list
+    # by identity, like the other fields used in structural analysis keys.
+    if shared
+        return _with(plan; draw_source, documentation), values, true
+    end
     _structural_cache(plan).model_builds = m.builds
-    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values
+    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values, false
 end
 
 for D in (:NamedTuple, :AbstractDict)
