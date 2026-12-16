@@ -230,17 +230,24 @@ function _replay_lowering(entry::_LoweringEntry, mod)
     return plan
 end
 
-function _cached_lowering(cache::LoweringCache, ast, data, mod;
-        submodel_scopes, conditioned, array_entries, observing)
-    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
-        array_entries, observing)
+function _lowering_key(ast, data, mod, conditioned, array_entries, observing)
     bindings = Dict{Union{Tuple{Module,Symbol},Symbol},Any}()
     syntax = _lowering_syntax(ast, mod, bindings)
-    syntax === _UNCACHEABLE_LOWERING && return lower()
+    syntax === _UNCACHEABLE_LOWERING && return nothing
     names = task_local_storage(ReactiveKernels._KERNEL_EXPANSION_NAMES)
     key = (syntax, bindings, copy(data), copy(conditioned), copy(array_entries), copy(observing),
         names.fingerprint, names.count,
         _lowering_named_module(mod) ? Base.fullname(mod) : nothing)
+    return (; key, names, bindings)
+end
+
+function _cached_lowering(cache::LoweringCache, ast, data, mod;
+        submodel_scopes, conditioned, array_entries, observing)
+    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
+        array_entries, observing)
+    source = _lowering_key(ast, data, mod, conditioned, array_entries, observing)
+    source === nothing && return lower()
+    (; key, names, bindings) = source
     entry = lock(() -> get(cache.entries, key, nothing), cache.lock)
     if entry !== nothing
         names.count = entry.next_name
@@ -262,4 +269,40 @@ function _cached_lowering(cache::LoweringCache, ast, data, mod;
         end
     end
     return plan
+end
+
+# The private plan never leaves binding. Unlike LoweringCache, which replays
+# into a caller's module, a binding may reuse analyses of the original plan
+# only in that module and method world. Keep lexical scopes, temporary
+# namespaces and user labels in level maps out of long-lived entries.
+function _binding_lowering(cache::_BindingCache, ast, data, mod;
+        submodel_scopes, conditioned, array_entries, observing)
+    lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
+        array_entries, observing)
+    isempty(submodel_scopes) && _lowering_named_module(mod) || return lower(), false
+    source = _lowering_key(ast, data, mod, conditioned, array_entries, observing)
+    source === nothing && return lower(), false
+    key = (mod, _caller_world(), source.key)
+    entry = lock(() -> cache.entry, cache.lock)
+    if entry !== nothing && isequal(entry.key, key)
+        source.names.count = entry.next_name
+        return entry.plan, true
+    end
+    plan = lower()
+    if isempty(plan.levelmaps) &&
+            _lowering_slots!(Tuple{Expr,Int}[], plan, mod, source.bindings)
+        # Detach from both the first public plan and its authored expressions.
+        template = _BindingLowering(key, deepcopy(plan), source.names.count)
+        lock(() -> cache.entry = template, cache.lock)
+    end
+    return plan, false
+end
+
+function _public_binding(bound::StructuralPlan)
+    # Binding just made these per-call fields. Copy the structural containers
+    # together, preserving their aliases without copying the caller's data.
+    structure = deepcopy(_with(bound; columns = Dict{Symbol,ColumnData}(),
+        data_values = nothing, draw_source = nothing))
+    return _with(structure; columns = bound.columns, data_values = bound.data_values,
+        draw_source = bound.draw_source)
 end
