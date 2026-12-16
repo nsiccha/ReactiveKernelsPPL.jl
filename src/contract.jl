@@ -3955,6 +3955,7 @@ function _validate_name_tables(plan::StructuralPlan)
         (mats, plates, "design-matrix names and plate parameters"),
         (mats, scanstates, "design-matrix names and scan states"),
         (mats, vectors, "design-matrix names and vector parameters"))
+        (isempty(l) || isempty(r)) && continue
         overlap = intersect(l, r)
         isempty(overlap) ||
             _fail(:plan, "names in both $what: $(join(overlap, ", "))")

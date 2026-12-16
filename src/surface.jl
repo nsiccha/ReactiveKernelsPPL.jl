@@ -523,12 +523,10 @@ _check_col(k, v) = v isa _SuppliedColumn ? v :
     _sfail("data value $k must be a number or an array, got $(typeof(v))")
 
 function _bind_model(m::RKPPLModel, cols::Dict{Symbol,ColumnData})
-    plan, values, shared = _lower_model(m, cols; cache = m.builds.bindings)
+    plan, values, world = _lower_model(m, cols; cache = m.builds.bindings)
     bound = bind_data(plan, values)
-    shared || return bound
-    result = _public_binding(bound)
-    _structural_cache(result).model_builds = m.builds
-    return result
+    world === nothing && return bound
+    return _public_binding(bound, world, m.builds)
 end
 
 # ── Model merge (StanBlocks-style program composition) ─────────────────────
@@ -1521,10 +1519,11 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # own weak cache key through the owner. Preserve its empty marginal list
     # by identity, like the other fields used in structural analysis keys.
     if shared
-        return _with(plan; draw_source, documentation), values, true
+        # Record the world of the lowering inside the latest-world barrier.
+        return _with(plan; draw_source, documentation), values, _caller_world()
     end
     _structural_cache(plan).model_builds = m.builds
-    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values, false
+    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values, nothing
 end
 
 for D in (:NamedTuple, :AbstractDict)
