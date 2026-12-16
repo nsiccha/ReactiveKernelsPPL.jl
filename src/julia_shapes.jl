@@ -143,6 +143,13 @@ function _ShapeLookup(env, bound)
     end
     calls = Dict{Expr,Symbol}()
     for d in _definitions(bound)
+        if haskey(bound.frozen.values, d.name)
+            # A frozen name is fixed even without a column. Don't cache its
+            # expression in calls: an independent use still reads current data.
+            push!(data, d.name)
+            env[d.name] = bound.frozen.values[d.name]
+            continue
+        end
         d.name in data || continue
         # _scalar_value_definitions routes a supplied input through an
         # identity call. Even when that call is deferred, _shape_input can

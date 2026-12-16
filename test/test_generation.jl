@@ -6,6 +6,13 @@ using ReactiveKernelsPPL
 using Random
 using Distributions: Normal
 shift_location(a) = a + 1
+make_basis(x) = hcat(x, x .^ 2)
+draw_geometry(x) = (; width=Int(x[1]), location=x[2])
+
+@rkppl weights(geometry, groups) = begin
+    z[1:length(groups), 1:geometry.width] .~ Normal.(geometry.location, 1)
+    return z
+end
 
 struct Shift{T}
     lower::T
@@ -192,6 +199,78 @@ end
     d = prepare_prior(fit)(seed)
     @test keys(d) == (:child,)
     @test d.child == 1.8 + randexp(copy(seed))
+end
+
+@testset "generated and prior draws reuse frozen definitions" begin
+    function bound(source, data; frozen=nothing)
+        plan = lower_rkppl(source, data; mod=DrawFixtures, conditioned=(), frozen)
+        bind_data(plan, data)
+    end
+    # A selected site's only read of the saved basis is in its declaration.
+    source = quote
+        basis = make_basis(x_fit)
+        z[1:length(groups), 1:size(basis, 2)] .~ Normal.(0, 1)
+    end
+    x_fit = [3., 1.5, 2.]
+    fit = bound(source, (; x_fit, groups=[1, 2]))
+    frozen = frozen_values(fit, :basis)
+    for n in (0, 1, 37)
+        groups = collect(1:n)
+        design = bound(source, (; groups); frozen)
+        q = prepare_generated(design, (:z,))
+        @test size(q((;), Xoshiro(2)).z) == (n, 2)
+        @test !haskey(q.inputs, :x_fit)
+        @test count("_draw_elements", string(code_expr(q))) == 1
+    end
+
+    # A whole value outside columns supplies both an axis and a law in a
+    # submodel. Supplying new raw data must not recompute the frozen value.
+    nested = quote
+        geometry = draw_geometry(x_fit)
+        block ~ weights(geometry, groups)
+    end
+    groups = [4, 5]
+    live = bound(nested, (; x_fit, groups))
+    frozen = frozen_values(live, :geometry)
+    site = Symbol("block.z")
+    rng = Xoshiro(3)
+    expected = [rand(rng, Normal(1.5, 1)) for i in groups, j in 1:3]
+    for design in (bound(nested, (; groups); frozen),
+                   bind_data(live, (; groups, x_fit=[1., -7.]); frozen))
+        @test !haskey(design.columns, :geometry)
+        @test prepare_generated(design, (site,))((;), Xoshiro(3)).block.z == expected
+        @test prepare_generated(design)((;), Xoshiro(3)).block.z == expected
+        @test prepare_prior(design)(Xoshiro(3)).block.z == expected
+    end
+
+    # Binding checks broadcast axes against the same frozen width as the
+    # draw. An independent use of the identical expression reads current data.
+    axes_source = quote
+        width = x_fit[1]
+        saved[1:width] .~ Normal.(mu, 1)
+        direct[1:x_fit[1]] .~ Normal.(nu, 1)
+    end
+    mu = [0.1, 0.2, 0.3]
+    fit = bound(axes_source, (; x_fit=[3], mu, nu=mu))
+    widths = frozen_values(fit, :width)
+    changed = bind_data(fit, (; x_fit=[2], mu, nu=mu[1:2]); frozen=widths)
+    draw = prepare_generated(changed)((;), Xoshiro(3))
+    @test length(draw.saved) == 3
+    @test length(draw.direct) == 2
+
+    # The frozen_values contract permits omission only for inputs used
+    # exclusively through frozen definitions in the requested draw.
+    shared = quote
+        geometry = draw_geometry(x_fit)
+        saved ~ Normal(geometry.location, 1)
+        direct ~ Normal(x_fit[2], 1)
+    end
+    design = bound(shared, (;); frozen)
+    @test prepare_generated(design, (:saved,))((;), Xoshiro(3)).saved == first(expected)
+    @test_throws "absent input `x_fit`" prepare_generated(design, (:direct,))
+    both = bound(shared, (; x_fit=[1., -7.]); frozen)
+    @test prepare_generated(both, (:direct,))((;), Xoshiro(3)).direct ==
+        rand(Xoshiro(3), Normal(-7., 1))
 end
 
 @testset "conditional draws of physical rows" begin

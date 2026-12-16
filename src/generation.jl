@@ -1123,6 +1123,8 @@ function _draw_input(plan, name)
         _supplied(v) || _sfail("generation reads absent input `$name`")
         return v
     end
+    # Preparation-folded definitions have no column in the binding.
+    haskey(plan.frozen.values, name) && return plan.frozen.values[name]
     _sfail("generation needs a value for `$name`")
 end
 
@@ -1620,7 +1622,9 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
         elseif haskey(scans, n)
             scans[n]
-        elseif n in observed || !haskey(fitted, n)
+        elseif n in observed || haskey(plan.frozen.values, n) || !haskey(fitted, n)
+            # Stop both dependency walks at a frozen definition. Its original
+            # inputs may be absent or have different values on this design.
             push!(inputs, n)
             Expr(:call, GlobalRef(Base, :getproperty), data, QuoteNode(n))
         elseif haskey(fitted_plates, n)
@@ -1693,6 +1697,7 @@ the sampler's parameters and the sampled generated quantities. `q(rng, count)`
 returns a vector of independent joint realizations. Both use a private copy of
 the explicit stream. Pass a draw to `unconstrain(target_layout, draw)` for
 replay on a compatible design. Each stochastic dependency is evaluated once.
+Draws use the binding's frozen definitions as in [`prepare_generated`](@ref).
 """
 prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:prior))
 prepare_prior(bound::RKPPLBoundModel) = prepare_prior(bind_data(bound))
@@ -1720,6 +1725,10 @@ symbol from `authored_roles`, including a repeated submodel's dotted path,
 and `i` is the plate index. Return a generator to draw the whole value from
 a copy of it, or `nothing` to continue on the shared stream. Draws outside
 the plate, nested plates and recurrences use the shared stream.
+
+Draws use [`frozen_values`](@ref) supplied at binding for both distribution
+arguments and array dimensions. You can omit training inputs used only by
+those definitions. A separate read of a training input still needs its value.
 
 A `draw` that also names generated sampled sites supplies their values: the
 query reads them, draws the other sites from them and recomputes every
