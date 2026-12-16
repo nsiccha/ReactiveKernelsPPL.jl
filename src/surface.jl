@@ -5013,10 +5013,10 @@ end
 
 # Resolve a call head; built-in heads come back unchanged.
 function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
-        dotted::Bool = false)
+        dotted::Bool = false, bind_reductions::Bool = false)
     fn isa GlobalRef && return fn
     if _constructed_endpoint_head(fn)
-        constructor = _resolve_module_calls(fn.args[1], mod, names, where)
+        constructor = _resolve_module_calls(fn.args[1], mod, names, where; bind_reductions)
         binding = constructor.args[1]
         binding isa GlobalRef || _sfail("$where constructs an endpoint from " *
             "`$(repr(fn.args[1]))`, which is not a module-visible kernel object")
@@ -5031,6 +5031,8 @@ function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
         return Expr(:., constructor, fn.args[2])
     end
     if fn isa Symbol
+        !dotted && bind_reductions && fn in REDUCTION_FNS && fn ∉ names &&
+            return _julia_reduction_ref(fn)
         builtin = _builtin_call_head(fn; dotted)
         builtin === nothing || return builtin
         fn in names && _sfail("$where calls `$fn`, which is a model value, " *
@@ -5221,10 +5223,10 @@ _same_args(a, b) = length(a) == length(b) && all(k -> a[k] === b[k], eachindex(a
 # written as names or interpolated by an AST emitter. A model name shadows
 # the name, as any Julia binding would.
 _resolve_module_calls(::Nothing, ::Module, ::Set{Symbol}, where;
-        values::Bool = true, types::Bool = values) =
+        values::Bool = true, types::Bool = values, bind_reductions::Bool = false) =
     GlobalRef(Base, :nothing)
 _resolve_module_calls(::Missing, ::Module, ::Set{Symbol}, where;
-        values::Bool = true, types::Bool = values) =
+        values::Bool = true, types::Bool = values, bind_reductions::Bool = false) =
     GlobalRef(Base, :missing)
 
 # Base's named numbers keep Julia's meaning. Julia has no literal syntax for
@@ -5327,7 +5329,7 @@ end
 const _BINDING_VALUE_HEADS = (:comprehension, :generator, :->, :do, :let)
 
 function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
-        values::Bool = true, types::Bool = values)
+        values::Bool = true, types::Bool = values, bind_reductions::Bool = false)
     # Names only: an interpolated `missing` value compares as `missing`.
     if ex isa Symbol
         number = _base_number(ex, mod, names)
@@ -5358,7 +5360,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     scope = types && ex.head === :let ?
         union(names, _lambda_assigned!(Set{Symbol}(), ex)) : names
     recur(a) = _resolve_module_calls(a, mod, scope, where;
-        values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)), types)
+        values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)), types, bind_reductions)
     # A keyword's name, and the shorthand `f(x; s)` for `s = s`, stay names.
     ex.head === :kw && length(ex.args) == 2 &&
         return Expr(:kw, ex.args[1], recur(ex.args[2]))
@@ -5388,7 +5390,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         resolved = copy(spec.args)
         for i in (2, 3)
             resolved[i] = QuoteNode(_resolve_module_calls(spec.args[i].value,
-                mod, cell_names, where))
+                mod, cell_names, where; bind_reductions))
         end
         return Expr(:call, ex.args[1], Expr(:tuple, resolved...), ex.args[3:end]...)
     end
@@ -5400,11 +5402,12 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     if ex.head === :-> && length(ex.args) == 2
         inner = union(names, _lambda_locals(ex))
         return Expr(:->, Any[_resolve_module_calls(a, mod, inner, where;
-            values = false, types) for a in ex.args]...)
+            values = false, types, bind_reductions) for a in ex.args]...)
     end
     if ex.head === :generator && length(ex.args) >= 2
         inner = union(names, _generator_binders(ex))
-        scoped(a, n) = _resolve_module_calls(a, mod, n, where; values = false, types)
+        scoped(a, n) = _resolve_module_calls(a, mod, n, where;
+            values = false, types, bind_reductions)
         # An iteration range is evaluated outside the generator's names.
         clause(c) = Meta.isexpr(c, :(=), 2) ?
             Expr(:(=), c.args[1], scoped(c.args[2], names)) : scoped(c, names)
@@ -5417,7 +5420,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     if ex.head === :call && !isempty(ex.args)
         head = _julia_reduction_call(ex.args[1], ex.args[2:end]) ?
             _julia_reduction_ref(ex.args[1]) :
-            _resolve_call_head(ex.args[1], mod, names, where)
+            _resolve_call_head(ex.args[1], mod, names, where; bind_reductions)
         args = Any[recur(a) for a in ex.args[2:end]]
         if _is_constructor_head(head) || _constructed_endpoint_head(head)
             args = Any[_resolve_function_arg(a, mod, names, where)
@@ -5426,7 +5429,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         return Expr(:call, head, args...)
     elseif _is_dotted_call(ex)
         head = _resolve_call_head(ex.args[1], mod, names, where;
-            dotted = true)
+            dotted = true, bind_reductions)
         args = Any[recur(a) for a in ex.args[2].args]
         if head isa GlobalRef
             args = Any[_resolve_function_arg(a, mod, names, where)

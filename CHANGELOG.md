@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.42
+
+`prepare_generated` and `prepare_prior` now resolve bare `mean(x)`, `std(x)`
+and `var(x)` when drawing from live data, including inside plate cells.
+Rebinding uses the new column unless the definition was frozen.
+
 ## 0.2.41
 
 `jax_source(built, plan; cells)` now reads matrix locations and log-scales
