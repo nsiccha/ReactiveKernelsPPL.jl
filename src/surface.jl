@@ -592,13 +592,16 @@ plate cell, `v[i] ~ sm(n[i])`, is named as the cell reads it: its locals as
 `v[i].z`, its arguments as the cell passes them, so
 `v[i].z[1:n[i]] .~ Normal.(0, 1)` and `v[i].b = v[i].z .* v[i].tau` edit that
 call in every cell. The index name binds the cell index. The calls on the
-path must exist, and a pin must name a statement of a call at model scope.
+path must exist. A pin of such a local, `var"v.tau" = taus`, supplies its
+column as a draw holds it: a vector with one entry per cell, each entry
+replacing that cell's declaration whole (one array per cell for a ragged
+local). For one value in every cell, write the definition `v[i].tau = 0.3`.
 A scoped `@plate` whose outputs belong to one call is merged into that
 call with its loop and lexical temporaries intact. Write the loop explicitly
 for a row replacement: `@plate for j in levels(g); z.c[j,1:K] = z.raw[j,:]; end`.
 `merge(submodel, …)` derives a reusable variant, including replacements and
-pins in nested calls; its replacements also apply in every cell of a plate
-that calls it.
+pins in nested calls; they also apply in every cell of a plate that calls
+it, a pin as the value of each call.
 Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
 Joint responses match their complete rows of outcome columns; pins must
@@ -1388,9 +1391,7 @@ function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
     # Pins become pure data-only definitions in the variant's own scope.
     for (nm, value) in model.fixed
         occursin('.', String(nm)) && continue
-        helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-        pushfirst!(model.ast.args, Expr(:(=), nm,
-            Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
+        pushfirst!(model.ast.args, Expr(:(=), nm, _pinned_value_call(value)))
     end
     return RKPPLSubmodel(sm.name, copy(sm.argnames),
         Expr(:block, model.ast.args..., ret), sm.mod, copy(sm.kwdefaults), copy(model.rewrites),
@@ -1455,7 +1456,8 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
-        omitted = unsupplied, response_args)
+        omitted = unsupplied, response_args, scoped_edits = Union{Symbol,Expr}[
+            sort!(collect(keys(scoped)))...; m.rewrites...; sort!(collect(keys(scoped_observed)))...])
     if reusable && isempty(draw_source.scopes) && isempty(scoped_values)
         _remember_source!(cache, key, source, ast, draw_source, names.count)
     end
@@ -11773,6 +11775,14 @@ mutable struct _ScopeExpansion
     used::Set{Symbol}
     rewrites::Vector{Tuple{Expr,Module}}
     fixes::Dict{Symbol,ColumnData}
+    # The path length of the call whose variant wrote each pin in `fixes`;
+    # absent for a pin of the model. A pin written outside a plate cell
+    # supplies one entry per cell, one written by a variant called in the
+    # cell one value for that call (`_cell_pins`).
+    fix_depths::Dict{Symbol,Int}
+    # Per-cell pinned columns (`_cell_pins`) waiting for their plate's range:
+    # the local's identifier, the column's value or data name, and its key.
+    cell_pin_columns::Vector{Tuple{Symbol,Any,Symbol}}
     bound_values::Union{Nothing,Dict{Symbol,ColumnData}}
     declared::Set{Symbol}
     documentation::Vector{RKPPLDocumentation}
@@ -11783,8 +11793,9 @@ mutable struct _ScopeExpansion
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,
-        Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), nothing, Set{Symbol}(),
-        RKPPLDocumentation[], Set{Symbol}(), Dict{Symbol,Any}(), nothing)
+        Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), Dict{Symbol,Int}(),
+        Tuple{Symbol,Any,Symbol}[], nothing, Set{Symbol}(), RKPPLDocumentation[],
+        Set{Symbol}(), Dict{Symbol,Any}(), nothing)
 
 function _instantiate_documentation!(ctx::_ScopeExpansion, scope, sm)
     for (i, d) in pairs(ctx.documentation)
@@ -11955,7 +11966,7 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
                 enclosing = visible)
         end
     elseif _plate_has_submodel_cell(arg, mod)
-        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain;
+        append!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain;
             enclosing))
     else
         push!(out, arg)
@@ -12020,10 +12031,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         push!(variant_edits, (edit, sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
-    for (relative, value) in sm.fixed
-        path = Symbol(join((scope.path..., Symbol.(split(String(relative), '.'))...), "."))
-        haskey(ctx.fixes, path) || (ctx.fixes[path] = value)
-    end
+    _variant_pins!(ctx, sm, scope)
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
         Base.front(path) === scope.path
     # Apply the edits together so a replacement can read a new local.
@@ -12068,11 +12076,10 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         direct(path) || continue
         haskey(scope.locals, last(path)) || _sfail("merge pin $key matches no scoped statement")
         name, value = scope.locals[last(path)], pop!(ctx.fixes, key)
+        delete!(ctx.fix_depths, key)
         program = _merge_fixes(program, NamedTuple{(name,)}((value,)); scoped_keys = false)
         if ctx.bound_values === nothing
-            helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-            pushfirst!(program.ast.args, Expr(:(=), name,
-                Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
+            pushfirst!(program.ast.args, Expr(:(=), name, _pinned_value_call(value)))
         else
             ctx.bound_values[name] = value
             push!(data, name)
@@ -12080,6 +12087,90 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
     end
     returns && push!(program.ast.args, last(gen))
     return program.ast.args
+end
+
+# A variant's pins of its nested calls' locals (`merge(sm, (; var"s.t" = 0.7))`)
+# name paths below each call of the variant. A pin the caller wrote for the
+# same path wins.
+function _variant_pins!(ctx::_ScopeExpansion, sm, scope)
+    for (relative, value) in sm.fixed
+        key = Symbol(join((scope.path..., Symbol.(split(String(relative), '.'))...), "."))
+        haskey(ctx.fixes, key) && continue
+        ctx.fixes[key] = value
+        ctx.fix_depths[key] = length(scope.path)
+    end
+    return ctx
+end
+
+# The pinned value as a data-only definition's right-hand side, as a
+# variant's own pin is written (`merge(::RKPPLSubmodel, …)`).
+_pinned_value_call(value) = Expr(:call, GlobalRef(@__MODULE__,
+    value isa AbstractArray ? :_bound_array_value : :_bound_value), QuoteNode(value))
+
+# Pins of the locals of a call made in a plate cell, applied to its cell
+# statements `program` (`_cell_program_edits`). A pin written outside the
+# plate, by the model or by a variant whose call contains the plate, gives
+# the local's column `v.tau`, as draws and queries name it: one entry per
+# cell, each entry replacing that cell's declaration whole (decision
+# `1dmzw88`). The column binds as data under a private name, and the plate
+# defines the local's identifier from it before its loop
+# (`_cell_pin_definitions`), which the cell reads at its index. A pin a
+# variant called in the cell wrote is that call's value, the same in every
+# cell.
+function _cell_pins(program, pins, scope, position::Int, ctx::_ScopeExpansion,
+        data::Set{Symbol})
+    for key in pins
+        path = Tuple(Symbol.(split(String(key), '.')))
+        _symbol_haskey(scope.locals, last(path)) ||
+            _sfail("merge pin `$key` matches no scoped statement")
+        name, value = scope.locals[last(path)], pop!(ctx.fixes, key)
+        depth = pop!(ctx.fix_depths, key, 0)
+        program = _merge_fixes(program, NamedTuple{(name,)}((value,)); scoped_keys = false)
+        if depth >= position
+            pushfirst!(program.ast.args, Expr(:(=), name, _pinned_value_call(value)))
+            continue
+        end
+        value isa AbstractVector || _sfail(_cell_pin_shape_message(key, value, path, position))
+        column = if ctx.bound_values === nothing
+            _pinned_value_call(value)
+        else
+            raw = Symbol(name, "#column")
+            ctx.bound_values[raw] = value
+            push!(data, raw)
+            raw
+        end
+        push!(ctx.cell_pin_columns, (name, column, key))
+    end
+    return program
+end
+
+# The definitions of a plate's pinned columns, placed before its loop: each
+# local's identifier is its checked column, `cells` the plate's range.
+function _cell_pin_definitions(ctx::_ScopeExpansion, start::Int, cells)
+    pending = splice!(ctx.cell_pin_columns, start+1:length(ctx.cell_pin_columns))
+    return Any[Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_cell_pin_column),
+        column, cells, QuoteNode(key))) for (name, column, key) in pending]
+end
+
+# A per-cell pin's column at binding: one entry per cell of its plate.
+function _cell_pin_column(column::AbstractVector, cells, key::Symbol)
+    n, k = length(column), length(cells)
+    n == k || throw(ArgumentError("merge pin `$key` has $n $(n == 1 ? "entry" : "entries") " *
+        "for the $k $(k == 1 ? "cell" : "cells") of its plate: a pin of a local of a " *
+        "call made in each cell gives one entry per cell"))
+    return column
+end
+
+function _cell_pin_shape_message(key, value, path, position)
+    column = join(path[1:position], '.')
+    cell = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
+    got = value isa Number ? "the number $(repr(value))" :
+        "a $(join(size(value), '×')) $(nameof(typeof(value)))"
+    return "merge pin `$key` names a local of `$column`, a call made in each cell " *
+        "of a plate, so its value is the column `$key`: a vector with one entry " *
+        "per cell, as draws hold it (got $got). For one value in every cell, " *
+        "pass `fill(value, number_of_cells)` or write the definition " *
+        "`merge(model, :($cell = value))`"
 end
 
 # A submodel that (transitively) calls itself never terminates: fail naming
@@ -12733,6 +12824,8 @@ end
 
 # Rewrite a `@plate` block, replacing each per-cell submodel-call cell with the
 # submodel's inlined `i`-indexed cell statements; other cells pass through.
+# Returns the statements that replace the block: the definitions of the
+# columns its cells' pins supply (`_cell_pin_definitions`), then the block.
 function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
         used::_ScopeExpansion, chain;
         enclosing::AbstractDict = Dict{Symbol,Any}())
@@ -12741,11 +12834,13 @@ function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
     ivar = asg.args[1]::Symbol
     body = loop.args[2]::Expr
     cells = Any[]
+    start = length(used.cell_pin_columns)
     for c in body.args
         _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; enclosing)
     end
     newloop = Expr(:for, asg, Expr(:block, cells...))
-    return Expr(:macrocall, pl.args[1:end-1]..., newloop)
+    return Any[_cell_pin_definitions(used, start, asg.args[2])...,
+        Expr(:macrocall, pl.args[1:end-1]..., newloop)]
 end
 
 # Expand one plate cell into `cells`, recursively (a per-cell body may call a
@@ -12925,7 +13020,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         end
         push!(out, _hsubst_scoped(st, submap, reads))
     end
-    out = _cell_program_edits(sm, out, scope, ivar, used, callargs; enclosing)
+    out = _cell_program_edits(sm, out, scope, ivar, used, callargs, data; enclosing)
     # Compound-return latent: bind `col[i]` to the substituted return value.
     if (slot === nothing || latent_stream) && !scan_return
         push!(out, Expr(:(=), colref, _hsubst_scoped(ret, submap, reads)))
@@ -12987,19 +13082,13 @@ end
 # `_scope_program_edits` applies them to a call at model scope: a statement
 # naming a local replaces its declaration, a new local is placed before
 # its first use, and a variant's relative edits and those to
-# nested calls apply at every cell. `stmts` are the call's cell statements,
+# nested calls apply at every cell. Pins of its locals apply as
+# `_cell_pins` describes. `stmts` are the call's cell statements,
 # already written in the calling program's names.
-function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs;
-        enclosing::AbstractDict = Dict{Symbol,Any}())
+function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs,
+        data::Set{Symbol}; enclosing::AbstractDict = Dict{Symbol,Any}())
     position = _scope_cell_position(ctx, scope)
-    if !isempty(sm.fixed)
-        key = minimum(keys(sm.fixed))
-        _sfail("submodel `$(sm.name)` pins $(join(sort!(collect(keys(sm.fixed))), ", ")) " *
-            "and is called in a plate cell (`$(scope.binding)[$ivar] ~ " *
-            "$(sm.name)(...)`); pins of a per-cell call's locals are not " *
-            "supported. Replace the declaration with a definition instead: " *
-            "`merge($(sm.name), :($key = $(repr(sm.fixed[key]))))`")
-    end
+    _variant_pins!(ctx, sm, scope)
     substitutions = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))
     for (local_name, identifier) in scope.locals
         substitutions[local_name] = Expr(:ref, identifier, ivar)
@@ -13026,7 +13115,11 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
         target.path[1:end-1] === scope.path
-    any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) ||
+    pins = sort!(Symbol[key for key in keys(ctx.fixes)
+        if (path = Tuple(Symbol.(split(String(key), '.')));
+            length(path) == length(scope.path) + 1 && Base.front(path) === scope.path)])
+    isempty(pins) &&
+        !any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) &&
         return stmts
     identifiers = Set{Symbol}(values(scope.locals))
     program = RKPPLModel(Expr(:block, (_cell_statement_form(st, ivar, identifiers;
@@ -13069,8 +13162,10 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         end
         push!(replacements, replacement)
     end
-    program = _merge_model(program, Expr(:block, replacements...), ctx)
+    isempty(replacements) ||
+        (program = _merge_model(program, Expr(:block, replacements...), ctx))
     ctx.rewrites = remaining
+    program = _cell_pins(program, pins, scope, position, ctx, data)
     return Any[_cell_statement_form(st, ivar, identifiers; indexed = true)
         for st in program.ast.args]
 end
@@ -13099,17 +13194,6 @@ function _unmatched_scoped_edit(ctx::_ScopeExpansion)
                 "; this call is made at model scope, so write " *
                 "`$(repr(_replace_scope_path(lhs, target.path)))`" : "")
         end
-    end
-    for (key, value) in ctx.fixes
-        path = Tuple(Symbol.(split(String(key), '.')))
-        k = scope_of(Base.front(path))
-        (k !== nothing && ctx.scopes[k].per_cell) || continue
-        position = _scope_cell_position(ctx, ctx.scopes[k])
-        cell_path = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
-        return "merge pin `$key` names a local of a call made in a plate cell; " *
-            "pins of a per-cell call's locals are not supported. Replace the " *
-            "declaration with a definition instead: " *
-            "`merge(model, :($cell_path = $(repr(value))))`"
     end
     return "merge scoped target matches no statement (or names an unsupported " *
         "plate/scan cell)"

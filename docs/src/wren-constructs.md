@@ -94,6 +94,11 @@ Each of these is refused by name:
 - a submodel call per step of a `@scan` (`h[t] ~ sm(…)`), and an observed submodel called per index of a `@plate`;
 - a dotted submodel call, one call per entry (`z .~ sm.(x)`); its latent calls written in a `@plate` translate;
 - a variant whose edit or pin names a local of a call made in a plate cell of its body (`merge(sm, :(u[k].tau ~ D))`), or locals of two calls in one edit;
+- a model's pin, condition or replacement of a submodel local, such as
+  `merge(model, (; var"k.b" = 0.25))`, `var"col.b" = [0.1, 0.2]` for two cells,
+  `model | (; var"k.b" = 0.25)` or `k.b = 0.25`. Wren export writes each call
+  from its definition. A variant's own pin is part of that definition and
+  supplies the same value to every call of the variant;
 - a latent `@plate`, or a submodel called in a plate cell, over a range that does not start at 1;
 - an array over part of a label axis;
 - a `@scan` other than seeds followed by one loop `for t in m:T`.

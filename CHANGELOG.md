@@ -16,6 +16,26 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.54
+
+For `v[i] ~ law(n[i])` inside a plate, `merge(model, (; var"v.tau" = taus))`
+and `model(; n, var"v.tau" = taus)` now pin the local `tau` in every cell.
+Supply the column as it appears in a draw, with one entry per cell. A ragged
+local takes one array per cell. Nested paths such as `var"v.s.t"` work too.
+Each entry replaces the declaration in that cell, removing its density,
+coordinates and Jacobian. This gives the same model as
+`merge(model, :(v[i].tau = taus[i]))` with `taus` supplied as data.
+
+A pin on a variant, including `merge(outer, (; var"s.t" = 0.7))`, supplies
+the same value to every call of the variant. A model pin of the same path
+takes precedence. Model pins require a vector. Binding checks its length
+against the cell count.
+
+`to_wren` and `wren_source` now name and reject a model's own pin, condition
+or replacement of a submodel local. Export reconstructs each call from its
+definition and could silently lose the model's changes, leaving a pinned
+local such as `k.b` free. A variant's own pin remains part of its definition.
+
 ## 0.2.53
 
 `restore_draws(f, names)` documents its result for a definition that returns
