@@ -1423,7 +1423,7 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
             return fitted, draws, draws.scopes, nothing, copy(draws.inputs), copy(draws.observed)
         end
     end
-    ast = _authored_statements(source, union(data, observing), m.mod)
+    ast = _authored_statements(source, data, observing, m.mod)
     ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
         observed = union(data, observing), scalar_data = scalars)
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing, scalars,
@@ -1910,12 +1910,19 @@ Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::S
 end
 
 # Apply the same Julia semantics to an expression and to a model call,
-# before either lowering expands scopes or synthesizes definitions.
-function _authored_statements(source, data, mod)
+# before either lowering expands scopes or synthesizes definitions. `data`
+# names the inputs the call binds, `observing` the names it conditions on.
+#
+# A conditioned name is an input, also when binding has no value for it yet,
+# as before a first prediction: `eachindex(y)` reads the input `y`. A name the
+# model assigns is not an input, conditioned or not: observing it observes
+# that assignment's value, so as in Julia it is read only after the
+# assignment (decision `1c6l3c5`).
+function _authored_statements(source, data, observing, mod)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
     ast = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(ast)), mod)
-    _check_definition_order(ast, data)
-    return _separate_plate_locals(ast, data)
+    _check_definition_order(ast, union(data, setdiff(observing, _model_assignments(ast.args))))
+    return _separate_plate_locals(ast, union(data, observing))
 end
 
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
@@ -1928,9 +1935,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    # A name in `conditioned` is an input, also when binding has no value for it
-    # yet, as before a first prediction: `eachindex(y)` reads the input `y`.
-    ast = _authored_statements(ast, union(data, observing), mod)
+    ast = _authored_statements(ast, data, observing, mod)
     ast, broadcasts = _broadcast_submodel_calls(ast, mod; data,
         observed = union(data, observing),
         scalar_data = values === nothing ? scalars : union(scalars,
@@ -2171,16 +2176,36 @@ function _statement_definitions(st, assigned::Set{Symbol})
     return out
 end
 
-function _macro_definitions!(out::Vector{Symbol}, ex)
+# `samples = false` leaves out what the body declares with `~` or `.~`.
+function _macro_definitions!(out::Vector{Symbol}, ex; samples::Bool = true)
     ex isa Expr || return out
-    if Meta.isexpr(ex, :(=), 2) || ex isa Expr && (_is_sample(ex) || _is_broadcast_sample(ex))
+    sample = _is_sample(ex) || _is_broadcast_sample(ex)
+    if Meta.isexpr(ex, :(=), 2) || sample
         b = _definition_base(ex.head === :(=) ? ex.args[1] : ex.args[2])
-        b isa Symbol && !(b in out) && push!(out, b)
+        (samples || !sample) && b isa Symbol && !(b in out) && push!(out, b)
         return out
     end
-    Meta.isexpr(ex, :for) && return _macro_definitions!(out, ex.args[2])
+    Meta.isexpr(ex, :for) && return _macro_definitions!(out, ex.args[2]; samples)
     for a in ex.args
-        _macro_definitions!(out, a)
+        _macro_definitions!(out, a; samples)
+    end
+    return out
+end
+
+# The names a model assigns with `=` for its own scope: a statement's
+# assignment (`mu = …`), and what a `@plate` or `@scan` body assigns for the
+# enclosing scope (`mu[i] = …`). A cell's own names (`t = …`) and names only
+# declared with `~` or `.~` are not among them.
+function _model_assignments(stmts)
+    out = Set{Symbol}()
+    for st in _statement_sequence!(Any[], stmts)
+        if Meta.isexpr(st, :(=), 2)
+            b = _definition_base(st.args[1])
+            b isa Symbol && push!(out, b)
+        elseif _order_macro(st)
+            own = _macro_definitions!(Symbol[], last(st.args); samples = false)
+            union!(out, setdiff(own, first.(_plate_cell_assignments(st))))
+        end
     end
     return out
 end

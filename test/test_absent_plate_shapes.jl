@@ -527,4 +527,26 @@ end
             y[i] ~ Normal(mu[i], 0.1)
         end
     end), design; conditioned = (:y,))
+    # refused: a conditioned name that the model assigns is no input. Observing
+    # it observes the assigned value, so it too is read only after the
+    # assignment, in a model call as in an expression. From 0.2.10 to 0.2.54
+    # this lowered as if the assignment came first.
+    assigned = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ Normal(a, 1)
+        y = sum(subject)
+    end
+    @test_throws "reads `y` before" lower_rkppl(assigned, design; conditioned = (:y,))
+    @test_throws "reads `y` before" lower_rkppl(assigned.ast, design;
+        conditioned = (:y,), mod = @__MODULE__)
+    # A `@plate` assigning `y[i]` assigns `y` for the model.
+    @test_throws "reads `y` before" lower_rkppl(:(begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            z[i] .~ Normal.(y[i], 0.1)
+        end
+        @plate for i in eachindex(subject)
+            y[i] = a .+ x[i]
+        end
+    end), design; conditioned = (:y,))
 end

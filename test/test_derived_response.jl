@@ -616,15 +616,20 @@ _drw_model(def, law) = Expr(:block, :(m ~ Normal(0, 5)), def, :(ys ~ $law))
     end
     # refused: the observation reads `ys` before its definition, which Julia
     # rejects (ReactiveKernels decision `1c6l3c5`, "Require definition before
-    # use"); the definition goes first.
-    fwd = try
-        _drw_queries(:(begin m ~ Normal(0, 5); ys ~ LogDensity(whole, m); ys = log.(raw) end),
-            (; raw = copy(_DRW_RAW)))
-        nothing
-    catch e
-        e
+    # use"); the definition goes first. Conditioning `ys` does not make it an
+    # input, since the model assigns it.
+    let data = (; raw = copy(_DRW_RAW))
+        for lowered in (data, keys(data)), conditioned in ((:ys,), ())
+            fwd = try
+                _drw_queries(:(begin m ~ Normal(0, 5); ys ~ LogDensity(whole, m); ys = log.(raw) end),
+                    data, lowered; conditioned)
+                nothing
+            catch e
+                e
+            end
+            @test fwd isa SurfaceLoweringError && occursin("reads `ys` before", fwd.message)
+        end
     end
-    @test fwd isa SurfaceLoweringError && occursin("reads `ys` before", fwd.message)
     # Evaluated once, at bind; preparation and evaluation never call it.
     _DRWhole.calls[] = 0
     once = _drw_queries(_drw_model(:(ys = counted_log(raw)), :(LogDensity(whole, m))),
