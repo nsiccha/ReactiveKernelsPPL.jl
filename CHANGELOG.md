@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.58
+
+- Weighted `prepare_query` now keeps a frozen alias independent of its live
+  source when reusing a graph built before freezing. For example, with
+  `m = prior_x` and `m` frozen, the prior can use the saved `m` while the
+  likelihood uses current `prior_x`. Changing aliases still raises an error
+  if switching graphs would discard caller edits.
+
 ## 0.2.57
 
 When a sampled parameter falls outside its law’s domain, a truncated

@@ -373,16 +373,15 @@ to differentiate the score with respect to the packed coordinates.
 """
 function prepare_query(built, plan::StructuralPlan, weights::NamedTuple;
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
-    extra = _score_weights(weights)
-    a, b = extra
+    score_weights = _score_weights(weights)
+    a, b = score_weights
     want = if iszero(a)
         iszero(b) ? :_ppl_prior_weight : :_ppl_weighted_likelihood
     else
         iszero(b) ? :_ppl_weighted_prior : :_ppl_model_score
     end
-    spec = _score_spec(built.spec)
-    return _prepare_wants(merge(built, (; spec)), plan, want;
-        on_error, exemplars, inputs, given = have, extra)
+    return _prepare_wants(built, plan, want;
+        on_error, exemplars, inputs, given = have, score_weights)
 end
 
 """
@@ -428,25 +427,29 @@ end
 # are the values each call gives (`have`), after `u` and the integer state.
 function _prepare_wants(built, plan::StructuralPlan, want;
         on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing,
-        given = (), extra = (;))
+        given = (), score_weights = (;))
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    built = _query_build(_alias_build(built, plan), plan, inputs)
+    # Composition creates a new graph. Resolve frozen aliases and check for
+    # edits while the original graph still identifies the caller's build.
+    built = _alias_build(built, plan)
+    built = isempty(score_weights) ? _query_build(built, plan, inputs) :
+        merge(built, (; spec = _score_spec(built.spec)))
     _refuse_integer_conditional_values(plan, built.spec, want)
     want isa Tuple && _refuse_generated_values(plan, built.spec, want)
-    boundary = (_query_have(plan)..., keys(extra)...)
+    boundary = (_query_have(plan)..., keys(score_weights)...)
     given = _given_values("[query]", built.spec, _boundary_names(boundary), given)
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
-        on_error, exemplars, given, extra)
+        on_error, exemplars, given, extra = score_weights)
     # World-age barrier: `built.spec` holds closures eval'd at build time
     # (newer than any already-compiled caller), so partial evaluation must
     # run at the latest world. Same barrier guards every call below.
     have = (boundary..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
-            want, bound = merge(_query_bound(plan), extra), on_error, exemplars,
+            want, bound = merge(_query_bound(plan), score_weights), on_error, exemplars,
             _nonallocating = nonallocating)
     end
 end
