@@ -131,28 +131,30 @@ with_gradient = cpp_source(built, bound; name = :log_density, gradient = :uncons
 print(cpp_header(with_gradient))
 ```
 
-`log_density_gradient` takes the inputs of `log_density`, writes the value,
-and writes the derivative of the value with respect to `unconstrained` into a
-buffer of its length. It returns the value entry's status; on a nonzero status,
-such as status 2 for a point of the wrong length, the value is unchanged and
-the derivative is zero. The data, and what the data entry computes from them,
-stay constant, so naming one of them in `gradient`, or asking the data entry
-for a gradient, is refused. The entry needs `runtime = :portable` and one
-scalar `want`, such as `:sampler` or `:prior`. A matrix the data entry
-computes, such as a basis that a parameter vector multiplies, makes the
-entries take their inputs as a record; the gradient entry then takes that
-record too (ReactiveKernels 0.1.564 and later).
+`log_density_gradient` takes the same inputs as `log_density` and returns
+the same status. It writes the value and one derivative per element of
+`unconstrained`. A nonzero status (such as 2 for a wrong length) leaves the
+value unchanged and zeros the gradient. Use `runtime = :portable` and one
+scalar `want` such as `:sampler` or `:prior`. Data and derived data stay
+constant. Neither can appear in `gradient`, and the data entry has no
+gradient. If the data entry computes a matrix, the value and gradient
+entries take the same input record (ReactiveKernels 0.1.564 and later).
 
-ReactiveKernels writes no derivative here: static Enzyme differentiates the
-entry's own code, so the source compiles only with the Enzyme plugin
-(`clang++ -S -emit-llvm`, then `opt` with the plugin and
-`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`), libEnzyme `d446e665` or later. An entry
-that allocates an array and fills it in a loop, as `eta` above, can need
-`cb5597b1` or later at `-O2`. Since ReactiveKernels 0.1.578, which emits
-each called body as a function, an entry needs three more Enzyme fixes;
-[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient) names them and says when.
-ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry, and a
-law chosen by a condition, and checks both against native Enzyme gradients.
+For `y .~ Normal.(0, s)` with a shared `s = exp.(a)` or `s = exp.((-).(a))`,
+use ReactiveKernels 0.2.29 or later with ReactiveKernelsDistributionKernels
+0.1.36 or later. The sampler uses the log scale directly. At a log scale of
+`-800`, for example, the reciprocal scale overflows but the log density at
+the mean stays finite. The range check needs no extra input.
+
+Static Enzyme differentiates the entry. Compile with `clang++ -S -emit-llvm`,
+then `opt` with the Enzyme plugin and
+`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`. Use libEnzyme `d446e665`
+or later. Filling a new array in a loop (`eta` above) can need `cb5597b1`
+or later at `-O2`. Since ReactiveKernels 0.1.578 emits callees as functions,
+check the three further fixes in
+[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient).
+`test_cpp_source.jl` compares the compiled gradients for this model,
+conditional laws and both log scales with native Enzyme.
 
 ## R and WebAssembly bindings
 
