@@ -12162,7 +12162,7 @@ function _cell_pin_column(column::AbstractVector, cells, key::Symbol)
 end
 
 function _cell_pin_shape_message(key, value, path, position)
-    column = join(path[1:position], '.')
+    column = join((path[j] for j in 1:position), '.')
     cell = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
     got = value isa Number ? "the number $(repr(value))" :
         "a $(join(size(value), '×')) $(nameof(typeof(value)))"
