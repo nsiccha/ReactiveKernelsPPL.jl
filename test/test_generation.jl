@@ -321,6 +321,9 @@ end
                    bind_data(live, (; groups, x_fit=[1., -7.]); frozen))
         @test !haskey(design.columns, :geometry)
         @test prepare_generated(design, (site,))((;), Xoshiro(3)).block.z == expected
+        scored = prepare_generated(design, (site,); with_logdensity=true)((;), Xoshiro(3))
+        @test scored.values.block.z == expected
+        @test scored.logdensity ≈ sum(logpdf.(Normal(1.5, 1), expected))
         @test prepare_generated(design)((;), Xoshiro(3)).block.z == expected
         @test prepare_prior(design)(Xoshiro(3)).block.z == expected
     end
