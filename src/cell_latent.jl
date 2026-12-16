@@ -846,10 +846,11 @@ function _expand_cell_array_latents(st, taken, scope::_CellLatentScope)
             cell_dims = Expr(:ref, dims, position)
             values = shared ?
                 Expr(:call, GlobalRef(Base, :fill), leaf, Expr(:call, GlobalRef(Base, :prod), cell_dims)) :
-                Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_entries), leaf, cell_dims)
+                Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_latent_entries), leaf, cell_dims,
+                    Expr(:ref, blocks, position))
             push!(prelude, Expr(:(=), entries, column(values)))
             push!(prelude, Expr(:(=), flat, Expr(:call,
-                GlobalRef(@__MODULE__, :_ppl_cell_latent_flatten), entries)))
+                GlobalRef(@__MODULE__, :_ppl_cell_latent_flatten), entries, count)))
             if row
                 # The existing cell packing is row-major; Julia's declared
                 # array has its iteration axis first. Reshape and permute
@@ -1280,10 +1281,12 @@ end
 
 # One index's entries of an argument, broadcast to that index's dimensions
 # (column-major), in one fresh vector.
-_ppl_cell_latent_entries(x::Number, dims::Tuple) = fill(x, prod(dims))
-function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple)
+# Use the same block as the draw. Its length is prod(dims), and a batched
+# backend can also read its storage width without specializing on the data.
+_ppl_cell_latent_entries(x::Number, dims::Tuple, block) = fill(x, length(block))
+function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple, block)
     Base.Broadcast.check_broadcast_axes(map(Base.OneTo, dims), x)
-    out = Vector{eltype(x)}(undef, prod(dims))
+    out = Vector{eltype(x)}(undef, length(block))
     for (k, I) in enumerate(CartesianIndices(dims))
         # A singleton dimension of `x` stretches, as broadcasting does.
         out[k] = x[ntuple(d -> size(x, d) == 1 ? 1 : I[d], Val(ndims(x)))...]
@@ -1292,11 +1295,7 @@ function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple)
 end
 
 # Every index's entries, in plate order, in one fresh vector.
-function _ppl_cell_latent_flatten(cells::AbstractVector)
-    n = 0
-    for c in cells
-        n += length(c)
-    end
+function _ppl_cell_latent_flatten(cells::AbstractVector, n::Int)
     T = isempty(cells) ? Float64 : mapreduce(eltype, promote_type, cells)
     out = Vector{T}(undef, n)
     k = 0
