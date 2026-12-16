@@ -98,6 +98,17 @@ forecast = @rkppl begin
     scaled = gain * ynew
 end
 source = forecast()
+sites = generated_sampled_sites(source)
+```
+
+Only `b`, `ynew` and `gain` are draws. To replay them, pass this list to
+`prepare_generated(source, sites)` and supply the resulting draw to a later
+query. The definitions `baseline`, `doubled` and `scaled` can then be computed
+as needed. A submodel draw uses its dotted name, such as `Symbol("s.offset")`.
+
+Ask about `ynew` to find out which quantities need the new response.
+
+```@example generated
 generated_dependents(source, :ynew)
 ```
 

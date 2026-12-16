@@ -1879,6 +1879,29 @@ function authored_roles(plan::StructuralPlan)
 end
 authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))
 
+function _generated_sampled_outputs(src, outputs)
+    sampled = Set(src.generated_sites)
+    return (pair for pair in outputs if first(pair) in sampled)
+end
+
+"""
+    generated_sampled_sites(source) -> Vector{Symbol}
+
+List the sampled sites in the `generated` group of [`authored_roles`](@ref)
+in author order. This includes omitted responses and uses dotted names for
+submodel draws, such as `Symbol("s.offset")`. Definitions and computed return
+values are excluded.
+
+Pass a bound model or structural plan. The query uses activity analysis
+without running the generator. Use [`generated_dependents`](@ref) to find
+which later draws and definitions read a site.
+"""
+function generated_sampled_sites(plan::StructuralPlan)
+    src, outputs = _authored_outputs(plan, :generated_sampled_sites)
+    return Symbol[name for (_, name) in _generated_sampled_outputs(src, outputs)]
+end
+generated_sampled_sites(bound::RKPPLBoundModel) = generated_sampled_sites(bind_data(bound))
+
 """
     generated_dependents(source, sites) -> Vector{Symbol}
 
@@ -1887,15 +1910,14 @@ other definitions and draws. For example, if `y ~ Normal(b, 1)` and
 `z = 2 * y` are generated, both depend on a generated draw of `b`.
 
 Pass a bound model or structural plan and one generated sampled site or a
-collection of them, using the symbols of [`authored_roles`](@ref), including
+collection of them, using the symbols of [`generated_sampled_sites`](@ref), including
 dotted submodel names. Each dependent appears once in author order. The
 requested sites themselves are excluded. This follows the reads found during
 activity analysis without building a kernel or drawing values.
 """
 function generated_dependents(plan::StructuralPlan, sites)
     src, outputs = _authored_outputs(plan, :generated_dependents)
-    sampled = Set(src.generated_sites)
-    lookup = Dict(name => n for (n, name) in outputs if n in sampled)
+    lookup = Dict(name => n for (n, name) in _generated_sampled_outputs(src, outputs))
     seeds = Set{Symbol}()
     for name in (sites isa Symbol ? (sites,) : sites)
         haskey(lookup, name) || throw(ArgumentError(
