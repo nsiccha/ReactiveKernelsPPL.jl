@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.50
+
+`generated_dependents(source, sites)` lists which generated quantities
+read one or more specified draws. It follows both definitions and later
+draws without running the generator. Names follow the author order and
+submodel paths of `authored_roles`.
+
 ## 0.2.49
 
 When a model defines `rate = exp.(eta)` and observes
