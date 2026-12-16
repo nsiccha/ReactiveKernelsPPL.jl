@@ -403,21 +403,12 @@ values of the program as given, `q(u, k)`, exactly as for a preset (see
 
 Querying a name in `authored_roles(plan).generated` raises
 `ContractValidationError`. Use [`prepare_generated`](@ref) to draw it.
-In this example, observing `y` makes `mu` a function of the fitted
-parameter `a`.
-
-```julia
-using ReactiveKernelsPPL, Distributions, Random
-m = @rkppl begin
-    a ~ Normal(0, 1)
-    mu = 2 * a
-    y ~ Normal(mu, 1)
-end
-design = m()
-prepare_generated(design, (:mu,))((;), Xoshiro(1)).mu
-fit = design | (; y = 1.0)
-prepare_query(build_kernel(fit), fit, (:mu,))([0.5])  # 1.0
-```
+For a model with `a ~ Normal(0, 1)`, `mu = 2 * a` and `y ~ Normal(mu, 1)`,
+`mu` is generated on the unobserved `design`:
+`prepare_generated(design, (:mu,))((;), rng).mu` draws it. Observing `y`
+makes `mu` a function of the fitted parameter `a`: with
+`fit = design | (; y = 1.0)`,
+`prepare_query(build_kernel(fit), fit, (:mu,))([0.5])` returns `1.0`.
 """
 function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}};
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
