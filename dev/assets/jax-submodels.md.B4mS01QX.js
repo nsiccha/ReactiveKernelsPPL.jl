@@ -521,7 +521,6 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.DoolHqPA.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(x).ndim == 0 and (jnp.asarray(x).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            _rk_check(jnp.all(jnp.logical_not(scale &lt; 0)), &quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = jnp.log(scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized_z = (x - location) / jnp.where(jnp.logical_and(scale == 0, x == location), 1.0, scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_z = standardized_z</span></span>

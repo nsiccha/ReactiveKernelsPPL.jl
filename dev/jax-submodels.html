@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/style.C555FxYd.css" as="style">
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.0c92ada9.js"></script>
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.DGIGcfue.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.c398f231.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.CPWoh8bQ.js"></script>
     <link rel="preload" href="/ReactiveKernelsPPL.jl/dev/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
     <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/framework.DoolHqPA.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.DoIb2zZf.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.CLeBD3kW.lean.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.BMGyKjcN.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.B4mS01QX.lean.js">
     <script src="/ReactiveKernelsPPL.jl/versions.js"></script>
     <script src="/ReactiveKernelsPPL.jl/dev/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
@@ -545,7 +545,6 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if not (jnp.asarray(x).ndim == 0 and (jnp.asarray(x).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            _rk_check(jnp.all(jnp.logical_not(scale &lt; 0)), &quot;DomainError: log of a negative real value&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            log_scale = jnp.log(scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            standardized_z = (x - location) / jnp.where(jnp.logical_and(scale == 0, x == location), 1.0, scale)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            logpdf_z = standardized_z</span></span>
