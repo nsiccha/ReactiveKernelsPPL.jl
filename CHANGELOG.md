@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.62
+
+`factor_support` documents and tests a tighter bound that holds since 0.2.57,
+the first release on ReactiveKernels 0.2.50 or later. A ragged cell's block is
+left out when the cell passes a view of it to a Julia function that provably
+never uses that argument, such as a caller's `logjac` that returns a constant.
+This also holds through a forwarding wrapper whose target the binding fixes.
+Values and gradients are unchanged. The support stays an upper bound: eager
+reads of other arguments, copies, reads inside branches, ambiguous or run-time
+dispatch, and Base, Core or generated callees still count every coordinate the
+view could reach.
+
 ## 0.2.61
 
 - C++ export uses `ReactiveKernels.cpp_data_split` to find work that depends

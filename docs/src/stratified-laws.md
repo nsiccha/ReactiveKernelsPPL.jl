@@ -91,7 +91,11 @@ For a prior or log-Jacobian event selected from `density_factors(built, bound)`,
 may read, including shared parameters. Compact derivatives with
 `coordinates = :support` use that bound.
 
-For example, a caller-defined Julia `logjac` can receive a view of one
-ragged cell's block and return `0.0` without indexing it. The compiler sees
-the view passed to the function, so the block can appear in the support
-even though changing its entries leaves the Jacobian unchanged.
+A caller-defined Julia `logjac` that receives a view of one ragged cell's
+block and returns `0.0` without using it adds none of the block's
+coordinates. The bound stays conservative where the compiler cannot rule a
+read out. For example, `(u, shape, mean, scale) -> scale > 0 ? 0.0 : sum(u)`
+reads the block only in a branch that a positive scale never takes. The
+support follows both arms, so it contains the whole block even though
+changing its entries leaves the Jacobian unchanged. A copy of the view and a
+function chosen by dispatch at run time count the same way.
