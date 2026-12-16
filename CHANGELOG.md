@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.34
+
+`KernelBuildCache` again reuses construction instructions for direct calls
+inside generated `@recipe` assignments. Each build uses the current Julia
+function or child kernel, and a supplied input still takes precedence.
+
 ## 0.2.33
 
 - `ReactiveKernelsPPL.fit(rng, plan; chains=4)` runs WarmupHMC and keeps
