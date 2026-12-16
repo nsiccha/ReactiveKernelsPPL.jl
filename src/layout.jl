@@ -2036,6 +2036,13 @@ end
 function _array_dim_read(plan::StructuralPlan, tests, d, value::Int)
     d isa Int && return d
     d isa Symbol && haskey(plan.columns, d) && !(plan.columns[d] isa Integer) && return value
+    if _is_axis_dim(d) && d.args[3] == 2 && !haskey(plan.columns, d.args[2])
+        m = _find_matrix(plan, d.args[2])
+        if m !== nothing
+            read = _matrix_width(m, plan.columns, (c, _) -> _read_size(c, 2))
+            return _checked_read(tests, read, value)
+        end
+    end
     return _checked_read(tests, _array_axis_read(d), value)
 end
 

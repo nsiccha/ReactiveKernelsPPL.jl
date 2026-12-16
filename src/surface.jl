@@ -6443,11 +6443,12 @@ function _matrix_intercept_anchor(ex)
     return len.args[2] isa Symbol ? len.args[2] : nothing
 end
 
-function _matrix_columns(nm, args, column)
+function _design_matrix(nm, args, column)
     isempty(args) && _sfail("matrix `$nm` calls `hcat` with no columns")
     anchor = findfirst(a -> a isa Symbol, args)
     example = anchor === nothing ? "x" : string(args[anchor])
     cols = Union{Nothing,Symbol}[]
+    anchors = Symbol[]
     for a in args
         if a isa Number && !(a isa Bool) && a == 1
             _sfail("matrix `$nm`: scalar `1` is not a vector intercept " *
@@ -6463,9 +6464,10 @@ function _matrix_columns(nm, args, column)
                 "or `ones(length($example))` anchored to one of them; " *
                 "bind richer expressions to a name first")
             push!(cols, nothing)
+            push!(anchors, c)
         end
     end
-    return cols
+    return DesignMatrix(nm, cols, nm, anchors)
 end
 
 # Any `hcat` call under `ex` (QuoteNodes opaque — a quoted `:hcat` is
@@ -6548,9 +6550,9 @@ function _extract_matrices(det, detmap, detshape, data, prior_names,
         rhs = detmap[nm]
         _is_hcat_def(rhs) || (push!(kept, nm => rhs); continue)
         args = rhs.args[2:end]
-        cols = _matrix_columns(nm, args, c -> _matrix_column(nm, c,
+        matrix = _design_matrix(nm, args, c -> _matrix_column(nm, c,
             detshape, detmap, data, prior_names, plate_names, scans))
-        push!(matrices, DesignMatrix(nm, cols, nm))
+        push!(matrices, matrix)
     end
     # Strays in the remaining definitions: inline `hcat` binds to a name;
     # matrix names lower only in predictor matmuls.
@@ -6849,16 +6851,16 @@ function _value_design_matrices(defs, data::Set{Symbol})
     out = DesignMatrix[]
     for (nm, rhs) in defs
         args = rhs.args[2:end]
-        cols = _matrix_columns(nm, args, a -> begin
+        matrix = _design_matrix(nm, args, a -> begin
             if a ∉ data
                 _sfail("matrix `$nm = $rhs` is read as a value, " *
                        "so `bind_data` builds it from its columns: each " *
-                       "is a bound vector column, got " *
+                       "is a bound vector or matrix, got " *
                        "$(repr(a)) (bind it as data)")
             end
             a
         end)
-        push!(out, DesignMatrix(nm, cols, nm))
+        push!(out, matrix)
     end
     return out
 end
