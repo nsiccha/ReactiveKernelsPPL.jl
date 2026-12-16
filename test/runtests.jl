@@ -8,6 +8,7 @@ using Test
 # Every test file, in execution order. Later files reuse helper functions,
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
+    "test_generated_dependents.jl",
     "test_mixed_hcat.jl",
     "test_plate_law_shapes.jl",
     "test_external_predictive.jl",

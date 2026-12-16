@@ -689,7 +689,7 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
             end
         end
     end
-    return (; statements, fitted, generated, normalized = ctx.normalized, unknown)
+    return (; statements, readers, fitted, generated, normalized = ctx.normalized, unknown)
 end
 
 # The first generated statement that reads a name nothing defines, refused by
@@ -817,11 +817,22 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     # gives it: one written by a fitted statement is fitted.
     role = Dict{Symbol,Symbol}()
     names = (; fitted = Symbol[], generated = Symbol[], unreached = Symbol[])
+    readers = Dict{Any,Vector{Vector{Any}}}()
     sites = Symbol[]
     site = Set{Symbol}()
     for (k, s) in enumerate(roles.statements)
         kind = roles.generated[k] ? :generated : roles.fitted[k] ? :fitted : :unreached
-        kind === :generated && push!(removed, s.raw)
+        if kind === :generated
+            push!(removed, s.raw)
+            # Keep reads, not the co-writers followed for classification.
+            # Several indexed writes can give the same name its value.
+            for o in s.outputs
+                haskey(readers, o) && continue
+                users = get(roles.readers, o, nothing)
+                users === nothing && continue
+                readers[o] = [roles.statements[j].outputs for j in users if roles.generated[j]]
+            end
+        end
         scan = kind === :generated && s.kind === :sample ? _scan_statement(s.raw) : nothing
         held = scan === nothing ? () :
             all(out -> out isa Symbol, s.outputs) ? _scan_sites(scan) : _cell_scan_sites(scan)
@@ -862,7 +873,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
     source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
-        names.generated, sites, draws, names.fitted, names.unreached)
+        names.generated, sites, readers, draws, names.fitted, names.unreached)
     return fitted, source, fitted_scopes
 end
 
@@ -1829,6 +1840,17 @@ _generated_result(q::_NativeDrawQuery{:generated,true}, result) =
 _generated_draw(q, draw, given, rng, member_rng) = _generated_result(q, Base.invokelatest(q.program,
     copy(rng), q.inputs, merge(_flat_draw_values(q.layout, draw), given), member_rng))
 
+function _authored_outputs(plan::StructuralPlan, query)
+    src = plan.draw_source
+    src === nothing && throw(ContractValidationError(
+        "[$query] the plan has no authored `@rkppl` program to read " *
+        "(it was not lowered by `lower_rkppl`)"))
+    paths = _scope_name_paths(src.scopes)
+    order = _authored_names!(Symbol[], Dict{Symbol,Any}(), src.model.args)
+    return src, [n => _draw_site_name(paths, n) for n in order
+        if haskey(paths, n) || !_internal_name(n)]
+end
+
 """
     authored_roles(source) -> (; observed, fitted, generated, unreached)
 
@@ -1850,19 +1872,56 @@ name a submodel holds is listed by its author path (`Symbol("z.x")`). `source`
 is a bound plan or a binding. Nothing is built or drawn.
 """
 function authored_roles(plan::StructuralPlan)
-    src = plan.draw_source
-    src === nothing && throw(ContractValidationError(
-        "[authored_roles] the plan has no authored `@rkppl` program to read " *
-        "(it was not lowered by `lower_rkppl`)"))
-    paths = _scope_name_paths(src.scopes)
-    order = _authored_names!(Symbol[], Dict{Symbol,Any}(), src.model.args)
-    pick(names) = (set = Set{Symbol}(names);
-        Symbol[_draw_site_name(paths, n)
-            for n in order if n in set && (haskey(paths, n) || !_internal_name(n))])
+    src, outputs = _authored_outputs(plan, :authored_roles)
+    pick(names) = (set = Set{Symbol}(names); Symbol[name for (n, name) in outputs if n in set])
     return (; observed = pick(src.observed), fitted = pick(src.fitted),
         generated = pick(src.generated), unreached = pick(src.unreached))
 end
 authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))
+
+"""
+    generated_dependents(source, sites) -> Vector{Symbol}
+
+List the generated quantities that read a draw in `sites`, directly or through
+other definitions and draws. For example, if `y ~ Normal(b, 1)` and
+`z = 2 * y` are generated, both depend on a generated draw of `b`.
+
+Pass a bound model or structural plan and one generated sampled site or a
+collection of them, using the symbols of [`authored_roles`](@ref), including
+dotted submodel names. Each dependent appears once in author order. The
+requested sites themselves are excluded. This follows the reads found during
+activity analysis without building a kernel or drawing values.
+"""
+function generated_dependents(plan::StructuralPlan, sites)
+    src, outputs = _authored_outputs(plan, :generated_dependents)
+    sampled = Set(src.generated_sites)
+    lookup = Dict(name => n for (n, name) in outputs if n in sampled)
+    seeds = Set{Symbol}()
+    for name in (sites isa Symbol ? (sites,) : sites)
+        haskey(lookup, name) || throw(ArgumentError(
+            "`$name` is not a generated sampled site of this model"))
+        push!(seeds, lookup[name])
+    end
+    # Visit a statement once even when several of its inputs are reached.
+    # Local names stay qualified by their plate until the final projection.
+    queue = collect(Any, seeds)
+    reached = Set{Any}(seeds)
+    visited = Base.IdSet{Vector{Any}}()
+    while !isempty(queue)
+        for written in get(src.generated_readers, pop!(queue), ())
+            written in visited && continue
+            push!(visited, written)
+            for o in written
+                o in reached && continue
+                push!(reached, o)
+                push!(queue, o)
+            end
+        end
+    end
+    return Symbol[name for (n, name) in outputs if n in reached && !(n in seeds)]
+end
+generated_dependents(bound::RKPPLBoundModel, sites) =
+    generated_dependents(bind_data(bound), sites)
 
 function ReactiveKernels.code_expr(q::_NativeDrawQuery)
     f = q.program

@@ -82,6 +82,38 @@ broadcast fit the declared left side.
 likelihood term is a generated quantity: its sum is 1, so there is nothing to
 sum out, and `prepare_generated` draws it.
 
+## Which outputs need a draw?
+
+Two generated quantities can share a parameter while only one reads a new
+response. Ask on the model where the response is generated, before
+conditioning on it.
+
+```@example generated
+forecast = @rkppl begin
+    b ~ Normal(0, 1)
+    baseline = 2 * b
+    ynew ~ Normal(b, 1)
+    doubled = 2 * ynew
+    gain ~ Exponential(1)
+    scaled = gain * ynew
+end
+source = forecast()
+generated_dependents(source, :ynew)
+```
+
+Only `doubled` and `scaled` need `ynew`. Starting at `b` also reaches
+`baseline` and the draw of `ynew` itself. For several omitted draws, pass
+their names together. The result lists each dependent once in author order
+and excludes the requested draws.
+
+```@example generated
+generated_dependents(source, (:b, :gain))
+```
+
+The query follows the reads recorded by activity analysis. It accepts a
+binding or structural plan and uses the same dotted names as `authored_roles`.
+It does not run the generator.
+
 ## Draws
 
 `prepare_generated(bound)` prepares the draw. Call it with packed

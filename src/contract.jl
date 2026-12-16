@@ -1241,6 +1241,9 @@ struct _DrawSource
     # in statement order, and those of them a `~` draws (`_draw_source`).
     generated::Vector{Symbol}
     generated_sites::Vector{Symbol}
+    # Each generated name (including plate locals) maps to the output lists
+    # of the statements that read it. All inputs share a statement's list.
+    generated_readers::Dict{Any,Vector{Vector{Any}}}
     # The program a draw runs: `model`, with each restriction whose mass is a
     # constant as its normalized law.
     draws::Expr
