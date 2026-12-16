@@ -118,6 +118,8 @@ const y = x .+ 0.25
     @test !occursin("41.5", program)
     @test !haskey(built.spec.ports, :yrep)
     @test !haskey(built.spec.ports, :total)
+    @test_throws "`yrep` is a generated quantity" prepare_query(
+        built, p, indexed_value(:yrep); base = [0.0], coordinates = [1])
     # A generated draw runs each cell once, from the parameter draw.
     q = prepare_generated(p)
     for (seed, s) in ((3, 0.7), (4, 2.5))
@@ -214,7 +216,23 @@ end
     prior = plan_of(m(; x))
     @test assign_layout(prior).total == 0
     @test generated(prior) == [:a, :b, :sigma, :mu, :y]
+    # Without the observation, mu reads generated draws. Sampler coordinates
+    # alone cannot supply them. A misspelling has no such role.
+    built = build_kernel(prior)
+    err = try
+        prepare_query(built, prior, (:mu,))
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin("`mu` is a generated quantity", sprint(showerror, err))
+    @test occursin("prepare_generated(plan, (:mu,))(draw, rng)", sprint(showerror, err))
+    @test_throws KeyError prepare_query(built, prior, (:muu,))
+    @test_throws KeyError prepare_query(built, prior, (:muu, :mu))
+    @test Base.invokelatest(prepare_query(build_kernel(fitted), fitted, (:mu,)),
+        [0.1, 0.2, 0.3]) ≈ 0.1 .+ 0.2 .* x
     draw = prepare_generated(prior)(Float64[], Xoshiro(6))
+    @test prepare_generated(prior, (:mu,))((;), Xoshiro(6)).mu == draw.mu
     oracle = Xoshiro(6)
     a = rand(oracle, Normal(0, 5))
     b = rand(oracle, Normal(0, 2))
@@ -280,6 +298,7 @@ end
     @test generated(p) == [:z, :w]
     built = build_kernel(p)
     @test Base.invokelatest(prepare_query(built, p, (:h,)), [0.4]) == 0.8
+    @test_throws "`z` is a generated quantity" prepare_query(built, p, (:h, :z))
     draw = prepare_generated(p)([0.4], Xoshiro(9))
     z = rand(Xoshiro(9), Normal(0.8, 1))
     @test draw == (; z, w = z + 0.8)
@@ -378,6 +397,8 @@ end
     @test assign_layout(p).total == 1
     draw = prepare_generated(p)([0.25], Xoshiro(10))
     @test draw.branch.b == 0.25 + randexp(Xoshiro(10))
+    @test_throws "`branch.b` is a generated quantity" prepare_query(
+        build_kernel(p), p, (Symbol("branch.b"),))
     # Read by the observation, the same site is a parameter.
     read = @rkppl begin
         location ~ Normal(0, 1)
