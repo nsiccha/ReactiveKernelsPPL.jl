@@ -390,6 +390,12 @@ _scan_empty() = Union{}[]
 _scan_values(seeds::Tuple, steps::Tuple) = vcat(Union{}[], seeds..., steps...)
 _scan_flatten(columns) = isempty(columns) ? Union{}[] : reduce(vcat, columns)
 
+# Fitted lowering needs bare unary reductions to recognize whole columns.
+# Draws run as Julia in ReactiveKernels, where the model's Statistics names
+# need explicit bindings just like the other forms of a reduction.
+_resolve_draw_calls(ex, mod, names, where) =
+    _resolve_module_calls(ex, mod, names, where; bind_reductions = true)
+
 # The recurrence as the Julia loop it states. The expression returns its
 # carried arrays, then the tuple of its drawn seeds and the tuple of each
 # sampled step's drawn values, both in statement order. A statement on an
@@ -403,13 +409,13 @@ function _draw_scan(scan, mod, names, rng, observed)
     inner = union(names, Base.values(rename))
     where = first(scan.states)
     function valueof(s)
-        _is_sample(s) || return _resolve_module_calls(_hsubst(s.args[2], rename), mod, inner, where)
+        _is_sample(s) || return _resolve_draw_calls(_hsubst(s.args[2], rename), mod, inner, where)
         law = _generation_law(_hsubst(s.args[3], rename), mod, inner, where)
         return Expr(:call, GlobalRef(@__MODULE__, :_draw_event), rng, law, ())
     end
     lo, hi = gensym(:lo), gensym(:hi)
-    lines = Any[Expr(:(=), lo, _resolve_module_calls(scan.lo, mod, names, where)),
-        Expr(:(=), hi, _resolve_module_calls(scan.hi, mod, names, where))]
+    lines = Any[Expr(:(=), lo, _resolve_draw_calls(scan.lo, mod, names, where)),
+        Expr(:(=), hi, _resolve_draw_calls(scan.hi, mod, names, where))]
     seed_values, step_values = Symbol[], Symbol[]
     seeded = Set{Symbol}()
     for s in scan.seeds
@@ -928,7 +934,7 @@ function _generation_law(rhs, mod, names, site)
         # A law chosen by a condition draws from the law it selects.
         conditions, laws = _law_branches(rhs, "draw at `$site`")
         return _law_branch_expr(
-            Any[_resolve_module_calls(c, mod, names, site) for c in conditions],
+            Any[_resolve_draw_calls(c, mod, names, site) for c in conditions],
             Any[_generation_law(law, mod, names, site) for law in laws])
     end
     dotted = _is_dotted_call(rhs)
@@ -953,7 +959,7 @@ function _generation_law(rhs, mod, names, site)
                 # A flat density between two finite bounds is uniform there.
                 _generation_constructor(Val(:Uniform)) === nothing && return missing_law(:Uniform)
                 uniform = :($(GlobalRef(@__MODULE__, :_generation_constructor))(Val(:Uniform)))
-                bounds = Any[_resolve_module_calls(a, mod, names, site) for a in args[2:3]]
+                bounds = Any[_resolve_draw_calls(a, mod, names, site) for a in args[2:3]]
                 flat = GlobalRef(@__MODULE__, :_bounded_flat)
                 return dotted ? Expr(:., flat, Expr(:tuple, uniform, bounds...)) :
                     Expr(:call, flat, uniform, bounds...)
@@ -961,14 +967,14 @@ function _generation_law(rhs, mod, names, site)
             # A wrapper's first argument is the law it wraps.
             vals = if head in (:truncated, :Ordered, :censored, :weighted) && !isempty(args)
                 Any[_generation_law(first(args), mod, names, site),
-                    (_resolve_module_calls(a, mod, names, site) for a in args[2:end])...]
+                    (_resolve_draw_calls(a, mod, names, site) for a in args[2:end])...]
             else
-                Any[_resolve_module_calls(a, mod, names, site) for a in args]
+                Any[_resolve_draw_calls(a, mod, names, site) for a in args]
             end
             return dotted ? Expr(:., ctor, Expr(:tuple, vals...)) : Expr(:call, ctor, vals...)
         end
     end
-    return _resolve_module_calls(rhs, mod, names, site)
+    return _resolve_draw_calls(rhs, mod, names, site)
 end
 
 _flat_law(law) = (Meta.isexpr(law, :call) || _is_dotted_call(law)) && first(law.args) in (:flat, :Flat)
@@ -1085,7 +1091,7 @@ function _draw_site(st, name, mod, names, rng, retained=nothing)
         _sfail("generation at `$name` needs a whole event or declared array axes")
     axes = target isa Symbol ? () : target.args[2:end]
     shape = Expr(:tuple, (Expr(:call, GlobalRef(@__MODULE__, :_draw_axis),
-        _resolve_module_calls(_draw_axis_expr(a), mod, names, name)) for a in axes)...)
+        _resolve_draw_calls(_draw_axis_expr(a), mod, names, name)) for a in axes)...)
     law = _generation_law(rhs, mod, names, name)
     if slice
         length(axes) == 2 || _sfail("generation at `$name` needs two declared matrix axes")
@@ -1313,7 +1319,7 @@ function _check_draw_cell_reads(cell, index, columns)
 end
 
 _draw_rhs(st, name, mod, names, rng) = Meta.isexpr(st, :(=), 2) ?
-    _resolve_module_calls(last(st.args), mod, names, name) : _draw_site(st, name, mod, names, rng)
+    _resolve_draw_calls(last(st.args), mod, names, name) : _draw_site(st, name, mod, names, rng)
 
 # Construct the needed definitions in dependency order. The same traversal
 # orders top-level draws and the declarations within one repeated call.
@@ -1436,7 +1442,7 @@ function _draw_plate_cell(plate, exports, mod, names, rng, cells; member_rng = n
     available = union(names, (rng,), first.(cells))
     member_rng === nothing || push!(available, member_rng)
     captures = sort!(collect(intersect(reads, available)); by=string)
-    indices = _resolve_module_calls(_draw_axis_expr(domain), mod, names, :plate)
+    indices = _resolve_draw_calls(_draw_axis_expr(domain), mod, names, :plate)
     return (; index, body, captures, indices, flatten)
 end
 
@@ -1601,13 +1607,13 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             _sfail("generation cannot count the steps of the recurrence of " *
                 "`$(first(at.scan.states))`: its bound reads a value its `@plate` cell computes")
         cell, total = gensym(at.index), gensym(:offsets)
-        bound = _resolve_module_calls(_hsubst(at.scan.hi, Dict{Symbol,Symbol}(at.index => cell)),
+        bound = _resolve_draw_calls(_hsubst(at.scan.hi, Dict{Symbol,Symbol}(at.index => cell)),
             src.mod, union(names, (cell,)), name)
-        first_step = _resolve_module_calls(at.scan.lo, src.mod, names, name)
+        first_step = _resolve_draw_calls(at.scan.lo, src.mod, names, name)
         scans[name] = Expr(:let, Expr(:block), Expr(:block,
             Expr(:(=), total, Expr(:call, GlobalRef(@__MODULE__, :_cell_scan_offsets))),
             Expr(:for, Expr(:(=), cell,
-                _resolve_module_calls(_draw_axis_expr(at.domain), src.mod, names, name)),
+                _resolve_draw_calls(_draw_axis_expr(at.domain), src.mod, names, name)),
                 Expr(:block, Expr(:call, GlobalRef(@__MODULE__, :_cell_scan_offset!),
                     total, bound, first_step))),
             total))

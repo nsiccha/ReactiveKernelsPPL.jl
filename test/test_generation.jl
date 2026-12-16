@@ -1,10 +1,12 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL
+using Statistics
 using LinearAlgebra: istril, cholesky, Symmetric
 
 module DrawFixtures
 using ReactiveKernelsPPL
 using Random
 using Distributions: Normal
+mean(x) = first(x)
 shift_location(a) = a + 1
 make_basis(x) = hcat(x, x .^ 2)
 draw_geometry(x) = (; width=Int(x[1]), location=x[2])
@@ -199,6 +201,45 @@ end
     d = prepare_prior(fit)(seed)
     @test keys(d) == (:child,)
     @test d.child == 1.8 + randexp(copy(seed))
+end
+
+@testset "generated and prior draws resolve whole-column reductions" begin
+    training = (; x=[1., 3., 8.], n=3)
+    changed = (; x=[2., 4., 7., 13.], n=5)
+    here = @__MODULE__
+    for (expr, reduction, mod) in ((:(mean(x)), mean, here), (:(std(x)), std, here),
+            (:(var(x)), var, here), (:(sum(x)), sum, here),
+            (:(Statistics.mean(x)), mean, here),
+            (:(std(x; corrected=false)), x -> std(x; corrected=false), here),
+            (:(mean(x)), DrawFixtures.mean, DrawFixtures))
+        source = quote
+            s = $expr
+            z[1:n] .~ Normal.(0, s)
+        end
+        fit = bind_data(lower_rkppl(source, training; mod, conditioned=()), training)
+        saved = frozen_values(fit, :s)
+        for (plan, scale, n) in ((fit, reduction(training.x), training.n),
+                (bind_data(fit, changed), reduction(changed.x), changed.n),
+                (bind_data(fit, changed; frozen=saved), reduction(training.x), changed.n))
+            rng = Xoshiro(7)
+            expected = [rand(rng, Normal(0, scale)) for _ in 1:n]
+            q = prepare_generated(plan, (:z,))
+            @test q((;), Xoshiro(7)).z ≈ expected
+            @test prepare_prior(plan)(Xoshiro(7)).z ≈ expected
+            @test count("_draw_elements", string(code_expr(q))) == 1
+        end
+    end
+
+    # Plate cells compile separately. Both reductions are inside the law.
+    model = @rkppl begin
+        @plate for i in eachindex(rows)
+            z[i] ~ Normal(mean(rows[i]), std(rows[i]))
+        end
+    end
+    rows = [training.x, changed.x]
+    q = prepare_generated(model(; rows), (:z,))
+    rng = Xoshiro(85)
+    @test q((;), Xoshiro(85)).z ≈ [rand(rng, Normal(mean(x), std(x))) for x in rows]
 end
 
 @testset "generated and prior draws reuse frozen definitions" begin
