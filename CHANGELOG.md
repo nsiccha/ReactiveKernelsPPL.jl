@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.69
+
+`KernelBuildCache` documents and tests how to reuse one construction across
+values of a number that a Julia function's call receives: bind the number as
+data. With `c = f(loc)`, builds over any `loc` of one type share the stored
+construction, including one kept in a package image, and their samplers share
+one preparation. A number written in the model, as in `c = f(45.9)`, stays part
+of the program, so a build over another number constructs its own. Behaviour is
+unchanged.
+
 ## 0.2.68
 
 A `plate(...) do` written in a model or submodel body is refused when the

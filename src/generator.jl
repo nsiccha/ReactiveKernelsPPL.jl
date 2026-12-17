@@ -25,7 +25,10 @@ Assembly can include the package's distribution and parameter-transform endpoint
 Direct positional calls over distinct named ports splice the supplied child
 or bind the named Julia function on each build. A Julia function's call may
 also pass numbers, such as `c = f(45.9)`: the number is part of the program,
-so a build over another number gets instructions of its own. A child kernel with computed
+so a build over another number gets instructions of its own. Bind a number that
+changes between builds, such as a fitted constant, as data: with `c = f(loc)`,
+builds over any `loc` of one type share the instructions, also those kept in a
+package image, and their samplers share one preparation. A child kernel with computed
 arguments, including one inside a plate, is described by its ports alone, so
 each build splices the current child without expanding the program again.
 Each plate's cell is prepared once and reused by later builds while the

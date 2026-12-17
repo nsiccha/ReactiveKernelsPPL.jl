@@ -60,6 +60,23 @@ end
     @test build_kernel(bound).program == build_kernel(fresh).program
 end
 
+@testset "an image constructor serves every value of a helper's data scalar" begin
+    entry = W.HELPER_BUILDS.entry
+    @test entry !== nothing && haskey(entry, :definition)
+    for scale in (1.0, 0.5, -3.0)
+        design = (; x=[2., -1., 3.], scale, y=[1., 0., 2.])
+        bound = bind_data(W.lower_helper(design), design)
+        built = build_kernel(bound; cache=W.HELPER_BUILDS)
+        @test W.HELPER_BUILDS.entry === entry
+        u = [0.3]
+        sampler = prepare_sampler(built, bound, u; backend=AutoEnzyme(; mode=Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        r = design.y .- (only(u) .+ design.x .- 2scale)
+        @test value ≈ -0.5 * (4log(2pi) + only(u)^2 + sum(abs2, r))
+        @test only(gradient) ≈ sum(r) - only(u)
+    end
+end
+
 @testset "an image constructor reuses nested numerical calls with new bounds" begin
     entry = W.INTERVAL_BUILDS.entry
     @test entry !== nothing

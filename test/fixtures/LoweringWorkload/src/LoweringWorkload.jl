@@ -36,6 +36,7 @@ const HELPER_SOURCE = quote
     y .~ Normal.(mu, 1)
 end
 const HELPER_CACHE = LoweringCache()
+const HELPER_BUILDS = KernelBuildCache()
 lower_helper(design; cache=HELPER_CACHE) =
     lower_rkppl(HELPER_SOURCE, design; mod=DEFINITIONS, conditioned=(:y,), cache)
 
@@ -80,7 +81,8 @@ end
 # Only the cache and program definitions survive the workload.
 if IN_IMAGE
     let design = (; x=[1., 0.], y=zeros(2))
-        lower_helper((; x=[1., 0.], scale=1.0, y=zeros(2)))
+        helper = (; x=[1., 0.], scale=1.0, y=zeros(2))
+        build_kernel(bind_data(lower_helper(helper), helper); cache=HELPER_BUILDS)
         submodel = bind_data(lower(design, fitted([0., 1., 2.])), design)
         build_kernel(submodel; cache=SUBMODEL_BUILDS)
         build_kernel(child_plan([0., 1., 2.], design); cache=BUILDS)
