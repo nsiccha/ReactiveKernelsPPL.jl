@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.68
+
+A `plate(...) do` written in a model or submodel body is refused when the
+model is lowered (when it is bound, before `build_kernel`), in every spelling
+that names ReactiveKernels' `plate`: the bare name, a qualified or aliased
+path (`ReactiveKernels.plate`, `RK.plate`), a `GlobalRef` and the function
+itself spliced into the source. The
+`SurfaceLoweringError` names the body (`the model` or ``submodel `name` ``)
+and the replacements for this retired form: indexed `@plate for` statements
+with explicit arrays, or a caller-owned `ReactiveKernels.@kernel` function,
+which keeps its own `plate(...) do`. Before, a qualified spelling built and
+failed only when evaluated, with a `MethodError` from a generated closure (a
+`CppEmissionError` from `cpp_source`); the bare name failed binding with
+`unsupported expression head do in an array expression`; and a `GlobalRef`
+lowered as a generated plate column. A function of another module that is
+also named `plate` (`Helpers.plate(xs) do x … end`) stays an ordinary
+do-block call. `test/test_retired_constructs.jl` checks each spelling in both
+bodies, inside a `@plate for` cell and as a panel draw.
+
 ## 0.2.67
 
 `factor_support` documents and tests a tighter bound that holds since 0.2.57,
