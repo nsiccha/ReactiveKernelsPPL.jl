@@ -96,6 +96,21 @@ const Yv = [0.2, 0.9, 1.3, 0.7]
 const G_IDX = [1, 1, 2, 2, 1, 3]
 const Yg = [-1.1, -0.8, 0.2, 0.4, -0.9, 1.7]
 
+@testset "Pointwise cells retain all axes after the candidate axis" begin
+    dims = (2, 3, 4)
+    cells = [(reshape(1:24, dims) .+ 100j,) for j in 1:2]
+    packed = PPL._integer_pw_stack(cells, (dims,))
+    @test size(only(packed)) == (2, dims...)
+    for j in eachindex(cells)
+        @test selectdim(only(packed), 1, j) == only(cells[j])
+    end
+    # One shared element with only the second candidate possible.
+    scores = reshape([-Inf, 0.0], 2, 1)
+    pw = PPL._integer_shared_pointwise(scores, nothing, 1, packed, (1,))
+    @test only(pw) == only(cells[2])
+    @test size(only(PPL._integer_pw_stack(empty(cells), (dims,)))) == (0, dims...)
+end
+
 @testset "Case 1: broadcast matrix rows, columns, Categorical and per-element supports" begin
     rows = @rkppl begin
         p ~ Beta(2.0, 2.0)
