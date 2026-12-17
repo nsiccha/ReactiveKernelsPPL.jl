@@ -153,8 +153,22 @@ and looped values prepared by `ReactiveKernels.cpp_data_split` (such as
 likelihood normalizer sums, Dirichlet prior terms, and basis matrices inside
 submodels or called kernels), in the split's deterministic order. These are the
 inputs `cpp_header` declares after `unconstrained`, in its order.
-`derived = false` leaves out the prepared values: the record the data entry
-(`want = :data`) takes.
+
+`derived = false` leaves out the prepared values and gives the data alone,
+each value under the name the caller passed it by. Use it to list or describe
+a binding's data, whether or not C++ is emitted: `keys` are the names.
+`plan.columns` is not that list. It also holds what binding computed, it holds
+a number `s` under an input of RKPPL's own (`_rkppl_value_s`), and it holds a
+number in place of each `missing` observation, where this record has `missing`.
+One observed number is a one-entry vector, as binding reads it. A definition
+frozen from another binding ([`frozen_values`](@ref)) is an input too, under
+its own name. This record is also what the data entry (`want = :data`) takes.
+
+`derived = :binding` gives the data, then what binding computed from them, and
+leaves out what `ReactiveKernels.cpp_data_split` prepares. Binding has stored
+these values already, so this is as cheap as `derived = false`. The names it
+adds are the computed inputs of the program. A definition that binding leaves
+to the program, such as an elementwise transform of a column, is not one.
 
 `plan` is a bound plan, a model bound to its data, or a model with nothing to
 bind, as for `cpp_source`. Raw data and binding-derived values come from the
@@ -162,40 +176,57 @@ binding; values prepared by `ReactiveKernels.cpp_data_split` outside the
 binding are evaluated on the split's data kernel from `built`, the
 `build_kernel` output of the program. Without `built`, `derived = true` builds
 the program (a retained `@rkppl` model reuses its last build); pass the build
-you already have to skip that. `derived = false` does not build. Values from
+you already have to skip that. The other two do not build. Values from
 another binding of the same program form that binding's record, so one kernel
-or C++ entry serves both. Integer parameters are refused, as `cpp_source`
-refuses them.
+or C++ entry serves both. With `derived = true`, integer parameters are
+refused, as `cpp_source` refuses them.
 """
 entry_data(m::_PlanSource; kwargs...) = entry_data(_bound_plan(m); kwargs...)
 entry_data(built::NamedTuple, m::_PlanSource; kwargs...) =
     entry_data(built, _bound_plan(m); kwargs...)
-function entry_data(plan::StructuralPlan; derived::Bool = true)
+function entry_data(plan::StructuralPlan; derived::Union{Bool,Symbol} = true)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] entry_data requires a bound plan (bind_data first)"))
-    derived && return entry_data(_build_kernel_private(plan), plan; derived = true)
-    inputs, _ = _cpp_boundary(plan, _query_have(plan))
-    _entry_raw_record(plan, inputs)
+    derived === true && return entry_data(_build_kernel_private(plan), plan; derived)
+    _entry_bound_record(plan, derived)
 end
-function entry_data(built::NamedTuple, plan::StructuralPlan; derived::Bool = true)
+function entry_data(built::NamedTuple, plan::StructuralPlan;
+                    derived::Union{Bool,Symbol} = true)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] entry_data requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    if !derived
-        inputs, _ = _cpp_boundary(plan, _query_have(plan))
-        return _entry_raw_record(plan, inputs)
-    end
+    derived === true || return _entry_bound_record(plan, derived)
     ReactiveKernels._translate_in_latest_world(NamedTuple) do
         _, split, inputs = _entry_split(built, plan, "entry_data")
         _entry_split_record(split, plan, inputs)
     end
 end
 
-function _entry_raw_record(plan::StructuralPlan, inputs)
+# What the binding holds: the data alone (`derived = false`), or also what
+# binding computed from them (`:binding`). Integer parameters are state, not
+# data, so a model with them lists its data like any other, although no entry
+# of it is emitted yet.
+function _entry_bound_record(plan::StructuralPlan, derived)
+    derived === false || derived === :binding || throw(ArgumentError(
+        "[cpp] `derived` is true, false or :binding; got $(repr(derived))"))
+    inputs, computed = _cpp_boundary(plan, filter(!=(:_ppl_discrete), _query_have(plan)))
+    derived === false && empty!(computed)
     raw = [p for p in inputs if first(p) !== :unconstrained]
     bound = _query_bound(plan)
-    NamedTuple{Tuple(last.(raw))}(Tuple(bound[first(p)] for p in raw))
+    values = Any[_with_missing(plan, first(p), bound[first(p)]) for p in raw]
+    NamedTuple{(last.(raw)..., computed...)}((values..., (bound[p] for p in computed)...))
+end
+
+# Binding stores an observation whose type admits `missing` as numbers beside a
+# presence mask (`_own_present_entries!`). The caller's value has `missing`
+# where the mask is false. No entry takes such a model yet (`_entry_split`).
+function _with_missing(plan::StructuralPlan, name::Symbol, value)
+    present = get(plan.columns, _observed_mask_name(name), nothing)
+    present === nothing && return value
+    restored = Array{Union{Missing,eltype(value)}}(value)
+    restored[.!present] .= missing
+    return restored
 end
 
 # The record of `inputs` and `split.prepared`: raw data and binding-derived
