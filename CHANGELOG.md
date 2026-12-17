@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.65
+
+A law can add a single data entry to a sampled scalar `m`, either inline or
+through a named definition.
+
+- In `y .~ Normal.(M[1, end] .+ m, 0.8)`, every observation uses the last
+  entry of the first row. The data matrix can have any size that admits
+  that read. Binding used to require its axes to broadcast with `y`.
+- With `k ~ Categorical(w)`, `y .~ Normal.(centers[k + 1] .+ m, 0.8)` reads
+  the entry after `k` whether `k` is sampled or observed. Lowering used
+  to refuse this expression even after the suggested `r = centers[k + 1]`.
+
 ## 0.2.64
 
 An authored comprehension reaches ReactiveKernels as written. Before, every

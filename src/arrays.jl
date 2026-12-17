@@ -1179,7 +1179,7 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
         length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
             return _OS.ValueInfo()
         axs = _OS.value_axes(base)
-        position(k, i) = _is_integer_position(plan, i) ? meta(i) :
+        position(k, i) = i isa Symbol && _is_integer_position(plan, i) ? meta(i) :
             _is_range_position(i) ? _range_metadata(i, axs === nothing ? nothing :
                 length(idx) == 1 ? _linear_extent(axs) : axs[k]) :
             _position_metadata(i)
@@ -1383,9 +1383,17 @@ _is_row_index(plan::StructuralPlan, i) =
 # only that the indexed axis is positional.
 _integer_index_parameter(plan::StructuralPlan, i) = i isa Symbol &&
     any(p -> p.name === i, _integer_parameters(plan))
-_is_integer_position(plan::StructuralPlan, i) =
-    _integer_index_parameter(plan, i) && !_is_array_param(plan, i) ||
-    _is_observed_scalar(plan, i)
+function _is_integer_position(plan::StructuralPlan, i)
+    # A shift of a runtime position (`k + 1`) still reads one entry.
+    # Keep it separate from positions evaluated by `_position_value` at bind.
+    if Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-))
+        # A shift can be zero or negative even on a one-based axis.
+        return all(a -> a isa Int || _is_one_position(plan, a) ||
+            _is_integer_position(plan, a), i.args[2:end])
+    end
+    return _integer_index_parameter(plan, i) && !_is_array_param(plan, i) ||
+        _is_observed_scalar(plan, i)
+end
 # A scalar declaration the caller observes (`k ~ Categorical(w)` conditioned
 # on `k = 2`) binds one number, which reads one position as a bound number
 # does; binding checks that it is an integer (`_observed_integer_index`).

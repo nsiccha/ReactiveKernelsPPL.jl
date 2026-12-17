@@ -10030,11 +10030,14 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             for a in ex.args[2].args
                 visit(a, inside)
             end
-        elseif ex.head === :ref && length(ex.args) == 2
-            # A gather `v[c]` takes the gathered value whole; its index
-            # keeps the surrounding context.
+        elseif ex.head === :ref && (length(ex.args) == 2 ||
+                length(ex.args) > 2 && all(_is_scalar_position, ex.args[2:end]))
+            # A gather `v[c]` and a single entry `M[1, end]` read their
+            # source whole. Only the index can supply observation rows.
             visit(ex.args[1], true)
-            visit(ex.args[2], inside)
+            for i in ex.args[2:end]
+                visit(i, inside)
+            end
         else
             for a in ex.args
                 visit(a, inside)
