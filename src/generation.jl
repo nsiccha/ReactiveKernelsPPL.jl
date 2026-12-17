@@ -1579,9 +1579,6 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         outputs = [n for n in outputs
             if n in wanted || first(author(n)) in wanted || dotted(n) in wanted]
     end
-    for n in (prior ? sites : drawn)
-        haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
-    end
     # At a parameter draw, the line that computes a generated quantity, and
     # the recurrence or the `@plate` cells that draw one, name it when they
     # fail (`_draw_failed`): by author path, as `authored_roles` lists it.
@@ -1685,6 +1682,13 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         end)
     end
     needed = Set{Symbol}(first(line.args) for line in probe)
+    # A joint response can name sampled columns without individual draw laws.
+    # Check only the sites a selection reaches. A full draw still needs every
+    # site, including those absent from the declaration order used by priors.
+    for n in (prior ? sites : drawn)
+        selection !== nothing && n ∉ needed && continue
+        haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
+    end
     for plate in unique(objectid, collect(Base.values(fitted_plates)))
         columns = filter(n -> n in needed && fitted_plates[n] === plate,
             _draw_plate_columns(_plate_loop(plate)))

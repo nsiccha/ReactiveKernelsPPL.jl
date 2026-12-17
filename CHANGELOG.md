@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.59
+
+`prepare_generated(bound, names)` now checks for sampling declarations only
+at sites the requested quantities need. You can draw a coefficient without
+simulating a joint response that depends on it. Requesting the response or
+a quantity that reads it still requires a generation law.
+
 ## 0.2.58
 
 `marginalize(plan, :z)` sums finite integer parameters out of a bound plan,

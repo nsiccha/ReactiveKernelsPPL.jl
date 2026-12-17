@@ -512,6 +512,30 @@ end
     @test_throws "normalized conditional" prepare_prior(flat())
 end
 
+@testset "selecting a coefficient upstream of a joint response" begin
+    model = quote
+        a ~ Normal(0, 1)
+        mu = a .+ x
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu, x)), Ref(F))
+        residual = y2 .- x
+    end
+    data = (; x = [0.5, 1.0], F = [1.0 0.0; 0.2 1.0])
+    bound = bind_data(lower_rkppl(model, data; conditioned=()), data)
+    expected = rand(Xoshiro(11), Normal())
+    @test prepare_generated(bound, (:a,))((;), Xoshiro(11)) == (; a=expected)
+    q = prepare_generated(bound, (:mu,); with_logdensity=true)
+    draw = q((;), Xoshiro(11))
+    @test draw.values == (; mu=expected .+ data.x)
+    @test draw.logdensity ≈ logpdf(Normal(), expected)
+
+    # Neither column has an individual draw law. A request that reaches one
+    # must report it as a sampled site, even when only a definition reads it.
+    @test_throws "site `y1` needs an explicit sampling declaration" prepare_generated(bound, (:y1,))
+    @test_throws "site `y2` needs an explicit sampling declaration" prepare_generated(bound, (:residual,))
+    @test_throws "with a generation law" prepare_generated(bound)
+    @test_throws "with a generation law" prepare_prior(bound)
+end
+
 # A value a fitted `@plate` defines is the model's array, one entry per cell
 # in the range's order. A prior draw that reads it runs the plate's cell,
 # computing its definitions from the draws above them.
