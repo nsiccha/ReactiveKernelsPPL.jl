@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.57
+
+An authored comprehension reaches ReactiveKernels as written. Before, every
+untyped `[value for x in itr]` outside a `@scan` was compiled as
+`map(x -> value, itr)`, and every other untyped comprehension as
+`Base.collect(generator)`. A typed comprehension assigned to a name
+(`q = Float64[1 - h[c] for c in 1:n]`) or computed from data alone was
+refused. Now `[…]` and `T[…]` compile as written, with Julia's values and
+gradients. ReactiveKernels' `prepare_nonallocating`
+fills one reused buffer for a comprehension of numbers over ranges or dense
+vectors (ReactiveKernels 0.2.18 and later), so with ReactiveKernels 0.2.54 the
+gradient of a model reading `q = [1 - h[c] for c in 1:n]` allocates nothing,
+where the `map` it became allocated its result on every gradient. A
+comprehension of data alone (`[Float64(i)^2 / n for i in 1:n]`, `T[…]` too)
+evaluates at binding, as a generator of data does.
+
 ## 0.2.56
 
 **Breaking:** When a requested value is a generated quantity of the current

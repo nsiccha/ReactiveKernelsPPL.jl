@@ -341,7 +341,12 @@ end
         (:(exp(M)), :definition), (:(logistic(a)), :array_prior),
         (:(dot(v, w)), :definition), (:(dot(z, w)), :definition),
         (:(map(x -> x ^ 2, v)), :array_prior), (:([x ^ 2 for x in v]), :array_prior),
-        (:(sum(x ^ 2 for x in v)), :array_prior), (:(begin a; b end), :array_prior),
+        (:(sum(x ^ 2 for x in v)), :array_prior),
+        # A typed or many-range comprehension, assigned as written, also one of
+        # data alone (snag `rkppl-surface-pa-2c5cf441`).
+        (:(Float64[x ^ 2 for x in z]), :definition), (:([x * y for x in z, y in w]), :definition),
+        (:(Float64[x ^ 2 for x in v]), :array_prior), (:([x * y for x in v, y in w]), :definition),
+        (:(begin a; b end), :array_prior),
         (:(begin t; b end), :array_prior), (:(z' * w), :scalar_prior),
         (:(v' * w), :scalar_prior))
     @test julia_class(ex, position) === :same
@@ -623,6 +628,50 @@ end
         push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
     end
     @test bodies[1] == bodies[2]
+end
+
+@testset "an authored comprehension reaches ReactiveKernels as written" begin
+    # Snag `rkppl-surface-pa-2c5cf441`: the kernel holds `[…]` as written, as it
+    # holds `T[…]`, never `map(x -> …, itr)` or `Base.collect(generator)`.
+    # Then ReactiveKernels' `prepare_nonallocating` fills one reused buffer
+    # for it, so its gradient allocates no more than the typed spelling's.
+    for ex in (:([1 - h[c] for c in 1:n]), :([h[c] * j for c in 1:n, j in 1:k]),
+               :([h[c] for c in 1:n if c > k]), :([h[c] * h[j] for c in 1:n for j in 1:c]))
+        @test ReactiveKernelsPPL._julia_surface_forms(:(m = $ex)) == :(m = $ex)
+    end
+    function gradient_bytes(definition, n)
+        ast = quote
+            h[1:n] .~ Beta.(2.0, 5.0)
+            $definition
+            y ~ Normal(sum(U), 1.0)
+        end
+        data = (; n, D = 4, y = 3.0)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(bound)
+        source = string(kernel_expr(bound, built.layout))
+        u = collect(range(-0.4, 0.3; length = n))
+        sampler = prepare_sampler(built, bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        g = zeros(n)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        bytes = minimum(@allocated(sampler_value_and_gradient!(sampler, g, u)) for _ in 1:3)
+        return (; source, value, g, bytes)
+    end
+    grid = :([1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:(D - 1)])
+    column = :([1 - h[c] for c in 1:n])
+    for (comprehension, definition) in ((grid, v -> :(U = cumprod($v; dims = 2))),
+                                        (grid, v -> :(U = $v)),
+                                        (column, v -> :(U = cumsum($v))),
+                                        (column, v -> :(U = $v)))
+        typed = Expr(:typed_comprehension, :Float64, comprehension.args...)
+        n = 12
+        as_written = gradient_bytes(definition(comprehension), n)
+        reference = gradient_bytes(definition(typed), n)
+        @test !occursin("map(", as_written.source) && !occursin("collect", as_written.source)
+        @test as_written.value ≈ reference.value
+        @test as_written.g ≈ reference.g
+        @test as_written.bytes <= reference.bytes
+    end
 end
 
 # Valid Julia that RKPPL does not compute: a refusal that is true of Julia

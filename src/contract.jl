@@ -4312,6 +4312,7 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     # never a plan name.
     ex isa GlobalRef && return nothing
     _is_lazy_value(ex) && return _collect_lazy_refs!(refs, ex, plan, label, bound)
+    _is_comprehension(ex) && return _collect_opaque_refs!(refs, ex, plan, label, bound)
     _is_plate_column_expr(ex) &&
         return _collect_plate_column_refs!(refs, ex, plan, label, bound)
     _is_matrix_math(ex, plan) &&
@@ -4496,6 +4497,10 @@ end
 # the condition selects runs. Like a module call's, its result is a value
 # whose shape lowering does not guess.
 _is_lazy_value(ex) = Meta.isexpr(ex, (:if, :elseif, :&&, :||))
+# A comprehension, typed or not, is Julia's array of its generator's values:
+# a whole value, as a module call's result is, whose generator binds its own
+# names. ReactiveKernels compiles it as written (snag `rkppl-surface-pa-2c5cf441`).
+_is_comprehension(ex) = Meta.isexpr(ex, (:comprehension, :typed_comprehension))
 
 # An arm may bind locals (`if c; t = 2a; t - a; else; -a; end`), which its
 # later statements read. Julia's `if` opens no scope, so a local spelled
@@ -4911,8 +4916,10 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
                                           "index: `v[c]`)")
     # A tuple literal is one whole value, as a vector literal (`Base.vect`,
     # a module call) is: `sum((a, b))` reduces it, and its fields, named or
-    # not, hold whole values (`_collect_opaque_refs!`).
-    head === :tuple && return _collect_opaque_refs!(refs, ex, plan, label, bound)
+    # not, hold whole values (`_collect_opaque_refs!`). So is a comprehension
+    # (`sum([v[i] for i in 1:n if i > n])`).
+    (head === :tuple || _is_comprehension(ex)) &&
+        return _collect_opaque_refs!(refs, ex, plan, label, bound)
     head === :(=) && return _fail(label, "nested assignment does not lower")
     return _fail(label, "unsupported expression head $head in a vector expression")
 end
@@ -10694,7 +10701,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === Symbol("'") && length(ex.args) == 1
         # Postfix `'` is Julia's `adjoint`.
         return adjoint(ev(ex.args[1]))
-    elseif h in (:generator, :flatten)
+    elseif h in (:generator, :flatten) || _is_comprehension(ex)
         # Build the same native Julia closure as a kernel recipe. Julia
         # scopes the iterators and infers the element type even for an
         # empty result. Pass the free values as inputs on every binding.
