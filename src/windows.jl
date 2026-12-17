@@ -100,6 +100,7 @@ Use [`joined_point`](@ref) to pack the window points and
 function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
         u0s::AbstractVector{<:AbstractVector{<:Real}}; boundary, backend, locals = (),
         on_error = nothing, discrete = nothing)
+    _require_backend(backend, "prepare_joined_windows")
     K = length(plans)
     K >= 1 || throw(ContractValidationError("[windows] at least one window is needed"))
     length(u0s) == K || throw(ContractValidationError(

@@ -82,6 +82,59 @@ end
                                               nonallocating = :invalid)
 end
 
+@testset "backend = nothing prepares the density alone" begin
+    plan = MODEL(; g = G) | (; y = Y)
+    built = build_kernel(plan)
+    n = built.layout.total
+    u = [0.1 * sin(k) for k in 1:n]
+    initial = constrain(built.layout, u)
+    for nonallocating in (:auto, true, false)
+        reference = prepare_sampler(built, plan, u; backend = BACKEND, nonallocating)
+        for q in (prepare_sampler(built, plan, u; backend = nothing, nonallocating),
+                  prepare_sampler(plan, initial; backend = nothing, nonallocating))
+            @test q isa SamplerQuery
+            @test q.ad === nothing
+            # The density program is the one the first-order target runs.
+            @test nameof(typeof(q.kernel)) === nameof(typeof(reference.kernel))
+            @test LogDensityProblems.capabilities(typeof(q)) ==
+                LogDensityProblems.LogDensityOrder{0}()
+            @test LogDensityProblems.capabilities(q) == LogDensityProblems.LogDensityOrder{0}()
+            @test LogDensityProblems.dimension(q) == n
+            for x in (u, u .+ 0.2, Float32.(u))
+                @test LogDensityProblems.logdensity(q, x) == q(x) ==
+                    LogDensityProblems.logdensity(reference, x)
+            end
+            @test LogDensityProblems.logdensity(deepcopy(q), u) == q(u)
+            @test_throws DimensionMismatch LogDensityProblems.logdensity(q, zeros(n + 1))
+            # refused: an order-0 target supplies no gradient
+            # (LogDensityProblems' `capabilities` contract).
+            @test_throws "prepared with `backend = nothing`" LogDensityProblems.logdensity_and_gradient(q, u)
+            @test_throws "prepared with `backend = nothing`" sampler_value_and_gradient!(q, zeros(n), u)
+            @test_throws "prepared with `backend = nothing`" sampler_value_gradient_and_retained!(q, zeros(n), u)
+        end
+    end
+    # A program that factors a sampled covariance, whose gradient differentiates
+    # the ordinary program, and one that can fail numerically.
+    gp = @rkppl begin
+        s ~ Exponential(1)
+        y ~ MvNormal(m, s .* C)
+    end
+    factored = gp(; m = zeros(2), C = [1.0 0.5; 0.5 1.0]) | (; y = [0.3, -0.2])
+    for nonallocating in (:auto, true, false)
+        q = prepare_sampler(factored, [0.1]; backend = nothing, nonallocating)
+        reference = prepare_sampler(factored, [0.1]; backend = BACKEND, nonallocating)
+        @test LogDensityProblems.logdensity(q, [0.4]) ==
+            LogDensityProblems.logdensity(reference, [0.4])
+        @test LogDensityProblems.logdensity(q, [-800.0]) === -Inf
+        @test_throws ArgumentError LogDensityProblems.logdensity_and_gradient(q, [-800.0])
+    end
+    # refused: these options describe a gradient, and there is none.
+    for option in ((; retain = (:pointwise,)), (; warm = true), (; native_forward_batch = true))
+        @test_throws "`$(only(keys(option))) = " prepare_sampler(plan, initial;
+            backend = nothing, option...)
+    end
+end
+
 @testset "prepare a target without an observation" begin
     # Nothing is observed. The law on `h`, a value another statement defines,
     # is a term of the density, so `s`, which `h` reads, is a parameter.

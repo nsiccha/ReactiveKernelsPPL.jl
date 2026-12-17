@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.60
+
+`prepare_sampler(plan, initial; backend = nothing)`, and the form that takes
+a build, prepare the log density without a gradient. The result is a
+`SamplerQuery` that LogDensityProblems sees as a `LogDensityOrder{0}` target:
+`dimension` and `logdensity` work, no AD package has to be loaded and no
+gradient is compiled. Use it for a gradient-free sampler, a check at a fixed
+point or a density benchmark. Before, the call threw an internal
+`MethodError`. `backend` stays a required keyword. Asking such a query for a
+gradient throws an `ArgumentError`, as do `retain`, `warm = true` and
+`native_forward_batch = true` without a backend. `prepare_smc` and
+`prepare_joined_windows`, which use the gradient, refuse `backend = nothing`
+with an `ArgumentError` that says so.
+
 ## 0.2.59
 
 `prepare_generated(bound, names)` now checks for sampling declarations only

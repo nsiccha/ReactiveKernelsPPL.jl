@@ -313,6 +313,9 @@ end
         boundary = :h => :h_in, backend = BACKEND)
     @test_throws ContractValidationError prepare_joined_windows(built, plans, us[1:1];
         boundary = :h_out => :h_in, backend = BACKEND)
+    # refused: the joined density's gradient is each window's and the boundary's.
+    @test_throws "prepare_joined_windows needs the gradient" prepare_joined_windows(
+        built, plans, us; boundary = :h_out => :h_in, backend = nothing)
     simplex = quote
         w ~ Dirichlet([1.0, 1.0, 1.0])
         tau ~ Exponential(1)
