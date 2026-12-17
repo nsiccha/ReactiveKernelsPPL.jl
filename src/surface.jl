@@ -17152,6 +17152,11 @@ end
 function _classify_summand(pname, core, sign::Int, ctx)
     core isa Number && return _extract_summand(pname, core, sign, ctx)
     core isa Symbol && return _classify_symbol(pname, core, sign, ctx)
+    # A binding read through a module path (`Tools.offset`, resolved to a
+    # `GlobalRef`) is that module's whole Julia value, as it is named by a
+    # definition (`off = Tools.offset`) or read inside a call: neither a data
+    # column nor a coefficient.
+    core isa GlobalRef && return _extract_summand(pname, core, sign, ctx)
     core isa Expr || _sfail("predictor $pname: $(repr(core)) is not affine " *
                             "in data (terms are bare coefficients, " *
                             "`coefficient .* column`, " *

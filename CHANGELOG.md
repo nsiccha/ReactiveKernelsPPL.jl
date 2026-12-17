@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.72
+
+A binding read through a module path is accepted as a bare additive term of a
+predictor, as it already was inside a call or through a definition:
+`w = a .* x .+ Tools.offset` lowers with `Tools.offset`'s value, and so do
+`.- Tools.offset`, a leading `Tools.offset .+ …` and an array constant read
+whole. Such a term was refused with "not affine in data", although it reads no
+data.
+
 ## 0.2.71
 
 `KernelBuildCache` documents and tests how to reuse one construction across

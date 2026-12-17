@@ -308,3 +308,73 @@ end
         q = a^2
     end, (:x, :y); conditioned = (:x, :y)); true)
 end
+
+# A binding read through a module path (`Tools.offset`) is that module's whole
+# Julia value, as the same constant named by a definition or read inside a call
+# is. As a bare predictor summand it lowered to the refusal "not affine in
+# data" (todo `09swzp5`); it is neither a data column nor a coefficient.
+module _MCProvider
+module Tools
+const offset = 2.0
+const shifts = [0.3, -0.1, 0.4]
+scale(t) = 2t
+end
+end
+
+include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+
+@testset "a module-path constant is a bare predictor summand" begin
+    x, y = [0.5, 2.0, -1.0], [0.1, 0.4, -0.3]
+    data = Dict{Symbol,Any}(:x => x, :y => y)
+    shifts = _MCProvider.Tools.shifts
+    function mc_build(definition)
+        ast = quote
+            a ~ Normal(0, 1)
+            $definition
+            y .~ Normal.(w, 1)
+        end
+        bound = bind_data(lower_rkppl(ast, keys(data); mod = _MCProvider,
+            conditioned = keys(data)), data)
+        return bound, build_kernel(bound)
+    end
+    # Authored with the module path, the same model with the number written
+    # literally, and the location in plain Julia.
+    cases = (
+        (:(w = a .* x .+ Tools.offset), :(w = a .* x .+ 2.0),
+            u -> u[1] .* x .+ 2.0),
+        (:(w = a .* x .- Tools.offset), :(w = a .* x .- 2.0),
+            u -> u[1] .* x .- 2.0),
+        (:(w = Tools.offset .+ a .* x), :(w = 2.0 .+ a .* x),
+            u -> 2.0 .+ u[1] .* x),
+        (:(w = Tools.scale.(a .* x) .+ Tools.offset),
+            :(w = Tools.scale.(a .* x) .+ 2.0), u -> 2 .* u[1] .* x .+ 2.0),
+        (:(w = a .* x .+ Tools.shifts), :(w = a .* x .+ [0.3, -0.1, 0.4]),
+            u -> u[1] .* x .+ shifts),
+    )
+    u = [0.3]
+    for (authored, literal, location) in cases
+        @testset "$authored" begin
+            bound, built = mc_build(authored)
+            lbound, lbuilt = mc_build(literal)
+            oracle = v -> logpdf(Normal(), v[1]) +
+                sum(logpdf.(Normal.(location(v), 1), y))
+            value = _query(built.spec, bound, :posterior, u)
+            @test value ≈ oracle(u)
+            @test value ≈ _query(lbuilt.spec, lbound, :posterior, u)
+            _check_gradient(built.spec, bound, u)
+            if rk_jax_available()
+                src = jax_source(built, bound)
+                names = first.(only(f for f in src.functions
+                    if f.name == "prepare_data").inputs)
+                args = Tuple(data[Symbol(name)] for name in names)
+                got = rk_jax_evaluate(src, :log_density, (u, args...);
+                    grad = true, prepare = :arguments)
+                native = prepare_query(built, bound, :sampler)
+                @test got.value ≈ native(u) rtol = 1e-11
+                @test got.grad ≈ _findiff_grad(native, u) rtol = 2e-6 atol = 1e-7
+            else
+                @test_skip false
+            end
+        end
+    end
+end
