@@ -166,6 +166,10 @@ module OwnExp
 exp(x::Real) = 7.0 + x
 end
 
+module OwnMinus
+-(a, b) = a + 100.0b
+end
+
 @testset "a module's own function under a standard name is that function" begin
     data = (; a = 0.3, y = [0.1, 0.4], mu = 0.2)
     for (ex, julia) in (
@@ -350,6 +354,84 @@ end
         (:(begin t; b end), :array_prior), (:(z' * w), :scalar_prior),
         (:(v' * w), :scalar_prior))
     @test julia_class(ex, position) === :same
+end
+
+@testset "an operator broadcast in function form is its dotted operator" begin
+    # Julia lowers `(-).(x)` and `.-x` to the same code, and `(+).(a, b)` and
+    # `a .+ b` (0qvzfus; snag `write-an-operato-04f862b3`). A law over a
+    # predictor refused the first spelling unless a definition named it.
+    @test ReactiveKernelsPPL._julia_surface_forms(:((-).(x))) == :(.-x)
+    @test ReactiveKernelsPPL._julia_surface_forms(:(@. -x)) == :(.-x)
+    for (form, dotted) in (
+            (:(w .* exp.((-).(eta))), :(w .* exp.(.-eta))),
+            (:((-).(expm1.((-).(exp.(eta))))), :(.-expm1.(.-exp.(eta)))),
+            (:((+).(exp.(eta), v, z)), :(exp.(eta) .+ v .+ z)),
+            (:((/).(eta, (+).(1.0, exp.(eta)))), :(eta ./ (1.0 .+ exp.(eta)))),
+            (:((^).(eta, 2)), :(eta .^ 2)),
+            (:(ifelse.((<).(eta, 0.1), v, eta)), :(ifelse.(eta .< 0.1, v, eta))))
+        # The log density and its gradient, the form written in the law or named.
+        function outcome(ex, named)
+            ast = Expr(:block, SAMPLED.t, SAMPLED.z, :(eta = t .+ v .* z),
+                (named ? (:(loc = $ex), :(y .~ Normal.(loc, s))) :
+                    (:(y .~ Normal.($ex, s)),))...)
+            bound = bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+            built = build_kernel(bound)
+            u = coordinates(built.layout.total)
+            sampler = prepare_sampler(built, bound, u;
+                backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+            value, gradient = sampler_value_and_gradient!(sampler, zeros(length(u)), u)
+            return (; value, gradient = copy(gradient))
+        end
+        function reference(u)
+            eta = u[1] .+ DATA.v .* u[2:4]
+            location = julia_value(form, merge(DATA, (; eta, z = u[2:4]))).value
+            return sum(nl.(u, 0, 1)) + sum(nl.(DATA.y, location, DATA.s))
+        end
+        u = coordinates(4)
+        h = cbrt(eps(Float64))
+        differences = [(reference(u .+ h .* (1:4 .== i)) - reference(u .- h .* (1:4 .== i))) / 2h
+            for i in 1:4]
+        expected = outcome(dotted, false)
+        @test expected.value ≈ reference(u)
+        @test expected.gradient ≈ differences rtol = 1e-6
+        for named in (false, true)
+            got = outcome(form, named)
+            @test got.value ≈ expected.value
+            @test got.gradient ≈ expected.gradient
+        end
+    end
+    # A module's own operator is still that function (item 1 above).
+    data = (; y = [0.1, 0.4])
+    bound = bind_data(lower_rkppl(quote
+        x ~ Normal(0, 1)
+        out = (-).(x, 1.0)
+        y .~ Normal.(out, 1)
+    end, data; conditioned = (:y,), mod = OwnMinus), data)
+    @test prepare_query(build_kernel(bound), bound, (:out,))([0.25]) ≈ 0.25 + 100.0
+    # No operands, keywords and a splat have no dotted operator to read.
+    for ex in (:((-).()), :((-).(x; k = 1)), :((+).(xs...)))
+        @test ReactiveKernelsPPL._julia_surface_forms(ex) == ex
+    end
+end
+
+@testset "a negation written `(-).(x)` fuses with the calls around it" begin
+    # `exp(-exp(x))` is one entry's value, whose derivative is finite where
+    # `exp(x)` overflows. Computed as an array of its own, the negation left
+    # Inf * 0 = NaN there (BRM snag `saturated-expone-1cd0597f`).
+    data = (; n = 2, idx = [1, 2], baseline = [-10.0, 0.0], y = [0.0, 0.4], noise = [0.05, 0.2])
+    for negated in (:((-).(exp.(shift .+ baseline .+ field[idx]))),
+                    :(.-exp.(shift .+ baseline .+ field[idx]))), named in (false, true)
+        ast = Expr(:block, :(shift ~ Normal(0, 1)), :(field[1:n] .~ Normal.(0, 1)),
+            (named ? (:(prediction = exp.($negated)), :(y .~ Normal.(prediction, noise))) :
+                (:(y .~ Normal.(exp.($negated), noise)),))...)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        u = [1000.0, 0.3, -0.2]
+        sampler = prepare_sampler(build_kernel(bound), bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, zeros(3), u)
+        @test value ≈ sum(nl.(u, 0, 1)) + sum(nl.(data.y, 0.0, data.noise))
+        @test gradient == [-1000.0, -0.3, 0.2]
+    end
 end
 
 @testset "anonymous calls and let preserve caller scope and evaluate once" begin

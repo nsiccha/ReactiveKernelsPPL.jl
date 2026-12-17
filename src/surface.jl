@@ -4684,7 +4684,7 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
                 "which writes into an existing `$(body.args[1])`; define it with the " *
                 "macro on the right side, `$(body.args[1]) = @. $(repr(body.args[2]))`")
         end
-        return _julia_surface_forms(_undot_operators(Base.Broadcast.__dot__(body)); in_scan)
+        return _julia_surface_forms(Base.Broadcast.__dot__(body); in_scan)
     end
     # The left side of a definition or a sample names what it writes; its
     # index expressions are values.
@@ -4718,6 +4718,17 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
             # A dotted operator outside the elementwise vocabulary (`.÷`,
             # `.!`, `.&`) is Julia's broadcast of the operator's function.
             return Expr(:., op, Expr(:tuple, args[2:end]...))
+        end
+    end
+    if _is_dotted_call(ex) && args[1] isa Symbol
+        # `(-).(x)` and `(+).(a, b)` are `.-x` and `a .+ b`: Julia lowers both
+        # spellings to the same code, and every later pass reads the second.
+        # `@.` writes the first.
+        dotted = Symbol(".", args[1]::Symbol)
+        passed = (args[2]::Expr).args
+        if dotted in ELEMENTWISE_OPS && !isempty(passed) &&
+                !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), passed)
+            return Expr(:call, dotted, passed...)
         end
     end
     if _is_dotted_call(ex) && Meta.isexpr(args[1], :->)
@@ -4818,20 +4829,6 @@ function _single_expression(body)
     Meta.isexpr(body, :block) || return body
     items = Any[a for a in body.args if !(a isa LineNumberNode)]
     return length(items) == 1 && !Meta.isexpr(only(items), (:(=), :block)) ? only(items) : nothing
-end
-
-# `Base.Broadcast.__dot__` spells a dotted operator `(+).(a, b)`; the parser
-# spells it `a .+ b`, which every pass reads. An operator outside the
-# elementwise vocabulary keeps the broadcast of its function.
-function _undot_operators(ex)
-    ex isa Expr || return ex
-    args = Any[_undot_operators(a) for a in ex.args]
-    if ex.head === :. && length(args) == 2 && args[1] isa Symbol &&
-            Base.isoperator(args[1]) && Meta.isexpr(args[2], :tuple) &&
-            Symbol(".", args[1]) in ELEMENTWISE_OPS
-        return Expr(:call, Symbol(".", args[1]), args[2].args...)
-    end
-    return Expr(ex.head, args...)
 end
 
 # A `begin … end` block used as a value is its last expression, as in

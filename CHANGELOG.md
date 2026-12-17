@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.70
+
+An operator broadcast written in function form reads as its dotted operator
+everywhere: `(-).(x)` is `.-x` and `(+).(a, b)` is `a .+ b`, as in Julia.
+Before, a law refused the function form of an operator over a model value, as
+in `t .~ Exponential.(w .* exp.((-).(eta)))`, unless a definition named the
+result first. BayesianRegressionModels 0.3.17 and later write a model value's
+negation this way.
+
 ## 0.2.69
 
 `entry_data(plan; derived = false)` gives the data of any binding, each value
