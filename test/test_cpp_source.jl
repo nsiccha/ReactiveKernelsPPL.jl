@@ -1021,9 +1021,9 @@ end
             file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
             primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
             write(file, unit)
-            # At -O2, as a consumer compiles it. The toy's `eta` is an array
-            # the entry allocates and fills in a loop; at -O2 such a loop can
-            # need libEnzyme cb5597b1 or later (RK `docs/src/cpp-gradient.md`).
+            # At -O2, as a consumer compiles it. The toy allocates `eta` and
+            # has a parameter with two finite bounds, so it needs libEnzyme
+            # 105f4496 or later (RK `docs/src/cpp-gradient.md`).
             run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
             log = joinpath(dir, "enzyme.log")
             success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;

@@ -149,11 +149,11 @@ the mean stays finite. The range check needs no extra input.
 
 Static Enzyme differentiates the entry. Compile with `clang++ -S -emit-llvm`,
 then `opt` with the Enzyme plugin and
-`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`. Use libEnzyme `d446e665`
-or later. Filling a new array in a loop (`eta` above) can need `cb5597b1`
-or later at `-O2`. Since ReactiveKernels 0.1.578 emits callees as functions,
-check the three further fixes in
-[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient).
+`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`. Use libEnzyme `105f4496`
+or later. Earlier builds can stop with `Mismatched activity` when an entry
+allocates an array and has a parameter with two finite bounds.
+[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient)
+gives the minimum for other entries.
 `test_cpp_source.jl` compares the compiled gradients for this model,
 conditional laws and both log scales with native Enzyme.
 
