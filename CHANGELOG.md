@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.63
+
+A scalar `@plate` assignment such as `v[i] = mu[i] + c` accepts a number
+computed by a data-only call, even when `c` also appears in a broadcast
+such as `x .- c`. Binding checks the computed or frozen result and still
+asks for `c[i]` if the call returns a vector.
+
 ## 0.2.62
 
 - Weighted `prepare_query` now keeps a frozen alias independent of its live
