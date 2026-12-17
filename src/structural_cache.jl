@@ -168,15 +168,16 @@ end
 # the process, so its identity orders it stably and compares as an integer.
 _sorted_names(names) = Tuple(sort!(collect(Symbol, names); by = objectid))
 
+# The per-call facets, which hold the binding. A generated function reads only
+# what is defined above it (Julia 1.12 and later).
+const _BINDING_FIELDS = (:columns, :n_obs, :data_values, :draw_source, :documentation,
+    :plate_data_locals)
 # Every field but the anchor and the per-call facets, by identity. Binding
 # interns the fields it rebuilds (`_interned`), so equal ones are identical.
 @generated function _structure_fields(plan::StructuralPlan)
     Expr(:tuple, (:(getfield(plan, $(QuoteNode(f)))) for f in fieldnames(StructuralPlan)
         if f !== :assignments && f ∉ _BINDING_FIELDS)...)
 end
-# The per-call facets, which hold the binding.
-const _BINDING_FIELDS = (:columns, :n_obs, :data_values, :draw_source, :documentation,
-    :plate_data_locals)
 @generated _binding_fields(plan::StructuralPlan) =
     Expr(:tuple, (:(getfield(plan, $(QuoteNode(f)))) for f in _BINDING_FIELDS)...)
 
