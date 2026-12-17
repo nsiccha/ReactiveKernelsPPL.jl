@@ -357,7 +357,22 @@ _build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
     _build_binding(globals, ref, ref.mod, ref.name, _build_literal) ||
+    _build_library_kernel!(globals, ref, ref.mod, ref.name, _build_module) ||
     _build_library_function!(globals, ref)
+
+# A library kernel the program calls, e.g. the simplex transform or the
+# normalizer of a truncated law, is code. `@kernel` binds it non-const and its
+# graph is editable, so each hit compares both the binding and the revision the
+# build was made from (`_staged_binding_current`).
+function _build_library_kernel!(globals, key, mod, name, library_module)
+    library_module(mod) || return false
+    binding = ReactiveKernels._global_value(mod, name)
+    binding !== nothing && something(binding) isa KernelSpec &&
+        any(m -> ReactiveKernels._global_value(m, name) === binding,
+            (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
+    globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
+    return true
+end
 
 # A model's module reaches library functions through its imports: lowered in
 # `M`, `size(X, 2)` calls `M.size`, and with `using LogExpFunctions`,
@@ -537,17 +552,8 @@ function _stage_global!(globals, mod, name)
         globals[key] = binding
         return true
     end
-    if binding !== nothing && something(binding) isa KernelSpec
-        # A library kernel the expansion inlines, e.g. the normalizer of a
-        # truncated law, is code. `@kernel` binds it non-const and its graph is
-        # editable, so each hit compares both the binding and the revision the
-        # staged instructions were expanded from.
-        _stage_module(mod) &&
-            any(m -> ReactiveKernels._global_value(m, name) === binding,
-                (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
-        globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
-        return true
-    end
+    binding !== nothing && something(binding) isa KernelSpec &&
+        return _build_library_kernel!(globals, key, mod, name, _stage_module)
     if !_stage_module(mod)
         # A named singleton can also be imported from another package. Its
         # defining code is stable. Generated namespaces and closures still
@@ -769,7 +775,7 @@ function _model_build_spec(owner::_ModelBuilds, def, layout; public::Bool = true
         if !(entry !== nothing && entry.spec.graph.version == entry.version &&
              entry.packed_total === layout.packed_total &&
              (entry.reused === def || _same_program(entry.definition, def)) &&
-             all(p -> ReactiveKernels._global_value(p.first.mod, p.first.name) === p.second,
+             all(p -> _staged_binding_current((p.first.mod, p.first.name), p.second),
                  entry.globals))
             globals = Dict{GlobalRef,Any}()
             definition = ReactiveKernels._deepcopy_code(def, IdDict())
