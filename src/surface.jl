@@ -761,18 +761,18 @@ end
 
 function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
     raw isa Expr || return Symbol[]
+    unclaimed(nm::Symbol) = !(nm in assigned || nm in conditioned)
     if _plate_loop(raw) !== nothing
         out = Symbol[]
         for d in _complete_plate_declarations(Any[raw])
             nm = _merge_stem(d.lhs)
             nm isa Symbol || continue
-            (d.definition || !(nm in assigned || nm in conditioned)) || continue
+            (d.definition || unclaimed(nm)) || continue
             nm in out || push!(out, nm)
         end
         return out
     elseif _is_cell_scan_block(raw)
-        return Symbol[nm for nm in _scan_carried_arrays(raw)
-            if !(nm in assigned || nm in conditioned)]
+        return Symbol[nm for nm in _scan_carried_arrays(raw) if unclaimed(nm)]
     elseif _is_block_macro(raw)
         return Symbol[]
     elseif raw.head === :block
@@ -791,7 +791,7 @@ function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
     end
     members = _joint_statement_members(st)
     if members !== nothing
-        return Symbol[nm for nm in members if !(nm in assigned || nm in conditioned)]
+        return Symbol[nm for nm in members if unclaimed(nm)]
     elseif Meta.isexpr(st, :(=), 2)
         lhs = st.args[1]
         if Meta.isexpr(lhs, :tuple)
@@ -801,8 +801,7 @@ function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
         return nm isa Symbol ? Symbol[nm] : Symbol[]
     elseif _is_sample(st) || _is_broadcast_sample(st)
         nm = _merge_stem(_stmt_lhs(st))
-        return nm isa Symbol && !(nm in assigned || nm in conditioned) ?
-            Symbol[nm] : Symbol[]
+        return nm isa Symbol && unclaimed(nm) ? Symbol[nm] : Symbol[]
     end
     return Symbol[]
 end
@@ -2403,8 +2402,9 @@ function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
         for a in block.args[1:forx-1]
             Meta.isexpr(a, (:(=), :call)) || continue
             lhs = a.head === :(=) ? a.args[1] : length(a.args) == 3 ? a.args[2] : nothing
-            Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
-                !(lhs.args[1] in carried) && push!(carried, lhs.args[1])
+            Meta.isexpr(lhs, :ref) || continue
+            name = lhs.args[1]
+            name isa Symbol && !(name in carried) && push!(carried, name)
         end
         observed = filter(in(data), carried)
         example = isempty(observed) ? "`$hi = length(y)` with the observed series `y` " *
@@ -4712,8 +4712,9 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
         return Expr(:call, :vec, args[1])
     end
     if ex.head === :call && !isempty(args) && args[1] isa Symbol
-        op = _undotted_operator(args[1])
-        if op !== nothing && !(args[1] in ELEMENTWISE_OPS) && op !== :~
+        fn = args[1]::Symbol
+        op = _undotted_operator(fn)
+        if op !== nothing && !(fn in ELEMENTWISE_OPS) && op !== :~
             # A dotted operator outside the elementwise vocabulary (`.÷`,
             # `.!`, `.&`) is Julia's broadcast of the operator's function.
             return Expr(:., op, Expr(:tuple, args[2:end]...))
@@ -8358,8 +8359,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1],)) : data
-        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data &&
-            lhs.args[1] ∉ prior_defs
+        latent = Meta.isexpr(lhs, :ref, 2) && !_symbol_in(lhs.args[1], observation_data) &&
+            !_symbol_in(lhs.args[1], prior_defs)
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         broadcast = _is_broadcast_sample(c)
@@ -9561,6 +9562,7 @@ function _name_held_lanes!(stmts::Vector{Any}, out, lanes::Vector{Symbol},
     filter!(stmts) do st
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || return true
         name, lane = st.args[1]::Symbol, st.args[2]
+        lane isa Symbol || return true
         k = findfirst(x -> x === lane, lanes)
         k !== nothing && inputs[k] === name && lane === Symbol(:_ppl_pv_, name) &&
             !(name in kept) && !(name in lanes) && !haskey(held, lane) || return true
@@ -9805,15 +9807,18 @@ function _other_entry_read(ex, ivar, names)
     function walk(out, e)
         e isa Expr && !(e.head in (:quote, :inert)) || return out
         _is_scope_expr(e) && return _scope_reads!(walk, out, e)
-        if Meta.isexpr(e, :ref) && e.args[1] isa Symbol && e.args[1] in names &&
-                !(length(e.args) == 2 && e.args[2] === ivar)
-            push!(out, e.args[1])
-            get!(reads, e.args[1], e)
+        if Meta.isexpr(e, :ref) && !(length(e.args) == 2 && e.args[2] === ivar)
+            name = e.args[1]
+            if name isa Symbol && name in names
+                push!(out, name)
+                get!(reads, name, e)
+            end
         end
         foreach(a -> walk(out, a), e.args)
         return out
     end
-    found = walk(Set{Symbol}(), ex)
+    found = Set{Symbol}()
+    walk(found, ex)
     return isempty(found) ? nothing : reads[minimum(found)]
 end
 
@@ -11022,10 +11027,11 @@ function _joint_rows_parts(st, data::Set{Symbol},
         cols = lhs.args[2].args[2:end]
         all(o -> o isa Symbol && o in data, cols) || return nothing
         Vector{Symbol}(cols), false
-    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow &&
-            lhs.args[2] isa Symbol && lhs.args[2] in data &&
-            !haskey(declared.definitions, lhs.args[2])
-        Symbol[lhs.args[2]], true
+    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow
+        outcome = lhs.args[2]
+        outcome isa Symbol && outcome in data && !haskey(declared.definitions, outcome) ||
+            return nothing
+        Symbol[outcome], true
     else
         return nothing
     end

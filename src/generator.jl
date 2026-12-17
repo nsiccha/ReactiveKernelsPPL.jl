@@ -291,12 +291,18 @@ _alias_definition(source, aliases) =
 # program used for comparison cannot be evaluated. Only a public build that
 # can be rebound across an alias cut needs this record. As with the model
 # owner, retain only the last alternate graph, never a binding or its values.
+struct _AliasAlternate
+    aliases::Tuple{Vararg{Symbol}}
+    spec::Any
+    revision::Any
+end
+
 mutable struct _AliasBuild
     const source::Expr
-    const aliases::Tuple
+    const aliases::Tuple{Vararg{Symbol}}
     const revision
     const lock::ReentrantLock
-    alternate::Union{Nothing,NamedTuple}
+    alternate::Union{Nothing,_AliasAlternate}
 end
 const _ALIAS_BUILDS = _WeakIdentityTable{_AliasBuild}()
 
@@ -325,7 +331,7 @@ function _alias_build(built, plan)
             kernel_revision(alt.spec) == alt.revision && return alt.spec
         def = _alias_definition(record.source, aliases)
         graph = Base.invokelatest(_fresh_build_spec, def, built.layout)
-        record.alternate = (; aliases, spec = graph, revision = kernel_revision(graph))
+        record.alternate = _AliasAlternate(aliases, graph, kernel_revision(graph))
         graph
     end
     merge(built, (; spec))
@@ -3423,7 +3429,7 @@ function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
     column === nothing && return nothing
     index, shared = column
     reads = _statement_value_reads!(Set{Symbol}(), shared)
-    index in reads && return nothing
+    _symbol_in(index, reads) && return nothing
     isdisjoint(reads, pergroup) || return nothing
     _proven_scalar(plan, shared) || return nothing
     return deepcopy(shared)

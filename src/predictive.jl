@@ -26,7 +26,7 @@ function _is_normalized_density_guard(ex, name::Symbol)
     Meta.isexpr(cond, :call, 3) && cond.args[1] === :(==) &&
         cond.args[2] === name && _is_minus_infinity(cond.args[3]) || return false
     _is_minus_infinity(a) || return false
-    Meta.isexpr(b, :call, 3) && b.args[1] in (:+, :-) &&
+    Meta.isexpr(b, :call, 3) && _symbol_in(b.args[1], (:+, :-)) &&
         b.args[2] === name && !_has_logpdf_call(b.args[3])
 end
 
@@ -42,10 +42,11 @@ function _endpoint_density(ex, y::Symbol, kind::Symbol)
     ex isa Expr || return nothing
     if Meta.isexpr(ex, :block)
         body = filter(a -> !(a isa LineNumberNode), ex.args)
-        if kind === :truncated && length(body) == 2 &&
-                Meta.isexpr(body[1], :(=), 2) && body[1].args[1] isa Symbol &&
-                _is_normalized_density_guard(body[2], body[1].args[1])
-            return _endpoint_density(body[1].args[2], y, kind)
+        if kind === :truncated && length(body) == 2 && Meta.isexpr(body[1], :(=), 2)
+            lhs = body[1].args[1]
+            if lhs isa Symbol && _is_normalized_density_guard(body[2], lhs)
+                return _endpoint_density(body[1].args[2], y, kind)
+            end
         end
         length(body) == 1 || return nothing
         return _endpoint_density(only(body), y, kind)
