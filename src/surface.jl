@@ -5404,7 +5404,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         body = spec.args[2].value
         locals = Set{Symbol}(st.args[1] for st in body.args
             if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
-        cell_names = union(names, locals, Set([spec.args[1].value]))
+        cell_names = union(names, locals, Set{Symbol}((spec.args[1].value,)))
         resolved = copy(spec.args)
         for i in (2, 3)
             resolved[i] = QuoteNode(_resolve_module_calls(spec.args[i].value,
@@ -13165,7 +13165,7 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     prepend!(ctx.rewrites, variant_edits)
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
-        target.path[1:end-1] === scope.path
+        Base.front(target.path) === scope.path
     pins = sort!(Symbol[key for key in keys(ctx.fixes)
         if (path = Tuple(Symbol.(split(String(key), '.')));
             length(path) == length(scope.path) + 1 && Base.front(path) === scope.path)])
