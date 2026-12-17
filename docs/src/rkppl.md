@@ -4,7 +4,7 @@ ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the gr
 
 ## Declaration and binding
 
-From 0.2, declare or define each model variable before using it.
+Declare or define each model variable before using it.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -57,14 +57,12 @@ reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
 
-A number written in the model is part of its program, so a build over another
-number constructs its graph anew. Bind a number that changes between builds as
-data (`c = f(loc)` with `loc` in the data, not `c = f(45.9)`): one
-`KernelBuildCache` then serves every value of that type.
+To share the cached construction, bind a number that changes between builds as
+data: `f(loc)`, not `f(45.9)`.
 
-In a `merge` edit, declare new inputs before reading them. For example, to
-replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
-The splice inserts `z` before the replacement for `b`. A declaration with no
+In a `merge` edit, declare new inputs before reading them. To replace
+`b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
+This inserts `z` before the replacement for `b`. A declaration with no
 earlier use goes at the end of its scope, also within submodels and plate
 cells.
 
@@ -452,7 +450,6 @@ keyword order. Identity
 maps skip endpoint evaluation. Ordinary AD differentiates the joint graph;
 arrays stay read-only, never concatenated into a new endpoint buffer.
 For Enzyme differentiation through cached matrix endpoints, use the
-`const_array_reshape` repair (dogfood `9c4df614` or later); the acceptance
-suite checks ordinary reverse differentiation and unchanged cached inputs.
+`const_array_reshape` repair (dogfood `9c4df614` or later).
 
 The [Eight-schools example](eight-schools.md) checks the complete density decomposition and its coordinate transformation.
