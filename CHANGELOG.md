@@ -180,9 +180,9 @@ local such as `k.b` free. A variant's own pin remains part of its definition.
 `restore_draws(f, names)` documents its result for a definition that returns
 a custom Julia struct: a vector of objects, alone or alongside numeric draws.
 Each retained draw owns its object, including any arrays it contains. This
-has worked since 0.2.40, whose ReactiveKernels 0.2.44 floor includes the
-struct batching added in ReactiveKernels 0.2.41; older releases raise an
-`ArgumentError` for such a definition.
+is guaranteed since 0.2.43, which requires ReactiveKernels 0.2.44 or later.
+It relies on the struct batching added in ReactiveKernels 0.2.41; older
+ReactiveKernels releases raise an `ArgumentError` for such a definition.
 
 ## 0.2.52
 
