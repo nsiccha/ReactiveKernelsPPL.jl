@@ -5449,7 +5449,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         body = spec.args[2].value
         locals = Set{Symbol}(st.args[1] for st in body.args
             if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
-        cell_names = union(names, locals, Set([spec.args[1].value]))
+        cell_names = union(names, locals, Set{Symbol}((spec.args[1].value,)))
         resolved = copy(spec.args)
         for i in (2, 3)
             resolved[i] = QuoteNode(_resolve_module_calls(spec.args[i].value,
