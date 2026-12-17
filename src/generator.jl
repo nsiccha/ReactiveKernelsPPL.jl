@@ -167,7 +167,8 @@ function _private_build_definitions(plan::StructuralPlan, layout::LayoutTable)
             _record_plan_globals(plan)
             _data_fact(_build_layout_reads, plan)
             _layout_reads_fixed(layout) || _note_binding_read(:layout)
-            _build_definitions(plan, layout)
+            # Only a public build reads the uncut source: keep none.
+            (; _build_definitions(plan, layout)..., source = nothing)
         end
     end
 end
