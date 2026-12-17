@@ -99,8 +99,7 @@ function preprocessing_recipes(plan::StructuralPlan)
     stmts = Expr[]
     plates = Set{Symbol}(p.name for p in plan.plate_parameters)
     for pred in plan.predictors
-        shape = design_shape(pred, plan.columns; levelmaps = plan.levelmaps,
-            matrices = plan.matrices)
+        shape = _bound_design_shape(plan, pred)
         if shape.width > 0 && !_broadcast_affine(plan, pred) &&
                 !_scalar_column_plate_eligible(plan, pred, shape)
             rows = _predictor_rows_source(plan, pred.name)
@@ -238,6 +237,11 @@ function _broadcast_affine(plan::StructuralPlan, pred::PredictorSpec)
     any(t -> t.kind === InterceptTerm, pred.terms) &&
         !any(t -> t.kind in (ContinuousTerm, FactorTerm, MatrixTerm), pred.terms) &&
         return true
+    return _data_fact(plan -> _operands_broadcast_affine(plan, pred), plan)::Bool
+end
+
+# The same question of the bound operands' and responses' axes.
+function _operands_broadcast_affine(plan::StructuralPlan, pred::PredictorSpec)
     for t in pred.terms
         t.kind in (ContinuousTerm, OffsetTerm, FactorTerm, ComposedTerm) || continue
         for c in t.columns

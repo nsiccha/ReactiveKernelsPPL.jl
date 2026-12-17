@@ -1764,7 +1764,7 @@ _matrix_element_addressees(m::DesignMatrix) =
 
 """Bound plans carry columns or a resolved observation-free execution size.
 [`bind_data`](@ref) also binds prior-only programs with no input columns."""
-isbound(plan::StructuralPlan) = !isempty(plan.columns) ||
+isbound(plan::StructuralPlan) = !isempty(_column_names(plan)) ||
     (plan.n_obs > 0 && !_has_observation_axis(plan))
 
 """Canonical likelihood links, retained for family vocabulary and stable routes.
@@ -2553,9 +2553,10 @@ function _response_observed_mask(plan, r)
     return mask[indices, r.range.args[3:end]...]
 end
 
-_has_observed_response(plan, r) =
+_has_observed_response(plan, r) = _data_fact(plan) do plan
     !haskey(plan.columns, _observed_mask_name(r.response)) ||
         any(plan.columns[_observed_mask_name(r.response)])
+end
 
 function _observed_selections(plan::StructuralPlan, columns::AbstractDict)
     gathers = _derived_exprs(plan)
@@ -3326,14 +3327,19 @@ _external_event_span(plan, p) =
 # only they read (`_emit_cell_values!`). Guard those producers at binding and
 # generation; public value definitions and latent prior arguments retain their
 # ordinary evaluation.
-function _observation_argument_presence(name, indices, plan, columns)
-    indices === nothing && return nothing
+# Whether lowering made the definition `name = ex` for an observation's
+# argument, so that the data may guard it: a question about the plan alone.
+function _is_observation_argument(name, ex, plan)
+    _selected_plate_indices(ex) === nothing && return false
     private(n) = Base.isgensym(n) && occursin("_rkppl_selected", String(n))
-    shared = _is_shared_observed_local(name)
     # Location extraction can retain the private argument as an OffsetTerm
     # reading a synthetic column, instead of keeping its plate in the term.
-    shared || private(name) || any(p -> private(p.name) &&
-        any(t -> name in t.columns, p.terms), plan.predictors) || return nothing
+    return _is_shared_observed_local(name) || private(name) ||
+        any(p -> private(p.name) && any(t -> name in t.columns, p.terms), plan.predictors)
+end
+
+function _observation_argument_presence(name, indices, plan, columns)
+    shared = _is_shared_observed_local(name)
     # A cell local that only observation arguments read is skipped where all
     # of their observations are: an argument's plate reads the local whole,
     # so the observations are those of the arguments it feeds.
@@ -3371,6 +3377,7 @@ function _observation_argument_presence(name, indices, plan, columns)
 end
 
 function _guard_missing_observation_argument(name, ex, plan, columns)
+    _is_observation_argument(name, ex, plan) || return ex
     indices = _selected_plate_indices(ex)
     present = _observation_argument_presence(name, indices, plan, columns)
     present === nothing && return ex
@@ -3671,13 +3678,14 @@ end
 
 """Observation count of a response's full domain. Ordinary elementwise
 responses use broadcast cells; structured responses retain their row contract."""
-function _response_rows(plan::StructuralPlan, r::LikelihoodSpec)::Int
-    if !_uses_structured_observation_axes(plan) && haskey(plan.columns, r.response)
-        obs = _observation_axes(plan)
-        obs === nothing || return prod(length, obs.domains[r.label]::Tuple; init = 1)
+_response_rows(plan::StructuralPlan, r::LikelihoodSpec)::Int =
+    _data_fact(plan) do plan
+        if !_uses_structured_observation_axes(plan) && haskey(plan.columns, r.response)
+            obs = _observation_axes(plan)
+            obs === nothing || return prod(length, obs.domains[r.label]::Tuple; init = 1)
+        end
+        _structured_response_rows(plan, r)
     end
-    return _structured_response_rows(plan, r)
-end
 
 """Rows of a response's full observation axis; mi() packs only its observed
 entries, so its location's data establishes the full axis."""
@@ -4331,9 +4339,9 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
         # (A bound model-level data value — an assignment evaluated at
         # bind — is a column entry but no observation column.)
         # A raw whole-value input is a bound operand, not a graph node.
-        bound && haskey(plan.columns, ex) &&
+        bound && _has_column(plan, ex) &&
             ex in _bound_model_level_input_set(plan) && return nothing
-        bound && haskey(plan.columns, ex) &&
+        bound && _has_column(plan, ex) &&
             !any(a -> a.name === ex, plan.assignments) && _fail(
             label,
             "row-varying column $ex outside a reduction (derive it " *
@@ -4557,7 +4565,7 @@ function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
         # `:` in a positional read (`Z[:, 1]`) is a whole axis, and `end`
         # / `begin` a position (`Z[end, 1]`), not a name.
         (ex === :(:) || _is_endpoint(ex)) && return nothing
-        bound && haskey(plan.columns, ex) && return nothing
+        bound && _has_column(plan, ex) && return nothing
         push!(refs, ex)
         return nothing
     end
@@ -4811,7 +4819,7 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
     # A captured model value is a dependency just like a lane input. A
     # bound column is already available in the kernel signature.
     for nm in _plate_column_captures(ex)
-        bound && haskey(plan.columns, nm) && continue
+        bound && _has_column(plan, nm) && continue
         bound && !(nm in known) &&
             _fail(label, "array plate column reads unknown name $nm")
         push!(refs, nm)
@@ -4834,7 +4842,7 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
             return nothing
         end
         bound || return nothing
-        haskey(plan.columns, ex) && return nothing
+        _has_column(plan, ex) && return nothing
         return _fail(label, "derived column references unknown name $ex")
     end
     ex isa Expr || _fail(label, "unsupported literal $(repr(ex)) (numeric literals only)")
@@ -5106,7 +5114,7 @@ end
 function _is_matrix_value(ex, plan::StructuralPlan,
         known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     if ex isa Symbol
-        haskey(plan.columns, ex) && return plan.columns[ex] isa AbstractMatrix
+        _has_column(plan, ex) && return _column_type(plan, ex) <: AbstractMatrix
         return _definition_answer!(known, ex) do
             i = findfirst(d -> d.name === ex, plan.derived)
             j = findfirst(a -> a.name === ex, plan.assignments)

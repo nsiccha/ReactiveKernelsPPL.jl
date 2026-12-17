@@ -336,8 +336,9 @@ function _shape_columns!(prepared, loop, cells, lookup, full)
         # A skipped arm's placeholder is not an operand of the author's
         # program. Propagate unknown for that row, without running the arm.
         try
-            mask = _observation_argument_presence(name, _selected_plate_indices(ex),
-                plan, plan.columns)
+            mask = _is_observation_argument(name, ex, plan) ?
+                _observation_argument_presence(name, _selected_plate_indices(ex),
+                    plan, plan.columns) : nothing
             present = mask === nothing ? nothing : _eval_value_expr(mask, read, name)
             values = read(name)
             values isa AbstractVector && length(values) == length(cells) || continue

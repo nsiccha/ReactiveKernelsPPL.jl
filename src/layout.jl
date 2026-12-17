@@ -414,6 +414,15 @@ struct LayoutTable
     # program checks its packed input's length against it (`_ppl_check_packed`).
     packed_total::Union{Int,Symbol}
 end
+
+# A layout follows from its binding. A recorded analysis (`_binding_analysis`)
+# states the fields the generator reads (`_build_layout_reads`); a read of
+# another one, such as the columns in `bound_values`, is noted.
+@inline function Base.getproperty(layout::LayoutTable, name::Symbol)
+    name === :entries || name === :reads || name === :name_paths || name === :packed_total ||
+        _BINDING_RECORDINGS[] == 0 || _note_binding_read(name)
+    return getfield(layout, name)
+end
 LayoutTable(entries::Vector{LayoutEntry}, total::Int, paths::Dict{Symbol,Tuple{Vararg{Symbol}}},
         bound_values::Dict{Symbol,Any}, bound_exprs::Dict{Symbol,Any},
         cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}},

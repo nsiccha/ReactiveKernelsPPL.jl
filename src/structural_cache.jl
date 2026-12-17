@@ -21,6 +21,8 @@
 
 struct _ModelBuildEntry
     definition::Expr
+    # The definition object a private build reuses (`_private_build_definitions`).
+    reused::Union{Nothing,Expr}
     globals::Dict{GlobalRef,Any}
     packed_total::Union{Int,Symbol}
     spec::KernelSpec
@@ -170,8 +172,13 @@ _sorted_names(names) = Tuple(sort!(collect(Symbol, names); by = objectid))
 # interns the fields it rebuilds (`_interned`), so equal ones are identical.
 @generated function _structure_fields(plan::StructuralPlan)
     Expr(:tuple, (:(getfield(plan, $(QuoteNode(f)))) for f in fieldnames(StructuralPlan)
-        if f ∉ (:assignments, :columns, :n_obs, :data_values, :draw_source, :documentation, :plate_data_locals))...)
+        if f !== :assignments && f ∉ _BINDING_FIELDS)...)
 end
+# The per-call facets, which hold the binding.
+const _BINDING_FIELDS = (:columns, :n_obs, :data_values, :draw_source, :documentation,
+    :plate_data_locals)
+@generated _binding_fields(plan::StructuralPlan) =
+    Expr(:tuple, (:(getfield(plan, $(QuoteNode(f)))) for f in _BINDING_FIELDS)...)
 
 # A set of names, or a column table's names with each value's type, as an
 # integer: one lowering gives equal signatures one id, so a key holding it
@@ -244,9 +251,10 @@ _roles_id(plan::StructuralPlan, roles::AbstractDict{Symbol,Symbol}) =
 # `:identity` (the table itself).
 function _structural_key(cache::_StructuralCache, plan::StructuralPlan;
         columns::Symbol = :names, n_obs::Bool = false)
-    cols = columns === :names ? _names_id(cache, keys(plan.columns)) :
-        columns === :types ? _types_id(cache, plan.columns) :
-        columns === :identity ? plan.columns :
+    table = getfield(plan, :columns)
+    cols = columns === :names ? _names_id(cache, keys(table)) :
+        columns === :types ? _types_id(cache, table) :
+        columns === :identity ? table :
         columns === :none ? nothing : throw(ArgumentError("columns = $columns"))
     return (_structure_fields(plan), cols, n_obs ? plan.n_obs : nothing)
 end
@@ -309,17 +317,22 @@ Base.@nospecializeinfer function _structural(@nospecialize(f), plan::StructuralP
         columns::Symbol = :names, n_obs::Bool = false, fresh::Bool = true,
         same = isequal)
     _structural_enabled() || return f()
+    # An analysis keyed by the column table itself may read any value in it. A
+    # hit would hide those reads from the analysis being recorded.
+    columns === :identity && _recording_binding_reads() && return _analysis(f, columns)
     cache = _structural_cache(plan)
     key = (tag, _structural_key(cache, plan; columns, n_obs))
     hit = lock(() -> get(cache.entries, key, _UNCACHED), cache.lock)
     if hit !== _UNCACHED
-        _STRUCTURAL_CACHE_CHECK[] && !same(_untyped(_analysis(f, columns)), hit) && error(
+        _STRUCTURAL_CACHE_CHECK[] && !same(_untyped(
+                _declared_binding_reads(() -> _analysis(f, columns))), hit) && error(
             "structural cache: $(first(tag)) of this plan differs from the " *
             "value cached for its key")
         return fresh ? _fresh(hit) : hit
     end
-    # Compute outside the lock: an analysis may consult the cache itself.
-    value = _analysis(f, columns)
+    # Compute outside the lock: an analysis may consult the cache itself. Its
+    # key states what it reads of the binding.
+    value = _declared_binding_reads(() -> _analysis(f, columns))
     lock(cache.lock) do
         length(cache.entries) >= _STRUCTURAL_CACHE_LIMIT && empty!(cache.entries)
         cache.entries[key] = value
@@ -374,9 +387,13 @@ function _data_check(check, plan::StructuralPlan)
     sink = get(task_local_storage(), _DATA_CHECKS, nothing)
     sink === _NO_DATA_CHECKS && error("internal: a data check inside a " *
         "cached structural analysis")
-    sink === nothing ? check(plan) : push!(sink, check)
+    sink === nothing ? _run_data_check(check, plan) : push!(sink, check)
     return nothing
 end
+# A check is a fact with one answer. An analysis that is recorded while it runs
+# (`_binding_analysis`) runs it again on each binding it would be reused for.
+_run_data_check(check, plan::StructuralPlan) =
+    _data_fact(plan -> (check(plan); nothing), plan)
 
 """
     _data_checks(walk, plan, tag)
@@ -395,7 +412,7 @@ function _data_checks(walk, plan::StructuralPlan, tag::Tuple)
         sink
     end
     for check in checks
-        check(plan)
+        _run_data_check(check, plan)
     end
     return nothing
 end
@@ -439,11 +456,14 @@ end
 # The facts an analysis has read so far, in order, and a table for what the
 # analysis computes on its way and may meet again (`_data_facts_scratch`).
 struct _DataFactSink
+    # The plan the analysis is of: a recorded reader reads a later binding's.
+    plan::StructuralPlan
     facts::Vector{_DataFact}
     keyed::Dict{Any,Any}
     scratch::Dict{Any,Any}
 end
-_DataFactSink() = _DataFactSink(_DataFact[], Dict{Any,Any}(), Dict{Any,Any}())
+_DataFactSink(plan::StructuralPlan) =
+    _DataFactSink(plan, _DataFact[], Dict{Any,Any}(), Dict{Any,Any}())
 
 """
     _data_facts_scratch()
@@ -498,25 +518,36 @@ Base.@nospecializeinfer function _data_fact(@nospecialize(read), plan::Structura
         @nospecialize(key = nothing))
     sink = get(task_local_storage(), _DATA_FACTS, nothing)
     sink === nothing && return read(plan)
+    reads = _binding_reads()
+    reads === nothing || (sink::_DataFactSink).plan === plan ||
+        return _derived_data_fact(read, plan, sink::_DataFactSink)
     if key !== nothing
         known = get((sink::_DataFactSink).keyed, key, _UNCACHED)
         known === _UNCACHED || return known
     end
-    # What a reader reads is part of its own fact.
-    value = task_local_storage(() -> read(plan), _DATA_FACTS, nothing)
+    value = _read_data_fact(read, plan)
     _record_data_fact!(sink::_DataFactSink, _DataFact(key, read, value))
     return value
 end
+# What a reader reads is part of its own fact.
+Base.@nospecializeinfer _read_data_fact(@nospecialize(read), plan::StructuralPlan) =
+    _declared_binding_reads() do
+        task_local_storage(() -> read(plan), _DATA_FACTS, nothing)
+    end
 
 # The first recorded result whose facts `plan` has, or `nothing`.
 function _data_fact_result(memo::_DataFactMemo, plan::StructuralPlan)
     results = lock(() -> memo.results, memo.lock)
     isempty(results) && return nothing
-    return task_local_storage(_DATA_FACTS, nothing) do
-        for entry in results
-            all(fact -> isequal(fact.read(plan), fact.value), first(entry)) && return entry
+    # The readers of a nested analysis read what its facts state, and an
+    # analysis that reads it records those facts (`_data_facts`).
+    return _declared_binding_reads() do
+        task_local_storage(_DATA_FACTS, nothing) do
+            for entry in results
+                all(fact -> isequal(fact.read(plan), fact.value), first(entry)) && return entry
+            end
+            nothing
         end
-        nothing
     end
 end
 
@@ -544,27 +575,171 @@ Base.@nospecializeinfer function _data_facts(@nospecialize(f), plan::StructuralP
     memo = _structural(() -> _DataFactMemo(), plan, tag; fresh = false,
         same = (a, b) -> true)::_DataFactMemo
     recorded = _data_fact_result(memo, plan)
-    facts, result = recorded === nothing ? _record_data_facts!(memo, f) : recorded
+    facts, result = recorded === nothing ? _record_data_facts!(memo, f, plan) : recorded
     # The check computes the analysis again, with nothing recorded or kept on
     # its way, for a result just recorded as for one read from a record.
     _STRUCTURAL_CACHE_CHECK[] &&
-        !isequal(task_local_storage(f, _DATA_FACTS, nothing), result) && error(
+        !isequal(_declared_binding_reads(() -> task_local_storage(f, _DATA_FACTS, nothing)),
+            result) && error(
             "structural cache: $(first(tag)) of this plan differs from the " *
             "result recorded for its data facts")
     # An analysis that reads this one reads its facts.
     outer = get(task_local_storage(), _DATA_FACTS, nothing)
-    outer === nothing || foreach(fact -> _record_data_fact!(outer::_DataFactSink, fact), facts)
+    outer === nothing || _record_nested_facts!(outer::_DataFactSink, facts, plan)
     return result
 end
 
 # Run the analysis `f`, recording the facts it reads, and keep its result.
-Base.@nospecializeinfer function _record_data_facts!(memo::_DataFactMemo, @nospecialize(f))
-    sink = _DataFactSink()
-    entry = (sink.facts, task_local_storage(f, _DATA_FACTS, sink))
+Base.@nospecializeinfer function _record_data_facts!(memo::_DataFactMemo, @nospecialize(f),
+        plan::StructuralPlan)
+    sink = _DataFactSink(plan)
+    return _keep_data_fact_result!(memo, (sink.facts, task_local_storage(f, _DATA_FACTS, sink)))
+end
+function _keep_data_fact_result!(memo::_DataFactMemo, entry::Tuple)
     lock(memo.lock) do
         memo.results = pushfirst!(memo.results[1:min(end, _DATA_FACT_RESULTS - 1)], entry)
     end
     return entry
+end
+
+# ── Analyses of a whole binding ──────────────────────────────────────
+#
+# Generating a kernel definition reads a plan in many places. Nearly all of
+# them read its structure, and a few read the binding: a column's type, a size,
+# which entries are missing. `_binding_analysis` runs such an analysis as
+# `_data_facts` does, and does not take it on trust that each read of the
+# binding is recorded: a read outside `_data_fact` and the accessors below is
+# noted, and the result of an analysis with a noted read is used once and never
+# kept. An analysis therefore reuses a result only for a binding that answers
+# every read it made as the recorded one did, and a new read of `plan.columns`
+# costs the reuse, not its correctness (snag `each-wren-bindin-0e25ff15`).
+
+const _BINDING_READS = :rkppl_binding_reads
+# How many analyses are being recorded, in every task. Reading a plan's
+# columns costs one load while there are none.
+const _BINDING_RECORDINGS = Threads.Atomic{Int}(0)
+
+mutable struct _BindingReads
+    # Depth of the readers whose reads the record or its key already states.
+    declared::Int
+    # The first field read outside them.
+    noted::Union{Nothing,Symbol}
+end
+
+function _binding_reads()
+    _BINDING_RECORDINGS[] == 0 && return nothing
+    return get(task_local_storage(), _BINDING_READS, nothing)::Union{Nothing,_BindingReads}
+end
+_recording_binding_reads() = (reads = _binding_reads(); reads !== nothing && reads.declared == 0)
+
+@noinline function _note_binding_read(name::Symbol)
+    reads = _binding_reads()
+    reads !== nothing && reads.declared == 0 && reads.noted === nothing && (reads.noted = name)
+    return nothing
+end
+
+# An analysis may derive a plan from its own (`_with(plan; …)`) and read facts
+# of that one. A later binding reads such a fact from its own plan with the
+# same fields changed. It has no key: the derived plan may answer otherwise. A
+# derived plan that holds another binding has nothing a later one can read.
+Base.@nospecializeinfer function _derived_data_fact(@nospecialize(read), plan::StructuralPlan,
+        sink::_DataFactSink)
+    value = _read_data_fact(read, plan)
+    _record_nested_facts!(sink, (_DataFact(nothing, read, value),), plan)
+    return value
+end
+
+function _record_nested_facts!(sink::_DataFactSink, facts, plan::StructuralPlan)
+    if sink.plan === plan || _binding_reads() === nothing
+        foreach(fact -> _record_data_fact!(sink, fact), facts)
+    elseif _binding_fields(sink.plan) === _binding_fields(plan)
+        changed = Pair{Symbol,Any}[f => getfield(plan, f) for f in fieldnames(StructuralPlan)
+            if getfield(plan, f) !== getfield(sink.plan, f)]
+        for fact in facts
+            read = fact.read
+            _record_data_fact!(sink, _DataFact(nothing,
+                plan -> read(_with(plan; changed...)), fact.value))
+        end
+    else
+        _note_binding_read(:derived_plan)
+    end
+    return nothing
+end
+
+# A read of the binding outside a declared reader is noted. `n_obs` is in the
+# key of each analysis that can be recorded.
+@inline function Base.getproperty(plan::StructuralPlan, name::Symbol)
+    if name === :columns || name === :data_values || name === :draw_source ||
+            name === :documentation || name === :plate_data_locals
+        _BINDING_RECORDINGS[] == 0 || _note_binding_read(name)
+    end
+    return getfield(plan, name)
+end
+
+# Run `f`, whose reads of the binding a recorded fact or a key states.
+Base.@nospecializeinfer function _declared_binding_reads(@nospecialize(f))
+    reads = _binding_reads()
+    reads === nothing && return f()
+    reads.declared += 1
+    try
+        return f()
+    finally
+        reads.declared -= 1
+    end
+end
+
+# A column's presence and type are in the key of a recorded analysis, so
+# reading them records nothing.
+_column_names(plan::StructuralPlan) = keys(getfield(plan, :columns))
+_has_column(plan::StructuralPlan, name) =
+    name isa Symbol && haskey(getfield(plan, :columns), name)
+"""The type of the bound column `name`, or `Nothing` when there is none."""
+_column_type(plan::StructuralPlan, name) =
+    typeof(get(getfield(plan, :columns), name, nothing))
+
+# A fact made of expressions and plan records, compared by content: a literal's
+# type counts, and a value of a caller's own type equals only itself.
+struct _ContentFact
+    value::Any
+end
+Base.isequal(a::_ContentFact, b::_ContentFact) = _same_binding_field(a.value, b.value)
+Base.hash(a::_ContentFact, h::UInt) = hash(_ContentFact, h)
+
+"""
+    _binding_analysis(f, plan, tag; same = isequal)
+
+`f()`, an analysis of the bound `plan` that `tag` identifies (as for
+[`_structural`](@ref)), once per structure, column types, row count and value
+of the data facts it reads, while a build runs. A read of the binding that
+`f` does not declare ([`_data_fact`](@ref), `_column_type`) is noted, and the
+result is then returned but not kept. Callers share a kept result and only
+read it. `f` is not specialized on, as in `_structural`.
+"""
+Base.@nospecializeinfer function _binding_analysis(@nospecialize(f), plan::StructuralPlan,
+        tag::Tuple; same = isequal)
+    # Inside another recorded analysis, that one records these reads.
+    _structural_enabled() && _binding_reads() === nothing || return f()
+    memo = _structural(() -> _DataFactMemo(), plan, tag; columns = :types, n_obs = true,
+        fresh = false, same = (a, b) -> true)::_DataFactMemo
+    recorded = _data_fact_result(memo, plan)
+    if recorded !== nothing
+        result = last(recorded)
+        _STRUCTURAL_CACHE_CHECK[] && !same(f(), result) && error(
+            "structural cache: $(first(tag)) of this plan differs from the " *
+            "result recorded for its binding")
+        return result
+    end
+    sink, reads = _DataFactSink(plan), _BindingReads(0, nothing)
+    Threads.atomic_add!(_BINDING_RECORDINGS, 1)
+    result = try
+        task_local_storage(_BINDING_READS, reads) do
+            task_local_storage(f, _DATA_FACTS, sink)
+        end
+    finally
+        Threads.atomic_sub!(_BINDING_RECORDINGS, 1)
+    end
+    reads.noted === nothing && _keep_data_fact_result!(memo, (sink.facts, result))
+    return result
 end
 
 """`value`, or the equal object an earlier binding of this lowering produced

@@ -76,6 +76,14 @@ function design_shape(pred::PredictorSpec, columns::AbstractDict{Symbol};
     return DesignShape(pred.name, blocks, width)
 end
 
+# `pred`'s design shape on this binding. A matrix operand's width is data, so
+# the shape is a fact of the binding. Callers share it and only read it.
+_bound_design_shape(plan::StructuralPlan, pred::PredictorSpec) =
+    (_data_fact(plan) do plan
+        _ContentFact(design_shape(pred, plan.columns; levelmaps = plan.levelmaps,
+            matrices = plan.matrices))
+    end::_ContentFact).value::DesignShape
+
 function _term_block(t::TermSpec, columns, label, pname, levelmaps, matrices)
     if t.kind === InterceptTerm
         return DesignBlock(InterceptTerm, nothing, t.addressee, 1, [:Intercept], [])
