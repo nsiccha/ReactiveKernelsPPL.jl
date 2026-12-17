@@ -5459,8 +5459,12 @@ end
 # `arithmetic = false` does not count Base's arithmetic operators as
 # `_whole_arithmetic_calls` resolves them (`sigma * k` holds `Base.:*`):
 # that is the authored operator, not a call into a module function.
+# A comprehension, typed or not, computes a whole value as a module call
+# does (`y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)`), and is read as one
+# (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 _contains_module_call(ex; arithmetic::Bool = true) =
     ex isa GlobalRef && (arithmetic || !_is_whole_arithmetic_ref(ex)) ||
+    _is_comprehension(ex) ||
     (ex isa Expr && any(a -> _contains_module_call(a; arithmetic), ex.args))
 _is_whole_arithmetic_ref(f) = f isa GlobalRef && f.mod === Base &&
     _symbol_in(f.name, _WHOLE_ARITHMETIC_OPERATORS)
@@ -5548,8 +5552,12 @@ _rhs_head_symbol(fn) = nothing
 
 # A call `_resolve_call_head` resolves in the model module rather than
 # keeping as a built-in: resolution names an undefined function or a
-# model value used as one exactly as for the named definition.
+# model value used as one exactly as for the named definition. A
+# comprehension, typed or not, computes a whole value as such a call does:
+# `y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)` reads it as its named
+# definition does (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 function _module_call(ex)
+    _is_comprehension(ex) && return true
     dotted = _is_dotted_call(ex)
     dotted || Meta.isexpr(ex, :call) && !isempty(ex.args) || return false
     !dotted && _julia_reduction_call(ex.args[1], ex.args[2:end]) &&

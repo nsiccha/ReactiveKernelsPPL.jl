@@ -674,6 +674,47 @@ end
     end
 end
 
+@testset "a comprehension in a law argument is the value its definition names" begin
+    # Co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441` (a statement
+    # BRM emits as authored): written inline in a law, a comprehension is
+    # read as its named definition is, as a module call's result is.
+    data = (; n3 = 3, w = [0.5, -1.0, 2.0], y = [0.1, 0.2, -0.3])
+    density(d) = (v = data.w .* d .+ sum(exp, d);
+        sum(logpdf.(Normal(), d)) + sum(logpdf.(Normal.(v .- d ./ 2, 1.0), data.y)))
+    u = [0.3, -0.2, 0.5]
+    function lowered(statements...)
+        ast = Expr(:block, :(dg[1:n3] .~ Normal.(0.0, 1.0)),
+            :(s = sum(exp(dg[k]) for k in 1:n3)), statements...)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(bound)
+        sampler = prepare_sampler(built, bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        g = zeros(3)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        return (; source = string(kernel_expr(bound, built.layout)), value, g)
+    end
+    named = lowered(:(v = Float64[w[k] * dg[k] + s for k in 1:n3]),
+        :(mu = [v[i] - dg[i] / 2 for i in 1:n3]), :(y .~ Normal.(mu, 1.0)))
+    h = 1e-6
+    @test named.value ≈ density(u)
+    @test named.g ≈ [(density(u .+ h .* (1:3 .== i)) - density(u .- h .* (1:3 .== i))) / 2h
+        for i in 1:3] rtol = 1e-6
+    for statements in (
+            (:(v = Float64[w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.(Float64[v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] for i in 1:n3] .- dg ./ 2, 1.0))))
+        inline = lowered(statements...)
+        @test inline.value ≈ named.value
+        @test inline.g ≈ named.g
+        @test !occursin("map(", inline.source) && !occursin("collect", inline.source)
+    end
+end
+
 # Valid Julia that RKPPL does not compute: a refusal that is true of Julia
 # and names what to write (0qvzfus).
 @testset "a refusal names Julia's spelling: $ex" for (ex, needles) in (

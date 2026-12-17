@@ -30,7 +30,9 @@ vectors (ReactiveKernels 0.2.18 and later), so with ReactiveKernels 0.2.54 the
 gradient of a model reading `q = [1 - h[c] for c in 1:n]` allocates nothing,
 where the `map` it became allocated its result on every gradient. A
 comprehension of data alone (`[Float64(i)^2 / n for i in 1:n]`, `T[…]` too)
-evaluates at binding, as a generator of data does.
+evaluates at binding, as a generator of data does. A comprehension written
+inside a law argument (`y .~ Normal.([v[i] - d[i] / 2 for i in 1:n], 1.0)`,
+`T[…]` too) is read as its named definition is, as a module call there is.
 
 ## 0.2.56
 
