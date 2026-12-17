@@ -44,7 +44,7 @@ function _check_julia_shapes(bound::StructuralPlan)
     src === nothing && return nothing
     standins = _shape_stand_ins(bound)
     standins === nothing && return nothing
-    env = Dict{Symbol,Any}(pairs(standins))
+    env = _symbol_dict(Any, pairs(standins))
     names = _collect_binders!(union(src.inputs, keys(env)), src.model)
     outer = _ShapeLookup(env, bound)
     try
@@ -192,7 +192,7 @@ function _shape_statement!(env, st, authored, line, lookup, mod, names)
     if loop !== nothing
         _shape_plate!(env, loop, line, lookup, mod, names)
     elseif st isa Expr && Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
-        name = st.args[1]
+        name = st.args[1]::Symbol
         lookup isa _ShapeLookup && name in lookup.data && return nothing
         env[name] = _shape_value(st.args[2], authored, line, lookup, mod, names)
         if lookup isa _ShapeLookup && !isempty(lookup.generated) && _shape_known(env[name]) &&
@@ -253,8 +253,9 @@ end
 # evaluated, and a scalar family's argument is a number. A wrapper
 # (`truncated(Normal(m, s), lo, hi)`) constructs the law it wraps.
 function _shape_one_law(law, st, line, lookup, mod, names)
-    Meta.isexpr(law, :call) && !isempty(law.args) && law.args[1] isa Symbol || return nothing
+    Meta.isexpr(law, :call) && !isempty(law.args) || return nothing
     f = law.args[1]
+    f isa Symbol || return nothing
     args = Any[a for a in law.args[2:end] if !Meta.isexpr(a, (:parameters, :kw))]
     if _symbol_in(f, _DOT_WRAPPERS) || f === :restricted
         isempty(args) || _shape_one_law(first(args), st, line, lookup, mod, names)
@@ -628,9 +629,10 @@ end
 
 function _shape_prepare_one_law(law, mod, names, varying::Set{Symbol})
     while true
-        Meta.isexpr(law, :call) && !isempty(law.args) && law.args[1] isa Symbol ||
+        Meta.isexpr(law, :call) && !isempty(law.args) ||
             return (:none, :none, _ShapeExpr[])
         f = law.args[1]
+        f isa Symbol || return (:none, :none, _ShapeExpr[])
         args = Any[a for a in law.args[2:end] if !Meta.isexpr(a, (:parameters, :kw))]
         if _symbol_in(f, _DOT_WRAPPERS) || f === :restricted
             isempty(args) && return (:none, :none, _ShapeExpr[])
@@ -661,7 +663,7 @@ function _shape_prepare_stmts(stmts, source, mod, names, index::Symbol)
         if loop !== nothing
             push!(out, _ShapePreparedPlate(loop, line))
         elseif st isa Expr && Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
-            name = st.args[1]
+            name = st.args[1]::Symbol
             rhs = _shape_prepare_expr(st.args[2], mod, names, varying)
             rhs.varies ? push!(varying, name) : delete!(varying, name)
             push!(out, _ShapePreparedAssign(name, rhs, authored, line))
@@ -726,10 +728,11 @@ function _shape_is_scalar_int_expr(ex, index::Symbol, index_is_int::Bool,
         v = _shape_read(outer_lookup, ex)
         return v isa Integer && !(v isa Bool)
     end
-    if Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
-            !haskey(local_class, ex.args[1]) && !(ex.args[1] in extra_ints) &&
-            ex.args[1] !== index
-        v = _shape_read(outer_lookup, ex.args[1])
+    if Meta.isexpr(ex, :ref) && length(ex.args) >= 2
+        name = ex.args[1]
+        name isa Symbol || return false
+        (haskey(local_class, name) || name in extra_ints || name === index) && return false
+        v = _shape_read(outer_lookup, name)
         v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) || return false
         return all(a -> _shape_is_scalar_int_expr(a, index, index_is_int,
             outer_lookup, local_class, int_locals, extra_ints), ex.args[2:end])
@@ -750,11 +753,13 @@ function _shape_slice_endpoint_spec(ex, index::Symbol, index_is_int::Bool,
     ex === :end && return Int(last(ax))
     ex isa Integer && !(ex isa Bool) && return Int(ex)
     ex === index && return index_is_int ? nothing : _SHAPE_EVAL_FAILED
-    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol && ex.args[2] === index &&
-            index_is_int && !haskey(local_class, ex.args[1]) && ex.args[1] !== index
-        v = _shape_read(outer_lookup, ex.args[1])
-        v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) && return v
-        return _SHAPE_EVAL_FAILED
+    if Meta.isexpr(ex, :ref, 2) && ex.args[2] === index && index_is_int
+        name = ex.args[1]
+        if name isa Symbol && !haskey(local_class, name) && name !== index
+            v = _shape_read(outer_lookup, name)
+            v isa AbstractArray && _shape_is_concrete_int_type(eltype(v)) && return v
+            return _SHAPE_EVAL_FAILED
+        end
     end
     # Scheduling visits both arms of a lazy branch. An invariant call at
     # either endpoint must still wait for the cell to select that arm.
@@ -852,17 +857,18 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
                         continue
                     end
                     # Integer-vector gather `z[left[i]]` (never a Bool mask).
-                    if Meta.isexpr(idx, :ref, 2) && idx.args[1] isa Symbol &&
-                            idx.args[2] === index && index_is_int &&
-                            !haskey(local_class, idx.args[1]) && idx.args[1] !== index &&
-                            isempty(extra_ints)
-                        val_g = _shape_read(outer_lookup, idx.args[1])
-                        if val_g isa AbstractArray &&
-                                eltype(val_g) <: AbstractArray &&
-                                _shape_is_concrete_int_type(eltype(eltype(val_g)))
-                            _shape_push_key!(key_specs, _ShapeDirectKey(val_g))
-                            cls = :keyed
-                            continue
+                    if Meta.isexpr(idx, :ref, 2) && idx.args[2] === index &&
+                            index_is_int && isempty(extra_ints)
+                        gname = idx.args[1]
+                        if gname isa Symbol && !haskey(local_class, gname) && gname !== index
+                            val_g = _shape_read(outer_lookup, gname)
+                            if val_g isa AbstractArray &&
+                                    eltype(val_g) <: AbstractArray &&
+                                    _shape_is_concrete_int_type(eltype(eltype(val_g)))
+                                _shape_push_key!(key_specs, _ShapeDirectKey(val_g))
+                                cls = :keyed
+                                continue
+                            end
                         end
                     end
                     return :value_dependent
@@ -874,13 +880,14 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
                 if idx === index
                     _shape_push_key!(key_specs, _ShapeDirectKey(val_base))
                     return :keyed
-                elseif Meta.isexpr(idx, :ref, 2) && idx.args[1] isa Symbol &&
-                        idx.args[2] === index && !haskey(local_class, idx.args[1]) &&
-                        idx.args[1] !== index
-                    val_g = _shape_read(outer_lookup, idx.args[1])
-                    if val_g isa AbstractArray && _shape_is_concrete_int_type(eltype(val_g))
-                        _shape_push_key!(key_specs, _ShapeIndirectKey(val_base, val_g))
-                        return :keyed
+                elseif Meta.isexpr(idx, :ref, 2) && idx.args[2] === index
+                    gname = idx.args[1]
+                    if gname isa Symbol && !haskey(local_class, gname) && gname !== index
+                        val_g = _shape_read(outer_lookup, gname)
+                        if val_g isa AbstractArray && _shape_is_concrete_int_type(eltype(val_g))
+                            _shape_push_key!(key_specs, _ShapeIndirectKey(val_base, val_g))
+                            return :keyed
+                        end
                     end
                 end
             end
@@ -1064,9 +1071,10 @@ function _shape_plate_columns(source, index::Symbol)
     for st in source.args
         Meta.isexpr(st, :(=), 2) || continue
         lhs = st.args[1]
-        Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === index && lhs.args[1] isa Symbol ||
-            continue
-        columns[lhs.args[1]] = gensym(lhs.args[1])
+        Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === index || continue
+        name = lhs.args[1]
+        name isa Symbol || continue
+        columns[name] = gensym(name)
     end
     return columns
 end
@@ -1505,10 +1513,11 @@ end
 # declares no axes.
 function _shape_declared_target(lhs, st, line, lookup, mod, names)
     lookup isa _ShapeLookup || return _SHAPE_UNKNOWN
-    slice = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
+    slice = Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol))
     target = slice ? lhs.args[2] : lhs
-    Meta.isexpr(target, :ref) && target.args[1] isa Symbol &&
-        target.args[1] in lookup.generated || return _SHAPE_UNKNOWN
+    Meta.isexpr(target, :ref) || return _SHAPE_UNKNOWN
+    name = target.args[1]
+    name isa Symbol && name in lookup.generated || return _SHAPE_UNKNOWN
     lengths = Int[]
     for a in target.args[2:end]
         v = _shape_fixed_value(_draw_axis_expr(a), st, line, lookup, mod, names)
@@ -1527,7 +1536,7 @@ function _shape_declared_target(lhs, st, line, lookup, mod, names)
         return CartesianIndices((lengths[lhs.args[1] === :eachrow ? 1 : 2],))
     end
     domain = CartesianIndices(Tuple(lengths))
-    lookup.domains[target.args[1]] = domain
+    lookup.domains[name] = domain
     return domain
 end
 

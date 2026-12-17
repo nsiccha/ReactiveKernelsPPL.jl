@@ -728,7 +728,7 @@ function _integer_term_plate(statements, term, accesses, dependent, positions, d
     rhs = st.args[2]
     Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ||
         return nothing
-    plate_name = rhs.args[2]
+    plate_name = rhs.args[2]::Symbol
     pst = _named_statement(statements, plate_name)
     pst === nothing && return nothing
     _gibbs_plate_parts(pst.args[2]) === nothing && return nothing

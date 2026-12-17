@@ -1229,6 +1229,12 @@ end
 # can reuse both the iteration variable and every local name.
 const _PlateDataLocals = Vector{Pair{Expr,Dict{Symbol,Symbol}}}
 
+# Model names are Symbols. A cell local also carries its plate's id.
+# Keep both key types visible so that adding a comparison between a Symbol
+# and an unrelated type cannot invalidate activity analysis.
+const _ActivityKey = Union{Symbol,Tuple{Int,Symbol}}
+const _GeneratedReaders = Dict{_ActivityKey,Vector{Vector{_ActivityKey}}}
+
 # Shape checks, native random queries and source export read the expanded
 # program. Density planning, row counts and the numerical build cache do not
 # read this field.
@@ -1244,7 +1250,7 @@ struct _DrawSource
     generated_sites::Vector{Symbol}
     # Each generated name (including plate locals) maps to the output lists
     # of the statements that read it. All inputs share a statement's list.
-    generated_readers::Dict{Any,Vector{Vector{Any}}}
+    generated_readers::_GeneratedReaders
     # The program a draw runs: `model`, with each restriction whose mass is a
     # constant as its normalized law.
     draws::Expr
@@ -1731,6 +1737,9 @@ end
 # inside the definition's own answer (a cycle, which planning refuses
 # elsewhere) counts as `false`.
 function _definition_answer!(answer, known::Dict{K,Bool}, name::K) where {K}
+    # Recursive inference in _composed_trigger can widen the table to Dict
+    # even with a Symbol key. Each walk caches exactly its key type.
+    known = known::Dict{typeof(name),Bool}
     haskey(known, name) && return known[name]
     known[name] = false
     return known[name] = answer()::Bool
@@ -4450,7 +4459,7 @@ function _linear_extent_ref(ex, plan)
     else
         return ex
     end
-    _is_array_param(plan, base) || base in _vector_value_names(plan) || return ex
+    _is_array_param(plan, base) || _symbol_in(base, _vector_value_names(plan)) || return ex
     return Expr(:ref, base, position)
 end
 
@@ -10740,7 +10749,7 @@ end
 
 # `x ^ 2`, `x .^ -1`: a power whose exponent is an integer literal.
 _literal_power(ex::Expr) = length(ex.args) == 3 && ex.args[3] isa Integer &&
-    (ex.args[1] in (:^, Symbol(".^")) || ex.args[1] == GlobalRef(Base, :^))
+    (_symbol_in(ex.args[1], (:^, Symbol(".^"))) || ex.args[1] == GlobalRef(Base, :^))
 
 # Index `i` at position `d` of `n` into the value `a`, with Julia's `end` and
 # `begin` as `a`'s last and first index there (along all of `a` for a single
