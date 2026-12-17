@@ -1919,6 +1919,7 @@ end
 # that assignment's value, so as in Julia it is read only after the
 # assignment (decision `1c6l3c5`).
 function _authored_statements(source, data, observing, mod)
+    _refuse_authored_plate_do(source, mod, "the model")
     ast = Expr(:block, _desugar_destructuring(source.args)...)
     ast = _module_own_heads(_julia_surface_forms(ast), mod)
     _check_definition_order(ast, union(data, setdiff(observing, _model_assignments(ast.args))))
@@ -6172,6 +6173,12 @@ function _absorbed_skip(det, canonmap, responses, paramsyms, absorbed,
     end
 end
 
+# What replaces an authored `plate(...) do` (rkppl-use §13).
+const _RETIRED_PLATE_DO_REPLACEMENT = "write the loop as indexed " *
+    "`@plate for i in R … end` statements with explicit arrays, or move a " *
+    "whole-array helper (nested plates and scans included) into a caller-owned " *
+    "`ReactiveKernels.@kernel` function and call it"
+
 # Legacy panel sampling syntax has an ordinary indexed-plate replacement.
 function _is_retired_panel_sample(st::Expr)
     (_is_sample(st) || _is_broadcast_sample(st)) || return false
@@ -6183,7 +6190,51 @@ end
 
 # Refused whatever the statement's role: a retired form is not a draw either.
 _refuse_retired_panel_sample(st) = st isa Expr && _is_retired_panel_sample(st) &&
-    _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
+    _sfail("the panel `plate(...) do` sampling form is retired; " *
+        _RETIRED_PLATE_DO_REPLACEMENT)
+
+# The value a call head names in `mod` (a name, a qualified or aliased
+# path, a `GlobalRef`), or `nothing` when it names none.
+function _callee_binding(f, mod::Module)
+    if f isa Symbol
+        return isdefined(mod, f) ? getfield(mod, f) : nothing
+    elseif f isa GlobalRef
+        return isdefined(f.mod, f.name) ? getfield(f.mod, f.name) : nothing
+    elseif Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol
+        m = _callee_binding(f.args[1], mod)
+        s = f.args[2].value
+        return m isa Module && isdefined(m, s) ? getfield(m, s) : nothing
+    end
+    return nothing
+end
+
+# `plate(...) do` written in a model or submodel body is retired
+# (rkppl-use §13). Lowering generates its own plate columns only after the
+# authored source is read here, so every spelling of ReactiveKernels' `plate`
+# an author can write is refused alike: the bare name RKPPL reserves, a
+# qualified or aliased path (`ReactiveKernels.plate`, `RK.plate`), a
+# `GlobalRef` and the function itself spliced into the source. A qualified one
+# used to read as an ordinary call that failed only when evaluated, and a
+# `GlobalRef` as a generated plate column (snag rkppl-retired-pl-1e933427). A
+# caller-owned `@kernel` function keeps its own `plate(...) do`: it is not
+# model source.
+_is_authored_plate_head(f, mod::Module) = f === :plate ||
+    f === ReactiveKernels.plate || _callee_binding(f, mod) === ReactiveKernels.plate
+
+function _refuse_authored_plate_do(ex, mod::Module, where)
+    ex isa Expr || return nothing
+    _symbol_in(ex.head, (:quote, :inert)) && return nothing
+    if ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :call) &&
+            !isempty(ex.args[1].args) && _is_authored_plate_head(ex.args[1].args[1], mod)
+        shown = sprint(Base.show_unquoted, ex.args[1].args[1])
+        _sfail("$where writes `$shown(...) do`, which is retired; " *
+            _RETIRED_PLATE_DO_REPLACEMENT)
+    end
+    for a in ex.args
+        _refuse_authored_plate_do(a, mod, where)
+    end
+    return nothing
+end
 
 function _partition_statements(ast::Expr, data::Set{Symbol};
         plate_data_locals = _PlateDataLocals(),
@@ -12183,6 +12234,7 @@ end
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
 function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
+    _refuse_authored_plate_do(source, sm.mod, "submodel `$(sm.name)`")
     source = _module_own_heads(_julia_surface_forms(source), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.

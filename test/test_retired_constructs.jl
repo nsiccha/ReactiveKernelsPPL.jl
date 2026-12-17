@@ -182,3 +182,128 @@ end
         @test occursin("@plate for", sprint(showerror, err))
     end
 end
+
+# An authored `plate(...) do` is retired in model and submodel bodies
+# (rkppl-use §13) in every spelling that names ReactiveKernels' `plate`:
+# lowering refuses it and names the replacements, before anything is built.
+# A qualified `ReactiveKernels.plate(...) do` used to build and fail only when
+# evaluated, with a `MethodError` from a generated closure, and a `GlobalRef`
+# lowered as a generated plate column (snag rkppl-retired-pl-1e933427).
+module RetiredPlateDo
+using Distributions, ReactiveKernels, ReactiveKernelsPPL
+const RK = ReactiveKernels
+module Helpers
+plate(f, xs) = map(f, xs)
+end
+# The reported walk, written in a submodel body.
+@rkppl qualified_walk(e, sigma, rows) = begin
+    walk = ReactiveKernels.plate(rows) do r
+        path = ReactiveKernels.scan(e[r]; init = 0.0) do d, x
+            next = d + sigma * x
+            return (next, next)
+        end
+        path
+    end
+    return walk
+end
+@rkppl bare_walk(e, sigma, rows) = begin
+    walk = plate(rows) do r
+        sigma .* e[r]
+    end
+    return walk
+end
+@rkppl aliased_walk(e, sigma, rows) = begin
+    walk = RK.plate(rows) do r
+        sigma .* e[r]
+    end
+    return walk
+end
+# The replacement: the same walk as a caller-owned function.
+@kernel kernel_walk(e, sigma, rows) = begin
+    walk = ReactiveKernels.plate(rows) do r
+        path = ReactiveKernels.scan(e[r]; init = 0.0) do d, x
+            next = d + sigma * x
+            return (next, next)
+        end
+        path
+    end
+    return walk
+end
+const reported = @rkppl begin
+    sigma ~ Exponential(1.0)
+    e[1:n] .~ Normal.(0.0, 1.0)
+    w ~ qualified_walk(e, sigma, rows)
+    y .~ Normal.(reduce(vcat, w), 1.0)
+end
+const replaced = @rkppl begin
+    sigma ~ Exponential(1.0)
+    e[1:n] .~ Normal.(0.0, 1.0)
+    w = kernel_walk(e, sigma, rows)
+    y .~ Normal.(reduce(vcat, w), 1.0)
+end
+end
+
+@testset "an authored plate(...) do is retired in every spelling" begin
+    M = RetiredPlateDo
+    lowered(ast) = try
+        lower_rkppl(ast, (:n, :rows, :y); mod = M, conditioned = (:y,))
+        nothing
+    catch error
+        error
+    end
+    walk(head) = Expr(:(=), :w, Expr(:do, Expr(:call, head, :rows),
+        Expr(:->, Expr(:tuple, :r), Expr(:block, :(sigma .* e[r])))))
+    model(statement) = Expr(:block, :(sigma ~ Exponential(1.0)),
+        :(e[1:n] .~ Normal.(0.0, 1.0)), statement,
+        :(y .~ Normal.(reduce(vcat, w), 1.0)))
+    bodies = [
+        "the model" => model(walk(:plate)),
+        "the model" => model(walk(:(ReactiveKernels.plate))),
+        "the model" => model(walk(:(RK.plate))),
+        "the model" => model(walk(GlobalRef(ReactiveKernels, :plate))),
+        "the model" => model(walk(ReactiveKernels.plate)),
+        # Inside an indexed cell, and as the retired panel draw.
+        "the model" => Expr(:block, :(sigma ~ Exponential(1.0)),
+            Expr(:macrocall, Symbol("@plate"), LineNumberNode(0),
+                :(for i in eachindex(rows)
+                    $(walk(:(ReactiveKernels.plate)))
+                    y[i] ~ Normal(sum(w), 1.0)
+                end))),
+        "the model" => Expr(:block, :(sigma ~ Exponential(1.0)),
+            Expr(:call, :~, :y, Expr(:do, Expr(:call, :(ReactiveKernels.plate), :rows),
+                Expr(:->, Expr(:tuple, :r), Expr(:block, :(Normal(0.0, sigma))))))),
+        "submodel `qualified_walk`" => model(:(w ~ qualified_walk(e, sigma, rows))),
+        "submodel `bare_walk`" => model(:(w ~ bare_walk(e, sigma, rows))),
+        "submodel `aliased_walk`" => model(:(w ~ aliased_walk(e, sigma, rows)))]
+    for (where, ast) in bodies
+        err = lowered(ast)
+        @test err isa SurfaceLoweringError
+        message = sprint(showerror, err)
+        @test occursin("$where writes `", message)
+        @test occursin("(...) do`, which is retired", message)
+        @test occursin("@plate for", message)
+        @test occursin("caller-owned `ReactiveKernels.@kernel` function", message)
+    end
+    # The reported model is refused when it is bound, before any build.
+    data = (; n = 6, rows = [[1, 2, 3], [4, 5, 6]])
+    y = collect(0.1:0.1:0.6)
+    @test_throws SurfaceLoweringError M.reported(; data...) | (; y)
+    # A function of another module that is also named `plate` stays an
+    # ordinary do-block call.
+    p = lower_rkppl(model(walk(:(Helpers.plate))), (:n, :rows, :y); mod = M,
+        conditioned = (:y,))
+    bound = bind_data(p, Dict(:n => 6, :rows => data.rows, :y => y))
+    built = build_kernel(bound)
+    u = [0.15 - 0.1j for j in 1:built.layout.total]
+    nt = constrain(built.layout, u)
+    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
+        sum(logpdf.(Normal.(nt.sigma .* nt.e, 1.0), y))
+    # The caller-owned replacement evaluates the reported walk.
+    bound = M.replaced(; data...) | (; y)
+    built = build_kernel(bound)
+    u = [0.15 - 0.1j for j in 1:built.layout.total]
+    nt = constrain(built.layout, u)
+    oracle = reduce(vcat, [cumsum(nt.sigma .* nt.e[r]) for r in data.rows])
+    @test Base.invokelatest(prepare_query(built, bound, :likelihood), u) ≈
+        sum(logpdf.(Normal.(oracle, 1.0), y))
+end
