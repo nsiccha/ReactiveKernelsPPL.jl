@@ -57,6 +57,11 @@ reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
 
+A number written in the model is part of its program, so a build over another
+number constructs its graph anew. Bind a number that changes between builds as
+data (`c = f(loc)` with `loc` in the data, not `c = f(45.9)`): one
+`KernelBuildCache` then serves every value of that type.
+
 In a `merge` edit, declare new inputs before reading them. For example, to
 replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
 The splice inserts `z` before the replacement for `b`. A declaration with no

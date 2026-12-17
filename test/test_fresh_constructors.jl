@@ -264,6 +264,51 @@ end
     end
 end
 
+@testset "a native call's number bound as data shares one construction" begin
+    mod = Module(gensym(:EmittedConstant))
+    Core.eval(mod, :(value_function(x) = x + 1))
+    source = quote
+        a ~ Normal(0, 1)
+        c = value_function(loc)
+        y ~ Normal(c + a, 1)
+    end
+    plan(loc) = (data = (; y=0., loc);
+        bind_data(lower_rkppl(source, data; mod, conditioned=(:y,)), data))
+    cache = KernelBuildCache()
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function check(query, loc)
+        for u in (0.0, 0.7)
+            v, g = sampler_value_and_gradient!(query, zeros(1), [u])
+            @test v ≈ -log(2pi) - (u^2 + (loc + 1 + u)^2) / 2
+            @test only(g) ≈ -u - (loc + 1 + u)
+        end
+    end
+    first_plan = plan(45.9)
+    first_build = build_kernel(first_plan; cache)
+    entry = cache.entry
+    @test haskey(entry, :definition)
+    first_query = prepare_sampler(first_build, first_plan, [0.0]; backend)
+    shared = cache.shared
+    @test shared !== nothing
+    for loc in (2.5, -3.0, 0.0, -0.0)
+        p = plan(loc)
+        built = build_kernel(p; cache)
+        @test cache.entry === entry
+        @test built.program == first_build.program
+        check(prepare_sampler(built, p, [0.0]; backend), loc)
+        @test cache.shared === shared
+        # The first build serves the new number without another build.
+        check(prepare_sampler(first_build, p, [0.0]; backend), loc)
+    end
+    # Each binding keeps its own number.
+    check(first_query, 45.9)
+    # The planned types can depend on the number's type, so it is program.
+    integer = plan(2)
+    built = build_kernel(integer; cache)
+    @test cache.entry !== entry
+    check(prepare_sampler(built, integer, [0.0]; backend), 2)
+end
+
 @testset "a unit-interval parameter reuses its graph constructor" begin
     model = @rkppl begin
         p ~ Beta(2, 3)
