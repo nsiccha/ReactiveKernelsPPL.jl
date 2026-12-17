@@ -158,11 +158,15 @@ end
             @test _vpo_query(built, bound, :v, [b]) ≈ b .* [2.0, -3.0]
         end
     end
-    # A range that is an array already is not collected again.
+    # The kernel holds the comprehension as written, over a tuple as over an
+    # array: no `map` or `collect` respells it (snag `rkppl-surface-pa-2c5cf441`).
     source(v) = (bound = bind_data(lowered(v), (; X, c = [2.0, -3.0], obs = _VPO_OBS));
         string(ReactiveKernelsPPL.kernel_expr(bound, build_kernel(bound).layout)))
-    @test occursin("collect", source(:([b * x for x in t])))
-    @test !occursin("collect", source(:([b * x for x in c])))
+    for v in (:([b * x for x in t]), :([b * x for x in c]))
+        s = source(v)
+        @test occursin(r"\[b \* x for x (=|in) ", s)
+        @test !occursin("map(", s) && !occursin("collect", s)
+    end
     # refused: as in Julia, a matrix times the tuple `map` returns is not defined.
     @test_throws ReactiveKernelsPPL.ContractValidationError bind_data(
         lowered(:(map(x -> b * x, (2.0, -3.0)))), (; X, c = [2.0, -3.0], obs = _VPO_OBS))

@@ -1920,7 +1920,7 @@ end
 # assignment (decision `1c6l3c5`).
 function _authored_statements(source, data, observing, mod)
     ast = Expr(:block, _desugar_destructuring(source.args)...)
-    ast = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(ast)), mod)
+    ast = _module_own_heads(_julia_surface_forms(ast), mod)
     _check_definition_order(ast, union(data, setdiff(observing, _model_assignments(ast.args))))
     return _separate_plate_locals(ast, union(data, observing))
 end
@@ -4696,8 +4696,8 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
             _julia_surface_forms(ex.args[3]; in_scan))
     end
     # A scan proves bounds on history reads such as y[k] from the generator's
-    # k in 1:(t - 1). Turning it into map would separate k from its range.
-    if !(in_scan && ex.head in (:generator, :comprehension))
+    # k in 1:(t - 1), so a scan's generators keep every binding as written.
+    if !(in_scan && ex.head === :generator)
         lifted = _julia_scope_form(ex)
         lifted === nothing || return _julia_surface_forms(lifted; in_scan)
     end
@@ -4752,62 +4752,15 @@ end
 # (decisions `0qvzfus`, `05g605p`).
 @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
-# A comprehension is always an array, while `map` over a tuple is a tuple:
-# `[f(x) for x in (a, b)]` is `collect(map(x -> f(x), (a, b)))`. `names` are the
-# tuples the model defines, so `t = (a, b); [f(x) for x in t]` reads the same.
-# Other single, unfiltered ranges keep the `map` of `_julia_scope_form`.
-# A scan keeps its comprehensions (`_julia_surface_forms`).
-_tuple_comprehensions(ast) = _tuple_comprehensions(ast, _tuple_definitions(ast))
-function _tuple_comprehensions(ex, names::Set{Symbol})
-    ex isa Expr || return ex
-    (_symbol_in(ex.head, (:quote, :inert, :meta, :line)) || _is_cell_scan_block(ex)) && return ex
-    out = Expr(ex.head, Any[_tuple_comprehensions(a, names) for a in ex.args]...)
-    Meta.isexpr(out, :comprehension, 1) && Meta.isexpr(only(out.args), :generator, 2) || return out
-    body, range = only(out.args).args
-    Meta.isexpr(range, :(=), 2) && range.args[1] isa Symbol || return out
-    x, itr = range.args
-    Meta.isexpr(itr, :tuple) || itr isa Symbol && itr in names || return out
-    return Expr(:call, GlobalRef(Base, :collect), Expr(:call, :map, Expr(:->, x, body), itr))
-end
-
-# The names a model defines as a tuple: by a tuple literal, or as another name
-# of one. A name that is also defined as anything else is not among them.
-function _tuple_definitions(ast)
-    definitions = Dict{Symbol,Vector{Any}}()
-    _collect_definitions!(definitions, ast)
-    names = Set{Symbol}()
-    while true
-        found = Symbol[n for (n, values) in definitions if n ∉ names &&
-            all(v -> Meta.isexpr(v, :tuple) || v isa Symbol && v in names, values)]
-        isempty(found) && return names
-        union!(names, found)
-    end
-end
-_collect_definitions!(out, ex) = out
-function _collect_definitions!(out, ex::Expr)
-    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return out
-    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
-        push!(get!(() -> Any[], out, ex.args[1]), _value_block(ex.args[2]))
-    end
-    foreach(a -> _collect_definitions!(out, a), ex.args)
-    return out
-end
-
-# Only a simple one-range comprehension uses map. Keep generator arguments
-# lazy, including both generators inside Julia's `:flatten` for nested `for`.
-# Julia's collect keeps rectangular axes and flattens filtered or nested ranges.
+# A comprehension stays as written, `[value for …]` as `T[value for …]` does:
+# Julia's array over any iterator (a tuple's too), and ReactiveKernels compiles
+# that form (one reused buffer from `prepare_nonallocating`). Its generator,
+# like one passed to a function, stays lazy, including both generators inside
+# Julia's `:flatten` for nested `for` (snag `rkppl-surface-pa-2c5cf441`).
 # Lower each sequential let binding to a call around the remaining body.
 # Return nothing for other expressions.
 function _julia_scope_form(ex::Expr)
-    if ex.head === :comprehension
-        gen = only(ex.args)
-        if Meta.isexpr(gen, :generator, 2) && Meta.isexpr(gen.args[2], :(=), 2) &&
-                gen.args[2].args[1] isa Symbol
-            x, itr = gen.args[2].args
-            return Expr(:call, :map, Expr(:->, x, gen.args[1]), itr)
-        end
-        return Expr(:call, GlobalRef(Base, :collect), gen)
-    elseif ex.head === :generator
+    if ex.head === :generator
         for it in ex.args[2:end], clause in _generator_clauses(it)
             Meta.isexpr(clause, :(=), 2) && clause.args[1] isa Symbol ||
                 _sfail("`$(repr(ex))` is a generator with a compound binding. " *
@@ -5506,8 +5459,12 @@ end
 # `arithmetic = false` does not count Base's arithmetic operators as
 # `_whole_arithmetic_calls` resolves them (`sigma * k` holds `Base.:*`):
 # that is the authored operator, not a call into a module function.
+# A comprehension, typed or not, computes a whole value as a module call
+# does (`y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)`), and is read as one
+# (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 _contains_module_call(ex; arithmetic::Bool = true) =
     ex isa GlobalRef && (arithmetic || !_is_whole_arithmetic_ref(ex)) ||
+    _is_comprehension(ex) ||
     (ex isa Expr && any(a -> _contains_module_call(a; arithmetic), ex.args))
 _is_whole_arithmetic_ref(f) = f isa GlobalRef && f.mod === Base &&
     _symbol_in(f.name, _WHOLE_ARITHMETIC_OPERATORS)
@@ -5595,8 +5552,12 @@ _rhs_head_symbol(fn) = nothing
 
 # A call `_resolve_call_head` resolves in the model module rather than
 # keeping as a built-in: resolution names an undefined function or a
-# model value used as one exactly as for the named definition.
+# model value used as one exactly as for the named definition. A
+# comprehension, typed or not, computes a whole value as such a call does:
+# `y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)` reads it as its named
+# definition does (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 function _module_call(ex)
+    _is_comprehension(ex) && return true
     dotted = _is_dotted_call(ex)
     dotted || Meta.isexpr(ex, :call) && !isempty(ex.args) || return false
     !dotted && _julia_reduction_call(ex.args[1], ex.args[2:end]) &&
@@ -12222,7 +12183,7 @@ end
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
 function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
-    source = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(source)), sm.mod)
+    source = _module_own_heads(_julia_surface_forms(source), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.
     if check_order
