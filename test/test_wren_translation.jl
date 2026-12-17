@@ -279,6 +279,108 @@ end
     @test_throws ContractValidationError ppl._build_kernel_private(invalid)
 end
 
+# One-call `prepare_sampler` builds each translation internally. A binding that
+# would generate the program of an earlier one takes it without generating it
+# again (snag each-wren-bindin-0e25ff15): the very same object, while a
+# definition generated afresh is always another.
+@wren function sized(X, y, C)
+    @iid W ~ WD.Normal() size=(size(X, 2), C)
+    eta = X * W
+    for i in eachindex(y)
+        @observe y[i] ~ WD.Normal(eta[i, C], 1.0)
+    end
+end
+
+@wren function partly_observed(x, y)
+    a ~ WD.Normal()
+    s ~ WD.Exponential(1.0)
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WD.Normal(a * x[i], s)
+        end
+    end
+end
+
+@testset "an equal program is generated once" begin
+    ppl = ReactiveKernelsPPL
+    private(plan) = ppl._build_kernel_private(plan)
+    # Each binding starts in the newest method world, as a call at the prompt
+    # does: a translation made in an older one than its build is not shared.
+    agrees_with_a_fresh_build(model) = Base.invokelatest(compare_builds, model)
+    function compare_builds(model)
+        plan = from_wren(model)
+        built = private(plan)
+        # `kernel_expr` generates the program of this binding by itself.
+        @test ppl._same_program(built.program,
+            ppl._program_identity(kernel_expr(plan, built.layout)))
+        return built
+    end
+    rows(n, shift = 0.0) = (X = [sin(i * j + shift) for i in 1:n, j in 1:2],
+        y = [cos(i + shift) for i in 1:n])
+    regression(n, shift = 0.0) = (d = rows(n, shift); design(d.X, d.y))
+
+    # Evaluating the owner's first build adds methods, so the definition is
+    # generated once more in the new method world and kept from there on.
+    evaluated = agrees_with_a_fresh_build(regression(8))
+    @test agrees_with_a_fresh_build(regression(8, 0.4)).spec === evaluated.spec
+    first_build = agrees_with_a_fresh_build(regression(8, 0.2))
+    again = agrees_with_a_fresh_build(regression(8, 0.5))
+    @test again.program === first_build.program
+    @test again.spec === first_build.spec
+    # The build is the binding's own where it matters: its data and layout.
+    point = (; beta = [0.3, -0.6], sigma = 1.2)
+    for shift in (0.0, 0.5, 0.9)
+        model = regression(8, shift)
+        @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+        plan = from_wren(model)
+        u = unconstrain(assign_layout(plan), point)
+        shared = prepare_query(private(plan), plan, :sampler)
+        own = prepare_query(build_kernel(plan), plan, :sampler)
+        @test shared(u) ≈ own(u) rtol = 1e-12
+    end
+    # More rows keep the program's size: nothing is unrolled or spliced.
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    @test allequal(nodes(agrees_with_a_fresh_build(regression(n)).program) for n in (8, 64, 512))
+    # A new method or global can change what is generated.
+    @eval _definition_world_marker() = nothing
+    @test agrees_with_a_fresh_build(regression(8)).program !== first_build.program
+
+    # Data that decide the program: a size passed by value, the columns' types
+    # and which entries are missing. The check recomputes each reused result.
+    ppl._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        # Positive control: definitions are reused, and so compared, here too.
+        kept = [agrees_with_a_fresh_build(regression(8, shift)).program for shift in (0.1, 0.2, 0.3)]
+        @test kept[3] === kept[2]
+        for (n, C) in ((6, 2), (6, 3), (6, 2), (9, 2), (6, 3)), T in (Float64, Float32)
+            d = rows(n)
+            agrees_with_a_fresh_build(sized(T.(d.X), T.(d.y), C))
+        end
+        x = [0.2, -0.4, 1.3, 0.8]
+        for y in ([0.1, missing, 1.5, missing], [missing, -0.2, missing, 0.4],
+                [0.1, -0.2, 1.5, 0.4], Union{Missing,Float64}[0.1, -0.2, 1.5, 0.4],
+                Union{Missing,Float64}[missing, missing, missing, missing])
+            model = partly_observed(x, y)
+            agrees_with_a_fresh_build(model)
+            point = (; a = 0.7, s = 0.9)
+            @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+        end
+    finally
+        ppl._STRUCTURAL_CACHE_CHECK[] = false
+    end
+
+    # Only the model's own lowering keeps a definition. A caller may edit its
+    # translation between two builds, however often.
+    edited = from_wren(regression(8))
+    mu = only(d for d in ppl._definitions(edited) if d.name === :mu)
+    for coefficients in (:(-beta), :beta, :(-beta))
+        mu.expr.args[end] = coefficients
+        built = Base.invokelatest(private, edited)
+        @test ppl._same_program(built.program,
+            ppl._program_identity(kernel_expr(edited, built.layout)))
+    end
+end
+
 # A loop counted by an argument is not written as a dotted statement, even
 # when the count equals the length of the observed array in these arguments:
 # the dotted statement would observe all of `y` whatever `n` is, and the

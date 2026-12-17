@@ -657,3 +657,92 @@ end
     @test !registered(copied.assignments)
     @test registered() <= before
 end
+
+# An internal build of a translated Wren model reuses the definition an
+# earlier binding generated (`_binding_analysis`, snag
+# each-wren-bindin-0e25ff15). It is reused where every read of the binding is
+# one the record states; any other read of it makes the result unusable for
+# another binding, so no list of such reads has to be complete.
+@testset "structural cache: an analysis with an undeclared read is never kept" begin
+    unbound = _scache_lower(_scache_design(4))
+    changed = (; _scache_design(6)..., x = fill(2.0, 6))
+    one, two, three, longer = map(d -> bind_data(unbound, d),
+        (_scache_design(6), _scache_design(6), changed, _scache_design(7)))
+    narrow = bind_data(unbound, (; _scache_design(6)..., x = fill(2.0f0, 6)))
+    runs = Ref(0)
+    function runs_over(f, tag, plans...; check = false)
+        runs[] = 0
+        _SCACHE._STRUCTURAL_CACHE_CHECK[] = check
+        try
+            return map(plans) do plan
+                _SCACHE._with_build_structural_cache() do
+                    _SCACHE._binding_analysis(() -> (runs[] += 1; f(plan)), plan, (tag,))
+                end
+            end
+        finally
+            _SCACHE._STRUCTURAL_CACHE_CHECK[] = false
+        end
+    end
+    # The structure, the columns' names and types and the row count are the key.
+    typed(plan) = (_SCACHE._column_type(plan, :x), _SCACHE._has_column(plan, :y),
+        length(_SCACHE._column_names(plan)), plan.n_obs, length(plan.assignments))
+    @test allequal(runs_over(typed, :typed, one, two, three))
+    @test runs[] == 1
+    @test last(runs_over(typed, :typed, one, longer))[4] == 7
+    @test last(runs_over(typed, :typed, one, narrow))[1] === Vector{Float32}
+    # A recorded value decides: the same answer is reused, another is not.
+    stated(plan) = _SCACHE._data_fact(plan -> first(plan.columns[:x]), plan)
+    @test runs_over(stated, :stated, one, two, three, one) == (-1.0, -1.0, 2.0, -1.0)
+    @test runs[] == 2
+    # Every field that holds the binding, read directly, through a copy of the
+    # plan, or behind an analysis keyed by the column table itself.
+    by_table(plan) = _SCACHE._structural(() -> first(plan.columns[:x]), plan, (:by_table,);
+        columns = :identity)
+    for (tag, read) in (:columns => plan -> first(plan.columns[:x]),
+            :data_values => plan -> plan.data_values,
+            :draw_source => plan -> plan.draw_source,
+            :documentation => plan -> plan.documentation,
+            :plate_data_locals => plan -> plan.plate_data_locals,
+            :copied => plan -> first(_SCACHE._with(plan; n_obs = 1).columns[:x]),
+            :rebound => plan -> _SCACHE._data_fact(p -> p.n_obs, _SCACHE._with(plan; n_obs = 1)),
+            :by_table => by_table)
+        runs_over(read, tag, one, two, one)
+        @test runs[] == 3
+    end
+    @test runs_over(by_table, :by_table, one, three) == (-1.0, 2.0)
+    # A fact of a plan the analysis derives from its own is read again from a
+    # plan derived the same way, whatever its key says of the analysis's own.
+    responses(plan) = (length(plan.responses), first(plan.columns[:x]))
+    function derived(plan)
+        bare = _SCACHE._with(plan; responses = empty(plan.responses))
+        return (_SCACHE._data_fact(responses, plan, (:responses,)),
+            _SCACHE._data_fact(responses, bare, (:responses,)),
+            _SCACHE._data_facts(() -> _SCACHE._data_fact(responses, bare, (:responses,)),
+                bare, (:bare_responses,)))
+    end
+    @test runs_over(derived, :derived, one, two, three; check = true) ==
+        (((1, -1.0), (0, -1.0), (0, -1.0)), ((1, -1.0), (0, -1.0), (0, -1.0)),
+            ((1, 2.0), (0, 2.0), (0, 2.0)))
+    # The check kept what it checked.
+    runs_over(derived, :derived, one, two, three)
+    @test runs[] == 0
+    # A data check inside the analysis runs on each binding it is reused for.
+    function checked(plan)
+        _SCACHE._data_check(plan) do plan
+            first(plan.columns[:x]) < 0 || error("refused")
+        end
+        return true
+    end
+    @test runs_over(checked, :checked, one, two) == (true, true)
+    @test runs[] == 1
+    @test_throws "refused" runs_over(checked, :checked, three)
+    # The check recomputes a reused result: an answer no record states fails.
+    count = Ref(0)
+    drifting(_) = count[] += 1
+    @test runs_over(drifting, :drifting, one, two) == (1, 1)
+    @test_throws "differs from the result recorded" runs_over(drifting, :drifting, one;
+        check = true)
+    # Outside a build nothing is kept, and reading a plan records nothing.
+    @test _SCACHE._binding_analysis(() -> :afresh, one, (:typed,)) === :afresh
+    @test _SCACHE._BINDING_RECORDINGS[] == 0
+end

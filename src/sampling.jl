@@ -332,7 +332,7 @@ function _validate_external_parameter(plan, p; observation=false)
     g = p.args.geometry
     (observation || p.name in plan.conditioned || g isa ParameterGeometry) ||
         _fail(p.label, "external parameter needs ParameterGeometry")
-    known = union(_all_names(plan), Set(keys(plan.columns)))
+    known = union(_all_names(plan), Set(_column_names(plan)))
     values = (p.args.rhs, get(p.args, :observation, p.name))
     for ref in union((_value_symbols(value) for value in values)...)
         (ref in known || !isbound(plan)) || _fail(p.label, "external RHS references unknown name $ref")

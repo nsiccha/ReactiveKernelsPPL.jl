@@ -169,7 +169,10 @@ function _array_dims(plan::StructuralPlan, p::ArrayParameter)
     p.family === :external && return Int[_sampling_extent(plan, d, p.name) for d in p.dims]
     isbound(plan) || throw(ContractValidationError(
         "[arrays] array $(p.name) sizes resolve on a bound plan only"))
-    return Int[_array_dim_size(plan, p, d) for d in p.dims]
+    dims = _data_fact(plan, (:declared_dims, p.name, p.dims)) do plan
+        Int[_array_dim_size(plan, p, d) for d in p.dims]
+    end
+    return copy(dims::Vector{Int})
 end
 
 # ── structure validation ─────────────────────────────────────────────
@@ -1018,9 +1021,9 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
             walked.stops += 1
             return _OS.ValueInfo()
         end
-        symbolic_data && haskey(plan.columns, ex) &&
+        symbolic_data && _has_column(plan, ex) &&
             return _symbolic_data_metadata(plan.columns[ex], ex)
-        data_axes && haskey(plan.columns, ex) &&
+        data_axes && _has_column(plan, ex) &&
             return _column_metadata(plan, ex)
         if _is_array_param(plan, ex)
             p = _array_param(plan, ex)
