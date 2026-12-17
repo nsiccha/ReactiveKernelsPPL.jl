@@ -169,6 +169,13 @@ using Main.Tutorials
 Tutorials.html(model_view(built; bound))
 ```
 
+[`entry_data`](@ref) lists the data by the caller's names. `bound.columns`
+is internal and also holds computed values.
+
+```@example ppl
+entry_data(bound; derived = false)
+```
+
 Compiled callers may need `Base.invokelatest` for `prepare_query` results.
 `prepare_sampler` handles world age. See the [PPL reference](ppl-api.md).
 

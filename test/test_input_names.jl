@@ -165,4 +165,130 @@ end
     end
 end
 
+# A number is bound under an input of RKPPL's own (`_rkppl_value_s`), as is the
+# value of a conditioned declaration. `entry_data(plan; derived = false)` lists
+# the data by the names the caller passed, wherever the program reads them.
+squared(x, t) = x .* t
+@testset "entry_data lists a binding's data by the caller's names" begin
+    cases = [
+        "numbers in a prior, a location and a call" => (@rkppl(begin
+            a ~ Normal(0.0, s)
+            b ~ Normal(0.0, 1.0)
+            y .~ Normal.(a .+ lam .* x .+ squared(x, tt) .* b, 1.0)
+        end), (; lam = 0.5, s = 2.0, tt = 0.25, x = [1.0, 2.0, 3.0]),
+            (; y = [0.1, 0.2, 0.3])),
+        "a number read only in a coefficient's term" => (@rkppl(begin
+            a ~ Normal(0.0, 1.0)
+            y .~ Normal.(a .* squared(x, tt), 1.0)
+        end), (; tt = 0.5, x = [1.0, 2.0]), (; y = [0.1, 0.2])),
+        "definitions of the data" => (@rkppl(begin
+            centre = sum(x) / length(x)
+            xc = (x .- centre) ./ s
+            a ~ Normal(0.0, s)
+            y .~ Normal.(a .* xc, 1.0)
+        end), (; s = 1.5, x = [1.0, 2.0, 4.0]), (; y = [0.1, 0.2, 0.4])),
+        "a conditioned declaration" => (@rkppl(begin
+            a ~ Normal(0.0, 1.0)
+            b ~ Normal(a, s)
+            y .~ Normal.(b, 1.0)
+        end), (; s = 1.5), (; b = 0.3, y = [0.1, 0.2])),
+        "group labels" => (@rkppl(begin
+            s ~ Exponential(r)
+            z[levels(g)] .~ Normal.(0.0, s)
+            y .~ Normal.(z[g], 1.0)
+        end), (; g = ["u", "v", "u"], r = 1.0), (; y = [0.1, 0.2, 0.3])),
+        "an integer parameter" => (@rkppl(begin
+            p ~ Beta(a, 3.0)
+            k ~ Binomial(n, p)
+            y .~ Normal.(k, 1.0)
+        end), (; a = 2.0, n = 5), (; y = [1.2, 2.1])),
+        "no data" => (@rkppl(begin
+            a ~ Normal(0.0, 1.0)
+        end), (;), (;)),
+    ]
+    for (title, (model, data, observed)) in cases
+        @testset "$title" begin
+            plan = model(; data...) | observed
+            all = merge(data, observed)
+            names = Tuple(sort!(collect(Symbol, keys(all))))
+            expected = NamedTuple{names}(all)
+            @test entry_data(plan; derived = false) == expected
+            @test entry_data(build_kernel(plan), plan; derived = false) == expected
+        end
+    end
+end
+
+# `derived = :binding` adds what binding computed, without the values the
+# default prepares (a count law's normalizer sum) and without a bound number's
+# internal copy.
+@testset "entry_data lists what binding computed apart from the data" begin
+    definitions = @rkppl begin
+        centre = sum(x) / length(x)
+        xc = (x .- centre) ./ s
+        a ~ Normal(0.0, s)
+        y .~ Normal.(a .* xc, 1.0)
+    end
+    plan = definitions(; s = 1.5, x = [1.0, 2.0, 6.0]) | (; y = [0.1, 0.2, 0.4])
+    data = entry_data(plan; derived = false)
+    both = entry_data(plan; derived = :binding)
+    # Binding stores the mean. The program computes `xc` from it.
+    @test keys(both) == (keys(data)..., :centre)
+    @test both.centre == 3.0 && !haskey(plan.columns, :xc)
+
+    counts = @rkppl begin
+        s ~ Exponential(r)
+        z[1:K] .~ Normal.(0.0, s)
+        y .~ Poisson.(exp.(z[g]))
+    end
+    plan = counts(; g = [1, 2, 1], K = 2, r = 1.0) | (; y = [1, 0, 4])
+    data = entry_data(plan; derived = false)
+    both = entry_data(plan; derived = :binding)
+    full = entry_data(plan)
+    @test data == (; K = 2, g = [1, 2, 1], r = 1.0, y = [1, 0, 4])
+    # The default record is this one and then what the split prepares.
+    @test keys(full)[1:length(both)] == keys(both)
+    @test full[keys(both)] == both
+    @test any(startswith("_ppl_lnorm"), string.(keys(full)))
+    @test !any(startswith("_ppl_lnorm"), string.(keys(both)))
+    built = build_kernel(plan)
+    @test entry_data(built, plan; derived = :binding) == both
+    # Every bound input is data, computed, or the copy of a bound number.
+    for name in keys(plan.columns)
+        @test haskey(both, name) || startswith(string(name), "_rkppl_value_")
+    end
+    # refused: only these three levels exist
+    @test_throws ArgumentError entry_data(plan; derived = :data)
+    @test_throws ArgumentError entry_data(built, plan; derived = :data)
+end
+
+# Binding stores a missing observation as a number beside a presence mask. The
+# record has `missing` again, so binding it gives the same density.
+@testset "entry_data keeps a missing observation missing" begin
+    normal = @rkppl begin
+        a ~ Normal(0.0, s)
+        y .~ Normal.(a, 1.0)
+    end
+    labels = @rkppl begin
+        p ~ Dirichlet([1.0, 1.0, 1.0])
+        y .~ Categorical(p)
+    end
+    cases = [
+        "some missing" => (normal, (; s = 2.0), [0.1, missing, 0.3]),
+        "none missing" => (normal, (; s = 2.0), Union{Missing,Float64}[0.1, 0.3]),
+        "integers" => (labels, (;), [1, missing, 3, 1]),
+    ]
+    for (title, (model, data, y)) in cases
+        @testset "$title" begin
+            plan = model(; data...) | (; y)
+            record = entry_data(plan; derived = false)
+            @test isequal(record, merge(data, (; y)))
+            @test eltype(record.y) === eltype(y)
+            again = model(; (k => record[k] for k in keys(data))...) | (; record.y)
+            @test density(again) == density(plan)
+        end
+    end
+    # One observed number binds as a one-entry vector.
+    @test entry_data(normal(; s = 2.0) | (; y = 0.4); derived = false) == (; s = 2.0, y = [0.4])
+end
+
 end

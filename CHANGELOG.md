@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.69
+
+`entry_data(plan; derived = false)` gives the data of any binding, each value
+under the name the caller passed it by, without building the model. The
+documentation now says so. Use it to list or describe a model's data instead
+of reading `plan.columns`, which also holds computed values and holds a number
+`s` as `_rkppl_value_s`.
+
+`entry_data(plan; derived = :binding)` is new. It gives the data, then what
+binding computed from them, and does not build the model either. The default
+also prepares values such as normalizer sums, which can take seconds.
+
+Two results of `derived = false` change:
+
+- A model with integer parameters lists its data. The call used to refuse it
+  with an error about C++ entries.
+- A `missing` observation is `missing` in the record. It used to be the number
+  1, which reads as observed.
+
+With `derived = true`, the default, both kinds of model are still refused.
+
 ## 0.2.68
 
 A `plate(...) do` written in a model or submodel body is refused when the
