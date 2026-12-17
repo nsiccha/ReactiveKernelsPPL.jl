@@ -1363,8 +1363,8 @@ end
         out = Array{Float64}(undef, v, cell_dims...)
         for j in 1:v
             arr = pw_cells[j][r]
-            for c in eachindex(arr)
-                @inbounds out[j, c] = Float64(arr[c])
+            for I in CartesianIndices(arr)
+                @inbounds out[j, I] = Float64(arr[I])
             end
         end
         return out
@@ -1497,17 +1497,19 @@ end
         pw = Array{Float64}(undef, cell_dims)
         isempty(pw) && return pw
         cell_owners = _integer_cell_owner_vector(owners[r], cell_dims)
-        for c in eachindex(pw, cell_owners)
+        # Owners are flat in column-major order. The stack keeps every cell
+        # axis after its leading candidate axis.
+        for (c, I) in enumerate(CartesianIndices(pw))
             e = @inbounds cell_owners[c]
             1 <= e <= n || throw(BoundsError(1:n, e))
             for j in 1:v
                 if mask === nothing || (@inbounds mask[j, e])
-                    @inbounds W[j, e] += Float64(arr[j, c])
+                    @inbounds W[j, e] += Float64(arr[j, I])
                 end
             end
             mass = _logsumexp_col(W, e, v)
             p = @inbounds prev[e]
-            @inbounds pw[c] = p == -Inf ? -Inf : mass - p
+            @inbounds pw[I] = p == -Inf ? -Inf : mass - p
             @inbounds prev[e] = mass
         end
         return pw
