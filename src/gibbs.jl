@@ -37,6 +37,7 @@ concurrent chain: its continuous query owns mutable derivative buffers.
 """
 function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         discrete, backend=nothing, blocks=nothing, on_error=nothing)
+    _check_gradient_backend(:prepare_gibbs, backend)
     built = _binding_build(built, plan)
     _check_built_program(built, plan)
     haskey(plan.frozen.values, :_ppl_discrete) && throw(ArgumentError(

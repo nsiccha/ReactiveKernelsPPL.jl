@@ -149,6 +149,7 @@ const _PPL_TEST_FILES = (
     "test_query_inputs.jl",
     "test_sampler_logdensity.jl",
     "test_sampler_numerical_failure.jl",
+    "test_gradient_backends.jl",
     "test_truncated_invalid_parameters.jl",
     "test_sampler_direct_calls.jl",
     "test_model_view.jl",

@@ -80,6 +80,25 @@ end
         options=SMCOptions(tuning=schedule))
 end
 
+struct OwnNumbers <: W.DifferentiationInterface.AbstractADType end
+W.DifferentiationInterface.gradient(f::F, ::OwnNumbers, x::AbstractVector) where {F} =
+    f(BigFloat.(x))
+
+@testset "A window refuses a backend that calls with numbers of its own" begin
+    f, previous = W.build([0.9,1.2,0.8]), W.calibration()
+    for coordinates in (:all, :auto)
+        err = try
+            prepare_smc_window(f.built,f.plan,zeros(2); previous,backend=OwnNumbers(),
+                model_id=W.MODEL_ID,binding_id="new-window",coordinates)
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test startswith(err.msg, "prepare_smc_window: `")
+        @test occursin("BigFloat", err.msg)
+    end
+end
+
 @testset "Window likelihood transforms coordinates without adding another Jacobian" begin
     source = quote
         sigma ~ LogNormal(3,0.2)

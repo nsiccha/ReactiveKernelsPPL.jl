@@ -806,8 +806,14 @@ operations that evaluation does not reach, including those after a throw (an
 ODE that does not integrate at `u0`, say), allocate on every gradient call,
 with unchanged values and gradients. A density that throws at `u0` is prepared
 anyway, with a warning naming the error; prepare at a point where the model
-evaluates, such as a start point, for every buffer to be reused. `backend` is any
-`DifferentiationInterface.AbstractADType` (e.g. `AutoEnzyme` reverse mode).
+evaluates, such as a start point, for every buffer to be reused. `backend` is a
+`DifferentiationInterface.AbstractADType` that calls the program with `Float64`
+points: `AutoEnzyme(; mode = Enzyme.Reverse)` for sampling. To check its gradient
+independently, prepare a second query with `AutoEnzyme(; mode = Enzyme.Forward)`
+or a finite-difference backend such as `AutoFiniteDifferences`. A backend that
+calls the program with numbers of its own, such as dual or tracked numbers,
+cannot run it, because a generated program computes in `Float64`: preparation
+refuses it with an `ArgumentError`.
 `on_error` is forwarded to [`prepare_query`](@ref). The backend's package
 must be loaded in the calling session (`using Enzyme` for `AutoEnzyme`);
 the backend value alone does not load
@@ -850,8 +856,8 @@ unless the request needs the ordinary sampler:
 - `retain`: ReactiveKernels does not build retained outputs over a
   non-allocating kernel yet;
 - `native_forward_batch = true`: forward batching does not apply;
-- a backend other than reverse-mode `AutoEnzyme`: a dual-number backend cannot
-  run the non-allocating gradient;
+- a backend other than reverse-mode `AutoEnzyme`, such as forward mode or
+  finite differences;
 - a program with a multi-output recipe (a destructuring assignment), which a
   non-allocating kernel does not take;
 - a program whose plates run as matrix products (ReactiveKernels' batched
@@ -913,6 +919,7 @@ end
 function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real},
         choice, nonallocating::Bool; backend, on_error, retain::Tuple, warm::Bool,
         native_forward_batch::Bool, discrete, progress)
+    _check_gradient_backend(:prepare_sampler, backend)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
@@ -1257,6 +1264,7 @@ current row. The result has one entry per selected coordinate, in order.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         target::_IndexedValue, backend, exemplars...; progress = nothing, kwargs...)
+    _check_gradient_backend(:prepare_query_ad, backend)
     length(exemplars) >= 2 || throw(ArgumentError(
         "indexed_value derivative preparation requires an active vector and row index"))
     Treebars.@progress_scope progress begin
@@ -1312,6 +1320,7 @@ factor selections shows one child per selection under a counter.
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         preset::Union{Symbol,Tuple{Vararg{Symbol}},NamedTuple}, backend, exemplars...;
         on_error = nothing, discrete = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     isempty(exemplars) && throw(ContractValidationError(
@@ -1639,6 +1648,7 @@ as for [`prepare_sampler`](@ref). `locality` is passed to
 function prepare_cell_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; backend, on_error = nothing, locality = nothing,
         discrete = nothing)
+    _check_gradient_backend(:prepare_cell_sampler, backend)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
@@ -1865,6 +1875,7 @@ coordinate, mapping each to its position in the selection.
 function prepare_compact_cell_sampler(built, plan::StructuralPlan, observations,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int};
         backend, on_error = nothing, locality = nothing, discrete = nothing)
+    _check_gradient_backend(:prepare_compact_cell_sampler, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     c = _prepare_compact_cell(:prepare_compact_cell_sampler, built, plan, observations,
@@ -2006,6 +2017,7 @@ reuse the fixed point without checking all shared coordinates per cell.
 function prepare_compact_cell_ad(prepare_operator, built, plan::StructuralPlan, observations,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int}, backend, exemplars...;
         on_error = nothing, locality = nothing, partitioned = (), discrete = nothing)
+    _check_gradient_backend(:prepare_compact_cell_ad, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     isempty(_query_partition_rule(plan, built.layout, partitioned, nothing)) ||
@@ -2793,6 +2805,7 @@ time costs one whole pullback per unit;
 function prepare_partition_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; by, backend, compact::Bool = true, partitioned = (),
         locality = :error, on_error = nothing, discrete = nothing)
+    _check_gradient_backend(:prepare_partition_sampler, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     layout = built.layout::LayoutTable
