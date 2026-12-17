@@ -5,8 +5,11 @@ import ReactiveKernelsPPL
 using ReactiveKernelsPPL: SamplerQuery, SliceProblem, JoinedWindowsProblem
 
 # The full-model sampler query (`ReactiveKernelsPPL.prepare_sampler`) as a
-# first-order LogDensityProblems target over every packed coordinate.
+# first-order LogDensityProblems target over every packed coordinate, or a
+# density alone where it was prepared with `backend = nothing`.
 LogDensityProblems.capabilities(::Type{<:SamplerQuery}) = LogDensityProblems.LogDensityOrder{1}()
+LogDensityProblems.capabilities(::Type{<:SamplerQuery{<:Any,Nothing}}) =
+    LogDensityProblems.LogDensityOrder{0}()
 LogDensityProblems.dimension(q::SamplerQuery) = q.layout.total
 LogDensityProblems.logdensity(q::SamplerQuery, x) = q(_sampler_point(q, x))
 function LogDensityProblems.logdensity_and_gradient(q::SamplerQuery, x)

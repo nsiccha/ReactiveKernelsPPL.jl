@@ -686,6 +686,11 @@ or an optimizer: it implements `dimension`, `capabilities`
 which returns a fresh gradient vector on every call. Give each concurrent
 chain its own query; a `deepcopy` is an independent query.
 
+A query prepared with `backend = nothing` holds the density alone (`q.ad` is
+`nothing`): its capabilities are `LogDensityOrder{0}`, with `dimension` and
+`logdensity` as above, and a call that asks it for a gradient throws an
+`ArgumentError`.
+
 A point where a numerical method cannot evaluate the model is outside the
 target's support (`ReactiveKernels.NumericalFailure`): an ODE its solver cannot
 integrate there (`ReactiveKernels.ODESolveFailure`), or an `MvNormal` or
@@ -823,6 +828,14 @@ the backend value alone does not load
 DifferentiationInterface's backend extension, and preparation without it
 fails loudly naming the missing `using`.
 
+`backend = nothing` prepares the density alone, for a gradient-free sampler, a
+check at a fixed point or a density benchmark: no AD package is needed and no
+gradient is prepared or compiled. The keyword stays required, so a gradient is
+never left out by omission. `retain`, `warm = true` and
+`native_forward_batch = true` describe the gradient and are refused without
+one. `nonallocating = :auto` then depends on the program alone (the last two
+cases of the list below).
+
 `progress` takes a Treebars node, on which the preparation shows two phases,
 "prepare the density program" and "prepare its gradient"; ReactiveKernels'
 `prepare_ad` shows its own phases (building, type-checking, then preparing and
@@ -927,6 +940,7 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
     u = Vector{Float64}(u0)
+    backend === nothing && _check_density_only(retain, warm, native_forward_batch)
     discrete = _query_integer_state(plan, layout, discrete)
     exemplar = (u, _discrete_args(discrete)...)
     # `:auto` takes the non-allocating program wherever the checks below would
@@ -934,6 +948,15 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     # more of the ordinary program than that decision needs: nothing runs it.
     selection = choice === :auto && nonallocating ?
         ReactiveKernels._NonallocatingSelection(_sampler_selects_nonallocating) : nothing
+    if backend === nothing
+        return Treebars.@progress_scope progress begin
+            Treebars.@progress "prepare the density program"
+            kern, _, may_fail, _ = _sampler_programs(built, plan, exemplar, discrete,
+                selection, choice, nonallocating, retain, native_forward_batch,
+                backend, on_error)
+            _sampler_query(kern, nothing, layout, discrete, may_fail)
+        end
+    end
     # `progress` (a Treebars node, or `nothing` to record nothing) shows the
     # two phases below; ReactiveKernels' `prepare_ad` shows its own phases,
     # the native compile among them, under the second.
@@ -947,6 +970,21 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
             active = :unconstrained, warm, keywords..., _progress_keyword(__progress__)...)
         _sampler_query(kern, prep, layout, discrete, may_fail)
     end
+end
+
+# For the preparations that prepare a sampler and go on to use its gradient.
+_require_backend(backend, caller) = backend === nothing && throw(ArgumentError(
+    "$caller needs the gradient of the density; pass an AD backend such as " *
+    "`AutoEnzyme(; mode = Enzyme.Reverse)` instead of `backend = nothing`"))
+
+# The options of `prepare_sampler` that describe its gradient.
+function _check_density_only(retain::Tuple, warm::Bool, native_forward_batch::Bool)
+    option = !isempty(retain) ? "retain = $(repr(retain))" :
+        warm ? "warm = true" :
+        native_forward_batch ? "native_forward_batch = true" : return nothing
+    throw(ArgumentError("prepare_sampler: `$option` describes the gradient, and " *
+        "`backend = nothing` prepares none; pass an AD backend such as " *
+        "`AutoEnzyme(; mode = Enzyme.Reverse)`, or drop the option"))
 end
 
 # The sampler's density program, the program its gradient differentiates,
@@ -1008,8 +1046,9 @@ function _sampler_nonallocating(choice::Symbol, backend, retain::Tuple,
                                 forward_batch::Bool)
     choice === :auto || throw(ArgumentError(
         "`nonallocating` must be `true`, `false` or `:auto`; got $(repr(choice))"))
+    # Without a backend there is no gradient to run: the program alone decides.
     isempty(retain) && !forward_batch &&
-        ReactiveKernels._nonallocating_ad_default(backend)
+        (backend === nothing || ReactiveKernels._nonallocating_ad_default(backend))
 end
 
 # Whether a program factors a covariance: a recipe, in any plate or scan body,
@@ -1100,6 +1139,11 @@ sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVecto
 @inline _sampler_value_and_gradient!(q::SamplerQuery, g, u) =
     _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
         _latest_value(_sampler_gradient!, getfield(q, :cell), g, u)
+_sampler_gradient!(::Union{SamplerQuery{<:Any,Nothing},_SamplerCell{<:Any,Nothing}}, g, u) =
+    _no_sampler_gradient()
+@noinline _no_sampler_gradient() = throw(ArgumentError(
+    "this sampler query was prepared with `backend = nothing` and has no gradient; " *
+    "prepare it with an AD backend such as `AutoEnzyme(; mode = Enzyme.Reverse)`"))
 # A declared return type avoids dynamically dispatching `convert` when an
 # uninferred AD value is already Float64, while preserving conversion of other
 # real values just as assignment to `query.value` does on the latest path.
@@ -1163,6 +1207,7 @@ function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector
     v = u isa Vector{Float64} ? u : Vector{Float64}(u)
     return Base.invokelatest(_sampler_retained!, getfield(q, :cell), g, v)
 end
+_sampler_retained!(::_SamplerCell{<:Any,Nothing}, g, u) = _no_sampler_gradient()
 _sampler_retained!(q::_SamplerCell, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
 
 """
