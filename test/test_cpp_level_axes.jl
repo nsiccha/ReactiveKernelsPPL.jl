@@ -57,16 +57,22 @@ end
                 cpp_source(labels; have = (:g,), want = key, runtime = :portable, name = key)
             end
             group = cpp_source(first(cases).k, first(cases).b; name = :group_lp)
-            write(file, join((group, first(matrices), label_source(:ordered), label_source(:seen)), "\n"))
+            # The data entry counts the labels once per data set, and the
+            # sampler takes the count as its last input.
+            count = cpp_source(first(cases).k, first(cases).b; want = :data, name = :group_data)
+            write(file, join((group, count, first(matrices), label_source(:ordered), label_source(:seen)), "\n"))
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $lib`)
             Libdl.dlopen(lib) do handle
-                lp = Libdl.dlsym(handle, :group_lp)
+                lp, data = Libdl.dlsym(handle, :group_lp), Libdl.dlsym(handle, :group_data)
                 for (; g, b, k) in cases
                     u = [i / 10 for i in 1:k.layout.total]
-                    value = Ref(NaN)
+                    value, n = Ref(NaN), Ref{Int64}(-1)
+                    @test ccall(data, Cint, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64,
+                        Ref{Int64}), g, length(g), Y, length(Y), n) == 0
+                    @test n[] == length(unique(g)) == last(entry_data(k, b))
                     call(x) = ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64,
-                        Ptr{Cdouble}, Int64, Ref{Cdouble}), x, length(x), g, length(g),
-                        Y, length(Y), value)
+                        Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}), x, length(x), g, length(g),
+                        Y, length(Y), n[], value)
                     @test call(u) == 0
                     @test value[] ≈ prepare_query(k, b, :sampler)(u) rtol = 1e-13
                     # The packed point must match the runtime layout (_ppl_check_packed).

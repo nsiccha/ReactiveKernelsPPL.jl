@@ -2,11 +2,13 @@
 # decision `0iahc5y`). As `jax_source(built, plan)` does for JAX, the program
 # is translated over the sampler boundary (`_query_have`) and the data stay
 # inputs, so one source serves every binding of the program. An entry takes the
-# model's own data names. What the binding derives from them, the data-only
-# definitions it evaluates, and the likelihoods' data-only normalizer sums,
-# which native preparation folds, are computed in the graph by the
-# `want = :data` entry, once per data set, and every other entry takes them as
-# inputs.
+# model's own data names. The split into a once-per-data-set preparation entry
+# (`want = :data`) and parameter-dependent entries delegates to
+# `ReactiveKernels.cpp_data_split` (snag `cpp-entry-gradie-35444b0c`, decision
+# `07f4ibi`): binding-derived values (`keep`) plus data-only arrays and looped
+# values across the graph (including submodels, called kernels, likelihood
+# normalizer sums and Dirichlet prior terms) are prepared once per data set and
+# taken as constant inputs by every other entry.
 
 """
     cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable,
@@ -36,17 +38,16 @@ run-time values: a declared array `b[1:K]` reads `K` from its argument, and the
 length of `unconstrained` must be the layout's total for that data, else the
 entry returns status 2, the length error, as native evaluation throws.
 
-What binding computes from the data, the model's data-only definitions such as
-`lnrm = log(sum(cases) / length(cases))`, every entry takes as inputs too,
-after the data. So does the data-only part of a likelihood's log density that
-native preparation folds to one constant: a count law's (Poisson, binomial,
-negative binomial: the sum of `-loggamma(y + 1)` and the like) or the
-`lognormalizer` sum of a law whose `observation_logdensity_split` holds, such
-as LogNormal. It comes after those, under its generated name such as
-`_ppl_lnorm_y_resp`. The data entry, `want = :data`,
-computes them all in the graph from the data alone: call it once per data set
-and pass what it returns to the other entries, which then compute only what
-reads the parameters. A model with neither has no data entry.
+What binding computes from the data (data-only definitions such as
+`lnrm = log(sum(cases) / length(cases))`, presence masks, plate extents and
+response ranges) and every data-only array or looped value that
+`ReactiveKernels.cpp_data_split` prepares from the graph — including likelihood
+normalizer sums, Dirichlet prior terms, and basis matrices or index arrays
+computed inside submodels and called kernels — are computed once per data set by
+the data entry (`want = :data`). Every other entry takes them as constant inputs
+after the data, in the split's order. Call `want = :data` once per data set and
+pass what it returns to the other entries, which then compute only what reads
+the parameters. A model with nothing to prepare has no data entry.
 
 `have` cuts the program: it names values of the program the entry takes as
 given instead of computing them, such as a parameter, a definition or a
@@ -147,21 +148,24 @@ The data of the binding `plan` as one record, as the entries of
 [`cpp_source`](@ref) and [`entry_kernel`](@ref) take them: a `NamedTuple` of
 the model's data under the names the model reads them, in sorted order, then
 what binding computed from them (data-only definitions, presence masks, plate
-extents and response ranges), in sorted order, then the data-only normalizer
-sums of the model's likelihoods, in sorted order. These are the inputs
-`cpp_header` declares after `unconstrained`, in its order. `derived = false`
-leaves out what binding computed and the normalizer sums: the record the data
-entry (`want = :data`) takes.
+extents and response ranges), in sorted order, then any further data-only arrays
+and looped values prepared by `ReactiveKernels.cpp_data_split` (such as
+likelihood normalizer sums, Dirichlet prior terms, and basis matrices inside
+submodels or called kernels), in the split's deterministic order. These are the
+inputs `cpp_header` declares after `unconstrained`, in its order.
+`derived = false` leaves out the prepared values: the record the data entry
+(`want = :data`) takes.
 
 `plan` is a bound plan, a model bound to its data, or a model with nothing to
-bind, as for `cpp_source`. The values are the binding's. A normalizer sum is a
-value of the program, not of the binding: its value is the one native
-preparation folds (`prepare_query`), on `built`, the `build_kernel` output of
-the program. Without `built`, a model whose program has a normalizer sum is
-built (a retained `@rkppl` model reuses its last build); pass the build you
-already have to skip that. Values from another binding of the same program
-form that binding's record, so one kernel or C++ entry serves both. Integer
-parameters are refused, as `cpp_source` refuses them.
+bind, as for `cpp_source`. Raw data and binding-derived values come from the
+binding; values prepared by `ReactiveKernels.cpp_data_split` outside the
+binding are evaluated on the split's data kernel from `built`, the
+`build_kernel` output of the program. Without `built`, `derived = true` builds
+the program (a retained `@rkppl` model reuses its last build); pass the build
+you already have to skip that. `derived = false` does not build. Values from
+another binding of the same program form that binding's record, so one kernel
+or C++ entry serves both. Integer parameters are refused, as `cpp_source`
+refuses them.
 """
 entry_data(m::_PlanSource; kwargs...) = entry_data(_bound_plan(m); kwargs...)
 entry_data(built::NamedTuple, m::_PlanSource; kwargs...) =
@@ -169,50 +173,60 @@ entry_data(built::NamedTuple, m::_PlanSource; kwargs...) =
 function entry_data(plan::StructuralPlan; derived::Bool = true)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] entry_data requires a bound plan (bind_data first)"))
-    derived && _emits_normalizer(plan) &&
-        return entry_data(_build_kernel_private(plan), plan)
-    inputs, computed = _cpp_boundary(plan, _query_have(plan))
-    _entry_record(nothing, plan, inputs, computed, derived)
+    derived && return entry_data(_build_kernel_private(plan), plan; derived = true)
+    inputs, _ = _cpp_boundary(plan, _query_have(plan))
+    _entry_raw_record(plan, inputs)
 end
 function entry_data(built::NamedTuple, plan::StructuralPlan; derived::Bool = true)
-    built, _, inputs, computed = _entry_boundary(built, plan, "entry_data")
-    _entry_record(built, plan, inputs, computed, derived)
+    built = _binding_build(built, plan)
+    isbound(plan) || throw(ContractValidationError(
+        "[cpp] entry_data requires a bound plan (bind_data first)"))
+    _check_built_program(built, plan)
+    if !derived
+        inputs, _ = _cpp_boundary(plan, _query_have(plan))
+        return _entry_raw_record(plan, inputs)
+    end
+    ReactiveKernels._translate_in_latest_world(NamedTuple) do
+        _, split, inputs = _entry_split(built, plan, "entry_data")
+        _entry_split_record(split, plan, inputs)
+    end
 end
 
-# The record of `inputs` and, with `derived`, the `computed` ports: the
-# binding's values, and native preparation's of a normalizer sum, which the
-# binding does not hold, on `built`.
-function _entry_record(built, plan, inputs, computed, derived)
+function _entry_raw_record(plan::StructuralPlan, inputs)
     raw = [p for p in inputs if first(p) !== :unconstrained]
-    ports = Symbol[first.(raw); derived ? computed : Symbol[]]
-    names = Symbol[last.(raw); derived ? computed : Symbol[]]
     bound = _query_bound(plan)
-    sums = Symbol[p for p in ports if !haskey(bound, p)]
-    folded = Dict{Symbol,Any}(zip(sums, _folded_values(built, plan, sums)))
-    NamedTuple{Tuple(names)}(Tuple(haskey(bound, p) ? bound[p] : folded[p] for p in ports))
+    NamedTuple{Tuple(last.(raw))}(Tuple(bound[first(p)] for p in raw))
 end
 
-# The values preparation folds the data-only `names` to, at the binding's
-# data. They read no parameter, so any point of the layout's length gives them.
+# The record of `inputs` and `split.prepared`: raw data and binding-derived
+# values from the binding, and any further prepared values evaluated once on
+# `split.data` (which covers graph-internal values such as submodel basis
+# matrices that are not top-level ports of `built.spec`).
+function _entry_split_record(split, plan::StructuralPlan, inputs)
+    raw = [p for p in inputs if first(p) !== :unconstrained]
+    bound = _query_bound(plan)
+    prepared = split.prepared
+    computed = Dict{Symbol,Any}()
+    if split.data !== nothing && any(p -> !haskey(bound, p), prepared)
+        raw_values = Tuple(bound[first(p)] for p in raw)
+        df = ReactiveKernels.prepare(split.data)
+        values = Base.invokelatest(df, raw_values...)
+        vals = length(prepared) == 1 ? (values,) : values
+        for (p, v) in zip(prepared, vals)
+            haskey(bound, p) || (computed[p] = v)
+        end
+    end
+    ports = Symbol[first.(raw); prepared]
+    names = Symbol[last.(raw); prepared]
+    NamedTuple{Tuple(names)}(Tuple(haskey(bound, p) ? bound[p] : computed[p] for p in ports))
+end
+
+# The values preparation folds the `names` to, at the binding's data. Used for
+# untyped caller-supplied `have` cuts to obtain their C-ABI types.
 _folded_values(built, plan, names) = isempty(names) ? () : let
     q = prepare_query(built, plan, Tuple(names))
     value = Base.invokelatest(q, zeros(built.layout.total))
     length(names) == 1 ? (value,) : value
-end
-
-# Whether the program `plan` generates sums a likelihood's normalizer
-# (`_normalizer_names`), so that its record needs the program's build.
-function _emits_normalizer(plan::StructuralPlan)
-    names = Set{Symbol}(n for r in plan.responses for n in _normalizer_names(r.label))
-    !isempty(names) && _assigns_any(kernel_expr(plan, assign_layout(plan)), names)
-end
-_assigns_any(x, names) = false
-function _assigns_any(ex::Expr, names)
-    if ex.head === :(=)
-        lhs = Meta.isexpr(ex.args[1], :(::)) ? ex.args[1].args[1] : ex.args[1]
-        lhs in names && return true
-    end
-    any(a -> _assigns_any(a, names), ex.args)
 end
 
 """
@@ -226,9 +240,9 @@ are `unconstrained`, the packed unconstrained parameters in the order of
 a value of the program by name, or a tuple or named tuple of those. The
 outputs are their ports, in that order (`workflow_wants(:sampler)` for
 `:sampler`). `want = :data` is the data entry: its only input is the record of
-the data alone (`entry_data(plan; derived = false)`), and it returns what
-binding computes from them and the likelihoods' normalizer sums, in
-`entry_data`'s order.
+the data alone (`entry_data(plan; derived = false)`), and it returns what the
+data entry prepares (`ReactiveKernels.cpp_data_split`), in `entry_data`'s
+order.
 
 The kernel reads each datum from the record by its name, and the record is a
 run-time input, so one kernel serves every data set of the program, as one
@@ -256,19 +270,23 @@ entry_kernel(built::NamedTuple, m::_PlanSource; kwargs...) =
     entry_kernel(built, _bound_plan(m); kwargs...)
 function entry_kernel(built::NamedTuple, plan::StructuralPlan; want = :sampler,
                       record::Symbol = :data, have = ())
-    _, spec, inputs, derived = _entry_boundary(built, plan, "entry_kernel")
-    haskey(getfield(spec, :ports), record) && throw(ContractValidationError(
-        "[cpp] the program has a value `$record`, the name of the data record's input; " *
-        "name the record another way with `record`"))
-    given = _entry_given(spec, inputs, derived, want, have)
-    have, wants, _ = _entry_selection(plan, spec, inputs, derived, want, given)
-    # Each datum by the caller's name, each derived value by its own; the
-    # given values stay inputs of their own.
-    labels = Dict{Symbol,Symbol}(inputs)
-    fields = [get(labels, port, port) => port for port in have
-              if port !== :unconstrained && !(port in given)]
-    k = ReactiveKernels.extract(spec; have, want = Tuple(first.(wants)))
-    ReactiveKernels.record_input(k, record => fields)
+    ReactiveKernels._translate_in_latest_world(ReactiveKernels.KernelSpec) do
+        _, split, inputs = _entry_split(built, plan, "entry_kernel")
+        prepared = split.prepared
+        haskey(getfield(split.varying, :ports), record) && throw(ContractValidationError(
+            "[cpp] the program has a value `$record`, the name of the data record's input; " *
+            "name the record another way with `record`"))
+        given = _entry_given(split.varying, inputs, prepared, want, have)
+        spec, entry_have, wants, _ = _entry_selection(plan, split, inputs, want, given)
+        # Each datum by the caller's name, each prepared value by its own; the
+        # given values stay inputs of their own.
+        labels = Dict{Symbol,Symbol}(inputs)
+        fields = [get(labels, port, port) => port for port in entry_have
+                  if port !== :unconstrained && !(port in given)]
+        k = want === :data ? spec :
+            ReactiveKernels.extract(spec; have = entry_have, want = Tuple(first.(wants)))
+        ReactiveKernels.record_input(k, record => fields)
+    end
 end
 
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
@@ -277,8 +295,8 @@ end
 # definition the graph computes), and the observed value of a conditioned
 # declaration `y` as `_rkppl_conditioned_y`. `derived` are the ports binding
 # computes from the data: data-only definitions, presence masks, plate extents
-# and response ranges. Frozen values stay inputs by their own names: they come
-# from another binding. `_entry_boundary` adds the normalizer sums.
+# and response ranges (passed as `keep` to `ReactiveKernels.cpp_data_split`).
+# Frozen values stay inputs by their own names: they come from another binding.
 function _cpp_boundary(plan::StructuralPlan, base)
     exprs, _ = _definition_exprs(plan)
     frozen = Set{Symbol}(keys(plan.frozen.values))
@@ -343,35 +361,39 @@ end
 # the entry, its inputs and outputs named by the caller's names, the types of
 # its inputs, and the gradient ports.
 function _cpp_entry_plan(built, plan, want, gradient, have)
-    built, spec, inputs, derived = _entry_boundary(built, plan, "cpp_source")
-    given = _entry_given(spec, inputs, derived, want, have)
+    built, split, inputs = _entry_split(built, plan, "cpp_source")
+    prepared = split.prepared
+    given = _entry_given(split.varying, inputs, prepared, want, have)
     # RK's own reading of `gradient`: a name or a tuple of names, none twice.
     ports = ReactiveKernels._cpp_gradient_ports(gradient)
-    _cpp_check_gradient(ports, want, inputs, derived)
-    data = _query_bound(plan)
-    types = merge((; unconstrained = Vector{Float64}),
-                  NamedTuple{keys(data)}(map(typeof, Tuple(data))))
-    have, wants, p = _entry_selection(plan, spec, inputs, derived, want, given)
-    # A normalizer sum has no binding value: its port declares its type.
-    input_types = Any[haskey(types, v.name) ? types[v.name] : _declared_type(v) for v in p.have]
-    # The entry's C names are the caller's: the model's data names, the
-    # selection's names for the output record, and the given values' names.
-    labels = Dict{Symbol,Symbol}(inputs)
-    # `plan` keeps one input per value asked for, in order, under the value's
-    # own name: a given value reached through an alias (`sigma`, a submodel's
-    # return `sigma.scale`) arrives under its alias class's name. A given
-    # value's port takes its declared type when concrete, else the type the
-    # caller passes its value as (`_entry_type`), which one native evaluation
-    # gives, as it gives `entry_data` the normalizer sums.
-    length(p.have) == length(have) || throw(ContractValidationError("[cpp] `have` " *
+    _cpp_check_gradient(ports, want, inputs, prepared)
+    _, entry_have, wants, p = _entry_selection(plan, split, inputs, want, given)
+    length(p.have) == length(entry_have) || throw(ContractValidationError("[cpp] `have` " *
         "names a value the entry already takes as another input; name each value once"))
-    slots = [i for (i, nm) in enumerate(have) if nm in given]
+    # Input types come from `split.types` for data and prepared ports; a given
+    # value's port takes its declared type when concrete, else the C-ABI type of
+    # its value (`_entry_type`), which one native evaluation gives.
+    stypes = split.types
+    input_types = Any[
+        haskey(stypes, nm) ? stypes[nm] :
+        haskey(stypes, v.name) ? stypes[v.name] : _declared_type(v)
+        for (nm, v) in zip(entry_have, p.have)]
+    # The entry's C names are the caller's: the model's data names, the
+    # prepared values' names, the given values' names, and the selection's
+    # names for the output record. `plan` keeps one input per value asked for,
+    # in order, under the value's own name: a given value reached through an
+    # alias (`sigma`, a submodel's return `sigma.scale`) arrives under its
+    # alias class's name and is relabeled back to `have`'s name.
+    labels = Dict{Symbol,Symbol}(inputs)
+    slots = [i for (i, nm) in enumerate(entry_have) if nm in given]
     untyped = [i for i in slots if !isconcretetype(input_types[i])]
-    for (i, value) in zip(untyped, _folded_values(built, plan, [have[i] for i in untyped]))
+    for (i, value) in zip(untyped, _folded_values(built, plan, [entry_have[i] for i in untyped]))
         input_types[i] = _entry_type(value)
     end
-    for i in slots
-        labels[p.have[i].name] = have[i]
+    for (nm, v) in zip(entry_have, p.have)
+        if (nm in prepared || nm in given) && v.name !== nm
+            labels[v.name] = nm
+        end
     end
     outputs = Dict{Symbol,Symbol}(wants)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
@@ -380,16 +402,61 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     entry, input_types, ports
 end
 
-# The build of a bound `plan` and the entries' boundary over it
-# (`_cpp_boundary`), checked as every entry checks it; `what` names the caller
-# in the refusal of an unbound plan.
-function _entry_boundary(built, plan, what)
+# The build of a bound `plan` and its model-wide data-versus-varying split
+# (`ReactiveKernels.cpp_data_split`) around the sampler boundary, checked as
+# every entry checks it; `what` names the caller in the refusal of an unbound
+# plan. Deriving the split once against `:sampler` keeps `want = :data`,
+# `entry_data`, `entry_kernel`, `:sampler`, `:prior`, `:likelihood`,
+# `:log_jacobian` and auxiliary wants on one consistent data boundary.
+function _entry_split(built, plan, what)
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] $what requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    inputs, derived = _cpp_boundary(plan, _query_have(plan))
-    built, built.spec, inputs, [derived; _entry_normalizers(built.spec, plan)]
+    inputs, keep = _cpp_boundary(plan, _query_have(plan))
+    spec = built.spec
+    data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
+    base_have = Tuple(first(p) for p in inputs)
+    # A binding-derived value the graph cannot compute from the data (the
+    # presence mask of a response with missing entries) has no C++ entry yet,
+    # also for the entries that read it.
+    if !isempty(keep)
+        try
+            _absent_refusal(plan, spec, data_inputs, Tuple(keep)) do
+                ReactiveKernels.plan(spec; have = data_inputs, want = Tuple(keep))
+            end
+        catch e
+            e isa ReactiveKernels.PlanningError || rethrow()
+            missing_ = [d for d in keep if !_cpp_plans(spec, data_inputs, d)]
+            throw(ContractValidationError("[cpp] the program cannot compute " *
+                join(("`$d`" for d in missing_), ", ") * " from the data in the graph, " *
+                "so it has no C++ entry yet; binding computes it on the host"))
+        end
+    end
+    bound = _query_bound(plan)
+    base_types = NamedTuple{base_have}(Tuple(
+        p === :unconstrained ? Vector{Float64} : typeof(bound[p]) for p in base_have))
+    split = if isempty(data_inputs)
+        if isempty(keep)
+            (; data = nothing, varying = spec, prepared = Symbol[], types = base_types)
+        else
+            kept = Tuple(keep)
+            kept_types = NamedTuple{kept}(Tuple(_entry_type(bound[k]) for k in kept))
+            (; data = ReactiveKernels.extract(spec; have = (), want = kept),
+               varying = spec, prepared = copy(keep),
+               types = merge(base_types, kept_types))
+        end
+    else
+        _absent_refusal(plan, spec, base_have, (workflow_wants(:sampler),)) do
+            ReactiveKernels.cpp_data_split(spec;
+                data = data_inputs,
+                have = base_have,
+                want = workflow_wants(:sampler),
+                types = base_types,
+                keep = Tuple(keep))
+        end
+    end
+    built, split, inputs
 end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
@@ -400,17 +467,6 @@ _declared_type(::ReactiveKernels.Value{T}) where {T} = T
 _entry_type(x) = typeof(x)
 _entry_type(::AbstractArray{T,N}) where {T,N} = Array{T,N}
 _entry_type(x::Tuple) = Tuple{map(_entry_type, x)...}
-
-# The likelihoods' data-only normalizer sums the program computes
-# (`_normalizer_names`), sorted: native preparation folds them to constants,
-# so the entries take them as inputs, after what binding computes, and the
-# data entry computes them once per data set. Each reads the response and its
-# trials and weights, which are data (`weighted` refuses a weight that is not).
-function _entry_normalizers(spec, plan::StructuralPlan)
-    ports = getfield(spec, :ports)
-    sort!(Symbol[n for r in plan.responses for n in _normalizer_names(r.label)
-                 if haskey(ports, n)])
-end
 
 # The values a cut's caller gives (`have`), checked against the entries'
 # boundary: the data, under their ports' names and the caller's, and what the
@@ -447,39 +503,25 @@ function _given_values(what, spec, taken, have)
     given
 end
 
-# An entry's HAVE ports, its WANT (port => name in an output record) and RK's
+# An entry's spec, HAVE ports, WANT (port => name in an output record) and RK's
 # plan of the cut, refused as every entry refuses it.
-function _entry_selection(plan, spec, inputs, derived, want, given = ())
+function _entry_selection(plan, split, inputs, want, given = ())
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
-    # The data entry's cut: every derived input from the data alone. A derived
-    # input the graph cannot compute from the data (the presence mask of a
-    # response with missing entries) has no C++ entry yet, also for the
-    # entries that read it.
-    if !isempty(derived)
-        try
-            _absent_refusal(plan, spec, data_inputs, Tuple(derived)) do
-                ReactiveKernels.plan(spec; have = data_inputs, want = Tuple(derived))
-            end
-        catch e
-            e isa ReactiveKernels.PlanningError || rethrow()
-            missing_ = [d for d in derived if !_cpp_plans(spec, data_inputs, d)]
-            throw(ContractValidationError("[cpp] the program cannot compute " *
-                join(("`$d`" for d in missing_), ", ") * " from the data in the graph, " *
-                "so it has no C++ entry yet; binding computes it on the host"))
-        end
-    end
+    prepared = split.prepared
     if want === :data
-        isempty(derived) && throw(ContractValidationError("[cpp] this model computes " *
+        split.data === nothing && throw(ContractValidationError("[cpp] this model computes " *
             "nothing from its data before its entries: they take the data as given, " *
             "so it has no `want = :data` entry"))
-        have, wants = data_inputs, [d => d for d in derived]
+        spec = split.data
+        have, wants = data_inputs, [d => d for d in prepared]
     else
-        have, wants = (first.(inputs)..., derived..., given...), _cpp_wants(want)
+        spec = split.varying
+        have, wants = (first.(inputs)..., prepared..., given...), _cpp_wants(want)
     end
     p = _absent_refusal(plan, spec, have, Tuple(first.(wants))) do
         ReactiveKernels.plan(spec; have, want = Tuple(first.(wants)))
     end
-    have, wants, p
+    spec, have, wants, p
 end
 
 # A gradient entry differentiates with respect to the packed parameters. The

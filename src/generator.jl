@@ -4767,12 +4767,11 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
-# C++ entries take the folded normalizers as named inputs in sorted order
-# (`_entry_normalizers`). Preserve the published binomial-coefficient field
-# for exactly the inputs that previously used a whole-vector reduction.
+# C++ entries prepare these data-only normalizer sums once per data set through
+# `ReactiveKernels.cpp_data_split`. Preserve the published binomial-coefficient
+# field for exactly the inputs that previously used a whole-vector reduction.
 _normalizer_name(label) = Symbol(:_ppl_lnorm_, label)
 _lchoose_name(label) = Symbol(:_ppl_lchoose_, label)
-_normalizer_names(label) = (_normalizer_name(label), _lchoose_name(label))
 
 # Called only for split likelihoods. A scalar trial count or one per row,
 # with a matching vector of logits, used the lchoose field. A singleton

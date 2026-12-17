@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.60
+
+- C++ export uses `ReactiveKernels.cpp_data_split` to find work that depends
+  only on data, including work inside submodels and called kernels. The data
+  entry prepares basis matrices, frequency and index arrays, group counts such
+  as `length(levels(g))`, Dirichlet terms and likelihood normalizer sums once
+  per data set. The sampler, its gradient and other entries take the prepared
+  values as constant inputs.
+- **Breaking:** Regenerate C headers and bindings together. Models with
+  these values can now have a `want = :data` entry and additional fields in
+  `entry_data` and C signatures. After the values computed at binding,
+  prepared fields follow the graph order from `cpp_data_split`. Call the data
+  entry once per data set and pass its results to the other entries.
+- `entry_data(plan)` now builds the program, reusing the private build on
+  retained `@rkppl` models. Pass `entry_data(built, plan)` to use an existing
+  build or `derived = false` to get the raw data without building.
+
 ## 0.2.59
 
 `prepare_generated(bound, names)` now checks for sampling declarations only

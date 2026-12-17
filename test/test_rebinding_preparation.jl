@@ -682,9 +682,10 @@ end
     end
     p1 = poiss(; x = [0.1, -0.2, 0.3]) | (; y = [1, 3, 2])
     p2 = poiss(; x = [-0.4, 0.5, 0.0, 0.2]) | (; y = [0, 4, 1, 2])
-    @test PPL._emits_normalizer(p1)
     d1 = PPL.entry_data(p1)
     d2 = PPL.entry_data(p2)
+    @test haskey(d1, :_ppl_lnorm_y_resp)
+    @test haskey(d2, :_ppl_lnorm_y_resp)
     @test poiss.builds.entry !== nothing
     @test isempty(poiss.builds.entry.public_graphs)
     @test poiss.builds.entry.spec.graph.version == poiss.builds.entry.version

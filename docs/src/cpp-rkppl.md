@@ -81,8 +81,9 @@ law `exp(u)`, and a simplex, `w ~ Dirichlet(alpha)` (ReactiveKernelsPPL
 (`simplex_constrain`, ReactiveKernelsPPL 0.1.377 and later). Each comes with
 its log Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program
 samples therefore maps onto `unconstrained` by its coordinate names. A
-simplex's density calls `loggamma`, whose rules need the Boost headers
+simplex's data entry calls `loggamma` and needs the Boost headers
 ([C++ source](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp)).
+The density takes the prepared terms.
 
 An ordered vector, `c ~ Ordered(Normal(0, 2), n)` (ReactiveKernelsPPL 0.1.371
 and later), is Stan's ordered transform too: `c[1] = u[1]` and
@@ -108,16 +109,16 @@ as in Julia.
 
 ## The data entry
 
-What binding computes from the data alone, the model's data-only definitions
-such as `lnrm`, and each likelihood's data-only normalizer, such as
-`_ppl_lnorm_y_resp` (ReactiveKernelsPPL 0.1.385 and later), every other entry
-takes as input. The entry `want = :data` computes them in C++: call it once
-per data set, and pass its results to the entries that read the parameters.
-A model with neither has no data entry, and `want = :data` is refused.
-Positions the model computes from the data, such as `1:n` in `z[1:n]`, are
-among these values: the data entry returns each as the vector of its
-positions, as binding holds it, and the other entries take it so. A data
-entry that computes more than one value returns them in a record
+From RKPPL 0.2.60, [`ReactiveKernels.cpp_data_split`](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-data-split)
+finds the data-only work that feeds `:sampler`.
+Call `want = :data` once per data set and pass its outputs to the other
+entries as constant inputs. Along with binding-derived values such as
+`lnrm` and integer positions `1:n`, it prepares likelihood normalizers
+(`_ppl_lnorm_y_resp`), Dirichlet terms, group counts, and basis or index
+arrays computed inside submodels and called kernels. Regenerate headers and
+bindings together when upgrading, as these fields follow graph order.
+A model with nothing to prepare refuses `want = :data`.
+Multiple prepared values return in a record
 ([Aggregate C records](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-aggregate)).
 
 ## Gradients
@@ -195,11 +196,10 @@ native evaluation.
 ## The entries in Julia
 
 `entry_data(plan)` is a binding's data as the entries take them, one named
-tuple in the order `cpp_header` declares them after `unconstrained`, with what
-binding computed and the normalizers last; `derived = false` leaves those out
-(ReactiveKernelsPPL 0.1.380 and later). `entry_kernel(built, plan; want)` is
-the cut `cpp_entry` translates, as a kernel of `unconstrained` and that
-record:
+tuple in `cpp_header`'s order after `unconstrained`, with prepared values last.
+Use `entry_data(built, plan)` to reuse a build or `derived = false` to get
+only raw data without building. `entry_kernel(built, plan; want)` is the cut
+`cpp_entry` translates, as a kernel of `unconstrained` and that record.
 
 ```@example cppppl
 data = entry_data(bound)
