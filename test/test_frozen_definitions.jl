@@ -61,12 +61,21 @@ end
     own = build_kernel(design; cache)
     @test own.program == built.program
     prior = sum(logpdf.(Normal.(x, 0.8), u))
+    weights = (prior = 1, likelihood = 2)
+    revision = ReactiveKernels.kernel_revision(built.spec)
     for current in (x, -x, x)
         b = bind_data(design, (; x_fit = current, y))
-        score = prior + sum(logpdf.(Normal.(u .+ current, 0.7), y))
+        likelihood = sum(logpdf.(Normal.(u .+ current, 0.7), y))
+        score = prior + likelihood
         for graph in (built, own)
             @test _fz_eval(prepare_query(graph, b, (:prior_x, :m)), u) == (current, x)
             @test _fz_eval(prepare_query(graph, b, :sampler), u) ≈ score atol = 1e-12
+            weighted = _fz_eval(prepare_query(graph, b, weights), u)
+            @test weighted ≈ prior + 2likelihood atol = 1e-12
+            derivative = prepare_query_ad(prepare_ad, graph, b, weights, _FZ_BACKEND, u)
+            value, gradient = ad_value_and_gradient(derivative, u)
+            @test value ≈ weighted atol = 1e-12
+            @test gradient ≈ (x .- u) ./ 0.8^2 .+ 2 .* (y .- u .- current) ./ 0.7^2 atol = 1e-12
         end
         @test _fz_direct(own, b, u, :posterior) ≈ score atol = 1e-12
         @test frozen_values(b, :m).values.m == x
@@ -79,10 +88,14 @@ end
         entry = prepare(entry_kernel(built, b))
         @test Base.invokelatest(entry, u, entry_data(built, b)) ≈ score atol = 1e-12
     end
+    @test ReactiveKernels.kernel_revision(built.spec) == revision
     changed = (; x_fit = -x, y)
     b = bind_data(design, changed)
     runtime = prepare_query(built, b, (:prior_x, :m); inputs = (:x_fit,))
     @test Base.invokelatest(runtime, u, 2x) == (2x, x)
+    weighted_runtime = prepare_query(built, b, weights; inputs = (:x_fit,))
+    @test Base.invokelatest(weighted_runtime, u, 2x) ≈
+        prior + 2sum(logpdf.(Normal.(u .+ 2x, 0.7), y)) atol = 1e-12
     selected = select_factors(density_factors(built, b); kind = :prior)
     @test _fz_eval(prepare_query(built, b, selected; u0 = u), u) ≈ prior atol = 1e-12
     @test "m" in first.(jax_source(built, b).functions[1].inputs)
@@ -94,6 +107,7 @@ end
     ReactiveKernels.input_check!(built.spec, :unconstrained, _fz_check_three, :unconstrained)
     @test _fz_eval(prepare_query(built, fit, (:m,)), u) == x
     @test _fz_refused(() -> prepare_query(built, design, :sampler), "discard edits")
+    @test _fz_refused(() -> prepare_query(built, design, weights), "discard edits")
 end
 
 @testset "frozen definitions: aliases downstream of the saved name" begin
