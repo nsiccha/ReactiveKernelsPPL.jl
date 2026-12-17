@@ -801,6 +801,7 @@ end
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selection::FactorSelection, backend, exemplars...; on_error = nothing,
         locality = :error, coordinates = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     plan = _factor_integer_plan(built, plan, selection.catalogue)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
@@ -831,6 +832,7 @@ Single-selection calls retain their bound-program validation.
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selections::AbstractVector{<:FactorSelection}, backend, exemplars...;
         on_error = nothing, locality = :error, coordinates = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
     u0 = _query_exemplar(built.layout, last(exemplars))

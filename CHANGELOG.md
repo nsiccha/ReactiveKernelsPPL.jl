@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.60
+
+Preparing a gradient now refuses an AD backend that calls the model with
+numbers of its own, such as dual or tracked numbers, with an `ArgumentError`
+that names the backend and one that works. Before, `prepare_sampler` returned
+a query and its first gradient call threw a `MethodError` of an internal
+check. This holds for every function that prepares a gradient from a backend:
+the sampler, query, cell, partition, cell-factor, Gibbs and SMC window
+preparations, and both parts of a `SecondOrder`. `AutoEnzyme` and
+finite-difference backends work as before. To check a reverse-mode gradient
+independently, prepare a second one with `AutoEnzyme(; mode = Enzyme.Forward)`.
+
 ## 0.2.59
 
 `prepare_generated(bound, names)` now checks for sampling declarations only

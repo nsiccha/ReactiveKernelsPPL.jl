@@ -303,6 +303,7 @@ at preparation and always form a vector, including a single reduction.
 function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int}, backend, exemplars...;
         cell0::Int = 1, term0::Int = 1)
+    _check_gradient_backend(:prepare_cell_factor_ad, backend)
     _check_compact_cell_indices(base0, indices0, indices0, f.layout.total)
     _check_cell_local_selection(f.shared, indices0)
     shared_values = Base.invokelatest(_refresh_cell_shared!, f.shared, base0)
