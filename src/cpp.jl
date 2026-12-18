@@ -329,43 +329,17 @@ end
 # and response ranges (passed as `keep` to `ReactiveKernels.cpp_data_split`).
 # Frozen values stay inputs by their own names: they come from another binding.
 function _cpp_boundary(plan::StructuralPlan, base)
-    exprs, _ = _definition_exprs(plan)
-    frozen = Set{Symbol}(keys(plan.frozen.values))
-    conditioned = _conditioned_inputs(plan)
-    internal = Set{Symbol}(_observed_mask_name(nm) for nm in base)
-    for (_, iterator) in _value_plate_iterators(plan)
-        push!(internal, _value_extent_input(iterator))
-    end
-    for r in plan.responses
-        _response_indexed_range(r) && push!(internal, _response_range_input(r.label))
-    end
-    inputs = Pair{Symbol,Symbol}[]
-    derived = Symbol[]
-    for nm in base
-        str = String(nm)
-        authored = startswith(str, "_rkppl_value_") ? Symbol(chopprefix(str, "_rkppl_value_")) :
-            startswith(str, "_rkppl_conditioned_") ? Symbol(chopprefix(str, "_rkppl_conditioned_")) :
-            nothing
-        if nm === :unconstrained || nm in frozen
-            push!(inputs, nm => nm)
-        elseif nm === :_ppl_discrete
-            throw(ContractValidationError("[cpp] a model with integer parameters has no " *
-                "C++ entry yet; its continuous parameters' queries do (`prepare_query`)"))
-        elseif authored !== nothing && startswith(str, "_rkppl_value_") &&
-                _is_bound_value_call(get(exprs, authored, nothing))
-            push!(inputs, nm => authored)
-        elseif authored !== nothing && authored in conditioned &&
-                _conditioned_input(authored) === nm && !(authored in base)
-            push!(inputs, nm => authored)
-        elseif haskey(exprs, nm)
-            # A bound value's own definition reads its copy above.
-            _is_bound_value_call(exprs[nm]) || push!(derived, nm)
-        elseif nm in internal
-            push!(derived, nm)
-        else
-            push!(inputs, nm => nm)
-        end
-    end
+    b = _data_boundary(plan, base)
+    :_ppl_discrete in b.parameters && throw(ContractValidationError(
+        "[cpp] a model with integer parameters has no " *
+        "C++ entry yet; its continuous parameters' queries do (`prepare_query`)"))
+    inputs = Pair{Symbol,Symbol}[
+        (nm => nm for nm in b.parameters)...,
+        (nm => nm for nm in b.frozen_inputs)...,
+        b.aliases...,
+        (nm => nm for nm in b.raw)...,
+    ]
+    derived = Symbol[b.definitions...; b.internal...]
     # `unconstrained` first, then the data by the names the caller passes,
     # then what the data entry computes, each in sorted order.
     sort!(inputs; by = p -> (first(p) !== :unconstrained, last(p)))
@@ -611,77 +585,6 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_check_slice_vector_ar
     ReactiveKernels._cpp_guard!(ctx, "rk_cpp::length($(a.code)) != $(k.code)", 1,
         "std::invalid_argument($message)")
     ReactiveKernels._CppValue("", Nothing)
-end
-
-# The simplex of `u[lo:hi]` and its log-Jacobian, Stan's transform step for
-# step as `_simplex_constrain_logjac_native!` (`layout.jl`) and `_JAX_SIMPLEX`
-# compute them: the log weights relative to the first into the result, their
-# `logsumexp` from the largest, then the simplex in place. Both are named
-# before the tuple reads them, so reading the tuple twice computes them once.
-function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_logjac_kernel), args)
-    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_simplex_constrain_logjac_kernel` takes three operands")
-    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
-    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
-        "the simplex transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
-    name(s) = ReactiveKernels._cpp_name!(ctx, s)
-    line(s) = ReactiveKernels._cpp_line!(ctx, s)
-    point, first, n, p, jac, total, top, r, j, w, z, l = name.((:simplex_point, :simplex_first,
-        :simplex_free, :simplex, :simplex_logjac, :simplex_total, :simplex_top, :simplex_log_norm,
-        :simplex_position, :simplex_step, :simplex_log_weight, :simplex_log_entry))
-    line("auto&& $point = $(u.code);")
-    line("const int64_t $first = $(lo.code);")
-    line("const int64_t $n = $(hi.code) - $first + 1;")
-    line("auto $p = rk_cpp::filled<double>($n + 1, 0.0);")
-    line("double $total = 0.0;")
-    line("double $top = 0.0;")
-    line("for (int64_t $j = 1; $j <= $n; ++$j) {")
-    line("  const double $w = rk_cpp::at($point, $first + $j - 1) / " *
-         "rk_cpp::sqrt(static_cast<double>($j) * static_cast<double>($j + 1));")
-    line("  $total += $w;")
-    line("  const double $z = -($total + static_cast<double>($j) * $w);")
-    ReactiveKernels._cpp_store!(ctx, p, "$j + 1", z)
-    line("  $top = std::max($top, $z);")
-    line("}")
-    line("double $r = 0.0;")
-    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
-    line("  $r += std::exp(rk_cpp::at($p, $j) - $top);")
-    line("}")
-    line("$r = $top + rk_cpp::log($r);")
-    line("double $jac = 0.5 * rk_cpp::log(static_cast<double>($n + 1));")
-    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
-    line("  const double $l = rk_cpp::at($p, $j) - $r;")
-    line("  $jac += $l;")
-    ReactiveKernels._cpp_store!(ctx, p, j, "std::exp($l)")
-    line("}")
-    ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
-end
-
-# The ordered vector of `u[lo:hi]`, step for step as `_ordered_constrain_native!`
-# (`layout.jl`) and `_JAX_ORDERED` compute it: `y[1] = u[lo]`, then
-# `y[i] = y[i - 1] + exp(u[lo + i - 1])`. Its length is read when the entry
-# runs, so one source serves every length, 0 and 1 included. The
-# log-Jacobian, `sum(u[lo + 1:hi])`, is the graph's own sum over the tail.
-function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ordered_constrain_kernel), args)
-    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ordered_constrain_kernel` takes three operands")
-    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
-    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
-        "the ordered transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
-    name(s) = ReactiveKernels._cpp_name!(ctx, s)
-    line(s) = ReactiveKernels._cpp_line!(ctx, s)
-    point, first, n, y, i = name.((:ordered_point, :ordered_first, :ordered_length,
-        :ordered, :ordered_position))
-    line("auto&& $point = $(u.code);")
-    line("const int64_t $first = $(lo.code);")
-    line("const int64_t $n = $(hi.code) - $first + 1;")
-    line("auto $y = rk_cpp::filled<double>($n, 0.0);")
-    line("if ($n >= 1) {")
-    ReactiveKernels._cpp_store!(ctx, y, "1", "rk_cpp::at($point, $first)")
-    line("}")
-    line("for (int64_t $i = 2; $i <= $n; ++$i) {")
-    ReactiveKernels._cpp_store!(ctx, y, i,
-        "rk_cpp::at($y, $i - 1) + std::exp(rk_cpp::at($point, $first + $i - 1))")
-    line("}")
-    ReactiveKernels._CppValue(y, Vector{Float64}, true)
 end
 
 # A plain numeric C++ input has neither missing values nor a level pool.

@@ -312,12 +312,11 @@ end
     # log-Jacobian, the simplex and ordered transforms, and an `MvNormal`
     # covariance's factor and solve. The density is measured on the kernel:
     # the query's own call returns its value through a world-age barrier
-    # (`SamplerQuery`), which boxes the number it returns. The simplex,
-    # ordered and `MvNormal` destinations are RKPPL's own `apply!!` methods
-    # (`src/mutating.jl`); simplex slices decompose from their `@traceable`
-    # sources into RK's own steps (a running sum, `hcat`, `permutedims`).
-    @test hasmethod(MutatingFunctions.apply!!, Tuple{Vector{Float64},
-        typeof(ReactiveKernelsPPL._ordered_constrain_kernel), Vector{Float64}, Int, Int})
+    # (`SamplerQuery`), which boxes the number it returns. The `MvNormal`
+    # destinations are RKPPL's own `apply!!` methods (`src/mutating.jl`);
+    # ordered, simplex and simplex slices decompose from their `@kernel` and
+    # `@traceable` sources into RK's own steps (`vcat`, `cumsum`, `hcat`,
+    # `permutedims`).
     for (label, plan) in _na_sampler_cases()
         # Simplex slices: see "simplex slices reuse their buffers" below.
         label in ("simplex columns", "simplex rows") && continue
