@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.72
+## 0.2.73
 
 A binding read through a module path is accepted as a bare additive term of a
 predictor, as it already was inside a call or through a definition:
@@ -24,6 +24,21 @@ predictor, as it already was inside a call or through a definition:
 `.- Tools.offset`, a leading `Tools.offset .+ …` and an array constant read
 whole. Such a term was refused with "not affine in data", although it reads no
 data.
+
+## 0.2.72
+
+`prepare_generated(bound[, names]; keyed = true)` is the keyed form of the
+generated query. It draws the generated `Normal` sites the selection reads
+inside the RK program, with ReactiveKernels' counter-based random numbers.
+`q(u, keys, position)` takes one `Int64` key per site, a vector of keys for a
+site directly inside one `@plate` (one per member), and the draw's `Int64`
+position. Entry `j` of a site is `location + scale * random_normal(k, j - 1)`
+with `k = random_fold(key, position)`. `q(U, keys, positions)` draws one
+column of coordinates per position. `keyed_sites(q)` lists the sites in key
+order. `cpp_source(q)`, `cpp_entry(q)` and `entry_data(q)` give its C++
+entry, which takes the keys and the position after the data. Any other law
+is refused when the query is prepared, naming the site and its law. So are
+sites of nested plates and recurrences. The RNG form is unchanged.
 
 ## 0.2.71
 

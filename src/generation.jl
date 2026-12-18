@@ -867,14 +867,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
                 "`$name` is not a generated response. Condition on it or declare a local parameter")
         end
     end
-    fitted = ast
-    fitted_scopes = scopes
     if !isempty(removed)
-        fitted = _map_program(st -> st in removed ? nothing : st, ast)
-        # A call whose value is generated keeps its scope in the fit where
-        # one of its sites is fitted.
-        dropped, kept = Set{Symbol}(names.generated), Set{Symbol}(names.fitted)
-        fitted_scopes = filter(s -> !(s.binding in dropped) || any(in(kept), values(s.locals)), scopes)
         setdiff!(inputs, intersect(omitted, site))
         setdiff!(observed, intersect(omitted, site))
     end
@@ -882,6 +875,23 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         _map_program(st -> get(roles.normalized, st, st), ast)
     source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
         names.generated, sites, readers, draws, names.fitted, names.unreached, scoped_edits)
+    fitted = ast
+    fitted_scopes = scopes
+    # A keyed lowering keeps the generated quantities its query reads, with
+    # their Normal draws in the graph (`_keyed_program`).
+    request = _keyed_request()
+    if request !== nothing
+        fitted, generated = _keyed_program(request, roles, ast, source)
+        dropped = setdiff(Set{Symbol}(names.generated), generated)
+        kept = union(Set{Symbol}(names.fitted), generated)
+        fitted_scopes = filter(s -> !(s.binding in dropped) || any(in(kept), values(s.locals)), scopes)
+    elseif !isempty(removed)
+        fitted = _map_program(st -> st in removed ? nothing : st, ast)
+        # A call whose value is generated keeps its scope in the fit where
+        # one of its sites is fitted.
+        dropped, kept = Set{Symbol}(names.generated), Set{Symbol}(names.fitted)
+        fitted_scopes = filter(s -> !(s.binding in dropped) || any(in(kept), values(s.locals)), scopes)
+    end
     return fitted, source, fitted_scopes
 end
 
@@ -1510,6 +1520,41 @@ function _draw_plate_records!(expressions, cell, exports, cells)
     return rows
 end
 
+# The generated quantities a draw at a parameter value returns, by their
+# program names in statement order. A draw names a submodel call's sampled
+# locals by their author path, as the sampler's constrained draw does: the
+# call's name holds their record. A generated call that samples is returned
+# as that record, and a definition names its returned value where one is
+# wanted. With a `selection`, a name is one `authored_roles` lists as
+# generated, or the binding of a submodel call for everything generated in
+# it; `plan` lists them when a name is neither.
+function _generated_outputs(src::_DrawSource, selection, plan = nothing)
+    drawn = Set(src.generated_sites)
+    paths = _scope_name_paths(src.scopes)
+    roots = Set(s.binding for s in src.scopes if length(s.path) == 1)
+    records = Set{Symbol}(first(paths[n]) for n in drawn if haskey(paths, n))
+    outputs = [n for n in src.generated
+        if (haskey(paths, n) ? n in roots || n in drawn : !(n in records))]
+    selection === nothing && return outputs
+    # The program holds what the outputs read, so a quantity that is not
+    # asked for, and that none asked for reads, is neither drawn nor computed.
+    author = n -> get(paths, n, (n,))
+    dotted = n -> _draw_site_name(paths, n)
+    listed = Set{Symbol}(outputs)
+    for n in src.generated
+        haskey(paths, n) || !_internal_name(n) || continue
+        push!(listed, dotted(n), first(author(n)))
+    end
+    for name in selection
+        name in listed && continue
+        known = plan === nothing ? Symbol[] : authored_roles(plan).generated
+        throw(ArgumentError("`$name` is not a generated quantity of this model" *
+            (isempty(known) ? ", which has none" : "; it has `$(join(known, "`, `"))`")))
+    end
+    wanted = Set{Symbol}(selection)
+    return [n for n in outputs if n in wanted || first(author(n)) in wanted || dotted(n) in wanted]
+end
+
 # A native draw of the authored program. `:prior` draws every unobserved
 # sampled site jointly: the sampler's parameters and the sampled generated
 # quantities. `:generated` draws the generated quantities that activity
@@ -1557,37 +1602,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     # call; a repeated submodel returning a local directly can use the same
     # identifier for its return and for that local.
     paths = _scope_name_paths(src.scopes)
-    roots = Set(s.binding for s in src.scopes if length(s.path) == 1)
-    # A draw names a submodel call's sampled locals by their author path, as
-    # the sampler's constrained draw does: the call's name holds their record.
-    # A generated call that samples is returned as that record, and a
-    # definition names its returned value where one is wanted.
-    records = Set{Symbol}(first(paths[n]) for n in drawn if haskey(paths, n))
-    outputs = prior ? [n for n in order if n in sites] :
-        [n for n in src.generated
-            if (haskey(paths, n) ? n in roots || n in drawn : !(n in records))]
-    if selection !== nothing
-        # A name is one `authored_roles` lists as generated, or the binding of
-        # a submodel call for everything generated in it. The program holds
-        # what the outputs read, so a quantity that is not asked for, and that
-        # none asked for reads, is neither drawn nor computed.
-        author = n -> get(paths, n, (n,))
-        dotted = n -> _draw_site_name(paths, n)
-        listed = Set{Symbol}(outputs)
-        for n in src.generated
-            haskey(paths, n) || !_internal_name(n) || continue
-            push!(listed, dotted(n), first(author(n)))
-        end
-        for name in selection
-            name in listed && continue
-            known = authored_roles(plan).generated
-            throw(ArgumentError("`$name` is not a generated quantity of this model" *
-                (isempty(known) ? ", which has none" : "; it has `$(join(known, "`, `"))`")))
-        end
-        wanted = Set{Symbol}(selection)
-        outputs = [n for n in outputs
-            if n in wanted || first(author(n)) in wanted || dotted(n) in wanted]
-    end
+    outputs = prior ? [n for n in order if n in sites] : _generated_outputs(src, selection, plan)
     # At a parameter draw, the line that computes a generated quantity, and
     # the recurrence or the `@plate` cells that draw one, name it when they
     # fail (`_draw_failed`): by author path, as `authored_roles` lists it.
@@ -1810,15 +1825,33 @@ everything generated in it. `q(u, rng)` returns those, and draws and computes
 only what they read. A site whose law has no draw, such as one with an
 improper `Flat()` density, fails the draw that asks for it; a query that
 names neither it nor a quantity reading it does not ask.
+
+    prepare_generated(bound[, names]; keyed = true)
+
+Prepare the keyed form: the generated quantities' `Normal` draws are part of
+the RK graph, drawn with ReactiveKernels' counter-based random numbers, so
+the query batches over posterior draws and translates to C++. Call
+`q(u, keys, position)`. `keys` maps each site [`keyed_sites`](@ref) lists to
+an `Int64` key, or, for a site directly inside one `@plate`, to a vector of
+`Int64` keys indexed by the plate's index, one per member. `position` is the
+`Int64` number of the draw. A draw is a pure function of its key, the
+position and its entry: entry `j` (column-major, from 1) of a site's value
+`x ~ Normal(m, s)` or `x .~ Normal.(m, s)` is `m + s * z` with
+`z = random_normal(random_fold(key, position), j - 1)`. A member's key draws
+its member's value alone. A site whose law has no keyed draw, any law but
+`Normal`, is refused when the query is prepared, by its name and law; so are
+sites of nested plates and recurrences. See the docs page `generated-quantities`.
 """
-prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false) =
+prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false, keyed::Bool = false) =
+    keyed ? Base.invokelatest(_prepare_keyed, plan, nothing, with_logdensity) :
     Base.invokelatest(_prepare_draw, plan, Val(:generated); with_logdensity)
-prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false) =
+prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false, keyed::Bool = false) =
+    keyed ? Base.invokelatest(_prepare_keyed, plan, collect(Symbol, names), with_logdensity) :
     Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names), with_logdensity)
-prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false) =
-    prepare_generated(bind_data(bound); with_logdensity)
-prepare_generated(bound::RKPPLBoundModel, names; with_logdensity::Bool = false) =
-    prepare_generated(bind_data(bound), names; with_logdensity)
+prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false, keyed::Bool = false) =
+    prepare_generated(bind_data(bound); with_logdensity, keyed)
+prepare_generated(bound::RKPPLBoundModel, names; with_logdensity::Bool = false, keyed::Bool = false) =
+    prepare_generated(bind_data(bound), names; with_logdensity, keyed)
 
 _draw_values(q, flat) = isempty(q.paths) ? flat :
     _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])

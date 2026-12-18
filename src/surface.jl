@@ -1471,11 +1471,19 @@ end
 # a process counter: a declaration rebound at other sizes spells the same
 # `kernel_expr`, and two builds of one binding share their types (snags
 # `gensym-in-kernel-54164b85`, `kernel-expr-of-a-26ed1e5c`).
-_lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
-        frozen = nothing, cache = nothing) =
-    ReactiveKernels._within_kernel_names(m.ast) do
+function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
+        frozen = nothing, cache = nothing)
+    plan, values, world = ReactiveKernels._within_kernel_names(m.ast) do
         Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache)
     end
+    # A keyed generated query lowers the same call again (`_prepare_keyed`).
+    _keyed_request() === nothing || return plan, values, world
+    model, columns = _keyed_model(m), Dict{Symbol,Any}(pairs(supplied))
+    plan = _with_keyed_lowering(plan) do
+        first(_lower_model(model, columns; conditioned, frozen))
+    end
+    return plan, values, world
+end
 
 function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
         frozen::Union{FrozenValues,Nothing} = nothing,
@@ -1862,7 +1870,10 @@ Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
     end
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, scalars, mod,
         conditioned, data, cache)::StructuralPlan
-    return _with_frozen(plan, frozen)
+    columns = Dict{Symbol,Any}(data)
+    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
+        lower_rkppl(ast, columns; mod, conditioned, frozen)
+    end
 end
 
 Base.@nospecializeinfer function lower_rkppl(ast, data_names;
@@ -1874,7 +1885,10 @@ Base.@nospecializeinfer function lower_rkppl(ast, data_names;
     frozen === nothing || union!(names, keys(_with_frozen_inputs(Dict{Symbol,Any}(), frozen)))
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, Set{Symbol}(), mod,
         conditioned, nothing, cache)::StructuralPlan
-    return _with_frozen(plan, frozen)
+    given = collect(data_names)
+    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
+        lower_rkppl(ast, given; mod, conditioned, frozen)
+    end
 end
 
 # The data a lowering with `frozen` reads: `data`, plus each input the record

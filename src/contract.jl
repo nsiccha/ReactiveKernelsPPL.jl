@@ -1261,7 +1261,15 @@ struct _DrawSource
     # Model-level changes to call locals are in the expanded program, but
     # not in the original call definitions used to reconstruct Wren code.
     scoped_edits::Vector{Union{Symbol,Expr}}
+    # Lowers the same model again as the call that made this plan did, or
+    # `nothing`: a keyed generated query lowers its draws into the graph
+    # (`_with_keyed_lowering`).
+    relower::Any
 end
+_DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
+        generated_readers, draws, fitted, unreached, scoped_edits) =
+    _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
+        generated_readers, draws, fitted, unreached, scoped_edits, nothing)
 
 """
     StructuralPlan(responses, predictors, population_priors, parameters,
@@ -9459,6 +9467,9 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
     function dataonly(nm, active)
         haskey(memo, nm) && return memo[nm]
         nm in active && return false
+        # A keyed query gives its keys and position, which read no data
+        # (`_keyed_given`): neither they nor what reads them bind.
+        _keyed_given(nodes[nm]) && return (memo[nm] = false)
         push!(active, nm)
         ok = all(s -> s in raw || (unbound && s ∉ known) ||
                 (haskey(nodes, s) && dataonly(s, active)),

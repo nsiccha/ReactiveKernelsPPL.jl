@@ -68,7 +68,7 @@ export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, Assig
 export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
-export prepare_prior, prepare_generated, authored_roles, generated_sampled_sites,
+export prepare_prior, prepare_generated, keyed_sites, authored_roles, generated_sampled_sites,
     generated_dependents, sampling_draw
 @compat public RetainedRows
 export ContractValidationError, validate_plan, validate_structure, validate_data
@@ -204,6 +204,7 @@ include("surface.jl")
 include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
+include("keyed_generation.jl")
 include("julia_shapes.jl")
 include("scan.jl")
 include("cell_scan.jl")

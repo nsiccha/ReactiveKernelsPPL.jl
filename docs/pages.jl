@@ -4,6 +4,7 @@ const SITE_PAGES = [
         "Probabilistic graphs" => "rkppl.md",
         "Point estimates" => "point-estimates.md",
         "Generated quantities" => "generated-quantities.md",
+        "Keyed draws" => "keyed-draws.md",
         "Laws chosen by a condition" => "rkppl-law-choice.md",
         "Laws passed to functions" => "rkppl-law-values.md",
         "Stratified vector laws" => "stratified-laws.md",

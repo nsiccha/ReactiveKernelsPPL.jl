@@ -185,6 +185,11 @@ and draw number in your choice of stream to distinguish repeated draws.
 The lookup applies to `~` and `.~` directly inside one layer of `@plate`.
 Top-level draws, nested plates and `@scan` recurrences keep the shared stream.
 
+## Keyed draws in the graph
+
+With `keyed = true`, [keyed draws](keyed-draws.md) come from host keys inside
+the RK program, so the query batches and translates to C++.
+
 ## Scoring a forward draw
 
 Pass `with_logdensity=true` when preparing the query. The same draw comes
@@ -290,5 +295,6 @@ q(Xoshiro(7), 4)
   when `names` read nothing of it.
 - A scale, length or branch can depend on the draw. If the draw fails,
   `prepare_generated` reports the quantity's name and Julia's error message.
-- The JAX and C++ sources hold the fitted program. They draw no generated
-  quantity.
+- The JAX and C++ sources of a binding hold the fitted program. They draw no
+  generated quantity. The C++ entry of a keyed query draws its `Normal`
+  sites. A keyed query has no JAX module yet.
