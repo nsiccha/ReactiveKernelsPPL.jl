@@ -15,10 +15,12 @@ a statement of the `@rkppl` program defines (`r = exp(mu)`), samples
 (`sigma ~ Exponential(1)`, on its value scale), declares (`z[1:3] .~ …`) or
 writes in a `@plate` cell or a `@scan` (`w[i] ~ …`, `h[t] ~ …`). Data, observed
 names and internal names (`_ppl_…`, `_rkppl_…`) are not listed, nor is a name
-that `prepare_query` does not serve.
+that `prepare_query` does not serve, nor a value that is neither a real number
+nor an array of real numbers (an `AbstractArray{<:Real}`) at `u0`: a tuple, a
+`NamedTuple`, a vector of vectors, a struct or a function.
 
 - `name`: the `Symbol` that `prepare_query(built, plan, (name,))` takes.
-- `shape`: the value's `size` at the bound data, `()` for a number.
+- `shape`: the value's `size` at the bound data, `()` for a real number.
 - `reads`: the positions of the unconstrained vector the value reads,
   `ReactiveKernels.partition_footprint(prepare_query(built, plan, (name,)),
   u0, args...).unconstrained`: a sorted index vector, or `:whole`. It is the
@@ -72,9 +74,10 @@ function authored_values(built, plan::StructuralPlan;
         # prepare a port that is present must reach the caller.
         haskey(built.spec.ports, name) && !haskey(WORKFLOW_WANTS, name) || continue
         q = prepare_query(built, plan, (name,))
-        value = Base.invokelatest(q, u, args...)
+        shape = _value_shape(Base.invokelatest(q, u, args...))
+        shape === nothing && continue
         reads = ReactiveKernels.partition_footprint(q, u, args...).unconstrained
-        push!(records, (; name, shape = value isa AbstractArray ? size(value) : (),
+        push!(records, (; name, shape,
             reads = reads isa Symbol ? reads : collect(Int, reads),
             positive = _proven_positive(proof, name)))
     end
@@ -82,6 +85,14 @@ function authored_values(built, plan::StructuralPlan;
 end
 
 _internal_name(n::Symbol) = _generated_value_name(n) || startswith(String(n), "_ppl_")
+
+# A listed value's shape: `()` for a real number, its `size` for an array of
+# real numbers, and `nothing` for any other value, which is not listed. A
+# tuple such as BRM's HSGP `<term>_basis` is not a number (snag
+# `ReactiveKernelsPPL/snags?sig=authored-values-275b5042`).
+_value_shape(::Real) = ()
+_value_shape(value::AbstractArray{<:Real}) = size(value)
+_value_shape(_) = nothing
 
 # The names the statements write, in order, and each plain definition's
 # right side (`r = exp(mu)`), which the positivity proof reads.

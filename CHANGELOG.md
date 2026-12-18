@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.73
+
+`authored_values(built, source)` lists only values that are a real number or
+an array of real numbers (an `AbstractArray{<:Real}`) at `u0`. A tuple, a
+`NamedTuple`, a vector of vectors, a struct or a function that a statement
+defines is no longer listed: it was listed with `shape = ()`, the shape of a
+number, so a consumer that picks values by shape, such as PreWarmupHMC's
+automatic centre candidates, took it for a scalar. BRM's HSGP `<term>_basis`
+is such a tuple. Every record's `shape` is now `()` for a real number or the
+`size` of an array of real numbers; numbers and arrays of numbers keep their
+records unchanged. Query a value that is not listed directly with
+`prepare_query`.
+
 ## 0.2.72
 
 `prepare_generated(bound[, names]; keyed = true)` is the keyed form of the
