@@ -1,4 +1,5 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Statistics, Libdl
+using Serialization
 
 # The keyed form of the generated query (todo
 # `ReactiveKernelsPPL:keyed-generated/todos/2026-12-18T00-38-21-828-0jhyh1i`,
@@ -72,6 +73,10 @@ const NORMALS = (:theta_new, :yrep, :ynew, :z, :shift, :grid)
     copied = deepcopy(fit)
     @test copied.columns[:y] !== fit.columns[:y]
     @test prepare_generated(copied, NORMALS; keyed = true)(u, keys, position) == r
+    io = IOBuffer()
+    serialize(io, fit)
+    restored = deserialize(seekstart(io))
+    @test prepare_generated(restored, NORMALS; keyed = true)(u, keys, position) == r
     # A submodel's site is named by its author path, as `authored_roles` lists it.
     scoped = KeyedFixtures.SCOPED() | (; y = [0.1, 0.4])
     sq = prepare_generated(scoped; keyed = true)
