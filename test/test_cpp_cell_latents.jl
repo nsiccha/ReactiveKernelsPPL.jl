@@ -84,9 +84,61 @@ const CALLBACK = @rkppl begin
     y .~ Normal.(getindex.(theta, 1), 0.2)
 end
 
+# Dotted cell latents (`v[i] .~ D.(args…)`): at each index an array of the
+# shape its arguments broadcast to there, packed in plate order. Their tables
+# are each index's dimensions, the offsets of its block and each argument's
+# entries at every index, flattened; the data entry computes them too.
+const DOTTED = @rkppl begin
+    @plate for i in eachindex(mu)
+        v[i] .~ Normal.(mu[i], 1.0)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+# A matrix per index, column-major, with a shared scale. Its dimensions are
+# its argument's axes; arguments broadcast together per index need RK's
+# `broadcast_shape` (snag `cpp-source-axes-26eb8124`).
+const MATRICES = @rkppl begin
+    @plate for i in eachindex(A)
+        M[i] .~ Normal.(A[i], 0.5)
+        s[i] = sum(M[i])
+    end
+    y .~ Normal.(s, 1)
+end
+# A positive family: the packed coordinates are logarithms.
+const POSITIVE = @rkppl begin
+    @plate for i in eachindex(mu)
+        w[i] .~ LogNormal.(log.(mu[i]), 0.5)
+        s[i] = sum(w[i])
+    end
+    y .~ Normal.(s, 1)
+end
+# A sized declaration: each index's extent comes from data.
+const SIZED = @rkppl begin
+    @plate for i in eachindex(n)
+        v[i][1:n[i]] .~ Normal.(0.0, 1.0)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+# A response observed inside a plate over its own indices: binding holds the
+# indices, and the data entry computes them from the response.
+const INPLATE = @rkppl begin
+    @plate for i in eachindex(y)
+        theta[i] ~ Dirichlet(n, a)
+        y[i] ~ Normal(theta[i][1], 0.2)
+    end
+end
+const INPLATE_AXES = @rkppl begin
+    @plate for i in axes(y, 1)
+        theta[i] ~ Dirichlet(n, a)
+        y[i] ~ Normal(theta[i][1], 0.2)
+    end
+end
+
 # Data sets of each program: other numbers of indices, other lengths, a
 # simplex of length 1 (no coordinates) and a plate of no indices.
-ys(m) = collect(range(0.1, 0.6; length = m))
+ys(m) = [0.1 + 0.5 * (k - 1) / max(m - 1, 1) for k in 1:m]
 const CASES = (
     (:symmetric, SYMMETRIC, [(; n = 3, a = 1.5, m = 2), (; n = 4, a = 0.7, m = 5),
                              (; n = 1, a = 2.0, m = 3), (; n = 3, a = 1.5, m = 0)]),
@@ -94,6 +146,20 @@ const CASES = (
     (:ragged, RAGGED, [(; alpha = [[0.8, 1.5, 2.0], [1.0, 2.0]], m = 2),
                        (; alpha = [[2.0], [1.0, 1.0, 1.0, 1.0], [0.5, 0.5]], m = 3)]),
     (:owned, OWNED, [(; n = 3, a = 1.5, m = 2), (; n = 5, a = 0.9, m = 4)]),
+)
+# Of the dotted latents and the response inside its plate: ragged lengths, an
+# index with an empty array and a plate of no indices.
+const DOTTED_CASES = (
+    (:dotted, DOTTED, [(; mu = [[0.1, 0.2], [0.3]], m = 2),
+                       (; mu = [[0.5], Float64[], [0.1, -0.2, 0.3]], m = 3),
+                       (; mu = Vector{Float64}[], m = 0)]),
+    (:matrices, MATRICES, [(; A = [[1.0 2.0; 3.0 4.0], [5.0 6.0 7.0]], m = 2),
+                           (; A = [reshape([0.1, 0.2, 0.3], 3, 1)], m = 1)]),
+    (:positive, POSITIVE, [(; mu = [[1.0, 2.0], [0.5]], m = 2), (; mu = [[3.0, 1.0, 0.2]], m = 1)]),
+    (:sized, SIZED, [(; n = [2, 0, 3], m = 3), (; n = [1], m = 1), (; n = Int[], m = 0)]),
+    (:inplate, INPLATE, [(; n = 3, a = 1.5, m = 3), (; n = 2, a = 0.8, m = 5),
+                         (; n = 3, a = 1.5, m = 0)]),
+    (:inplate_axes, INPLATE_AXES, [(; n = 3, a = 1.5, m = 3), (; n = 2, a = 0.8, m = 1)]),
 )
 binding_of(model, d) = model(; (k => v for (k, v) in pairs(d) if k !== :m)...) | (; y = ys(d.m))
 point(total) = [0.4 * sin(1.3k) for k in 1:total]
@@ -103,7 +169,7 @@ point(total) = [0.4 * sin(1.3k) for k in 1:total]
 # entries' records), an output array its pointer, capacity and length.
 words!(w, keep, x::AbstractFloat) = push!(w, reinterpret(UInt64, Float64(x)))
 words!(w, keep, x::Integer) = push!(w, reinterpret(UInt64, Int64(x)))
-function words!(w, keep, x::Vector{<:AbstractVector})
+function words!(w, keep, x::Vector{<:AbstractArray})
     inner = UInt64[]
     foreach(v -> words!(inner, keep, v), x)
     push!(keep, inner)
@@ -112,6 +178,11 @@ end
 function words!(w, keep, x::Vector{<:Union{Number,Tuple}})
     push!(keep, x)
     push!(w, UInt64(UInt(pointer(x))), UInt64(length(x)))
+end
+# An input matrix is its data pointer, rows and columns.
+function words!(w, keep, x::Matrix{Float64})
+    push!(keep, x)
+    push!(w, UInt64(UInt(pointer(x))), UInt64(size(x, 1)), UInt64(size(x, 2)))
 end
 function record(values)
     w, keep = UInt64[], Any[]
@@ -161,67 +232,80 @@ function compile(dir, label, sources; flags = String[])
 end
 call(f, inputs, outs) = ccall(f, Cint, (Ptr{UInt64}, Ptr{UInt64}), inputs, outs)
 
+# The entries of `model` on each of its data sets: one source each, the cut it
+# translates equal to the sampler, and, compiled, the data entry's tables and
+# the sampler's value equal to native evaluation's.
+function check_entries(label, model, datasets)
+    bindings = [binding_of(model, d) for d in datasets]
+    builts = map(build_kernel, bindings)
+    names = (data = Symbol(label, :_data), sampler = Symbol(label, :_lp))
+    sources = map(zip(builts, bindings)) do (built, bound)
+        (data = cpp_source(built, bound; want = :data, name = names.data),
+         sampler = cpp_source(built, bound; name = names.sampler))
+    end
+    # One source serves every data set of the program.
+    @test allequal(getfield.(sources, :data))
+    @test allequal(getfield.(sources, :sampler))
+    header = cpp_header(first(sources).sampler) * cpp_header(first(sources).data)
+    # Every field is a word (the record helpers above rely on it).
+    @test !occursin(r"(?m)^\s+bool\s", header)
+    for (built, bound) in zip(builts, bindings)
+        u = point(built.layout.total)
+        # The cut the entries translate is the sampler.
+        @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
+            prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    end
+    COMPILER === nothing && (@test_skip "a C++17 compiler is needed to call the entries"; return)
+    mktempdir() do dir
+        data_handle = compile(dir, "$(label)_data", [first(sources).data])
+        sampler = has_boost(dir) ?
+            compile(dir, "$(label)_lp", [first(sources).sampler]; flags = boost_flags()) : nothing
+        sampler === nothing && @test_skip "Boost.Math headers are needed to call this sampler"
+        try
+            data_entry = Libdl.dlsym(data_handle, names.data)
+            for (built, bound) in zip(builts, bindings)
+                raw = entry_data(bound; derived = false)
+                full = entry_data(bound)
+                prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
+                # The data entry computes the tables binding computes.
+                inputs, keep = record(values(raw))
+                outs, buffers = outputs(prepared)
+                status = GC.@preserve keep buffers call(data_entry, inputs, outs)
+                @test status == 0
+                computed = readback(outs, buffers, prepared)
+                @test all(computed .== collect(prepared))
+                sampler === nothing && continue
+                # The sampler on the tables the data entry computed.
+                f = Libdl.dlsym(sampler, names.sampler)
+                native = prepare_query(built, bound, :sampler)
+                for u in (point(built.layout.total), zeros(built.layout.total))
+                    inputs, keep = record((u, values(raw)..., computed...))
+                    value = [reinterpret(UInt64, NaN)]
+                    @test GC.@preserve keep call(f, inputs, value) == 0
+                    @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
+                end
+                # A point of another length: the length error, status 2.
+                inputs, keep = record((zeros(built.layout.total + 1), values(raw)..., computed...))
+                value = [reinterpret(UInt64, 7.0)]
+                @test GC.@preserve keep call(f, inputs, value) == 2
+                @test reinterpret(Float64, only(value)) == 7.0
+            end
+        finally
+            Libdl.dlclose(data_handle)
+            sampler === nothing || Libdl.dlclose(sampler)
+        end
+    end
+end
+
 @testset "C++ entries of joint cell latents" begin
     for (label, model, datasets) in CASES
-        bindings = [binding_of(model, d) for d in datasets]
-        builts = map(build_kernel, bindings)
-        names = (data = Symbol(label, :_data), sampler = Symbol(label, :_lp))
-        sources = map(zip(builts, bindings)) do (built, bound)
-            (data = cpp_source(built, bound; want = :data, name = names.data),
-             sampler = cpp_source(built, bound; name = names.sampler))
-        end
-        # One source serves every data set of the program.
-        @test allequal(getfield.(sources, :data))
-        @test allequal(getfield.(sources, :sampler))
-        header = cpp_header(first(sources).sampler) * cpp_header(first(sources).data)
-        # Every field is a word (the record helpers above rely on it).
-        @test !occursin(r"(?m)^\s+bool\s", header)
-        for (built, bound) in zip(builts, bindings)
-            u = point(built.layout.total)
-            # The cut the entries translate is the sampler.
-            @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
-                prepare_query(built, bound, :sampler)(u) rtol = 1e-13
-        end
-        COMPILER === nothing && (@test_skip "a C++17 compiler is needed to call the entries"; continue)
-        mktempdir() do dir
-            data_handle = compile(dir, "$(label)_data", [first(sources).data])
-            sampler = has_boost(dir) ?
-                compile(dir, "$(label)_lp", [first(sources).sampler]; flags = boost_flags()) : nothing
-            sampler === nothing && @test_skip "Boost.Math headers are needed to call a cell Dirichlet's sampler"
-            try
-                data_entry = Libdl.dlsym(data_handle, names.data)
-                for (built, bound) in zip(builts, bindings)
-                    raw = entry_data(bound; derived = false)
-                    full = entry_data(bound)
-                    prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
-                    # The data entry computes the tables binding computes.
-                    inputs, keep = record(values(raw))
-                    outs, buffers = outputs(prepared)
-                    status = GC.@preserve keep buffers call(data_entry, inputs, outs)
-                    @test status == 0
-                    computed = readback(outs, buffers, prepared)
-                    @test all(computed .== collect(prepared))
-                    sampler === nothing && continue
-                    # The sampler on the tables the data entry computed.
-                    f = Libdl.dlsym(sampler, names.sampler)
-                    native = prepare_query(built, bound, :sampler)
-                    for u in (point(built.layout.total), zeros(built.layout.total))
-                        inputs, keep = record((u, values(raw)..., computed...))
-                        value = [reinterpret(UInt64, NaN)]
-                        @test GC.@preserve keep call(f, inputs, value) == 0
-                        @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
-                    end
-                    # A point of another length: the length error, status 2.
-                    inputs, keep = record((zeros(built.layout.total + 1), values(raw)..., computed...))
-                    value = [reinterpret(UInt64, 7.0)]
-                    @test GC.@preserve keep call(f, inputs, value) == 2
-                    @test reinterpret(Float64, only(value)) == 7.0
-                end
-            finally
-                Libdl.dlclose(data_handle)
-                sampler === nothing || Libdl.dlclose(sampler)
-            end
-        end
+        check_entries(label, model, datasets)
+    end
+end
+
+@testset "C++ entries of dotted cell latents and of a response inside its plate" begin
+    for (label, model, datasets) in DOTTED_CASES
+        check_entries(label, model, datasets)
     end
 end
 
