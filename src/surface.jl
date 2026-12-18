@@ -1528,9 +1528,8 @@ function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned)
     # A keyed generated query lowers the same call again (`_prepare_keyed`).
     _keyed_request() === nothing || return plan, values, world
     model, columns = _keyed_model(m), Dict{Symbol,Any}(pairs(supplied))
-    plan = _with_keyed_lowering(plan) do
-        first(_lower_model(model, columns; conditioned, frozen))
-    end
+    plan = _with_keyed_lowering(plan,
+        _KeyedRelower(model, columns, model.mod, conditioned, frozen))
     return plan, values, world
 end
 
@@ -1922,9 +1921,8 @@ Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, scalars, mod,
         conditioned, data, cache)::StructuralPlan
     columns = Dict{Symbol,Any}(data)
-    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
-        lower_rkppl(ast, columns; mod, conditioned, frozen)
-    end
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, columns, mod, conditioned, frozen))
 end
 
 Base.@nospecializeinfer function lower_rkppl(ast, data_names;
@@ -1937,9 +1935,8 @@ Base.@nospecializeinfer function lower_rkppl(ast, data_names;
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, Set{Symbol}(), mod,
         conditioned, nothing, cache)::StructuralPlan
     given = collect(data_names)
-    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
-        lower_rkppl(ast, given; mod, conditioned, frozen)
-    end
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, given, mod, conditioned, frozen))
 end
 
 # The data a lowering with `frozen` reads: `data`, plus each input the record
