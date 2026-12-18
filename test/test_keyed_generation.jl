@@ -1,5 +1,6 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Statistics, Libdl
-using Serialization
+using Serialization, LinearAlgebra
+import Eigen_jll
 
 # The keyed form of the generated query (todo
 # `ReactiveKernelsPPL:keyed-generated/todos/2026-12-18T00-38-21-828-0jhyh1i`,
@@ -42,6 +43,28 @@ const SCOPED = @rkppl begin
     mu ~ Normal(0, 5)
     y .~ Normal.(mu, 1)
     g ~ effect(mu, 1.5)
+end
+
+# `eachrow` blocks of multivariate normal rows (todo
+# `ReactiveKernelsPPL:keyed-generated/todos/2026-12-18T01-40-37-758-1r95yuy`).
+const ROWS = @rkppl begin
+    eachrow(B[1:n, 1:length(mu)]) .~ MvNormalCholesky(mu, F)
+    a ~ Normal(0, 1)
+end
+const ROW_LOCATIONS = @rkppl begin
+    eachrow(B[1:n, 1:2]) .~ MvNormalCholesky.(eachrow(M), Ref(F))
+end
+# Fitted parameters give the row law.
+const FITTED_ROWS = @rkppl begin
+    mu[1:2] .~ Normal.(0, 1)
+    y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
+    eachrow(B[1:n, 1:2]) .~ MvNormalCholesky(mu, F)
+end
+const STUDENT_ROWS = @rkppl begin
+    eachrow(B[1:n, 1:length(mu)]) .~ MvTDistCholesky(nu, mu, F)
+end
+const COLUMN_BLOCKS = @rkppl begin
+    eachcol(B[1:length(mu), 1:n]) .~ MvNormalCholesky(mu, F)
 end
 end
 
@@ -213,6 +236,269 @@ end
                     @test len[] == 4
                     @test out ≈ queries.shift(u, (; theta_new = 21, z = 22), position).shift atol = 1e-12
                 end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "a keyed dotted site without declared axes in C++ agrees with native Julia" begin
+    # A number among the law's arguments spans one entry. Its C++ entry used to
+    # take `length` of it, which does not compile (RKPPL 0.2.72).
+    model = @rkppl begin
+        mu ~ Normal(0, 5)
+        sigma ~ Exponential(1)
+        y .~ Normal.(mu, sigma)
+        fresh .~ Normal.(mu .+ x, sigma)
+        literal .~ Normal.(mu .+ x, 1)
+        spread .~ Normal.(mu, sigma .* x)
+    end
+    x = [0.5, 1.0, 1.5]
+    fit = model(; x) | (; y = [0.3, 1.1])
+    u = unconstrain(build_kernel(fit).layout, (; mu = 0.4, sigma = 0.7))
+    queries = (fresh = prepare_generated(fit, (:fresh,); keyed = true),
+        literal = prepare_generated(fit, (:literal,); keyed = true),
+        spread = prepare_generated(fit, (:spread,); keyed = true))
+    z = random_normals(random_fold(5, 2), 0, 3)
+    expected = (fresh = 0.4 .+ x .+ 0.7 .* z, literal = 0.4 .+ x .+ z, spread = 0.4 .+ 0.7 .* x .* z)
+    for (name, q) in pairs(queries)
+        @test getproperty(q(u, NamedTuple{(name,)}((5,)), 2), name) ≈ expected[name]
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the keyed entries"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "dotted.cpp"), joinpath(dir, "dotted." * Libdl.dlext)
+            write(file, join((cpp_source(q; name) for (name, q) in pairs(queries)), "\n"))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -ffp-contract=off $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                y = [0.3, 1.1]
+                for (name, q) in pairs(queries), position in (1, 1_000_003)
+                    @test collect(Base.keys(entry_data(q))) == [:x, :y]
+                    out, len = fill(NaN, 3), Ref(Int64(-1))
+                    @test ccall(Libdl.dlsym(handle, name), Cint, (Ptr{Cdouble}, Int64,
+                        Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Int64, Int64,
+                        Ptr{Cdouble}, Int64, Ref{Int64}),
+                        u, length(u), x, length(x), y, length(y), 5, position, out, 3, len) == 0
+                    @test len[] == 3
+                    @test out ≈ getproperty(q(u, NamedTuple{(name,)}((5,)), position), name) atol = 1e-12
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# ── eachrow blocks and RetainedRows ─────────────────────────────────────
+
+const ROW_MU = [0.2, -0.5]
+const ROW_F = [2.0 0.0; -0.9 1.2]
+const ROW_FITTED = [1.25 -2.0; 0.7 1.5; 101.0 102.0]
+row_stream(key, position, k) = random_normals(random_fold(key, position), 0, k)
+const RR = ReactiveKernelsPPL.RetainedRows
+
+@testset "keyed eachrow rows: whole rows and the conditional law of retained columns" begin
+    mu, F, S = ROW_MU, ROW_F, ROW_F * ROW_F'
+    model = KeyedFixtures.ROWS(; n = 3, mu, F)
+    keys = (; B = [11, 12, 13], a = 4)
+    q = prepare_generated(model, (:B,); keyed = true)
+    @test keyed_sites(q) == [:B => :rows]
+    # A whole row is location + factor * z over the counters 0:k-1 of its key.
+    B = q(Float64[], keys, 5).B
+    @test B == reduce(vcat, (mu .+ F * row_stream(keys.B[i], 5, 2))' for i in 1:3)
+    # Retained columns are returned exactly; the other column is drawn from
+    # its conditional law with the standard normal at counter 0.
+    retaining = prepare_generated(model, (:B,); keyed = true, retained = (:B,))
+    @test keyed_sites(retaining) == [:B => :rows]
+    rows = [2, missing, 1]
+    original = deepcopy((ROW_FITTED, rows))
+    for (k, j) in ((1, 2), (2, 1))
+        out = retaining(Float64[], keys, 5; retained = (; B = RR(ROW_FITTED, rows, [k]))).B
+        for (i, old) in enumerate(rows)
+            if ismissing(old)
+                @test out[i, :] == B[i, :]
+            else
+                @test out[i, k] === ROW_FITTED[old, k]
+                m = mu[j] + S[j, k] / S[k, k] * (ROW_FITTED[old, k] - mu[k])
+                v = S[j, j] - S[j, k]^2 / S[k, k]
+                @test out[i, j] ≈ m + sqrt(v) * only(row_stream(keys.B[i], 5, 1))
+            end
+        end
+    end
+    @test isequal(original, (ROW_FITTED, rows))
+    # A joint residual block, with the retained columns given out of order.
+    factor = [1. 0 0 0; 0.5 2 0 0; 0.3 -0.8 1 0; 0.2 0.4 0.9 1]
+    covariance = factor * factor'
+    keep, free = [4, 2], [1, 3]
+    old = [0.1 2.0 1.2 0.3]
+    beta = covariance[free, keep] / covariance[keep, keep]
+    C = covariance[free, free] - beta * covariance[keep, free]
+    wide = KeyedFixtures.ROWS(; n = 3, mu = zeros(4), F = factor)
+    qw = prepare_generated(wide, (:B,); keyed = true, retained = (:B,))
+    out = qw(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], keep))).B
+    for i in 1:3
+        @test out[i, keep] == old[1, keep]
+        @test out[i, free] ≈ beta * old[1, keep] + cholesky(Symmetric(C)).L * row_stream(keys.B[i], 2, 2)
+    end
+    # Every column retained copies the fitted row; none retained draws whole rows.
+    @test qw(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], [3, 1, 4, 2]))).B == repeat(old, 3)
+    @test qw(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], Int[]))).B ==
+        prepare_generated(wide, (:B,); keyed = true)(Float64[], keys, 2).B
+    # A broadcast law takes row i's location from row i of `M`.
+    M = [0.2 -1.0; 0.1 2.0]
+    located = KeyedFixtures.ROW_LOCATIONS(; n = 2, M, F)
+    ql = prepare_generated(located; keyed = true, retained = (:B,))
+    out = ql(Float64[], (; B = [8, 9]), 4; retained = (; B = RR(ROW_FITTED, [1, 1], [1]))).B
+    @test out[:, 1] == [1.25, 1.25]
+    @test out[:, 2] ≈ [M[i, 2] + S[2, 1] / S[1, 1] * (1.25 - M[i, 1]) +
+        sqrt(S[2, 2] - S[2, 1]^2 / S[1, 1]) * only(row_stream([8, 9][i], 4, 1)) for i in 1:2]
+    @test prepare_generated(located; keyed = true)(Float64[], (; B = [8, 9]), 4).B ==
+        reduce(vcat, (M[i, :] .+ F * row_stream([8, 9][i], 4, 2))' for i in 1:2)
+    # The RNG form keeps taking RetainedRows in the draw.
+    rng = prepare_generated(model, (:B,))((; B = RR(ROW_FITTED, rows, [1])), Xoshiro(1)).B
+    @test rng[[1, 3], 1] == ROW_FITTED[[2, 1], 1]
+end
+
+@testset "keyed eachrow rows: keys, row counts, widths and batched draws" begin
+    factor = [1. 0 0 0; 0.5 2 0 0; 0.3 -0.8 1 0; 0.2 0.4 0.9 1]
+    old = [0.1 2.0 1.2 0.3]
+    sources = String[]
+    for n in (0, 1, 37), (mu, F) in ((ROW_MU, ROW_F), (zeros(4), factor))
+        q = prepare_generated(KeyedFixtures.ROWS(; n, mu, F), (:B,); keyed = true, retained = (:B,))
+        k = length(mu)
+        out = q(Float64[], (; B = collect(1:n)), 3; retained = (; B = RR(old[:, 1:k], ones(Int, n), [1]))).B
+        @test size(out) == (n, k)
+        @test all(out[:, 1] .== old[1, 1])
+        # The row count and the width are data: one program, one draw call.
+        @test count("_keyed_retained_mvnormal_rows", string(code_expr(q.prepared))) == 1
+        push!(sources, cpp_source(q; name = :rows))
+    end
+    @test allequal(sources)
+    # A row's draws depend on its own key alone, the retained values on none.
+    q = prepare_generated(KeyedFixtures.ROWS(; n = 3, mu = zeros(4), F = factor), (:B,);
+        keyed = true, retained = (:B,))
+    r = (; B = RR(old, [1, missing, 1], [4, 2]))
+    a = q(Float64[], (; B = [5, 6, 7]), 2; retained = r).B
+    b = q(Float64[], (; B = [5, 60, 7]), 2; retained = r).B
+    c = q(Float64[], (; B = [5, 6, 70]), 2; retained = r).B
+    @test a[[1, 3], :] == b[[1, 3], :] && a[2, :] != b[2, :]
+    @test a[1:2, :] == c[1:2, :] && a[3, [4, 2]] == c[3, [4, 2]] && a[3, [1, 3]] != c[3, [1, 3]]
+    @test a == q(Float64[], (; B = [5, 6, 7]), 2; retained = r).B
+    @test a[2, :] != q(Float64[], (; B = [5, 6, 7]), 3; retained = r).B[2, :]
+    # Batched over posterior draws: one RetainedRows for all, or one per draw.
+    F, S = ROW_F, ROW_F * ROW_F'
+    fit = KeyedFixtures.FITTED_ROWS(; n = 3, x = [0.0, 1.0, 2.0], F) | (; y = [0.3, 1.1, 2.2])
+    qf = prepare_generated(fit, (:B,); keyed = true, retained = (:B,))
+    layout = build_kernel(fit).layout
+    U = randn(Xoshiro(3), length(coordinate_names(layout)), 4)
+    keys = (; B = [21, 22, 23])
+    shared = RR(ROW_FITTED, [2, missing, 3], [2])
+    whole = qf(U, keys, 1:4; retained = (; B = shared)).B
+    @test size(whole) == (3, 2, 4)
+    for s in 1:4
+        single = qf(U[:, s], keys, s; retained = (; B = shared)).B
+        @test whole[:, :, s] == single
+        m = constrain(layout, U[:, s]).mu
+        @test single[2, :] == m .+ F * row_stream(22, s, 2)
+        @test single[1, 2] === ROW_FITTED[2, 2]
+        @test single[1, 1] ≈ m[1] + S[1, 2] / S[2, 2] * (ROW_FITTED[2, 2] - m[2]) +
+            sqrt(S[1, 1] - S[1, 2]^2 / S[2, 2]) * only(row_stream(21, s, 1))
+    end
+    per_draw = [RR(ROW_FITTED .+ s, [2, missing, s == 4 ? 1 : 3], [s == 3 ? 1 : 2]) for s in 1:4]
+    per = qf(U, keys, 1:4; retained = (; B = per_draw)).B
+    @test all(per[:, :, s] == qf(U[:, s], keys, s; retained = (; B = per_draw[s])).B for s in 1:4)
+    @test_throws DimensionMismatch qf(U, keys, 1:4; retained = (; B = per_draw[1:3]))
+    @test_throws DimensionMismatch qf(U, keys, 1:4; retained = (; B = [per_draw[1:3];
+        RR(ROW_FITTED, [2, missing, 3], [1, 2])]))
+end
+
+@testset "keyed eachrow rows: refusals name the site or the input" begin
+    mu, F = ROW_MU, ROW_F
+    message(f) = try f(); "" catch e; sprint(showerror, e) end
+    student = message(() -> prepare_generated(KeyedFixtures.STUDENT_ROWS(; n = 3, mu, F, nu = 5.0); keyed = true))
+    @test occursin("`B`", student) && occursin("`MvTDistCholesky`", student) && occursin("Gamma", student)
+    @test occursin("`eachcol`", message(() ->
+        prepare_generated(KeyedFixtures.COLUMN_BLOCKS(; n = 3, mu, F); keyed = true)))
+    model = KeyedFixtures.ROWS(; n = 3, mu, F)
+    @test occursin("RetainedRows at `a`", message(() ->
+        prepare_generated(model; keyed = true, retained = (:a,))))
+    @test occursin("RetainedRows at `B`", message(() ->
+        prepare_generated(model, (:a,); keyed = true, retained = (:B,))))
+    @test_throws ArgumentError prepare_generated(model; retained = (:B,))
+    q = prepare_generated(model; keyed = true, retained = (:B,))
+    keys = (; B = [1, 2, 3], a = 4)
+    good = RR(ROW_FITTED, [1, 2, 3], [1])
+    @test_throws ArgumentError q(Float64[], keys, 1)
+    @test_throws ArgumentError q(Float64[], keys, 1; retained = (; B = good, a = good))
+    @test_throws ArgumentError q(Float64[], keys, 1; retained = (; B = ROW_FITTED))
+    @test_throws ArgumentError q(Float64[], keys, 1; retained = (; B = RR(ROW_FITTED, [1, 2, 3], [1]; weights = ones(3))))
+    @test_throws ArgumentError q(Float64[], (; B = 1, a = 4), 1; retained = (; B = good))
+    @test_throws DimensionMismatch q(Float64[], (; B = [1, 2], a = 4), 1; retained = (; B = good))
+    # The checks inside the graph keep their messages.
+    for (r, kind) in ((RR(ROW_FITTED, [0, 2, 3], [1]), ArgumentError),
+            (RR(ROW_FITTED, [1, 2, 4], [1]), ArgumentError),
+            (RR(ROW_FITTED, [1, 2, 3], [1, 1]), ArgumentError),
+            (RR(ROW_FITTED, [1, 2, 3], [3]), ArgumentError),
+            (RR(ROW_FITTED, [1, 2], [1]), DimensionMismatch))
+        @test_throws kind q(Float64[], keys, 1; retained = (; B = r))
+    end
+    upper = prepare_generated(KeyedFixtures.ROWS(; n = 3, mu, F = [1.0 0.5; 0.0 1.0]); keyed = true)
+    @test occursin("not lower triangular", message(() -> upper(Float64[], keys, 1)))
+end
+
+@testset "a keyed eachrow entry in C++ agrees with native Julia" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the keyed rows entry"
+    else
+        model = KeyedFixtures.ROWS(; n = 3, mu = ROW_MU, F = ROW_F)
+        q = prepare_generated(model, (:B,); keyed = true, retained = (:B,))
+        eigen = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
+            isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
+        end
+        mktempdir() do dir
+            file, library = joinpath(dir, "rows.cpp"), joinpath(dir, "rows." * Libdl.dlext)
+            write(file, cpp_source(q; name = :rows))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -ffp-contract=off -isystem $eigen $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                d = entry_data(q)
+                @test collect(Base.keys(d)) == [:F, :mu, :n]
+                row_keys = Int64[11, 12, 13]
+                # The record entry: the inputs in `cpp_header(q)` order, each
+                # vector a pointer and length, each matrix a pointer, rows and
+                # columns; the output matrix a pointer, capacity, rows and columns.
+                function call(position, values, rowmap, columns)
+                    u, out, F, mu = Float64[], fill(NaN, 6), d.F, d.mu
+                    outputs = Ref((pointer(out), Int64(6), Int64(-1), Int64(-1)))
+                    entry = Libdl.dlsym(handle, :rows)
+                    # The records go to `ccall` as `Ref`s, so it keeps them alive.
+                    status = GC.@preserve u out F mu row_keys values rowmap columns begin
+                        inputs = Ref((pointer(u), Int64(0), pointer(F), Int64(2), Int64(2),
+                            pointer(mu), Int64(2), Int64(d.n), pointer(row_keys), Int64(3),
+                            pointer(values), Int64(size(values, 1)), Int64(size(values, 2)),
+                            pointer(rowmap), Int64(length(rowmap)), pointer(columns),
+                            Int64(length(columns)), Int64(position)))
+                        ccall(entry, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs)
+                    end
+                    return status, status == 0 ? reshape(out, outputs[][3], outputs[][4]) : nothing
+                end
+                for (columns, rowmap) in (([1], [2, 0, 1]), ([2], [2, 0, 1]), (Int64[], [1, 2, 3]),
+                        ([2, 1], [3, 1, 0])), position in (1, 7, 1_000_003)
+                    status, out = call(position, ROW_FITTED, Int64.(rowmap), Int64.(columns))
+                    @test status == 0
+                    r = RR(ROW_FITTED, [i == 0 ? missing : i for i in rowmap], columns)
+                    native = q(Float64[], (; B = row_keys), position; retained = (; B = r)).B
+                    @test maximum(abs.(out .- native)) <= 1e-12
+                end
+                # An index outside its range is the input status.
+                @test first(call(1, ROW_FITTED, Int64[2, 0, 4], Int64[1])) == 1
+                @test first(call(1, ROW_FITTED, Int64[2, 0, 1], Int64[1, 1])) == 1
+                @test first(call(1, ROW_FITTED, Int64[2, 0], Int64[1])) == 1
             finally
                 Libdl.dlclose(handle)
             end

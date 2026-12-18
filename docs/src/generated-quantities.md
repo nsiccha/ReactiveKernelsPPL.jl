@@ -297,4 +297,4 @@ q(Xoshiro(7), 4)
   `prepare_generated` reports the quantity's name and Julia's error message.
 - The JAX and C++ sources of a binding hold the fitted program. They draw no
   generated quantity. The C++ entry of a keyed query draws its `Normal`
-  sites. A keyed query has no JAX module yet.
+  sites and `MvNormalCholesky` rows. A keyed query has no JAX module yet.
