@@ -874,8 +874,13 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     end
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
-    source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
-        names.generated, sites, readers, draws, names.fitted, names.unreached, scoped_edits, bindings)
+    # A plate over a range keeps its outputs at the range's indices, as a Julia
+    # loop does, so a draw reads them there (`_range_output_reads`).
+    scalars = _scalar_parameter_names(ast.args)
+    source = _DrawSource(_range_output_reads(ast, _RangeOutputs(), scalars), mod,
+        copy(inputs), copy(observed), scopes, names.generated, sites, readers,
+        _range_output_reads(draws, _RangeOutputs(), scalars), names.fitted, names.unreached,
+        scoped_edits, bindings)
     fitted = ast
     fitted_scopes = scopes
     # A keyed lowering keeps the generated quantities its query reads, with

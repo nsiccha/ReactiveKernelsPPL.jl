@@ -1754,6 +1754,23 @@ function _definition_answer!(answer, known::Dict{K,Bool}, name::K) where {K}
     return known[name] = answer()::Bool
 end
 
+# The answers such a walk starts from. The checks of a finished plan ask about
+# each part of each definition, so while its analyses are cached every
+# definition is settled once for all of them (`settle(name, known)`, with the
+# column facet `columns` the rule reads). The table is complete and shared:
+# the walk must add nothing to it, so it answers a name that is no definition
+# without recording it. Elsewhere a walk starts from none.
+function _settled_assignments(settle, plan::StructuralPlan, tag::Tuple; columns::Symbol,
+        derived::Bool = false)
+    _structural_enabled() || return Dict{Symbol,Bool}()
+    return _structural(plan, tag; columns, fresh = false) do
+        known = Dict{Symbol,Bool}()
+        foreach(a -> settle(a.name, known), plan.assignments)
+        derived && foreach(d -> settle(d.name, known), plan.derived)
+        known
+    end::Dict{Symbol,Bool}
+end
+
 """Find a design matrix by name, or `nothing`."""
 function _find_matrix(plan::StructuralPlan, name::Symbol)
     i = findfirst(m -> m.name === name, plan.matrices)
@@ -2506,6 +2523,19 @@ function _indexed_operand_axes(plan::StructuralPlan, r::LikelihoodSpec, col, des
     return (Base.OneTo(length(indices)),)
 end
 
+# A one-based vector's own axis selects it unchanged, even after rebinding
+# at another length. Here _selected_cell_value keeps the latent predictor's
+# gather so the loop and declared array lower to the same reduction and
+# agree draw for draw in Gibbs. Fusing the cell read can change rounding.
+function _full_vector_axis(plan, r)
+    Meta.isexpr(r.range, :ref, 2) || return false
+    y = get(plan.columns, r.response, nothing)
+    y isa AbstractVector && axes(y, 1) isa Base.OneTo || return false
+    index = r.range.args[2]
+    return index === :(:) || index == Expr(:call, :eachindex, r.response) ||
+        index == Expr(:call, :axes, r.response, 1)
+end
+
 # A selected plate result already holds values in the authored index order.
 # Its positions must not be indexed a second time by the original indices.
 # A predictor over one such column keeps that order under any link: the link
@@ -2526,7 +2556,11 @@ function _selected_cell_value(plan::StructuralPlan, r::LikelihoodSpec, value::Sy
     p = plan.predictors[i]
     length(p.terms) == 1 || return false
     term = only(p.terms)
-    source = term.kind === OffsetTerm && length(term.columns) == 1 ? only(term.columns) :
+    term.kind === LatentTerm && _full_vector_axis(plan, r) && return false
+    # A latent selected over the plate's range (`z[i]` with `z` over `2:4`)
+    # reads its entries in the range's order, as an offset column does.
+    source = term.kind in (OffsetTerm, LatentTerm) && length(term.columns) == 1 ?
+        only(term.columns) :
         term.kind === ComposedTerm && term.options.tree isa Symbol ? term.options.tree :
         nothing
     return source !== nothing && _selected_cell_definition(plan, r, source)
@@ -4029,11 +4063,82 @@ _is_noncentered_scan(s::ScanSpec) =
     !(length(s.states) == 1 && all(f -> f.kind === :sample, s.setup) &&
         length(s.step) == 1 && only(s.step).kind === :sample && only(s.step).indexed)
 
-# A scan's trajectory length: a literal, a supplied integer value, or the
-# consuming response's rows for the historical unsupplied length-name form.
+# A scan's trajectory length: a literal, a supplied integer value, a bound the
+# model defines from values that are not data, or the consuming response's
+# rows for the historical unsupplied length-name form (which lowering refuses
+# since 0.2.0, `_check_scan_bounds_supplied`; a hand-built plan keeps it).
 _scan_length(plan::StructuralPlan, s::ScanSpec) =
     s.hi isa Int ? s.hi : haskey(plan.columns, s.hi) ?
-        _scan_bound_length(plan, s) : _value_rows(plan, first(s.states))
+        _scan_bound_length(plan, s) : _find_definition(plan, s.hi) === nothing ?
+        _value_rows(plan, first(s.states)) : _scan_defined_length(plan, s)
+
+# A bound the model defines from values that are not data, as `T = length(z)`
+# for a drawn `z[1:3]` or `2:length(w)` for a plate's `w`: Julia evaluates it
+# before the loop, and the declarations decide it without evaluating a sampled
+# value. `length` and `size` read the declared axes (`_value_axes`), integer
+# arithmetic combines them. A bound they do not decide (a drawn number, an
+# opaque call, the index functions of a value) gives the scan no fixed number
+# of steps: it is refused, where the response's rows were read before (a wrong
+# density whenever the two differ).
+function _scan_defined_length(plan::StructuralPlan, s::ScanSpec)
+    bound = _slot_value_label(plan, s.hi)
+    value = _static_scan_bound(plan, s.hi, Set{Symbol}(s.states))
+    value === nothing && _fail(s.label, "scan bound $bound is not decided by the " *
+        "bound data and the declared sizes of the arrays it measures (it reads a " *
+        "drawn value, or calls a function other than `length`, `size` and integer " *
+        "arithmetic), so the scan has no fixed number of steps. Bound the loop by " *
+        "data, by a literal, or by the `length` or `size` of a declared array")
+    value >= s.lo - 1 || _fail(s.label, "scan bound $bound must be an integer at " *
+        "least $(s.lo - 1), got $value")
+    return value
+end
+
+const _SCAN_BOUND_ARITHMETIC = (:+, :-, :*, :div, :÷, :min, :max)
+
+# The integer a scan bound's expression has, from literals, bound data,
+# definitions and the declared sizes of the values it measures; `nothing`
+# when these do not decide it. `seen` holds the scan's carried arrays and the
+# definitions being expanded.
+function _static_scan_bound(plan::StructuralPlan, ex, seen::Set{Symbol})
+    ex isa Integer && !(ex isa Bool) && return Int(ex)
+    if ex isa Symbol
+        ex in seen && return nothing
+        if haskey(plan.columns, ex)
+            v = plan.columns[ex]
+            return v isa Integer && !(v isa Bool) ? Int(v) : nothing
+        end
+        d = _find_definition(plan, ex)
+        return d === nothing ? nothing :
+            _static_scan_bound(plan, d.expr, push!(copy(seen), ex))
+    end
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    f = _base_callee(ex.args[1])
+    if f === :length && length(ex.args) == 2 || f === :size && length(ex.args) == 3
+        sizes = _static_value_sizes(plan, ex.args[2], seen)
+        sizes === nothing && return nothing
+        f === :length && return prod(sizes; init = 1)
+        k = _static_scan_bound(plan, ex.args[3], seen)
+        (k === nothing || k < 1) && return nothing
+        # Julia's `size(v, k)` is 1 beyond an array's rank.
+        return k <= length(sizes) ? sizes[k] : 1
+    end
+    f in _SCAN_BOUND_ARITHMETIC || return nothing
+    args = Int[]
+    for a in ex.args[2:end]
+        v = _static_scan_bound(plan, a, seen)
+        v === nothing && return nothing
+        push!(args, v)
+    end
+    return getfield(Base, f)(args...)
+end
+
+# The sizes the declarations and bound data give a value, or `nothing`.
+function _static_value_sizes(plan::StructuralPlan, v, seen::Set{Symbol})
+    shape = _value_axes(plan, v, copy(seen); data_axes = true)
+    shape === nothing && return nothing
+    all(d -> d isa Integer, shape) || return nothing
+    return Int[d for d in shape]
+end
 
 # A bound written as an expression (`2:length(y)`) is a generated definition
 # (`_named_scan_bounds`); the refusal names the expression.
@@ -5129,17 +5234,21 @@ end
 # Matrix values retain Julia's whole-value arithmetic even when a matrix
 # definition is stored in the observation-column table. This shape test
 # never evaluates live values or changes their dimensions.
-function _is_matrix_value(ex, plan::StructuralPlan,
-        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+_is_matrix_value(ex, plan::StructuralPlan) =
+    _is_matrix_value(ex, plan, _known_matrix_values(plan))
+_known_matrix_values(plan::StructuralPlan) =
+    _settled_assignments((name, known) -> _is_matrix_value(name, plan, known), plan,
+        (:matrix_values,); columns = :types, derived = true)
+function _is_matrix_value(ex, plan::StructuralPlan, known::Dict{Symbol,Bool})
     if ex isa Symbol
         _has_column(plan, ex) && return _column_type(plan, ex) <: AbstractMatrix
-        return _definition_answer!(known, ex) do
-            i = findfirst(d -> d.name === ex, plan.derived)
-            j = findfirst(a -> a.name === ex, plan.assignments)
-            rhs = i !== nothing ? plan.derived[i].expr :
-                j !== nothing ? plan.assignments[j].expr : nothing
-            rhs !== nothing && _is_matrix_value(rhs, plan, known)
-        end
+        haskey(known, ex) && return known[ex]
+        i = findfirst(d -> d.name === ex, plan.derived)
+        j = findfirst(a -> a.name === ex, plan.assignments)
+        rhs = i !== nothing ? plan.derived[i].expr :
+            j !== nothing ? plan.assignments[j].expr : nothing
+        rhs === nothing && return false
+        return _definition_answer!(() -> _is_matrix_value(rhs, plan, known), known, ex)
     end
     ex isa Expr || return false
     ex.head === :call && !isempty(ex.args) || return false
@@ -5159,7 +5268,7 @@ function _is_matrix_math(ex, plan)
     ex isa Expr && ex.head === :call && !isempty(ex.args) &&
         (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
             _base_arithmetic_head(ex.args[1])) || return false
-    known = Dict{Symbol,Bool}()
+    known = _known_matrix_values(plan)
     return any(a -> _is_matrix_value(a, plan, known), ex.args[2:end])
 end
 
@@ -5346,6 +5455,11 @@ function _support_term(head::Symbol, args, t::_SupportTerms)
     end
 end
 
+# A call's function stays itself; one resolved to Base's binding (`max` in the
+# model's module) is that function's name.
+_base_callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
+    getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
+
 # A bound as the data it reads: definitions expanded, numbers as Float64,
 # `max` and `min` of numbers folded and their operands ordered.
 function _support_canonical(ex, t::_SupportTerms)
@@ -5363,11 +5477,7 @@ function _support_canonical(ex, t::_SupportTerms)
             _symbol_in(ex.args[1], (:-, :+))
         return ex.args[1] === :- ? -Inf : Inf
     end
-    # A call's function stays itself; one resolved to Base's binding (`max`
-    # in the model's module) is that function's name.
-    callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
-        getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
-    args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, t)
+    args = Any[ex.head === :call && i == 1 ? _base_callee(a) : _support_canonical(a, t)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
     if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]

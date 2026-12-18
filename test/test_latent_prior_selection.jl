@@ -111,6 +111,53 @@ end
     end
 end
 
+# A vector computed from a plate's own index, or from a range, has the length of
+# that range. It was given the number of observations: with 4 of them, both
+# priors below were refused, though `w` has 3 entries (todo `0aks8d5`).
+@testset "a computed vector's length comes from its own range" begin
+    scales = (
+        (:(@plate for j in 1:3; w[j] = s * j; end), 1:3),
+        (:(@plate for j in 1:J; w[j] = exp(log(s) + log(j)); end), 1:3),
+        (:(@plate for j in eachindex(k); w[j] = s * j; end), 1:3),
+        (:(@plate for j in eachindex(k); w[j] = s * k[j]; end), [2.0, 0.5, 1.0]),
+        (:(@plate for j in 1:3; w[j] = s; end), ones(3)),
+        (:(w = s .* (1:3)), 1:3), (:(w = s .* (1:2:J2)), 1:2:5))
+    priors = (:(c[1:3] .~ Normal.(0, w)),
+        :(@plate for j in eachindex(w); c[j] ~ Normal(0, w[j]); end))
+    program(scale, prior) = quote
+        s ~ Exponential(1)
+        $scale
+        $prior
+        @plate for i in eachindex(y)
+            y[i] ~ Normal(c[g[i]], 1)
+        end
+    end
+    # As many observations as entries, and more.
+    for (scale, factor) in scales, prior in priors, g in ([1, 2, 3, 1], [3, 1, 2])
+        inputs = (; J = 3, J2 = 5, k = [2.0, 0.5, 1.0], g, y = range(-0.4, 0.8; length = length(g)))
+        bound = bind_data(lower_rkppl(program(scale, prior), inputs; conditioned = (:y,)), inputs)
+        built = build_kernel(bound)
+        @test built.layout.total == 4
+        u = [0.2, 0.1, -0.3, 0.4]
+        s, c = exp(u[1]), u[2:4]
+        @test Base.invokelatest(prepare_query(built, bound, :sampler), u) ≈
+            logpdf(Exponential(1), s) + u[1] + sum(logpdf.(Normal.(0, s .* factor), c)) +
+            sum(logpdf.(Normal.(c[g], 1), inputs.y))
+    end
+    # Another binding of the range's data gives another length.
+    inputs = (; J = 3, g = [1, 2, 3, 1], y = zeros(4))
+    bound = bind_data(lower_rkppl(program(scales[2][1], priors[2]), inputs;
+        conditioned = (:y,)), inputs)
+    @test build_kernel(bound).layout.total == 4
+    @test build_kernel(bind_data(bound, merge(inputs, (; J = 5)))).layout.total == 6
+    # Three entries for four parameters, with four and with three observations.
+    for (scale, _) in scales, g in ([1, 2, 3, 1], [3, 1, 2])
+        inputs = (; J = 3, J2 = 5, k = [2.0, 0.5, 1.0], g, y = zeros(length(g)))
+        @test_throws ContractValidationError bind_data(lower_rkppl(
+            program(scale, :(c[1:4] .~ Normal.(0, w))), inputs; conditioned = (:y,)), inputs)
+    end
+end
+
 _extent_live_calls = Ref(0)
 function _extent_live_value(a, x)
     _extent_live_calls[] += 1

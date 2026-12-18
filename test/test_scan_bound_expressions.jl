@@ -451,4 +451,50 @@ end
     @test lowering_error(later, (; y = zeros(3))) isa SurfaceLoweringError
 end
 
+@testset "a bound the model defines from drawn values has their declared length" begin
+    # `length(z)` of a drawn `z[1:3]`, of a vector computed from a drawn
+    # number, of a plate's values over `2:4`, and `size(Z, 2)` are 3 in Julia,
+    # whatever the length of the series the trajectory's sum is compared with
+    # (four rows here). The scan read the response's rows for such a bound,
+    # four steps, a wrong density.
+    y = [-0.4, 0.0, 0.4, 0.8]
+    scan_to(hi) = Expr(:macrocall, Symbol("@scan"), LineNumberNode(@__LINE__, Symbol(@__FILE__)),
+        quote
+            level[1] = s
+            for t in 2:$hi
+                level[t] = level[t - 1] + s
+            end
+        end)
+    statement(q) = only(filter(a -> !(a isa LineNumberNode), q.args))
+    model(def, hi) = Expr(:block, :(s ~ Exponential(1)), def, scan_to(hi),
+        statement(quote
+            @plate for i in eachindex(y)
+                y[i] ~ Normal(sum(level), 1)
+            end
+        end))
+    # `level[t] = t * s`, so the sum of `n` steps is `s * n * (n + 1) / 2`.
+    expected(s, n) = sum(nl.(y, s * n * (n + 1) / 2, 1))
+    for (def, hi, n) in ((:(z[1:3] .~ Normal.(0, 1)), :(length(z)), 3),
+            (:(w = s .* (1:3)), :(length(w)), 3),
+            (statement(quote
+                @plate for j in 2:4
+                    w[j] = s * j
+                end
+            end), :(length(w)), 3),
+            (:(Z[1:2, 1:3] .~ Normal.(0, 1)), :(size(Z, 2)), 3),
+            (:(z[1:3] .~ Normal.(0, 1)), :(length(z) + 1), 4))
+        f, u = parity(model(def, hi), (; y), (:y,))
+        @test query(f, :likelihood, u) ≈ expected(exp(u[1]), n)
+    end
+
+    # refused: a bound that a drawn number decides gives the trajectory no
+    # fixed length; it is not read as the response's rows.
+    drawn = model(:(m = 2), :(round(Int, s + 2)))
+    for ast in (drawn, named(drawn))
+        err = lowering_error(ast, (; y))
+        @test err isa ContractValidationError
+        @test occursin("no fixed number of steps", sprint(showerror, err))
+    end
+end
+
 end # module

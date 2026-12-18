@@ -92,6 +92,25 @@ const SHAPES = [
     grows < 4 && @test lower(chain(40)) isa ReactiveKernelsPPL.StructuralPlan
 end
 
+# A model with twice the definitions takes twice the lowering, not four times:
+# each definition, and each part of a long sum, is settled once for everything
+# that asks about it. `n` definitions side by side are one sum of `n` terms,
+# which nests `n` deep.
+const WIDE_SHAPES = [
+    "definitions side by side" => n -> program(
+        [:($(name(i)) = b .* x .+ $(float(i))) for i in 1:n],
+        observe(foldl((p, q) -> :($p .+ $q), [name(i) for i in 1:n]))),
+    "a chain of numbers" => n -> program(steps(:(b + 1.0), p -> :($p + 0.5), n),
+        observe(:($(name(n)) .+ x))),
+    "a chain of columns" => n -> program(steps(:(b .* x), p -> :($p .+ 0.5 .* x), n),
+        observe(name(n))),
+]
+@testset "lowering grows as the definitions do: $shape" for (shape, model) in WIDE_SHAPES
+    short, long = model(80), model(160)
+    lower(short), lower(long)
+    @test (@allocated lower(long)) / (@allocated lower(short)) < 2.5
+end
+
 # Julia's own evaluation of the chain, at the same values.
 evaluate(statements, location; values...) = Core.eval(Module(:ChainValues), Expr(:block,
     (:($key = $value) for (key, value) in values)..., statements..., location))

@@ -16,6 +16,81 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.79
+
+This release corrects four cases where a model could silently compute the
+wrong density. Check existing fits that use any of the patterns below.
+
+- **Breaking:** A value defined in a
+  `@plate` over a range is read at the range's own indices. After
+
+  ```julia
+  @plate for j in 2:4
+      w[j] = s * j
+  end
+  ```
+
+  `w[2]` is `2s`. It gave `3s`, the second value computed, without an error, and
+  `w[4]` threw a `BoundsError`. The same held for ranges such as `0:3` and
+  `1:2:5`, and for generated values. A read at an index outside
+  the range is an error. `eachindex(w)` is `2:4`, `lastindex(w)` is 4, and
+  `sum(w)`, `length(w)` and `exp.(w)` work. To broadcast with a one-based
+  vector `k` of three entries, write `collect(w) .* k` so the indices match.
+- **Breaking:** After
+  `@plate for j in 1:3; w[j] = s * k[j]; end`, `w` has three entries when `k` has
+  more. `sum(w)` and `length(w)` counted one for every entry of `k`.
+- A loop over part of a latent array now reads the requested entries. The
+  following model used to throw a `BoundsError` when evaluating its density.
+
+  ```julia
+  @plate for j in 1:4
+      z[j] ~ Normal(0, 1)
+  end
+  @plate for i in 2:4
+      y[i] ~ Normal(z[i], 1)
+  end
+  ```
+
+- **Breaking:** A `@plate` cell that
+  defines `x[c] = ...` and then reads `x` without an index is refused. In Julia
+  that is the whole vector, which can still have unassigned entries.
+  RKPPL used the cell's own entry, so `sum(x)` gave
+  `x[c]` and `length(x)` gave 1. Write `x[c]` for the cell's entry, or use the
+  whole `x` below the plate.
+- A `@plate` that only defines values may branch on its data using a ternary
+  expression such as `w[j] = k[j] > 1 ? a : b`, or `if`, `&&` and `||`.
+  Only the branch taken runs. These expressions used to throw a `TypeError`.
+- A vector computed from a plate's own index has the length of the plate's
+  range. With `@plate for j in 1:3; w[j] = s * j; end` and four observations,
+  `c[1:3] .~ Normal.(0, w)` was refused with "its prior arg2 has 4", and a later
+  plate over `eachindex(w)` with "no extent established by bound data". The
+  latter also held for `w = s .* (1:3)`.
+- **Breaking:** A top-level `@scan` can use a drawn array's declared size
+  to determine the number of steps.
+  With `z[1:3] .~ Normal.(0, 1)` and `for t in 2:length(z)`, or `T = length(z)`
+  above `for t in 2:T`, the scan took one step per observation, four with four
+  observations, instead of three. The same held for the `length` of a vector
+  computed from a drawn number (`w = s .* (1:3)`) or of a plate's values, and
+  for `size(Z, 2)`. RKPPL rejects a bound that depends on a draw's value,
+  such as `round(Int, s + 2)`, because it gives the scan no fixed number of
+  steps. For a one-based drawn vector, use `length(z)` in place of the
+  unsupported `lastindex(z)`.
+- Lowering used less memory in two benchmarks with 320 definitions each.
+  For a single sum over all definitions, allocations fell from 1,150 MiB
+  to 33 MiB. For a chain where each definition reads the previous one, they
+  fell from 2,550 MiB to 55 MiB. The lowered plans are the same.
+- `prepare_cell_factors` finds a sum computed in an earlier `@plate` again,
+  when the observation loop runs over every cell of that plate, as in
+  `loc[i] = 0.01 * sum(...)` read by `y[i] .~ Normal.(loc[i], sigma)`. It
+  reported no sum, so a cell's curvature coupled all entries the sum reads.
+  Densities and gradients were right.
+- ReactiveKernels 0.2.62 is required. Its 0.2.59 runs the bound data of a cell
+  factor graph again, which `prepare_cell_factors` needs. Since 0.2.60, loading
+  a package that adds `similar` or `zip` methods, such as CategoricalArrays,
+  no longer discards the compiled code that builds models. Its 0.2.62 repairs
+  reverse gradients that allocated, or that Enzyme refused, for a plate no
+  parameter reaches.
+
 ## 0.2.78
 
 `cpp_source`, `cpp_entry` and `cpp_header` translate a plate's joint cell

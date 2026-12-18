@@ -2342,7 +2342,11 @@ function _plate_order_reads!(reads, forx, assigned, defined)
     vars = Set{Symbol}(_for_variables(forx.args[1]))
     body = forx.args[2]
     stmts = Meta.isexpr(body, :block) ? Any[a for a in body.args] : Any[body]
-    inner_assigned = copy(assigned)
+    # Only the model's names that this plate spells matter to it: a copy of all
+    # of them for each plate would grow with the square of the model's length.
+    spelled = _symbols_in(forx)
+    defined = filter(in(defined), spelled)
+    inner_assigned = filter(in(assigned), spelled)
     for a in stmts
         Meta.isexpr(a, :(=), 2) && _definition_base(a.args[1]) isa Symbol &&
             push!(inner_assigned, _definition_base(a.args[1]))
@@ -2899,9 +2903,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # The rows of a declared array or a definition gathered per observation
     # (`z[g, :] * v`) are the matrix of their product too.
     arithmetic_rows = _RowGatherOperands(arithmetic_arrays, data, arithmetic_defs)
-    det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
+    arithmetic_data = _data_only_over(arithmetic_values, arithmetic_defs)
+    known_numbers = Dict{Symbol,Bool}()
+    det = Pair{Symbol,Any}[nm => (arithmetic_data(rhs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
-            arithmetic_defs, data, mod) ?
+            arithmetic_defs, data, mod, known_numbers) ?
             _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices,
                 rows = arithmetic_rows) : rhs)
         for (nm, rhs) in det]
@@ -3083,8 +3089,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     union!(declaration_dependencies, (s.lhs for s in factors))
     union!(declaration_dependencies, cell_priors)
     union!(declaration_dependencies, (g.logjac for g in values(cell_geometries)))
+    canonical_data = _data_only_over(data, canonmap)
     declaration_data = Set{Symbol}(nm for nm in declaration_dependencies
-        if haskey(canonmap, nm) && _data_only(canonmap[nm], data, canonmap))
+        if haskey(canonmap, nm) && canonical_data(canonmap[nm]))
     # Design matrices leave `det` for the plan-level table (validated
     # here; `detshape` keeps their `:matrix` shape for downstream
     # honesty, but nothing inlines or assigns them).
@@ -3111,7 +3118,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # definition already interned as a predictor reads its LP node).
     pred_idx = Dict{Symbol,Int}()
     ctx = (; data, mod, conditioned, value_defs, shared_defs,
-        detmap = canonmap,
+        detmap = canonmap, data_alone = Dict{Symbol,Bool}(),
         prior_names, coef_priors,
         ordinary_parameters,
         detshape, shape_env, declaration_data,
@@ -3299,6 +3306,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         leaves = Symbol[]
         canonmap[s.lhs] = _number_checked(canonmap[s.lhs], ctx, leaves,
             QuoteNode(Symbol(refusal)))
+        empty!(ctx.data_alone)
         for name in leaves
             any(p -> first(p) === name, ctx.number_arguments) ||
                 push!(ctx.number_arguments, name => refusal)
@@ -3448,7 +3456,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # per-observation definition replans as a retained value (every reader
     # reads the named column), a model-level one as a shared computation.
     # Both sets only grow too.
-    shared = union!(_inlined_computed_defs(ctx, canonmap, data), ctx.repeated)
+    shared = union!(_inlined_computed_defs(ctx), ctx.repeated)
     if !isempty(shared)
         columns = Set{Symbol}(nm for nm in shared
             if get(ctx.detshape, nm, :scalar) === :vector)
@@ -3477,8 +3485,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         axis === nothing || (pc_dims[nm] = Any[:(levels($axis))])
     end
     # A data-only definition holds labels as data does (`g = glab[pos]`).
-    labels = union(data, Set{Symbol}(nm for (nm, rhs) in det
-        if _data_only(rhs, data, canonmap)))
+    labelled = _data_only_over(data, canonmap)
+    labels = union(data, Set{Symbol}(nm for (nm, rhs) in det if labelled(rhs)))
     # A cell reads a definition's array by the axes its value has
     # (`c = tau[sg, 1] .* z` keeps z's `levels(g)`), which only the
     # structural plan infers (`_plate_column_expr`). Axes come from
@@ -3569,23 +3577,27 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # expression Julia evaluates. The set only grows. A leaf another
     # predictor asks for as well is refused on that pass too, by the
     # validation below.
+    # Nothing changes the plan's tables from here on, so these checks compute
+    # each analysis of its structure once, as binding does.
     refused = Set{Symbol}()
-    for a in plan.assignments
-        slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
-        slot === nothing && continue
-        try
-            _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
-        catch err
-            err isa ContractValidationError || rethrow()
-            push!(refused, slot)
+    _with_structural_cache() do
+        for a in plan.assignments
+            slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
+            slot === nothing && continue
+            try
+                _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
+            catch err
+                err isa ContractValidationError || rethrow()
+                push!(refused, slot)
+            end
         end
     end
     if !isempty(refused)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
             observing, value_slots = union(value_slots, refused))
     end
-    validate_structure(plan)
+    _with_structural_cache(() -> validate_structure(plan))
     return plan
 end
 
@@ -3939,20 +3951,39 @@ end
 _ShapeEnv(aligned, values) = _ShapeEnv(aligned, values, Set{Symbol}())
 const _NO_SHAPE_ENV = _ShapeEnv(Set{Symbol}(), Set{Symbol}())
 
+# One walk over shapes: the definitions it is resolving, and the shape and the
+# observation axis of every subexpression it has settled. Both rules ask about
+# the same subexpressions, and the axis rule at every level of a broadcast, so
+# without these answers a sum of `n` terms, which nests `n` deep, costs `n^2`
+# steps and a walk over its parts `n^3`. The answers hold for one set of
+# definitions and shapes, so a walk lives no longer than the question it answers.
+struct _ShapeWalk
+    active::Set{Symbol}
+    shapes::IdDict{Expr,Symbol}
+    axes::IdDict{Expr,Bool}
+end
+_ShapeWalk(active::Set{Symbol} = Set{Symbol}()) =
+    _ShapeWalk(active, IdDict{Expr,Symbol}(), IdDict{Expr,Bool}())
+
 function _def_shapes(det, data::Set{Symbol}, detmap;
         arrays::Set{Symbol} = Set{Symbol}(), env::_ShapeEnv = _NO_SHAPE_ENV)
     memo = Dict{Symbol,Symbol}(a => :array for a in arrays)
+    walk = _ShapeWalk()
     for (nm, _) in det
-        memo[nm] = _shape_of(detmap[nm], data, detmap, memo, Set{Symbol}(),
-            env)
+        memo[nm] = _shape_of(detmap[nm], data, detmap, memo, walk, env)
     end
     return memo
 end
 
-function _shape_of(ex, data, detmap, memo, active::Set{Symbol},
+_shape_of(ex, data, detmap, memo, active::Set{Symbol}, env::_ShapeEnv = _NO_SHAPE_ENV) =
+    _shape_of(ex, data, detmap, memo, _ShapeWalk(active), env)
+function _shape_of(ex, data, detmap, memo, walk::_ShapeWalk,
         env::_ShapeEnv = _NO_SHAPE_ENV)
-    ex isa Symbol ||
-        return _shape_of_expr(ex, data, detmap, memo, active, env)
+    if ex isa Expr
+        haskey(walk.shapes, ex) && return walk.shapes[ex]
+        return walk.shapes[ex] = _shape_of_expr(ex, data, detmap, memo, walk, env)
+    end
+    ex isa Symbol || return :scalar
     # A matrix value still in the definition table takes its definition's
     # shape (`Wm = hcat(w1, w2)` is model-level); one that left it as data
     # keeps its rows.
@@ -3960,19 +3991,16 @@ function _shape_of(ex, data, detmap, memo, active::Set{Symbol},
     ex in data && return ex in env.values ? :scalar : :vector
     haskey(detmap, ex) || return get(memo, ex, :scalar)
     haskey(memo, ex) && return memo[ex]
-    ex in active && return :scalar  # cyclic: errors downstream
-    push!(active, ex)
-    sh = _shape_of(detmap[ex], data, detmap, memo, active, env)
-    delete!(active, ex)
+    ex in walk.active && return :scalar  # cyclic: errors downstream
+    push!(walk.active, ex)
+    sh = _shape_of(detmap[ex], data, detmap, memo, walk, env)
+    delete!(walk.active, ex)
     memo[ex] = sh
     return sh
 end
 
-function _shape_of_expr(ex, data, detmap, memo, active,
-        env::_ShapeEnv = _NO_SHAPE_ENV)
-    ex isa LineNumberNode && return :scalar
-    ex isa Expr || return :scalar
-    shape(a) = _shape_of(a, data, detmap, memo, active, env)
+function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_ShapeEnv)
+    shape(a) = _shape_of(a, data, detmap, memo, walk, env)
     head = ex.head
     head === :vect && return :array
     if head === :.
@@ -3986,21 +4014,21 @@ function _shape_of_expr(ex, data, detmap, memo, active,
         if _is_dotted_call(ex) && ex.args[1] isa _SourceRef
             # A module function broadcast is elementwise over its
             # arguments: observation-aligned exactly when one of them is.
-            return _obs_axis(ex, data, detmap, memo, active, env) ?
+            return _obs_axis(ex, data, detmap, memo, walk, env) ?
                 :vector : :scalar
         end
-        return _broadcast_shape(ex, data, detmap, memo, active, env)
+        return _broadcast_shape(ex, data, detmap, memo, walk, env)
     end
     if head === :ref
         base = ex.args[1]
         _symbol_in(base, data) && length(ex.args) == 2 &&
             _literal_row_range(ex.args[2]) && return :vector
-        slice = _observation_slice_shape(ex, data, detmap, memo, active, env)
+        slice = _observation_slice_shape(ex, data, detmap, memo, walk, env)
         slice === nothing || return slice
-        _is_array_value_ref(ex, data, detmap, memo, active, env) &&
-            return _array_ref_shape(ex, data, detmap, memo, active, env)
+        _is_array_value_ref(ex, data, detmap, memo, walk, env) &&
+            return _array_ref_shape(ex, data, detmap, memo, walk, env)
         _is_gather(ex, data, detmap, env) || return :scalar
-        return _obs_axis(ex, data, detmap, memo, active, env) ?
+        return _obs_axis(ex, data, detmap, memo, walk, env) ?
             :vector : :scalar
     end
     head === Symbol("'") && return _symbol_in(shape(ex.args[1]), (:array, :matrix)) ?
@@ -4052,7 +4080,7 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     if fn in ELEMENTWISE_OPS
         (:array in argshapes || :invalid in argshapes) &&
             return _elementwise_shape(argshapes)
-        return _broadcast_shape(ex, data, detmap, memo, active, env)
+        return _broadcast_shape(ex, data, detmap, memo, walk, env)
     end
     return _shape_of_call(fn, argshapes)
 end
@@ -4075,23 +4103,23 @@ end
 # coefficient matrix) keeps that axis, as in Julia: the leading `:`
 # selects every row. The other indices are literal positions or `:`, so
 # `P[:, 1]` is one value per observation and `P[:, :]` stays a matrix.
-function _observation_slice_shape(ex::Expr, data, detmap, memo, active, env)
+function _observation_slice_shape(ex::Expr, data, detmap, memo, walk, env)
     base = ex.args[1]
     base isa Union{Symbol,Expr} && length(ex.args) >= 3 &&
         ex.args[2] === :(:) || return nothing
     rest = ex.args[3:end]
     all(_is_position, rest) || return nothing
-    _shape_of(base, data, detmap, memo, active, env) === :vector ||
+    _shape_of(base, data, detmap, memo, walk, env) === :vector ||
         return nothing
-    _obs_axis(base, data, detmap, memo, active, env) || return nothing
+    _obs_axis(base, data, detmap, memo, walk, env) || return nothing
     return any(i -> i === :(:), rest) ? :matrix : :vector
 end
 
 # A read `A[...]` of an array value: a declared array, an array-valued
 # definition (`b = z * M`) or a module call's result.
-_is_array_value_ref(ex::Expr, data, detmap, memo, active, env) =
+_is_array_value_ref(ex::Expr, data, detmap, memo, walk, env) =
     ex.args[1] isa Symbol && length(ex.args) >= 2 &&
-    (_shape_of(ex.args[1], data, detmap, memo, active, env) === :array ||
+    (_shape_of(ex.args[1], data, detmap, memo, walk, env) === :array ||
         _model_valued(ex.args[1], detmap, env, Set{Symbol}()))
 
 # The shape of a read of an array value. A data index gathers per
@@ -4102,11 +4130,11 @@ _is_array_value_ref(ex::Expr, data, detmap, memo, active, env) =
 # `(b[g, 1] .+ b[h, 1]) ./ 2` are per observation alike.
 # An index that is itself a model-level array (an integer array parameter,
 # `mu[z]`) gives the read that index's shape, as Julia indexing does.
-function _array_ref_shape(ex::Expr, data, detmap, memo, active, env)
+function _array_ref_shape(ex::Expr, data, detmap, memo, walk, env)
     shape = _ref_shape(ex, i -> (i isa Symbol && i in data) ||
-        _obs_axis(i, data, detmap, memo, active, env))
+        _obs_axis(i, data, detmap, memo, walk, env))
     shape === :scalar && any(i -> i isa Symbol &&
-        _shape_of(i, data, detmap, memo, active, env) === :array, ex.args[2:end]) &&
+        _shape_of(i, data, detmap, memo, walk, env) === :array, ex.args[2:end]) &&
         return :array
     return shape
 end
@@ -4128,8 +4156,8 @@ end
 
 # A broadcast has an observation axis exactly when an operand has one.
 # Broadcasting scalar values remains scalar, as in Julia.
-function _broadcast_shape(ex, data, detmap, memo, active, env)
-    _obs_axis(ex, data, detmap, memo, active, env) && return :vector
+function _broadcast_shape(ex, data, detmap, memo, walk, env)
+    _obs_axis(ex, data, detmap, memo, walk, env) && return :vector
     return :scalar
 end
 
@@ -4146,30 +4174,38 @@ _is_gather(ex::Expr, data, detmap, env::_ShapeEnv) =
 # Does `ex` carry the observation axis? Undotted module calls and
 # reductions take whole values and return model-level ones; a gather
 # follows its index.
-function _obs_axis(ex, data, detmap, memo, active, env)
+_obs_axis(ex, data, detmap, memo, active::Set{Symbol}, env) =
+    _obs_axis(ex, data, detmap, memo, _ShapeWalk(active), env)
+function _obs_axis(ex, data, detmap, memo, walk::_ShapeWalk, env)
+    if ex isa Expr
+        haskey(walk.axes, ex) && return walk.axes[ex]
+        return walk.axes[ex] = _expr_obs_axis(ex, data, detmap, memo, walk, env)
+    end
     if ex isa Symbol
         ex in data && return !(ex in env.values)
         ex in env.aligned && return true
         haskey(detmap, ex) || return false
-        return _symbol_in(_shape_of(ex, data, detmap, memo, active, env), (:vector, :matrix))
+        return _symbol_in(_shape_of(ex, data, detmap, memo, walk, env), (:vector, :matrix))
     end
-    ex isa Expr || return false
+    return false
+end
+function _expr_obs_axis(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env)
     if ex.head === :call && !isempty(ex.args)
         fn = ex.args[1]
         fn isa Symbol || return false
         fn in REDUCTION_FNS && return false
         fn === :_ppl_plate_column && return _plate_column_axis(ex) === nothing
-        return any(a -> _obs_axis(a, data, detmap, memo, active, env),
+        return any(a -> _obs_axis(a, data, detmap, memo, walk, env),
             ex.args[2:end])
     elseif _is_dotted_call(ex)
-        return any(a -> _obs_axis(a, data, detmap, memo, active, env),
+        return any(a -> _obs_axis(a, data, detmap, memo, walk, env),
             ex.args[2].args)
     elseif ex.head === :ref
-        _observation_slice_shape(ex, data, detmap, memo, active, env) ===
+        _observation_slice_shape(ex, data, detmap, memo, walk, env) ===
             nothing || return true
         # A gather from an array value follows its observation index on
         # either axis, including definitions such as `b = z * M`.
-        array_base = _is_array_value_ref(ex, data, detmap, memo, active, env)
+        array_base = _is_array_value_ref(ex, data, detmap, memo, walk, env)
         array_base || _is_gather(ex, data, detmap, env) || return false
         # Literal rows of data or of an observation-aligned value keep its
         # observation axis (`y[1:2]`). Of a model-level array (a declared
@@ -4177,14 +4213,14 @@ function _obs_axis(ex, data, detmap, memo, active, env)
         # literal range is a model-level slice (`v[2:3]`), as in Julia.
         any(_literal_row_range, ex.args[2:end]) &&
             (_symbol_in(ex.args[1], data) ||
-                _obs_axis(ex.args[1], data, detmap, memo, active, env)) &&
+                _obs_axis(ex.args[1], data, detmap, memo, walk, env)) &&
             return true
         array_base && return _array_ref_shape(ex, data, detmap, memo,
-            active, env) in (:vector, :matrix)
-        return any(i -> _obs_axis(i, data, detmap, memo, active, env),
+            walk, env) in (:vector, :matrix)
+        return any(i -> _obs_axis(i, data, detmap, memo, walk, env),
             ex.args[2:end])
     elseif ex.head === Symbol("'")
-        return _obs_axis(ex.args[1], data, detmap, memo, active, env)
+        return _obs_axis(ex.args[1], data, detmap, memo, walk, env)
     end
     return false
 end
@@ -4319,10 +4355,15 @@ function _canonical_expr(ex, data, detmap, detshape, env, where;
     ex isa Expr || return ex
     # Inferring this recursive walker through a caller can leave only its
     # return type in the image. Give the walk its own inference root.
-    return Base.inferencebarrier(_canonical_expr)(ex, data, detmap, detshape, env, where, strict)
+    return Base.inferencebarrier(_canonical_expr)(ex, data, detmap, detshape, env, where,
+        strict, _ShapeWalk())
 end
 
-function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::Bool)
+# Each level asks for the shapes of the arguments it has rewritten, which the
+# level above asks for again as parts of its own: `walk` settles each once.
+_canonical_expr(ex, data, detmap, detshape, env, where, strict::Bool, walk::_ShapeWalk) = ex
+function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::Bool,
+        walk::_ShapeWalk)
     if ex.head === :parameters
         strict || return ex
         _sfail("$where takes positional arguments only (no keywords)")
@@ -4333,8 +4374,7 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
         # definition `nc = -cl` does: its arguments take the same dotted
         # rewrites. Keywords pass through untouched.
         args = Any[Meta.isexpr(a, (:parameters, :kw)) ? a :
-            _canonical_expr(a, data, detmap, detshape, env, where;
-                strict = false)
+            _canonical_expr(a, data, detmap, detshape, env, where, false, walk)
             for a in ex.args[2].args]
         return Expr(:., ex.args[1], Expr(:tuple, args...))
     end
@@ -4344,9 +4384,9 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
     fn isa Symbol || return ex
     fn in REDUCTION_FNS && return ex  # args validated downstream
     fn === :_ppl_plate_column && return ex  # an RK plate (array cells)
-    args = Any[_canonical_expr(a, data, detmap, detshape, env, where; strict)
+    args = Any[_canonical_expr(a, data, detmap, detshape, env, where, strict, walk)
         for a in ex.args[2:end]]
-    argshapes = [_canon_shape(a, data, detmap, detshape, env) for a in args]
+    argshapes = [_canon_shape(a, data, detmap, detshape, env, walk) for a in args]
     if :invalid in argshapes
         return Expr(ex.head, ex.args[1], args...)  # broken ref: raises at its own def
     end
@@ -4360,7 +4400,7 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
         # the scalar-vector multiplication to its broadcast equivalent.
         return _canonical_expr(Expr(:call, :*,
             Expr(:call, :*, args[1:end-1]...), args[end]), data, detmap,
-            detshape, env, where; strict)
+            detshape, env, where, strict, walk)
     end
     if fn in (:+, :-) && length(args) >= 2 && all(==(:vector), argshapes)
         return Expr(:call, fn === :+ ? :.+ : :.-, args...)
@@ -4438,10 +4478,10 @@ end
 # scalar from a module call's model-level value: both are `:scalar`, but
 # only the latter keeps a built-in broadcast model-level. Re-running a
 # separate dotted => vector classifier here used to lose that provenance.
-_canon_shape(ex, data, detmap, detshape, env) =
-    _shape_of(ex, data, detmap, detshape, Set{Symbol}(), env)
-_canon_shape(ex, ctx) =
-    _canon_shape(ex, ctx.data, ctx.detmap, ctx.detshape, ctx.shape_env)
+_canon_shape(ex, data, detmap, detshape, env, walk::_ShapeWalk = _ShapeWalk()) =
+    _shape_of(ex, data, detmap, detshape, walk, env)
+_canon_shape(ex, ctx, walk::_ShapeWalk = _ShapeWalk()) =
+    _canon_shape(ex, ctx.data, ctx.detmap, ctx.detshape, ctx.shape_env, walk)
 
 # Julia's unary functions with a method for a square matrix (`exp`, `log`,
 # `sqrt`, `tanh`, …): of a matrix they are matrix functions, never
@@ -6079,6 +6119,17 @@ function _data_only(ex, data, detmap::Dict{Symbol,Any}, active::Set{Symbol} = Se
     return true
 end
 
+# `_data_only` for many expressions over one definition table, which must not
+# change meanwhile: each definition is settled once for all of them.
+_data_only_over(data, detmap::Dict{Symbol,Any}) = let checked = Dict{Symbol,Bool}()
+    ex -> _data_only(ex, data, detmap, Set{Symbol}(), checked)
+end
+
+# The same over the lowering's own table, one answer per definition for all of
+# its predictors (`ctx.data_alone`, emptied where a definition is rewritten).
+_reads_data_alone(ex, ctx) =
+    _data_only(ex, ctx.data, ctx.detmap, Set{Symbol}(), ctx.data_alone)
+
 # Declarations keep named dimensions, prior arguments and support bounds.
 # Follow their definitions before predictor inlining, so shared data values
 # still bind once and are consumed by name everywhere else. `observed` holds
@@ -6228,25 +6279,35 @@ end
 function _absorbed_skip(det, canonmap, responses, paramsyms, absorbed,
         used_locs)
     skip = Set{Symbol}(used_locs)
-    while true
-        refs = Set{Symbol}(paramsyms)
-        for r in responses
-            r.scale isa Symbol && push!(refs, r.scale)
-            r.nu isa Symbol && push!(refs, r.nu)
-            r.threshold_effects isa Symbol && push!(refs, r.threshold_effects)
-            for s in r.mixture_scales
-                s isa Symbol && push!(refs, s)
-            end
+    named = Set{Symbol}(paramsyms)
+    for r in responses
+        r.scale isa Symbol && push!(named, r.scale)
+        r.nu isa Symbol && push!(named, r.nu)
+        r.threshold_effects isa Symbol && push!(named, r.threshold_effects)
+        for s in r.mixture_scales
+            s isa Symbol && push!(named, s)
         end
-        for (nm, _) in det
-            _symbol_in(nm, skip) && continue
-            union!(refs, _value_symbols(canonmap[nm]))
-        end
-        newskip = union(skip, Set{Symbol}(nm for (nm, _) in det
-            if _symbol_in(nm, absorbed) && !_symbol_in(nm, refs)))
-        newskip == skip && return skip
-        skip = newskip
     end
+    # How many emitted definitions still name each name. Skipping one lets go
+    # of the names it reads, so a chain vanishes in one pass over its steps.
+    reads = Dict{Symbol,Set{Symbol}}(nm => _value_symbols(canonmap[nm])
+        for (nm, _) in det if !_symbol_in(nm, skip))
+    readers = Dict{Symbol,Int}()
+    for names in values(reads), nm in names
+        readers[nm] = get(readers, nm, 0) + 1
+    end
+    unread(nm) = nm in absorbed && nm ∉ named && get(readers, nm, 0) == 0
+    pending = Symbol[nm for nm in keys(reads) if unread(nm)]
+    union!(skip, pending)
+    while !isempty(pending)
+        for nm in reads[pop!(pending)]
+            readers[nm] -= 1
+            haskey(reads, nm) && nm ∉ skip && unread(nm) || continue
+            push!(skip, nm)
+            push!(pending, nm)
+        end
+    end
+    return skip
 end
 
 # What replaces an authored `plate(...) do` (rkppl-use §13).
@@ -6363,8 +6424,9 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     end
     # Definitions a response may observe: those reading only data (a
     # literal-only definition is not built yet as a response).
+    reads_data_alone = _data_only_over(data, definitions)
     response_defs = Set{Symbol}(name for (name, rhs) in definitions
-        if !isempty(_value_symbols(rhs)) && _data_only(rhs, data, definitions))
+        if !isempty(_value_symbols(rhs)) && reads_data_alone(rhs))
     for arg in args
         if arg isa LineNumberNode
             line = arg.line
@@ -7721,8 +7783,9 @@ function _expand_plates(args, data::Set{Symbol};
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
             arg.args[1] isa Symbol)
+    reads_data_alone = _data_only_over(data, definitions)
     plate_data = union(data, Set{Symbol}(name for (name, rhs) in definitions
-        if _data_only(rhs, data, definitions)))
+        if reads_data_alone(rhs)))
     arrays = _array_entry_values!(copy(array_entries), definitions)
     expanded = Any[]
     ctx = Tuple{Symbol,Int,Set{Symbol}}[]
@@ -7737,13 +7800,20 @@ function _expand_plates(args, data::Set{Symbol};
     plate_locals = Set{Symbol}()
     prior_defs = Set{Symbol}()
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
+    scalar_names = _scalar_parameter_names(args)
+    number_names = _number_value_names(args, data)
+    # Values a `@plate` over a range defines: `offsets` where the range does not
+    # start at 1, `extents` every value that has exactly its range's entries.
+    offsets, extents = _RangeOutputs(), _RangeOutputs()
+    whole_reads = _last_whole_reads(args)
     line = 0
-    for arg in args
+    for (position, arg) in enumerate(args)
         if arg isa LineNumberNode
             line = arg.line
             push!(expanded, arg)
             continue
         end
+        arg = _read_range_outputs(arg, offsets, scalar_names, line)
         if arg isa Expr && arg.head === :macrocall && !isempty(arg.args) &&
                 arg.args[1] === Symbol("@plate") && length(arg.args) == 3
             # Ordinary indexed plates lower over their authored range.
@@ -7760,7 +7830,7 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _base_number_literals(arg, mod, value_names)
             arg = _hoist_cell_composed_reads(arg, taken, value_names, data; prior_defs)
             _check_cell_reads(arg, value_names, data, mod, pl)
-            arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
+            arg = _check_cell_plate(arg, scalar_names, plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
             slices, arg, slicesites, slicepriors, slicesums =
                 _expand_cell_slice_latents(arg, taken, plate_data)
@@ -7772,8 +7842,7 @@ function _expand_plates(args, data::Set{Symbol};
             append!(jointsums, slicesums)
             merge!(cell_geometries, geometries)
             latents, arg, sites = _expand_cell_array_latents(arg, taken,
-                _CellLatentScope(plate_data, definitions, _scalar_parameter_names(args),
-                    _number_value_names(args, data)))
+                _CellLatentScope(plate_data, definitions, scalar_names, number_names))
             merge!(cell_latents, sites)
             prelude, arg, priors = _expand_stochastic_cell_scans(arg, taken)
             prelude = vcat(joint, latents, prelude)
@@ -7788,15 +7857,25 @@ function _expand_plates(args, data::Set{Symbol};
             end
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
+            range = _plate_colon_range(arg.args[3])
+            outputs = range === nothing ? Symbol[] : _plate_columns(arg.args[3])
+            own_entries = !isempty(outputs) && (!_range_from_one(range) ||
+                any(name -> get(whole_reads, name, 0) > position, outputs))
             data_locals = Dict{Symbol,Symbol}()
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
-                names = value_names, scalars = _scalar_parameter_names(args),
-                prior_defs, data_locals)
+                names = value_names, scalars = scalar_names,
+                range = own_entries ? range : nothing, extents, prior_defs, data_locals)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
             end
             _array_entry_values!(arrays, definitions)
+            if range !== nothing
+                _range_from_one(range) || foreach(name -> offsets[name] = range, outputs)
+                for name in _plate_columns(arg.args[3]; draws = true)
+                    (own_entries || name ∉ outputs) && name ∉ data && (extents[name] = range)
+                end
+            end
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
                 push!(expanded, st)
@@ -7835,6 +7914,273 @@ function _expand_plates(args, data::Set{Symbol};
         end
     end
     return expanded, ctx, params
+end
+
+# ── Values of a plate over a range ────────────────────────────────────
+# `@plate for j in 2:4; w[j] = s * j; end` defines `w[2]`, `w[3]` and `w[4]`.
+# Its column holds these three values in the range's order, so a later
+# statement's `w[e]` reads position `e - 1` of the column: `_range_reads` writes
+# each such read that way, before the statement is lowered. A range starting
+# at 1 needs no change. Any plate stores its own cells alone, except one
+# evaluated over whole columns (`w[j] = s * k[j]` as `s .* k`): there
+# `_range_columns` first takes the range's entries of `k`.
+#
+# Read whole, `w` has the indices of its range, as an `OffsetArray` has. A
+# reduction, `length(w)` and `collect(w)` don't depend on them. An elementwise
+# expression of such values alone (`exp.(w)`) has the same indices again.
+struct _RangeOutputs
+    ranges::Dict{Symbol,Any}
+    names::Set{Symbol}
+end
+_RangeOutputs() = _RangeOutputs(Dict{Symbol,Any}(), Set{Symbol}())
+Base.isempty(o::_RangeOutputs) = isempty(o.names)
+Base.haskey(o::_RangeOutputs, name) = name isa Symbol && name in o.names
+Base.getindex(o::_RangeOutputs, name::Symbol) = o.ranges[name]
+Base.get(o::_RangeOutputs, name::Symbol, default) = get(o.ranges, name, default)
+Base.setindex!(o::_RangeOutputs, range, name::Symbol) = (push!(o.names, name); o.ranges[name] = range; o)
+# The outputs a scope still sees that binds `names` itself.
+function _outside(o::_RangeOutputs, names)
+    any(in(o.names), names) || return o
+    kept = setdiff(o.names, names)
+    return _RangeOutputs(Dict{Symbol,Any}(name => o.ranges[name] for name in kept), kept)
+end
+
+# The range of `@plate for j in a:b` or `a:s:b`, else `nothing`.
+function _plate_colon_range(loop)
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) || return nothing
+    range = loop.args[1].args[2]
+    return Meta.isexpr(range, :call) && range.args[1] === :(:) &&
+        length(range.args) in (3, 4) ? range : nothing
+end
+_range_from_one(range) = length(range.args) == 3 && _static_count(range.args[2]) == 1
+
+# The names a plate's cells define (`w[j] = …`) or draw (`z[j] ~ …`) per index.
+function _plate_columns(loop; draws::Bool = false)
+    index = loop.args[1].args[1]
+    names = Symbol[]
+    for c in loop.args[2].args
+        lhs = Meta.isexpr(c, :(=), 2) ? c.args[1] :
+            draws && c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) ? c.args[2] : nothing
+        Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol && lhs.args[2] === index &&
+            push!(names, lhs.args[1])
+    end
+    return names
+end
+
+# The position of index `e` in a range's column. `cell` marks a plate cell,
+# where an index is one number; at model level it may be a vector of them.
+function _range_position(range, e, name, at; cell::Bool)
+    lo, hi = range.args[2], range.args[end]
+    n, m = _static_count(e), _static_count(lo)
+    last_one = _static_count(hi)
+    # An index into the cell's own plate is checked against the cell's index too.
+    guarded = Meta.isexpr(e, :call, 5) && _is_earlier_index_head(e.args[1])
+    read = guarded ? _static_count(e.args[2]) : n
+    if read !== nothing && m !== nothing && (read < m || last_one !== nothing &&
+            !(read in (length(range.args) == 4 ? (m:something(_static_count(range.args[3]), 1):last_one) : (m:last_one))))
+        _sfail("the statement$at reads `$name[$read]`, but the `@plate` that defines " *
+            "`$name` has the indices `$range`, so there is no such entry")
+    end
+    length(range.args) == 4 &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_position), range, e)
+    m === nothing && return _shifted_index(e, Expr(:call, :-, lo, 1), cell)
+    return n === nothing ? _shifted_index(e, m - 1, cell) : n - m + 1
+end
+function _shifted_index(e, by, cell)
+    Meta.isexpr(e, :call, 3) && e.args[1] === :(:) &&
+        return Expr(:call, :(:), _shifted_index(e.args[2], by, true), _shifted_index(e.args[3], by, true))
+    n = _static_count(e)
+    n !== nothing && by isa Int && return n - by
+    op, amount = by isa Int && by < 0 ? (:+, -by) : (:-, by)
+    return Expr(:call, cell || e isa Number ? op : Symbol(:., op), e, amount)
+end
+
+"""Position of index `e` in the stepped range `r`, whose entries a `@plate` defines."""
+function _ppl_range_position(r::AbstractRange{<:Integer}, e::Integer)
+    e in r || throw(BoundsError(r, e))
+    return div(e - first(r), step(r)) + 1
+end
+_ppl_range_position(r::AbstractRange{<:Integer}, e::AbstractArray) =
+    map(i -> _ppl_range_position(r, i), e)
+
+# The last index of a range: `5` for `1:2:6`.
+function _range_last(range)
+    parts = map(_static_count, range.args[2:end])
+    any(isnothing, parts) && return Expr(:call, GlobalRef(Base, :last), range)
+    return last(length(parts) == 3 ? (parts[1]:parts[2]:parts[3]) : (parts[1]:parts[2]))
+end
+
+const _RANGE_FREE_READS = (:sum, :prod, :maximum, :minimum, :extrema, :any, :all, :count,
+    :mean, :var, :std, :median, :length, :size, :first, :last, :collect)
+const _RANGE_INDEX_READS = (:eachindex, :axes, :firstindex, :lastindex)
+
+# What a call that asks for the indices of a column over `range` gives.
+function _range_index_read(call, range)
+    f = _base_callee(call.args[1])
+    length(call.args) == 3 && return f === :axes && call.args[3] === 1 ? range : nothing
+    return f === :eachindex ? range : f === :axes ? Expr(:tuple, range) :
+        f === :firstindex ? range.args[2] : f === :lastindex ? _range_last(range) : nothing
+end
+
+# `ex` with every read of an offset column written as a position in it.
+_range_reads(ex, outputs::_RangeOutputs, at; cell::Bool = false) = ex
+function _range_reads(ex::Expr, outputs::_RangeOutputs, at; cell::Bool = false)
+    isempty(outputs) && return ex
+    walk(a; own = outputs, cell = cell) = _range_reads(a, own, at; cell)
+    h = ex.head
+    if h in (:quote, :inert, :meta, :line)
+        return ex
+    elseif h === :ref && haskey(outputs, ex.args[1]) && length(ex.args) == 2 && ex.args[2] !== :(:)
+        name = ex.args[1]
+        range = outputs[name]
+        last_one = length(range.args) == 3 ? range.args[end] : _range_last(range)
+        ends = Dict{Symbol,Any}(:end => last_one, :begin => range.args[2])
+        index = walk(_own_ends(ex.args[2], ends))
+        return Expr(:ref, name, _range_position(range, index, name, at; cell))
+    elseif h === :call && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2])
+        indices = _range_index_read(ex, outputs[ex.args[2]])
+        indices === nothing || return indices
+        _base_callee(ex.args[1]) === :collect && return ex.args[2]
+    elseif h === :generator
+        # A range reads the enclosing scope; the body and a filter don't see
+        # an outer value whose name an iteration variable takes.
+        own = _outside(outputs, Set{Symbol}(_generator_binders(ex)))
+        clause(a) = Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], walk(a.args[2])) :
+            Meta.isexpr(a, :filter) ?
+                Expr(:filter, walk(a.args[1]; own), map(clause, a.args[2:end])...) : walk(a)
+        return Expr(h, walk(ex.args[1]; own), map(clause, ex.args[2:end])...)
+    elseif h in (:->, :function, :let, :do, :for)
+        bound = Set{Symbol}()
+        _scope_bound!(bound, ex)
+        h === :for && union!(bound, _macro_definitions!(Symbol[], ex.args[2]))
+        own = _outside(outputs, bound)
+        return Expr(h, (walk(a; own, cell = cell || h === :for) for a in ex.args)...)
+    elseif h === :macrocall
+        return Expr(h, ex.args[1:2]..., (walk(a) for a in ex.args[3:end])...)
+    end
+    return Expr(h, map(a -> walk(a), ex.args)...)
+end
+
+# `w[end - 1]` counts from the last index of the range.
+_own_ends(ex, ends) = ex isa Symbol ? get(ends, ex, ex) :
+    ex isa Expr && ex.head !== :ref ? Expr(ex.head, (_own_ends(a, ends) for a in ex.args)...) : ex
+
+# Elementwise in columns of one range and known scalars: that range, else `nothing`.
+function _elementwise_range(ex, outputs, scalars)
+    ex isa Symbol && haskey(outputs, ex) && return outputs[ex]
+    operands = if Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+        ex.args[2].args
+    elseif Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && Base.isoperator(ex.args[1]) &&
+            startswith(string(ex.args[1]), ".")
+        ex.args[2:end]
+    else
+        return nothing
+    end
+    found = nothing
+    for a in operands
+        (a isa Number || a isa Symbol && a in scalars) && continue
+        range = _elementwise_range(a, outputs, scalars)
+        range === nothing && return nothing
+        found === nothing || found == range || return nothing
+        found = range
+    end
+    return found
+end
+
+# Refuse a read that would need the indices of the whole value. `sum(w)`,
+# `sum(abs2, w)` and `sum(exp.(w))` don't.
+function _check_whole_range_reads(st, outputs, scalars, at)
+    whole = _whole_range_reads!(Set{Symbol}(), st, outputs, scalars)
+    isempty(whole) && return nothing
+    # A function, comprehension or `let` in the statement may bind the name itself.
+    read = _statement_reads!(Set{Symbol}(), st, whole, whole)
+    for name in sort!(filter!(in(read), collect(whole)))
+        _sfail("the statement$at reads `$name` whole, beside values with other indices. " *
+            "The `@plate` that defines `$name` has the indices `$(outputs[name])`, so `$name` " *
+            "has no entry at 1. Write `collect($name)` for its values as an ordinary " *
+            "vector, or read `$name[j]` in a `@plate`")
+    end
+    return nothing
+end
+_whole_range_reads!(out, ex, outputs, scalars) = haskey(outputs, ex) ? push!(out, ex) : out
+function _whole_range_reads!(out, ex::Expr, outputs, scalars)
+    ex.head in (:quote, :inert, :line) && return out
+    args = if Meta.isexpr(ex, :ref, 2) && haskey(outputs, ex.args[1]) && ex.args[2] !== :(:)
+        ex.args[2:2]
+    elseif Meta.isexpr(ex, :call) && _base_callee(ex.args[1]) in _RANGE_FREE_READS
+        filter(a -> _elementwise_range(a, outputs, scalars) === nothing, ex.args[2:end])
+    elseif Meta.isexpr(ex, :call) && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2]) &&
+            _base_callee(ex.args[1]) in _RANGE_INDEX_READS &&
+            _range_index_read(ex, outputs[ex.args[2]]) !== nothing
+        ex.args[3:end]
+    else
+        ex.args
+    end
+    foreach(a -> _whole_range_reads!(out, a, outputs, scalars), args)
+    return out
+end
+
+# A whole program's statements, for native draws, which run each plate as a
+# loop that keeps its own cells. `outputs` carries on to a following program.
+function _range_output_reads(program::Expr, outputs::_RangeOutputs, scalars)
+    out, line = Expr(program.head), 0
+    for st in program.args
+        st isa LineNumberNode && (line = st.line)
+        st isa Expr && (st = _read_range_outputs(st, outputs, scalars, line))
+        push!(out.args, st)
+        loop = _plate_loop(st)
+        range = loop === nothing ? nothing : _plate_colon_range(loop)
+        range === nothing || _range_from_one(range) ||
+            foreach(name -> outputs[name] = range, _plate_columns(loop))
+    end
+    return out
+end
+
+# Before whole-column evaluation over `range`: each value the cells read at
+# their index supplies the entries of that range. `extents` holds the values
+# that have exactly these entries already.
+function _range_columns(cells, ivar, range, extents, own)
+    out, columns = Expr[], Dict{Symbol,Symbol}()
+    function walk(ex)
+        ex isa Expr || return ex
+        if Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar && ex.args[1] isa Symbol &&
+                ex.args[1] ∉ own && get(extents, ex.args[1], nothing) != range
+            name = ex.args[1]
+            column = get!(columns, name) do
+                part = ReactiveKernels._kernel_gensym(Symbol(:_rkppl_range_, name))
+                push!(out, Expr(:(=), part, Expr(:ref, name, range)))
+                part
+            end
+            return Expr(:ref, column, ivar)
+        end
+        return Expr(ex.head, map(walk, ex.args)...)
+    end
+    rewritten = Any[Meta.isexpr(c, :(=), 2) ? Expr(:(=), c.args[1], walk(c.args[2])) :
+        c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) ?
+            Expr(c.head, c.args[1], c.args[2], walk(c.args[3])) : c for c in cells]
+    return out, rewritten, collect(values(columns))
+end
+
+# The last statement reading each name other than as `name[…]`, in one pass.
+function _last_whole_reads(args)
+    last_read = Dict{Symbol,Int}()
+    walk(ex, position) = ex isa Symbol && (last_read[ex] = position; nothing)
+    walk(ex::Expr, position) = foreach(a -> walk(a, position),
+        Meta.isexpr(ex, :ref) && ex.args[1] isa Symbol ? ex.args[2:end] : ex.args)
+    foreach(((position, st),) -> walk(st, position), enumerate(args))
+    return last_read
+end
+
+# One statement's reads of the columns in `outputs`, which the statement may add to.
+function _read_range_outputs(st, outputs::_RangeOutputs, scalars, line)
+    isempty(outputs) && return st
+    at = line > 0 ? " at line $line" : ""
+    range = Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol ?
+        _elementwise_range(st.args[2], outputs, scalars) : nothing
+    range === nothing && _check_whole_range_reads(st, outputs, scalars, at)
+    st = _range_reads(st, outputs, at)
+    range === nothing || (outputs[st.args[1]] = range)
+    return st
 end
 
 # A `@scan` block in a plate cell is one recurrence per index: a scan inside
@@ -7903,7 +8249,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         data_locals = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
-        scalars::Set{Symbol} = Set{Symbol}(), prior_defs::Set{Symbol} = Set{Symbol}())
+        scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
+        extents::_RangeOutputs = _RangeOutputs(), prior_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -7941,6 +8288,7 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
             push!(plate_defs, lc.args[1])
         end
     end
+    _check_whole_output_reads(cells, ivar)
     slice_locals = Dict{Symbol,Any}(c.args[1] => c.args[2] for c in cells
         if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol)
     cells = Any[_mvnormal_plate_cell(_categorical_plate_cell(
@@ -7973,6 +8321,14 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
+    if range !== nothing
+        parts, cells, columns = _range_columns(cells, ivar, range, extents,
+            union(plate_defs, _cell_indexed_names(cells, ivar, data)))
+        append!(out, parts)
+        data = union(data, Set{Symbol}(p.args[1] for p in parts if _symbol_in(p.args[2].args[1], data)))
+        union!(plate_defs, setdiff(columns, data))
+        union!(pidx, setdiff(columns, data))
+    end
     if any(c -> _cell_uses_index_value(c, ivar), cells)
         indexname = ReactiveKernels._kernel_gensym(:_rkppl_index)
         push!(out, Expr(:(=), indexname,
@@ -8796,6 +9152,11 @@ function _retained_cell_expr(ex::Expr, ivar, perlocals)
         # over whole columns, `[b * a1[i], b * a2[i]]` would build
         # `[b .* a1, b .* a2]`, one array per literal entry instead.
         any(per, ex.args) && return true
+    elseif ex.head in (:if, :elseif) && per(ex.args[1]) ||
+            ex.head in (:&&, :||) && any(per, ex.args)
+        # A branch taken per index: over whole columns its condition is a
+        # vector, which Julia refuses, and each index runs its own branch only.
+        return true
     elseif ex.head === :call && !isempty(ex.args)
         f = ex.args[1]
         args = ex.args[2:end]
@@ -9899,6 +10260,47 @@ function _other_entry_read(ex, ivar, names)
     found = Set{Symbol}()
     walk(found, ex)
     return isempty(found) ? nothing : reads[minimum(found)]
+end
+
+# A cell's read of `x` without an index, where the plate defines `x[i] = …`. In
+# Julia that is the whole vector, whose later entries the loop has not filled
+# yet. Lowering holds the cell's own entry under that name, so `sum(x)` gave
+# `x[i]` and `length(x)` gave 1 (todo `0dppwq5`).
+function _check_whole_output_reads(cells, ivar)
+    outputs = Set{Symbol}(c.args[1].args[1] for c in cells
+        if Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[1], :ref, 2) &&
+            c.args[1].args[1] isa Symbol && c.args[1].args[2] === ivar)
+    isempty(outputs) && return nothing
+    for c in cells
+        c isa Expr || continue
+        read = _unindexed_reads!(Set{Symbol}(), c, outputs)
+        isempty(read) && continue
+        name = minimum(read)
+        target = Meta.isexpr(c, :(=), 2) ? " for `$(c.args[1])`" :
+            _is_sample(c) || _is_broadcast_sample(c) ? " for `$(c.args[2])`" : ""
+        _sfail("a cell statement$target reads `$name` without an index: this " *
+            "`@plate` defines `$name` one entry per cell, so the whole vector exists only " *
+            "after the loop. Read this cell's own entry as `$name[$ivar]`, or use " *
+            "the whole `$name` below the `@plate`")
+    end
+    return nothing
+end
+
+# The names among `names` that an expression reads other than as the base of an
+# index. Names a function, `let` or generator rebinds, called functions and
+# keywords are no reads of them.
+_unindexed_reads!(out::Set{Symbol}, ex, names) = out
+_unindexed_reads!(out::Set{Symbol}, ex::Symbol, names) =
+    ex in names ? push!(out, ex) : out
+function _unindexed_reads!(out::Set{Symbol}, ex::Expr, names)
+    ex.head in (:quote, :inert) && return out
+    walk = (set, e) -> _unindexed_reads!(set, e, names)
+    _is_scope_expr(ex) && return _scope_reads!(walk, out, ex)
+    positional = ex.head in (:ref, :call, :kw, :(=)) ||
+        (ex.head === :. && Meta.isexpr(ex.args[end], :tuple))
+    first = positional && ex.args[1] isa Symbol ? 2 : 1
+    foreach(a -> walk(out, a), @view ex.args[first:end])
+    return out
 end
 
 # The names a plate's cells define per index, other than bound data: indexed
@@ -14240,7 +14642,7 @@ end
 function _explicit_thresholds!(ctx, lhs::Symbol, arg, ordered::Bool,
         shown::String)
     if !_is_ref_call(arg)
-        if _data_only(arg, ctx.data, ctx.detmap)
+        if _reads_data_alone(arg, ctx)
             name = _lower_argument_value(lhs, :thresholds, arg, ctx)
             name isa Symbol || _sfail("response $lhs: thresholds must be a vector")
             return ThresholdRows(name)
@@ -14260,7 +14662,7 @@ function _explicit_thresholds!(ctx, lhs::Symbol, arg, ordered::Bool,
         return ThresholdRows(name)
     end
     value = arg.args[2]
-    if _data_only(value, ctx.data, ctx.detmap)
+    if _reads_data_alone(value, ctx)
         name = _lower_argument_value(lhs, :thresholds, value, ctx)
         name isa Symbol || _sfail("response $lhs: thresholds must be a vector")
         return name
@@ -15538,7 +15940,7 @@ function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
     cell_operand = inner isa Symbol && haskey(ctx.cell_broadcasts, lhs) &&
         _symbol_in(inner, ctx.cell_broadcasts[lhs])
     if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
-            (!_data_only(inner, ctx.data, ctx.detmap) || cell_operand)
+            (!_reads_data_alone(inner, ctx) || cell_operand)
         pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
             pred_idx, coefuse, _linked_slot(lhs, slot))
         # Scan states are direct values rather than PredictorSpec entries.
@@ -16004,22 +16406,23 @@ end
 # only whole (`sum(th)`, `th[1]`) and stay composition scalar leaves, as do
 # the leaves `_extract_composed_tree` already reads as columns (retained
 # values, array-cell plate columns and declared-array gathers).
-function _reads_latent_elementwise(ex, ctx)
+function _reads_latent_elementwise(ex, ctx, walk::_ShapeWalk = _ShapeWalk(),
+        latents::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     if ex isa Symbol
         ex in ctx.plate_names && return true
         ex in ctx.value_defs && return false
         _is_plate_column_call(get(ctx.detmap, ex, nothing)) && return false
         return haskey(ctx.detmap, ex) &&
             get(ctx.detshape, ex, :scalar) !== :scalar &&
-            _derived_reads_latent(ex, ctx)
+            _derived_reads_latent(ex, ctx, latents)
     end
     ex isa Expr || return false
-    _canon_shape(ex, ctx) === :scalar && return false
+    _canon_shape(ex, ctx, walk) === :scalar && return false
     ex.head === :ref && _reads_array_value(ex, ctx; follow = false) &&
         return false
     args = ex.head === :call ? ex.args[2:end] :
         _is_dotted_call(ex) ? ex.args[2].args : ex.args
-    return any(a -> _reads_latent_elementwise(a, ctx), args)
+    return any(a -> _reads_latent_elementwise(a, ctx, walk, latents), args)
 end
 
 # An inline value reading a per-cell latent lowers as its named twin
@@ -16258,25 +16661,20 @@ end
 # Does a derived column transitively read a per-cell latent (plate parameter)?
 # If so, its value is a latent transform (e.g. non-centered `mu .+ tau .* z`),
 # not a design predictor — it stays a derived column used directly as the LP.
-_derived_reads_latent(name::Symbol, ctx) =
-    _derived_reads_any(name, ctx, ctx.plate_names)
+_derived_reads_latent(name::Symbol, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}()) =
+    _derived_reads_any(name, ctx, ctx.plate_names, known)
 
 # Likewise for a scan state (`sv = lev .+ x`): a value of the trajectory.
-_derived_reads_scan(name::Symbol, ctx) =
-    _derived_reads_any(name, ctx, ctx.scan_states)
+_derived_reads_scan(name::Symbol, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}()) =
+    _derived_reads_any(name, ctx, ctx.scan_states, known)
 
-function _derived_reads_any(name::Symbol, ctx, names)
+# `known` holds what a caller asking about many names has settled.
+function _derived_reads_any(name::Symbol, ctx, names, known::Dict{Symbol,Bool})
     haskey(ctx.detmap, name) || return name in names
-    seen = Set{Symbol}((name,))
-    stack = collect(_value_symbols(ctx.detmap[name]))
-    while !isempty(stack)
-        s = pop!(stack)
-        s in seen && continue
-        push!(seen, s)
-        s in names && return true
-        haskey(ctx.detmap, s) && append!(stack, _value_symbols(ctx.detmap[s]))
+    return _definition_answer!(known, name) do
+        any(s -> s in names || _derived_reads_any(s, ctx, names, known),
+            _value_symbols(ctx.detmap[name]))
     end
-    return false
 end
 
 function _lower_location_symbol_error(lhs, loc, ctx; bare::Bool = false,
@@ -16377,7 +16775,11 @@ end
 # What one reading of a composition has settled about each definition it
 # reaches: whether it composes, whether it reaches an interned predictor
 # (`_definition_answer!`), whether it is a sub-predictor, whether it reads data
-# alone, and its extracted tree. The lowering state these answers depend on
+# alone, a latent, a scan state or a declared array, whether it is a parameter
+# offset, and its extracted tree; and about each subexpression, which every
+# level above it asks about again: its shape (`shapes`), whether it composes,
+# how many sub-predictors its sum combines, and whether it reads one
+# (`reads_sub`, by `allow_factor`). The lowering state these answers depend on
 # (`pred_idx`, `detshape`) does not change during the reading, and changes
 # between readings, so each starts with none.
 struct _ComposedReading
@@ -16385,10 +16787,22 @@ struct _ComposedReading
     lp_subs::Dict{Symbol,Bool}
     subs::Dict{Tuple{Symbol,Bool},Bool}
     data_only::Dict{Symbol,Bool}
+    latents::Dict{Symbol,Bool}
+    scans::Dict{Symbol,Bool}
+    array_values::Dict{Symbol,Bool}
+    value_arrays::Dict{Symbol,Bool}
+    offsets::Dict{Symbol,Tuple{Bool,Bool}}
     trees::Dict{Symbol,Any}
+    shapes::_ShapeWalk
+    composing::IdDict{Expr,Bool}
+    counts::IdDict{Expr,Int}
+    reads_sub::NTuple{2,IdDict{Expr,Bool}}
 end
 _ComposedReading() = _ComposedReading(Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
-    Dict{Tuple{Symbol,Bool},Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Any}())
+    Dict{Tuple{Symbol,Bool},Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
+    Dict{Symbol,Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
+    Dict{Symbol,Tuple{Bool,Bool}}(), Dict{Symbol,Any}(), _ShapeWalk(),
+    IdDict{Expr,Bool}(), IdDict{Expr,Int}(), (IdDict{Expr,Bool}(), IdDict{Expr,Bool}()))
 
 """Names a definition may not hide behind in a composition (data-only
 leaves keep today's affine/synth paths; anything else routes composed)."""
@@ -16411,8 +16825,11 @@ qualifies too — vector-shaped as a value but an affine FactorTerm under
 analysis. Under `.+` it never qualifies, so `mu = a .+ th` keeps the
 affine merge (its coefficients declared like any other — strict
 declarations)."""
-function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
-        data_only::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+_is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
+        reading::_ComposedReading = _ComposedReading()) =
+    get!(() -> _settle_composed_sub(s, ctx, allow_factor, reading),
+        reading.subs, (s, allow_factor))
+function _settle_composed_sub(s::Symbol, ctx, allow_factor::Bool, reading::_ComposedReading)
     haskey(ctx.detmap, s) || return false
     s in ctx.value_defs && return false
     factor_alias = _is_factor_coefficient_alias(s, ctx)
@@ -16426,11 +16843,11 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
     s in ctx.data && return false
     s in ctx.plate_names && return false
     s in ctx.scan_states && return false
-    _derived_reads_latent(s, ctx) && return false
+    _derived_reads_latent(s, ctx, reading.latents) && return false
     # A definition reading a scan state is a value of the trajectory
     # (`sv = lev .+ x`), read by name like the state itself.
-    _derived_reads_scan(s, ctx) && return false
-    _composed_data_only(s, ctx, data_only) && return false
+    _derived_reads_scan(s, ctx, reading.scans) && return false
+    _composed_data_only(s, ctx, reading.data_only) && return false
     # An interned location already has an LP node, including an offset
     # whose definition reads array values. Consumers must use that node
     # rather than reclassifying and emitting the definition a second time.
@@ -16440,19 +16857,15 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
     # `th = c[g]` over a coefficient-capable `c[levels(g)]`, which keeps
     # its composed factor-sub meaning.
     rhs = ctx.detmap[s]
-    _reads_declared_array(rhs, ctx) && !factor_alias && return false
+    _reads_declared_array(rhs, ctx, reading) && !factor_alias && return false
     # Likewise a parameter offset: data and non-coefficient scalar
     # parameters combined by sums only (`w = s .+ x`, `s ~ Exponential(1)`).
     # It has no coefficient to compose, so it stays an offset local. Under
     # strict declarations the intercept beside it (`mu = a .+ w`) is a
     # declared scalar, which must not turn the sum into a composition.
-    _composed_param_value(s, ctx, data_only) && return false
+    _composed_param_value(s, ctx, reading) && return false
     return true
 end
-_is_composed_sub(s::Symbol, ctx, allow_factor::Bool, reading::_ComposedReading) =
-    get!(reading.subs, (s, allow_factor)) do
-        _is_composed_sub(s, ctx, allow_factor, reading.data_only)
-    end
 
 # A plain scalar parameter: sampled, not coefficient-priored, and none of
 # the array / varying / latent / scan objects that carry their own arms.
@@ -16466,35 +16879,39 @@ of any shape) plus plain scalar parameters (`_composed_scalar_param`),
 combined by sums and differences only, reading at least one parameter
 (`w = s .+ x`). A product or call over a parameter (`x .* b`,
 `f.(x, c)`) is not one: the composed path owns those."""
-function _composed_param_value(s::Symbol, ctx, data_only::Dict{Symbol,Bool})
-    ok, reads = _param_offset_expr(ctx.detmap[s], ctx, Set{Symbol}([s]), data_only)
+function _composed_param_value(s::Symbol, ctx, reading::_ComposedReading)
+    ok, reads = _param_offset_definition(s, ctx, reading)
     return ok && reads
+end
+# A read inside the definition's own answer (a cycle) is not admissible.
+function _param_offset_definition(s::Symbol, ctx, reading::_ComposedReading)
+    haskey(reading.offsets, s) && return reading.offsets[s]
+    reading.offsets[s] = (false, false)
+    return reading.offsets[s] = _param_offset_expr(ctx.detmap[s], ctx, reading)
 end
 
 const _PARAM_OFFSET_OPS = (:+, :-, :.+, :.-)
 
 # `(admissible, reads_param)` for one node of a parameter offset.
-function _param_offset_expr(ex, ctx, seen::Set{Symbol}, data_only::Dict{Symbol,Bool})
+function _param_offset_expr(ex, ctx, reading::_ComposedReading)
     if ex isa Symbol
         ex in ctx.data && return (true, false)
         if haskey(ctx.detmap, ex)
-            _composed_data_only(ex, ctx, data_only) && return (true, false)
-            ex in seen && return (false, false)
-            push!(seen, ex)
-            return _param_offset_expr(ctx.detmap[ex], ctx, seen, data_only)
+            _composed_data_only(ex, ctx, reading.data_only) && return (true, false)
+            return _param_offset_definition(ex, ctx, reading)
         end
         return _composed_scalar_param(ex, ctx) ? (true, true) : (false, false)
     end
     ex isa Expr || return (true, false)
     # A subexpression that reads no parameter is one data part.
     all(l -> l in ctx.data || (haskey(ctx.detmap, l) &&
-        _composed_data_only(l, ctx, data_only)), _value_symbols(ex)) &&
+        _composed_data_only(l, ctx, reading.data_only)), _value_symbols(ex)) &&
         return (true, false)
     ex.head === :call && !isempty(ex.args) &&
         _symbol_in(ex.args[1], _PARAM_OFFSET_OPS) || return (false, false)
     reads = false
     for a in ex.args[2:end]
-        ok, r = _param_offset_expr(a, ctx, seen, data_only)
+        ok, r = _param_offset_expr(a, ctx, reading)
         ok || return (false, false)
         reads |= r
     end
@@ -16522,48 +16939,49 @@ _is_model_value_def(name, ctx) = name isa Symbol &&
 # through definitions. Unlike `_reads_array_value`, an indexed read of a
 # coefficient-capable `c[levels(g)]` (`r = c[g]`, an aliased factor
 # coefficient) does not count.
-function _reads_value_array(ex, ctx, seen::Set{Symbol} = Set{Symbol}())
+function _reads_value_array(ex, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     _is_bound_array_value_call(ex) && return true
     isval(nm) = nm isa Symbol && (nm in ctx.value_arrays ||
         nm in ctx.dirichlet_names || nm in ctx.ordered_names ||
         nm in ctx.array_decls || _is_array_def(nm, ctx))
     if ex isa Symbol
         isval(ex) && return true
-        haskey(ctx.detmap, ex) && ex ∉ seen || return false
-        push!(seen, ex)
-        return _reads_value_array(ctx.detmap[ex], ctx, seen)
+        haskey(ctx.detmap, ex) || return false
+        return _definition_answer!(() -> _reads_value_array(ctx.detmap[ex], ctx, known),
+            known, ex)
     end
     ex isa Expr || return false
     ex.head === :ref && isval(ex.args[1]) && return true
-    return any(a -> _reads_value_array(a, ctx, seen), ex.args)
+    return any(a -> _reads_value_array(a, ctx, known), ex.args)
 end
 
 # Whether a definition reads a declared array, gathered (`a0 .+ z[g]`)
 # or whole (`sd .* z`). Such a definition is one named value: never an
 # affine sub-predictor of a composition (`_is_composed_sub`), always one
 # of its value leaves (`_extract_composed_tree`).
-_reads_declared_array(ex, ctx) =
-    _reads_array_value(ex, ctx) || _reads_value_array(ex, ctx)
+_reads_declared_array(ex, ctx, reading::_ComposedReading) =
+    _reads_array_value(ex, ctx, reading.array_values) ||
+    _reads_value_array(ex, ctx, reading.value_arrays)
 
 # Whether `ex` reads a declared array value — a bare array name
 # (`B * w`), or an indexed read of any array-capable declaration
 # (`phi[1]`, `z[g]`, `L[2, 1]`) — directly, or (`follow`) through
 # definitions.
-function _reads_array_value(ex, ctx, seen::Set{Symbol} = Set{Symbol}();
+function _reads_array_value(ex, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}();
         follow::Bool = true)
     _is_bound_array_value_call(ex) && return true
     if ex isa Symbol
         (ex in ctx.value_defs || ex in ctx.array_decls || ex in ctx.dirichlet_names ||
             ex in ctx.ordered_names || _is_array_def(ex, ctx)) && return true
-        follow && haskey(ctx.detmap, ex) && ex ∉ seen || return false
-        push!(seen, ex)
-        return _reads_array_value(ctx.detmap[ex], ctx, seen)
+        follow && haskey(ctx.detmap, ex) || return false
+        return _definition_answer!(() -> _reads_array_value(ctx.detmap[ex], ctx, known),
+            known, ex)
     end
     ex isa Expr || return false
     ex.head === :ref && ex.args[1] isa Symbol &&
         (_symbol_in(ex.args[1], ctx.sized_decls) || _is_array_def(ex.args[1], ctx)) &&
         return true
-    return any(a -> _reads_array_value(a, ctx, seen; follow), ex.args)
+    return any(a -> _reads_array_value(a, ctx, known; follow), ex.args)
 end
 
 """A scalar leaf: sampled name (any prior — coefficient collisions fail
@@ -16579,10 +16997,10 @@ function _composed_has_sub(node, ctx, allow_factor::Bool = false,
         reading::_ComposedReading = _ComposedReading())
     node isa Symbol && return _is_composed_sub(node, ctx, allow_factor, reading)
     node isa Expr || return false
-    node.head === :call || return any(
-        a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args)
-    isempty(node.args) && return false
-    return any(a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args[2:end])
+    known = reading.reads_sub[allow_factor ? 2 : 1]
+    haskey(known, node) && return known[node]
+    return known[node] = any(a -> _composed_has_sub(a, ctx, allow_factor, reading),
+        node.head === :call ? node.args[2:end] : node.args)
 end
 
 # A sub-predictor whose value exists only as an LP node: one already
@@ -16632,7 +17050,8 @@ function _composed_count_subs(node, ctx, reading::_ComposedReading)
     # Recurse through the additive spine only — a sub under `.*`
     # triggers the product rule, not the operand count.
     op !== :.+ && op !== :.- && return _composed_has_sub(node, ctx, false, reading) ? 1 : 0
-    return sum(a -> _composed_count_subs(a, ctx, reading), node.args[2:end])
+    return get!(() -> sum(a -> _composed_count_subs(a, ctx, reading), node.args[2:end]),
+        reading.counts, node)
 end
 
 """Whether a raw predictor body routes to composed analysis: a `.*`
@@ -16655,6 +17074,9 @@ function _composed_trigger(rhs, ctx, reading::_ComposedReading = _ComposedReadin
         end
     end
     rhs isa Expr || return false
+    return get!(() -> _settle_composed_trigger(rhs, ctx, reading), reading.composing, rhs)
+end
+function _settle_composed_trigger(rhs::Expr, ctx, reading::_ComposedReading)
     # An array-cell plate column is one per-observation value its retained
     # cell computes, whatever the cell reads (`c[i] = sum(exp.(f[rows[i]]))`
     # with a composed `f`); its arguments are the cell's inputs, not
@@ -16770,7 +17192,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             return node
         elseif node in ctx.scan_states ||
                 (get(ctx.detshape, node, :scalar) === :vector &&
-                    _derived_reads_scan(node, ctx))
+                    _derived_reads_scan(node, ctx, reading.scans))
             # A scan trajectory is an ordinary vector of the scan's length,
             # read like a data column, and so is a vector definition reading
             # one (`sv = lev .+ x`), which emits once under its own name.
@@ -16782,7 +17204,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             node in datas || push!(datas, node)
             return node
         elseif get(ctx.detshape, node, :scalar) === :vector &&
-                _reads_declared_array(ctx.detmap[node], ctx)
+                _reads_declared_array(ctx.detmap[node], ctx, reading)
             # Array-derived values remain graph values, including a
             # gather (`mu_base = a0 .+ z[g]`), which its inline spelling
             # reads as a column too. Interning one as an LP would consume
@@ -16929,7 +17351,7 @@ function _is_composed_scalar_expr(node, ctx, reading::_ComposedReading)
     Meta.isexpr(node, :call) && !isempty(node.args) &&
         _symbol_in(node.args[1], REDUCTION_FNS) && return true
     _composed_has_sub(node, ctx, true, reading) && return false
-    _reads_column(node, ctx) && _canon_shape(node, ctx) !== :scalar &&
+    _canon_shape(node, ctx, reading.shapes) !== :scalar && _reads_column(node, ctx) &&
         return false
     _is_composed_map(node) && return false
     node.head === :call && !isempty(node.args) &&
@@ -17095,7 +17517,7 @@ function _inline_structure(ex, ctx, visited::Set{Symbol}, where,
             # again with the definition as a named value
             # (`_inlined_computed_defs`). Its further reads take the name that
             # plan reads.
-            _computed_value_def(ex, ctx, ctx.detmap, ctx.data) && return ex
+            _computed_value_def(ex, ctx) && return ex
             # A number computed from data folds wherever it is read, unless
             # that writes out again what its own definition already repeats:
             # in a chain whose every step reads the one before twice, the
@@ -17167,9 +17589,9 @@ end
 
 # Computed definitions an inlining reader folded into itself. Each stays
 # one named value (`_computed_value_def` says which qualify).
-_inlined_computed_defs(ctx, canonmap, data) = Set{Symbol}(nm for nm in ctx.inlined
-    if haskey(canonmap, nm) && nm ∉ ctx.shared_defs && nm ∉ ctx.value_defs &&
-        _computed_value_def(nm, ctx, canonmap, data))
+_inlined_computed_defs(ctx) = Set{Symbol}(nm for nm in ctx.inlined
+    if haskey(ctx.detmap, nm) && nm ∉ ctx.shared_defs && nm ∉ ctx.value_defs &&
+        _computed_value_def(nm, ctx))
 
 # A module call's model-level result, written inline or read through a
 # definition that stays named for its readers: a shared or retained
@@ -17220,13 +17642,13 @@ end
 # well: a binding can then freeze it by name (`bind_data(…; frozen)`), and
 # the graph holds it under its authored name. Per-observation data-only
 # definitions keep their own route (bind-time columns or inlined terms).
-function _computed_value_def(nm, ctx, canonmap, data)
-    rhs = canonmap[nm]
+function _computed_value_def(nm, ctx)
+    rhs = ctx.detmap[nm]
     rhs isa Expr || return false
     _is_signed_alias(rhs) && return false
     shape = get(ctx.detshape, nm, :scalar)
     shape in (:array, :matrix) && return false
-    _data_only(rhs, data, canonmap) || return true
+    _reads_data_alone(rhs, ctx) || return true
     return shape !== :vector && _contains_module_call(rhs)
 end
 
@@ -17694,7 +18116,7 @@ function _data_position(i, ctx, linear, known::Dict{Symbol,Bool} = Dict{Symbol,B
     if i isa Symbol && haskey(ctx.detmap, i)
         d = ctx.detmap[i]
         _is_bound_value_call(d) && return !_is_bound_array_value_call(d)
-        i ∉ ctx.declaration_data && !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
+        i ∉ ctx.declaration_data && !_computed_value_def(i, ctx) &&
             return _definition_answer!(known, i) do
                 _data_position(d, ctx, linear, known)
             end

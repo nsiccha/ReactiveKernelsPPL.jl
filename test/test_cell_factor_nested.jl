@@ -166,6 +166,44 @@ end
     @test sizes[1] == sizes[2]
 end
 
+# An observation loop over some of the earlier plate's cells: cell `k` is the
+# loop's `k`-th index, which reads that index's location.
+const EARLIER_PART = @rkppl begin
+    sigma ~ Exponential(1)
+    e[1:E] .~ Normal.(0, 1)
+    w[1:E] .~ Normal.(0, 1)
+    eta = 2 .* w
+    @plate for i in eachindex(events)
+        dose = sum(amount[events[i]] .* exp.(e[events[i]]))
+        loc[i] = (0.01dose) .* exp.(eta[obs[i]])
+    end
+    @plate for i in first_cell:last_cell
+        y[i] .~ Normal.(loc[i], sigma)
+    end
+end
+
+@testset "a loop over some of an earlier plate's cells reads those cells" begin
+    n = 6
+    d = data(n)
+    for cells in (1:n, 2:n, 1:(n - 1), 3:5)
+        bound = EARLIER_PART(; d.E, d.events, d.obs, d.amount,
+            first_cell = first(cells), last_cell = last(cells)) | (; d.y)
+        built = build_kernel(bound)
+        u = collect(range(-0.2, 0.3; length = built.layout.total))
+        at = positions(built)
+        f = prepare_cell_factors(built, bound, :y)
+        outer = prepare_cell_factor_query(f, :outer)
+        names = cell_reductions(f)
+        # Only a loop over every cell reads the plate's own values in place.
+        cells == 1:n && @test length(names) == 1
+        for (k, c) in enumerate(cells)
+            sums = Float64[sum((prepare_cell_factor_query(f, j)(u, k, t)
+                for t in eachindex(reduction_rows(f, j, k))); init = 0.0) for j in eachindex(names)]
+            @test outer(u, sums, k) ≈ oracle(u, d, at, c)
+        end
+    end
+end
+
 @testset "empty sums and rows, a repeated row" begin
     n = 6
     (; d, u, f, at) = prepared(NAMED, n)

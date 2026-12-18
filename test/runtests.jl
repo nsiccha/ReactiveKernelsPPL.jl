@@ -350,6 +350,7 @@ const _PPL_TEST_FILES = (
     "test_stochastic_cell_scan.jl",
     "test_cell_scan_tuple_carry.jl",
     "test_cell_composed_reads.jl",
+    "test_plate_ranges.jl",
     "test_cell_namedtuple_fields.jl",
     "test_cell_vector_latents.jl",
     "test_cell_julia_broadcast.jl",
