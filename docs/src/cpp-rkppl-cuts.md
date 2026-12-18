@@ -59,3 +59,19 @@ at_rho([0.1, 0.2, -0.3, 0.4], entry_data(bound), 0.5)
 `have` refuses, each by name, `unconstrained`, a datum, a value binding
 computes from the data, a name the program does not define and a name given
 twice; the data entry (`want = :data`) takes no given values.
+
+## The same cut in JAX
+
+`jax_source(built, plan; have)` cuts the JAX module's functions the same
+way. Each takes the given values after `u`, in the order `have` names them,
+under the Python names its `INPUTS` lists (`sigma_tau` for
+`Symbol("sigma.tau")`), and `prepare_data` keeps preparing the data:
+
+```@example cppcuts
+at_rho_jax = jax_source(built, bound; have = (:rho,))
+lines = split(string(at_rho_jax), '\n')
+print(only(filter(startswith("def log_density"), lines)))
+```
+
+Its `log_density(u, rho, **prepared)` is
+`prepare_query(built, bound, :sampler; have = (:rho,))(u, rho)`.

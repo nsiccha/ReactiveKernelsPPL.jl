@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.80
+
+`jax_source(q)` emits a JAX module of the keyed generated query `q`.
+`prepare_data(**raw)` prepares the data, and `generated(u, given..., **prepared)`
+returns a dict of the draws, equal to `q`'s to rounding, nested by submodel.
+`given` holds what the C++ entry takes after its data: the keys in
+`keyed_sites` order, each retaining site's values, row map and columns, and
+the position. The constant `KEYED_SITES` lists the sites and their kinds. A
+plate member site of ragged lengths returns its members as the rows of a
+padded matrix, with their lengths under `<site>_lengths`. JAX draws only at a
+static length (an input's length, a literal or what `prepare_data` computes
+from the data): a draw whose length the program computes at run time is
+refused with a `JAXEmissionError` naming its site.
+
+`jax_source(built, plan; have)` cuts the module as `cpp_source(built, plan; have)`
+does. Every function takes the given values after `unconstrained` (and the
+integer state and `chart`), in the order `have` names them, under the Python
+names `INPUTS` lists; `prepare_data` is unchanged. `have` refuses what
+`cpp_source`'s refuses, each by name, with a `[jax]` prefix. Without `have`
+the module is unchanged.
+
 ## 0.2.79
 
 A law family passed in runtime-capture `bindings` keeps its built-in lowering.
