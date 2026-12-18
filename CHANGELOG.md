@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.79
+
+A law family passed in runtime-capture `bindings` keeps its built-in lowering.
+`RKPPLModel(src; mod, bindings=(; Normal=Distributions.Normal))` read
+`y ~ Normal(mu, 1)` as an external law and failed with `sampling RHS Normal
+needs sampling_geometry for parameter use`, and in a captured submodel with
+`unknown distribution ##rkppl_capture_N_LogNormal`. A built-in spelling on the
+right side of `~` or `.~` (the law, a wrapper's or a mixture's components, and
+both arms of `c ? A : B`) now ignores a binding of its name, exactly as it
+ignores the model module's own binding. Everywhere else, including every value
+inside the law and every caller-owned law, `bindings` resolve names as before.
+
 ## 0.2.78
 
 `cpp_source`, `cpp_entry` and `cpp_header` translate a plate's joint cell
