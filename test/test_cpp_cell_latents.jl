@@ -1,0 +1,274 @@
+module CppCellLatents
+
+using Test, Libdl, Distributions, ReactiveKernels, ReactiveKernelsPPL
+
+# C++ entries of a plate's joint cell latents (snag `cpp-entry-of-a-p-20574160`):
+# one simplex per index, `theta[i] ~ Dirichlet(…)`, and a caller-owned
+# `ParameterGeometry` whose endpoints are `@kernel` graphs. The cells read
+# tables computed once per data set (every index's shape, the offsets of
+# its block of the packed vector, the blocks and the packed total); the data
+# entry computes them and the sampler takes them, so one source serves every
+# number of indices and every shape.
+
+const SYMMETRIC = @rkppl begin
+    @plate for i in eachindex(y)
+        theta[i] ~ Dirichlet(n, a)
+    end
+    y .~ Normal.(getindex.(theta, 1), 0.2)
+end
+const SHARED = @rkppl begin
+    @plate for i in eachindex(y)
+        theta[i] ~ Dirichlet(alpha)
+    end
+    y .~ Normal.(getindex.(theta, 1), 0.2)
+end
+# A concentration per index: the simplices have the lengths of its entries.
+const RAGGED = @rkppl begin
+    @plate for i in eachindex(y)
+        w[i] ~ Dirichlet(alpha[i])
+    end
+    y .~ Normal.(getindex.(w, 1), 1)
+end
+
+module Fixtures
+using ReactiveKernels, ReactiveKernelsPPL
+# A simplex per index whose geometry the caller owns: Stan's simplex
+# coordinates, with `@kernel` endpoints, which the program composes. Both
+# read the log simplex graph RKPPL's own cell Dirichlet reads.
+@kernel simplex_values(u, shape, n, a) = begin
+    return exp.(ReactiveKernelsPPL._simplex_log_kernel(u))
+end
+@kernel simplex_logjac(u, shape, n, a) = begin
+    return sum(ReactiveKernelsPPL._simplex_log_kernel(u)) + log(length(u) + 1) / 2
+end
+@kernel simplex_density(w, n, a) = begin
+    return (a - 1) * sum(log.(w))
+end
+struct GraphSimplex{A}
+    args::A
+end
+GraphSimplex(n::Real, args...) = GraphSimplex{typeof(args)}(args)
+ReactiveKernelsPPL.sampling_geometry(::Type{<:GraphSimplex}, args, shape) =
+    ParameterGeometry((args[1],), :($(args[1]) - 1); support = :positive,
+        constrain = simplex_values,
+        unconstrain = (w, shape, n, a) -> ReactiveKernelsPPL.simplex_unconstrain(w),
+        logjac = simplex_logjac)
+ReactiveKernelsPPL.sampling_distribution_graph(::Type{<:GraphSimplex}, ::NTuple{2,Any}) =
+    simplex_density
+ReactiveKernelsPPL.sampling_logdensity(d::GraphSimplex, w) = (d.args[2] - 1) * sum(log.(w))
+# The same geometry with Julia callbacks as its endpoints.
+struct CallbackSimplex{A}
+    args::A
+end
+CallbackSimplex(n::Real, args...) = CallbackSimplex{typeof(args)}(args)
+ReactiveKernelsPPL.sampling_geometry(::Type{<:CallbackSimplex}, args, shape) =
+    ParameterGeometry((args[1],), :($(args[1]) - 1); support = :positive,
+        constrain = (u, shape, n, a) -> ReactiveKernelsPPL.simplex_constrain(u),
+        unconstrain = (w, shape, n, a) -> ReactiveKernelsPPL.simplex_unconstrain(w),
+        logjac = (u, shape, n, a) -> ReactiveKernelsPPL.simplex_logjac(u))
+ReactiveKernelsPPL.sampling_distribution_graph(::Type{<:CallbackSimplex}, ::NTuple{2,Any}) =
+    simplex_density
+ReactiveKernelsPPL.sampling_logdensity(d::CallbackSimplex, w) = (d.args[2] - 1) * sum(log.(w))
+end
+
+const OWNED = @rkppl begin
+    @plate for i in eachindex(y)
+        theta[i] ~ Fixtures.GraphSimplex(n, a)
+    end
+    y .~ Normal.(getindex.(theta, 1), 0.2)
+end
+const CALLBACK = @rkppl begin
+    @plate for i in eachindex(y)
+        theta[i] ~ Fixtures.CallbackSimplex(n, a)
+    end
+    y .~ Normal.(getindex.(theta, 1), 0.2)
+end
+
+# Data sets of each program: other numbers of indices, other lengths, a
+# simplex of length 1 (no coordinates) and a plate of no indices.
+ys(m) = collect(range(0.1, 0.6; length = m))
+const CASES = (
+    (:symmetric, SYMMETRIC, [(; n = 3, a = 1.5, m = 2), (; n = 4, a = 0.7, m = 5),
+                             (; n = 1, a = 2.0, m = 3), (; n = 3, a = 1.5, m = 0)]),
+    (:shared, SHARED, [(; alpha = [0.8, 1.5, 2.0], m = 2), (; alpha = [2.0, 1.0], m = 4)]),
+    (:ragged, RAGGED, [(; alpha = [[0.8, 1.5, 2.0], [1.0, 2.0]], m = 2),
+                       (; alpha = [[2.0], [1.0, 1.0, 1.0, 1.0], [0.5, 0.5]], m = 3)]),
+    (:owned, OWNED, [(; n = 3, a = 1.5, m = 2), (; n = 5, a = 0.9, m = 4)]),
+)
+binding_of(model, d) = model(; (k => v for (k, v) in pairs(d) if k !== :m)...) | (; y = ys(d.m))
+point(total) = [0.4 * sin(1.3k) for k in 1:total]
+
+# Every field of these entries' records is 8-byte words: a number is one, an
+# input array its data pointer and length (a vector of vectors points to its
+# entries' records), an output array its pointer, capacity and length.
+words!(w, keep, x::AbstractFloat) = push!(w, reinterpret(UInt64, Float64(x)))
+words!(w, keep, x::Integer) = push!(w, reinterpret(UInt64, Int64(x)))
+function words!(w, keep, x::Vector{<:AbstractVector})
+    inner = UInt64[]
+    foreach(v -> words!(inner, keep, v), x)
+    push!(keep, inner)
+    push!(w, UInt64(UInt(pointer(inner))), UInt64(length(x)))
+end
+function words!(w, keep, x::Vector{<:Union{Number,Tuple}})
+    push!(keep, x)
+    push!(w, UInt64(UInt(pointer(x))), UInt64(length(x)))
+end
+function record(values)
+    w, keep = UInt64[], Any[]
+    foreach(v -> words!(w, keep, v), values)
+    w, keep
+end
+const CAPACITY = 64
+# Output buffers shaped like the values native binding prepares.
+buffer(x::Number) = nothing
+buffer(x::AbstractVector) = similar(collect(x), CAPACITY)
+function outputs(prepared)
+    w, buffers = UInt64[], map(buffer, prepared)
+    for b in buffers
+        b === nothing ? push!(w, 0) :
+            push!(w, UInt64(UInt(pointer(b))), UInt64(CAPACITY), reinterpret(UInt64, Int64(-1)))
+    end
+    w, buffers
+end
+function readback(w, buffers, prepared)
+    k, out = 1, Any[]
+    for (b, x) in zip(buffers, prepared)
+        if b === nothing
+            push!(out, x isa AbstractFloat ? reinterpret(Float64, w[k]) : reinterpret(Int64, w[k]))
+            k += 1
+        else
+            push!(out, b[1:reinterpret(Int64, w[k + 2])])
+            k += 3
+        end
+    end
+    out
+end
+
+const COMPILER = Sys.which("c++")
+const BOOST = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
+boost_flags() = isempty(BOOST) ? String[] : ["-isystem", BOOST]
+function has_boost(dir)
+    COMPILER === nothing && return false
+    probe = joinpath(dir, "boost.cpp")
+    write(probe, "#include <boost/math/special_functions/gamma.hpp>\n")
+    success(pipeline(`$COMPILER -std=c++17 -fsyntax-only $(boost_flags()) $probe`; stderr = devnull))
+end
+function compile(dir, label, sources; flags = String[])
+    file, library = joinpath(dir, "$label.cpp"), joinpath(dir, "$label." * Libdl.dlext)
+    write(file, join(sources, "\n"))
+    run(`$COMPILER -std=c++17 -O1 -fPIC -shared -fno-exceptions $flags $file -o $library`)
+    Libdl.dlopen(library)
+end
+call(f, inputs, outs) = ccall(f, Cint, (Ptr{UInt64}, Ptr{UInt64}), inputs, outs)
+
+@testset "C++ entries of joint cell latents" begin
+    for (label, model, datasets) in CASES
+        bindings = [binding_of(model, d) for d in datasets]
+        builts = map(build_kernel, bindings)
+        names = (data = Symbol(label, :_data), sampler = Symbol(label, :_lp))
+        sources = map(zip(builts, bindings)) do (built, bound)
+            (data = cpp_source(built, bound; want = :data, name = names.data),
+             sampler = cpp_source(built, bound; name = names.sampler))
+        end
+        # One source serves every data set of the program.
+        @test allequal(getfield.(sources, :data))
+        @test allequal(getfield.(sources, :sampler))
+        header = cpp_header(first(sources).sampler) * cpp_header(first(sources).data)
+        # Every field is a word (the record helpers above rely on it).
+        @test !occursin(r"(?m)^\s+bool\s", header)
+        for (built, bound) in zip(builts, bindings)
+            u = point(built.layout.total)
+            # The cut the entries translate is the sampler.
+            @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
+                prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+        end
+        COMPILER === nothing && (@test_skip "a C++17 compiler is needed to call the entries"; continue)
+        mktempdir() do dir
+            data_handle = compile(dir, "$(label)_data", [first(sources).data])
+            sampler = has_boost(dir) ?
+                compile(dir, "$(label)_lp", [first(sources).sampler]; flags = boost_flags()) : nothing
+            sampler === nothing && @test_skip "Boost.Math headers are needed to call a cell Dirichlet's sampler"
+            try
+                data_entry = Libdl.dlsym(data_handle, names.data)
+                for (built, bound) in zip(builts, bindings)
+                    raw = entry_data(bound; derived = false)
+                    full = entry_data(bound)
+                    prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
+                    # The data entry computes the tables binding computes.
+                    inputs, keep = record(values(raw))
+                    outs, buffers = outputs(prepared)
+                    status = GC.@preserve keep buffers call(data_entry, inputs, outs)
+                    @test status == 0
+                    computed = readback(outs, buffers, prepared)
+                    @test all(computed .== collect(prepared))
+                    sampler === nothing && continue
+                    # The sampler on the tables the data entry computed.
+                    f = Libdl.dlsym(sampler, names.sampler)
+                    native = prepare_query(built, bound, :sampler)
+                    for u in (point(built.layout.total), zeros(built.layout.total))
+                        inputs, keep = record((u, values(raw)..., computed...))
+                        value = [reinterpret(UInt64, NaN)]
+                        @test GC.@preserve keep call(f, inputs, value) == 0
+                        @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
+                    end
+                    # A point of another length: the length error, status 2.
+                    inputs, keep = record((zeros(built.layout.total + 1), values(raw)..., computed...))
+                    value = [reinterpret(UInt64, 7.0)]
+                    @test GC.@preserve keep call(f, inputs, value) == 2
+                    @test reinterpret(Float64, only(value)) == 7.0
+                end
+            finally
+                Libdl.dlclose(data_handle)
+                sampler === nothing || Libdl.dlclose(sampler)
+            end
+        end
+    end
+end
+
+@testset "C++ joint cell latents: the checks native binding makes" begin
+    # A negative extent: binding refuses it; the data entry returns the
+    # argument error, status 1.
+    @test_throws Exception build_kernel(binding_of(SYMMETRIC, (; n = -1, a = 1.5, m = 2)))
+    good = binding_of(SYMMETRIC, (; n = 3, a = 1.5, m = 2))
+    source = cpp_source(build_kernel(good), good; want = :data, name = :negative_data)
+    if COMPILER === nothing
+        @test_skip "a C++17 compiler is needed to call the data entry"
+    else
+        mktempdir() do dir
+            handle = compile(dir, "negative", [source])
+            try
+                full, raw = entry_data(good), entry_data(good; derived = false)
+                prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
+                inputs, keep = record((1.5, -1, ys(2)))
+                outs, buffers = outputs(prepared)
+                @test GC.@preserve keep buffers call(Libdl.dlsym(handle, :negative_data), inputs, outs) == 1
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "C++ joint cell latents: Julia callback endpoints are refused" begin
+    bound = binding_of(CALLBACK, (; n = 3, a = 1.5, m = 2))
+    built = build_kernel(bound)
+    # The sampler calls the endpoints: refused, naming the latent.
+    err = try
+        cpp_source(built, bound; name = :callback_lp)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ContractValidationError
+    @test occursin("cell latent `theta`", sprint(showerror, err))
+    @test occursin("`@kernel` graphs", sprint(showerror, err))
+    # The data entry calls neither, so it translates.
+    @test occursin("callback_data", cpp_source(built, bound; want = :data, name = :callback_data))
+    # Natively and in JAX the callbacks run.
+    u = point(built.layout.total)
+    owned = binding_of(OWNED, (; n = 3, a = 1.5, m = 2))
+    @test prepare_query(built, bound, :sampler)(u) ≈
+        prepare_query(build_kernel(owned), owned, :sampler)(u) rtol = 1e-13
+end
+
+end
