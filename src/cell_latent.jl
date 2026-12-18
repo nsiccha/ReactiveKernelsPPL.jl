@@ -1125,7 +1125,7 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
         end
         # How the host reads an argument at an index: a value that reads the
         # loop index or a cell local is a column of its per-index values.
-        cellvalue(a) = !(a isa Union{Number,QuoteNode,GlobalRef}) &&
+        cellvalue(a) = !(a isa Union{Number,QuoteNode,_SourceRef}) &&
             !isdisjoint(_cell_free_syms!(Set{Symbol}(), a),
                 union(Set([ivar]), Set(first.(locals))))
         function hostvalue(a, label)

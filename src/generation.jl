@@ -230,7 +230,7 @@ function _density_only_law(rhs, mod, model)
     # A bare name is a law the module binds, or a model value that holds one
     # of the model's own laws.
     rhs isa Symbol && rhs in model && return false
-    (rhs isa Union{Symbol,GlobalRef} || Meta.isexpr(rhs, :., 2)) || return false
+    (rhs isa Union{Symbol,_SourceRef} || Meta.isexpr(rhs, :., 2)) || return false
     return _density_only_head(rhs, mod, model)
 end
 
@@ -817,7 +817,8 @@ end
 # response is no observation. One that is generated is neither an input nor
 # an observation afterwards, and is removed from both sets.
 function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(),
-        response_args = (), scoped_edits = Union{Symbol,Expr}[])
+        response_args = (), scoped_edits = Union{Symbol,Expr}[],
+        bindings = Dict{Symbol,Any}())
     roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
     isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
@@ -874,7 +875,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
     source = _DrawSource(ast, mod, copy(inputs), copy(observed), scopes,
-        names.generated, sites, readers, draws, names.fitted, names.unreached, scoped_edits)
+        names.generated, sites, readers, draws, names.fitted, names.unreached, scoped_edits, bindings)
     fitted = ast
     fitted_scopes = scopes
     # A keyed lowering keeps the generated quantities its query reads, with
@@ -1169,6 +1170,7 @@ end
 # Read one physical site or an axis from the current binding, including the
 # input spelling of pinned/conditioned values and bound scalar definitions.
 function _draw_input(plan, name)
+    haskey(plan.draw_source.bindings, name) && return plan.draw_source.bindings[name]
     for key in (_conditioned_input(name), _bound_value_input(name), name)
         haskey(plan.columns, key) || continue
         v = plan.columns[key]
@@ -1375,7 +1377,7 @@ function _draw_lines(valueof, outputs, names; order=outputs)
     needed = Dict{Symbol,Tuple{Any,Vector{Symbol}}}()
     function visit(n)
         haskey(needed, n) && return
-        value = valueof(n)
+        value = _capture_reads(valueof(n); draw = true)
         # What the value reads as Julia scopes it: a closure's or a
         # generator's own variables are not reads (`v = map(v -> 2v, xs)`).
         deps = sort!(collect(intersect(_statement_value_reads!(Set{Symbol}(), value), names)); by=string)
@@ -1597,7 +1599,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         end
     end
     sites = union(parameters, drawn)
-    names = _collect_binders!(union(keys(fitted), src.inputs, sites, keys(offsets)), src.model)
+    names = _collect_binders!(union(keys(fitted), src.inputs, sites, keys(offsets),
+        keys(src.bindings)), src.model)
     # A submodel's private locals are reached through the binding of its
     # call; a repeated submodel returning a local directly can use the same
     # identifier for its return and for that local.

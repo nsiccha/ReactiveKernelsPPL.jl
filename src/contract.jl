@@ -1261,15 +1261,16 @@ struct _DrawSource
     # Model-level changes to call locals are in the expanded program, but
     # not in the original call definitions used to reconstruct Wren code.
     scoped_edits::Vector{Union{Symbol,Expr}}
+    bindings::Dict{Symbol,Any}
     # Lowers the same model again as the call that made this plan did, or
     # `nothing`: a keyed generated query lowers its draws into the graph
     # (`_with_keyed_lowering`).
     relower::Any
 end
 _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
-        generated_readers, draws, fitted, unreached, scoped_edits) =
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings) =
     _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
-        generated_readers, draws, fitted, unreached, scoped_edits, nothing)
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings, nothing)
 
 """
     StructuralPlan(responses, predictors, population_priors, parameters,
@@ -4335,7 +4336,7 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     ex isa LineNumberNode && return nothing
     # A module constant (`LinearAlgebra.I`, functions as values) is a value,
     # never a plan name.
-    ex isa GlobalRef && return nothing
+    ex isa _SourceRef && return nothing
     _is_lazy_value(ex) && return _collect_lazy_refs!(refs, ex, plan, label, bound)
     _is_comprehension(ex) && return _collect_opaque_refs!(refs, ex, plan, label, bound)
     _is_plate_column_expr(ex) &&
@@ -4371,7 +4372,7 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     head = ex.head
     if head === :call
         fn = ex.args[1]
-        if fn isa GlobalRef || _constructed_endpoint_head(fn)
+        if fn isa _SourceRef || _constructed_endpoint_head(fn)
             # Module functions and constructed endpoints take whole values.
             _collect_opaque_refs!(refs, ex, plan, label, bound)
             return nothing
@@ -4576,7 +4577,7 @@ _assigned_symbols!(out::Set{Symbol}, lhs) = out
 # are not reads.
 function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     # An interpolated `nothing` or `missing` is Base's value, as its name is.
-    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Char,Nothing,Missing} &&
+    ex isa Union{Number,LineNumberNode,_SourceRef,QuoteNode,String,Char,Nothing,Missing} &&
         return nothing
     if ex isa Symbol
         # `:` in a positional read (`Z[:, 1]`) is a whole axis, and `end`
@@ -4770,7 +4771,7 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
             bound && !haskey(plan.columns, inp) && !(inp in known) &&
                 _fail(label, "array plate column reads unknown name $inp")
             bound && haskey(plan.columns, inp) || push!(refs, inp)
-        elseif inp isa Expr && inp.head === :call && inp.args[1] isa GlobalRef
+        elseif inp isa Expr && inp.head === :call && inp.args[1] isa _SourceRef
             _collect_opaque_refs!(refs, inp, plan, label, bound)
         elseif inp isa Expr && inp.head === :call && length(inp.args) == 5 &&
                 inp.args[1] === :_ppl_axis_codes
@@ -4847,7 +4848,7 @@ end
 function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
     ex isa Number && return nothing
     ex isa LineNumberNode && return nothing
-    ex isa GlobalRef && return nothing  # a module constant
+    ex isa _SourceRef && return nothing  # a module constant
     if ex isa Symbol
         # Per-cell latent (plate) parameters are vectors, so a derived column
         # may transform one (`theta = mu .+ tau .* z`) — the non-centered shape.
@@ -4879,7 +4880,7 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
             _collect_opaque_refs!(refs, ex.args[3], plan, label, bound)
             return nothing
         end
-        if fn isa GlobalRef
+        if fn isa _SourceRef
             # An undotted module call inside a column expression is a
             # model-level subterm over whole values.
             _collect_opaque_refs!(refs, ex, plan, label, bound)
@@ -4980,13 +4981,13 @@ function _collect_vector_reduction!(refs, ex, plan, label, bound::Bool)
 end
 
 function _collect_vector_dot!(refs, ex, plan, label, bound::Bool)
-    length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
+    length(ex.args) == 2 && ex.args[1] isa Union{Symbol,_SourceRef} &&
         ex.args[2] isa Expr && ex.args[2].head === :tuple ||
         return _fail(label, "field access does not lower in vector " *
                             "expressions (dotted calls take `f.(...)`)")
     f = ex.args[1]
     args = ex.args[2].args
-    if f isa GlobalRef
+    if f isa _SourceRef
         # Module function broadcast (functions as values): elementwise over
         # its operands, any arity.
         for arg in args
@@ -5102,7 +5103,7 @@ function _is_vector_valued(ex, plan::StructuralPlan)
         _is_matrix_math(ex, plan) && return true
         fn = ex.args[1]
         fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
-        fn isa GlobalRef && return false  # undotted module call: model-level
+        fn isa _SourceRef && return false  # undotted module call: model-level
         if fn === :* && length(ex.args) == 3 &&
                 _observation_matrix_gather(ex.args[2], plan) &&
                 _model_vector_value(ex.args[3], plan)
@@ -6132,7 +6133,7 @@ const _COMPOSED_MORE_OPS = Tuple(op for op in ELEMENTWISE_OPS
 # maps, the dotted built-in math functions, `ifelse.`, and any dotted
 # function visible in the model module (a `GlobalRef` head after
 # resolution — functions as values: `hypot.(s1, mu .* s2)`).
-_composed_map_fn(f) = f isa GlobalRef || f === :ifelse ||
+_composed_map_fn(f) = f isa _SourceRef || f === :ifelse ||
     _symbol_in(f, _COMPOSED_UNARY) || _symbol_in(f, ELEMENTWISE_FNS)
 # A data design-matrix product is affine in its coefficient vector, just
 # as its equivalent sum of intercept and continuous terms is.
@@ -10044,7 +10045,7 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             visit(ex.args[3], true)
         elseif ex.head === :call
             constructed = _constructed_endpoint_call(ex)
-            inner = inside || (!isempty(ex.args) && (ex.args[1] isa GlobalRef ||
+            inner = inside || (!isempty(ex.args) && (ex.args[1] isa _SourceRef ||
                 constructed || _symbol_in(ex.args[1], REDUCTION_FNS)))
             if constructed
                 for a in ex.args[1].args[1].args[2:end]
@@ -10169,7 +10170,7 @@ _drop_held_names!(out::Set{Symbol}, x::Symbol) = (delete!(out, x); nothing)
 # never a model name; its binding is cyclic, so the struct walk below
 # must not enter it.
 _drop_held_names!(::Set{Symbol},
-    ::Union{Number,AbstractString,Function,Module,Type,GlobalRef,
+    ::Union{Number,AbstractString,Function,Module,Type,_SourceRef,
         AbstractArray{<:Number}}) =
     nothing
 function _drop_held_names!(out::Set{Symbol},
@@ -10647,7 +10648,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     # in `length([1.0, 1.0])`); like any Julia constant it evaluates to itself.
     ex isa Union{Number,String,Char,AbstractArray} && return ex
     ex isa QuoteNode && return ex.value
-    ex isa GlobalRef && return getglobal(ex.mod, ex.name)
+    ex isa _SourceRef && return _binding_value(ex)
     # A bare `:` is Julia's whole-axis index (`X[:, 1]`), never a name.
     ex === :(:) && return Colon()
     ex isa Symbol && return lookup(ex)
@@ -10657,7 +10658,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     ev(a) = _eval_value_expr(a, lookup, label; calls, kernels)
     h = ex.head
     cached = h === :call && calls !== nothing &&
-        ex.args[1] isa Union{GlobalRef,ReactiveKernels.KernelSpec}
+        ex.args[1] isa Union{_SourceRef,ReactiveKernels.KernelSpec}
     cached && haskey(calls, ex) && return calls[ex]
     if h === :call && _literal_power(ex)
         # Julia lowers a literal integer exponent to `Base.literal_pow`:
@@ -10738,10 +10739,13 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         # scopes the iterators and infers the element type even for an
         # empty result. Pass the free values as inputs on every binding.
         names = _sorted_names(_expr_value_symbols(ex))
-        source = Expr(:->, Expr(:tuple, names...), _value_math_rewrite(ex))
+        inputs = Dict{Symbol,Any}()
+        body = _capture_reads(_value_math_rewrite(ex); inputs)
+        ports = _sorted_names(keys(inputs))
+        source = Expr(:->, Expr(:tuple, names..., ports...), body)
         scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
         make = ReactiveKernels._constructor_source(source, scope)
-        return Base.invokelatest(make, map(lookup, names)...)
+        return Base.invokelatest(make, map(lookup, names)..., map(n -> inputs[n], ports)...)
     elseif h === :-> && length(ex.args) == 2
         # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
         # arguments, and every other name as the definition does.
@@ -10817,7 +10821,7 @@ function _eval_type_application(ex::Expr, ev)
 end
 
 function _eval_callee(fn, label)
-    fn isa GlobalRef && return getglobal(fn.mod, fn.name)
+    fn isa _SourceRef && return _binding_value(fn)
     # A kernel the expression holds itself: a boundary of a kernel function
     # that the structure read-out states a data value by (`_sr_kernel_data`).
     fn isa ReactiveKernels.KernelSpec && return fn
@@ -10917,7 +10921,7 @@ end
 function _eval_derived_node(ex, plan::StructuralPlan, det_exprs, columns,
         memo::Dict{Symbol,Any}, root::Symbol)
     ex isa Number && return ex
-    ex isa GlobalRef && return getglobal(ex.mod, ex.name)
+    ex isa _SourceRef && return _binding_value(ex)
     ex isa Symbol &&
         return _eval_derived_name(plan, ex, det_exprs, columns, memo, root)
     ex isa Expr || throw(ContractValidationError(
@@ -11074,6 +11078,11 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # A program that reads no input binds without columns: its observations
     # are then absent. An input the program reads is refused by name below.
     columns = _checked_columns(columns)
+    if plan.draw_source !== nothing
+        for (port, value) in plan.draw_source.bindings
+            value isa ColumnData && (columns[port] = value)
+        end
+    end
     # Rebinding a binding: what it left absent stays absent unless supplied.
     filter!(p -> _supplied(last(p)), columns)
     frozen_inputs = _bind_frozen!(plan, columns, frozen)

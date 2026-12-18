@@ -113,9 +113,12 @@ function _query_columns(plan::StructuralPlan)
     return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
 end
 
+_query_bound_names(plan) =
+    (_query_columns(plan)..., keys(_capture_arguments(plan))..., _frozen_graph_names(plan)...)
+
 _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
-        _query_columns(plan)..., _frozen_graph_names(plan)...)))
+        _query_bound_names(plan)...)))
 
 # What the sampler boundary `base` takes, by every name a caller knows it by:
 # its ports, and the datum each bound copy (`_rkppl_value_s`) or conditioned
@@ -135,7 +138,7 @@ end
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
     return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),
-        _frozen_graph_values(plan))
+        _capture_arguments(plan), _frozen_graph_values(plan))
 end
 
 # One binding owns the interpreter's named values. Each graph owns its prefix
@@ -522,7 +525,10 @@ function _check_built_program(built, plan::StructuralPlan)
     # Base's `hasproperty` spelled out, so a package adding a `hasproperty`
     # method does not invalidate this untyped call (snag downstream-workl-75f8cba4).
     :program in propertynames(built) || return nothing
-    _checked_program(plan, built.program) && return nothing
+    # A locally supplied child can be edited without changing the plan.
+    children = plan.draw_source !== nothing &&
+        any(x -> x isa KernelSpec, values(plan.draw_source.bindings))
+    !children && _checked_program(plan, built.program) && return nothing
     # Generating reads the model's own bindings (its helper functions and
     # laws), which can be newer than the caller: a caller that evaluates a
     # model and prepares it in one function. `build_kernel` generates behind

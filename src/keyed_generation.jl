@@ -86,13 +86,13 @@ function _with_keyed_lowering(relower, plan::StructuralPlan)
     (src === nothing || _keyed_request() !== nothing) && return plan
     return _with(plan; draw_source = _DrawSource(src.model, src.mod, src.inputs, src.observed,
         src.scopes, src.generated, src.generated_sites, src.generated_readers, src.draws,
-        src.fitted, src.unreached, src.scoped_edits, _KeyedRelower(relower)))
+        src.fitted, src.unreached, src.scoped_edits, src.bindings, _KeyedRelower(relower)))
 end
 
 # The model a recipe lowers again, without the original's builds: a keyed
 # lowering shares none of its caches, and the plan does not keep them alive.
 _keyed_model(m::RKPPLModel) = RKPPLModel(m.ast, m.mod, m.fixed, m.rewrites, m.conditioned,
-    m.documentation, m.marginalized, m.chains, m.marginal_values)
+    m.documentation, m.marginalized, m.chains, m.marginal_values, _ModelBuilds(), m.bindings)
 
 # The refusal of a site the keyed form does not draw, by its name and law.
 _keyed_refusal(site, reason) = throw(ArgumentError("keyed draw at `$site`: $reason; " *

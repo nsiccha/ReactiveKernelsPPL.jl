@@ -160,6 +160,7 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 
 include("documentation.jl")
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
+include("capture.jl")
 include("contract.jl")
 include("structural_cache.jl")
 include("frozen.jl")

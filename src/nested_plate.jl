@@ -204,7 +204,7 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
             end
             response = group.args[1]
             arg(value) = begin
-                value isa Union{Number,QuoteNode,GlobalRef} && return value
+                value isa Union{Number,QuoteNode,_SourceRef} && return value
                 if Meta.isexpr(value, :ref, 2) && value.args[2] === index &&
                         Meta.isexpr(value.args[1], :ref, 2) && value.args[1].args[2] === outer &&
                         value.args[1].args[1] in outputs
