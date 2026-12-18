@@ -814,6 +814,7 @@ end
 
 _sr_kernel_spec(f) = nothing
 _sr_kernel_spec(f::ReactiveKernels.KernelSpec) = f
+_sr_kernel_spec(f::_CapturedRef) = _sr_kernel_spec(f.value)
 function _sr_kernel_spec(f::GlobalRef)
     isdefined(f.mod, f.name) || return nothing
     v = getglobal(f.mod, f.name)

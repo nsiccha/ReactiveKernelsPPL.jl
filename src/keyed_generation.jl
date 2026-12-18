@@ -86,13 +86,13 @@ function _with_keyed_lowering(relower, plan::StructuralPlan)
     (src === nothing || _keyed_request() !== nothing) && return plan
     return _with(plan; draw_source = _DrawSource(src.model, src.mod, src.inputs, src.observed,
         src.scopes, src.generated, src.generated_sites, src.generated_readers, src.draws,
-        src.fitted, src.unreached, src.scoped_edits, _KeyedRelower(relower)))
+        src.fitted, src.unreached, src.scoped_edits, src.bindings, _KeyedRelower(relower)))
 end
 
 # The model a recipe lowers again, without the original's builds: a keyed
 # lowering shares none of its caches, and the plan does not keep them alive.
 _keyed_model(m::RKPPLModel) = RKPPLModel(m.ast, m.mod, m.fixed, m.rewrites, m.conditioned,
-    m.documentation, m.marginalized, m.chains, m.marginal_values)
+    m.documentation, m.marginalized, m.chains, m.marginal_values, _ModelBuilds(), m.bindings)
 
 # The refusal of a site the keyed form does not draw, by its name and law.
 _keyed_refusal(site, reason) = throw(ArgumentError("keyed draw at `$site`: $reason; " *
@@ -284,10 +284,13 @@ function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
         end
     end::StructuralPlan
     request.applied == 1 || error("a keyed lowering rewrote $(request.applied) programs")
-    # The same data, under the names the caller bound them by.
+    # The same data, under the names the caller bound them by. A captured
+    # callable is a typed port, not data: the keyed lowering has its own
+    # (`_capture_arguments`), from the bindings it lowered with.
     frozen = plan.frozen
+    ports = _capture_arguments(plan)
     columns = Dict{Symbol,Any}(k => v for (k, v) in pairs(entry_data(plan; derived = false))
-        if !haskey(frozen.values, k))
+        if !haskey(frozen.values, k) && !haskey(ports, k))
     bound = bind_data(keyed, columns; frozen, response_cell_ranks = _binding_cell_ranks(plan))
     built = build_kernel(bound)
     original = coordinate_names(assign_layout(plan))

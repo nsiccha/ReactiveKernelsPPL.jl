@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.73
+
+- Capture a runtime model block with `RKPPLModel(main; mod, bindings)` and
+  a complete submodel definition with `RKPPLSubmodel(def; mod, bindings)`.
+  Each definition can supply its own helpers, kernels, constants and nested
+  submodels without installing names in a module. The captured models
+  support `merge`, and literal docstrings on a submodel and its declarations
+  keep their source locations.
+- A keyed generated query (`prepare_generated(bound[, names]; keyed = true)`)
+  of a captured model lowers it again with the same bindings.
+
 ## 0.2.72
 
 `prepare_generated(bound[, names]; keyed = true)` is the keyed form of the

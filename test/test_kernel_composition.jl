@@ -189,7 +189,7 @@ end
     end
     @test all(==(first(counts)), counts)
 end
-function grouped_case(n)
+function grouped_case(n; captured=false)
     xs = [i == 2 ? Float64[] : sin.(1:mod(i, 4)+1) for i in 1:n]
     index = reverse(collect(1:n))
     data = (; n, xs, index, y=cos.(1:sum(length, xs)) .* 0.2)
@@ -202,7 +202,14 @@ function grouped_case(n)
         loc = ragged_reader(n, xs, gains)
         y .~ Normal.(loc, 0.8)
     end
-    bound = bind_data(lower_rkppl(ast, data; conditioned=(:y,), mod=Models), data)
+    plan = if captured
+        bindings = (; Models.scaled_values, Models.read_column, Models.ragged_reader)
+        m = RKPPLModel(ast; mod=@__MODULE__(), bindings)
+        lower_rkppl(m, data; conditioned=(:y,))
+    else
+        lower_rkppl(ast, data; conditioned=(:y,), mod=Models)
+    end
+    bound = bind_data(plan, data)
     bound, build_kernel(bound), data
 end
 
@@ -226,10 +233,10 @@ function grouped_reference(data, u)
     value, grad
 end
 
-@testset "computed submodel results enter transparent ragged readers" begin
+@testset "computed submodel results enter transparent ragged readers (captured=$captured)" for captured in (false, true)
     counts = Int[]
     for n in (3, 7, 19)
-        bound, built, data = grouped_case(n)
+        bound, built, data = grouped_case(n; captured)
         original = deepcopy(data)
         @test built.layout.total == n + 2
         # The subject plate: its domain and the two vectors its cells read.

@@ -3,7 +3,7 @@
 # In particular a computed row partition is evaluated even on a hit.
 struct _LoweringEntry
     plan::StructuralPlan
-    # Locations of references to the caller's module in the private template.
+    # References to the caller's module or explicit bindings in the template.
     # The template names this file's sentinel module instead of retaining a
     # builder's otherwise unreachable namespace (and everything bound in it).
     caller_refs::Vector{Tuple{Expr,Int}}
@@ -125,6 +125,19 @@ function _lowering_syntax(x::Symbol, mod, bindings)
     end
     return value === _UNCACHEABLE_LOWERING ? value : x
 end
+# The structural pass treats an ordinary closure as an opaque call. Its
+# concrete type determines dispatch. Restore the current instance on replay
+# instead of retaining a previous builder's fitted values. Graphs additionally
+# depend on their ports and revision. Other objects need an explicit guard.
+function _lowering_syntax(x::_CapturedRef, mod, bindings)
+    value = x.value
+    if value isa Function
+        return (_CapturedRef, x.name, typeof(value))
+    end
+    guard = _lowering_binding(value)
+    guard === nothing && return _UNCACHEABLE_LOWERING
+    return (_CapturedRef, x.name, something(guard))
+end
 function _lowering_syntax(x::GlobalRef, mod, bindings)
     x.mod === mod || _lowering_named_module(x.mod) || return _UNCACHEABLE_LOWERING
     value = _lowering_global(x.mod, x.name)
@@ -188,7 +201,9 @@ end
 function _lowering_slots!(slots, x, mod, bindings)
     if x isa Expr
         for (i, arg) in pairs(x.args)
-            if arg isa GlobalRef && arg.mod === mod
+            if arg isa _CapturedRef
+                push!(slots, (x, i))
+            elseif arg isa GlobalRef && arg.mod === mod
                 # A lexical dependency introduced by a rewrite needs its own
                 # guard. Leave it to ordinary lowering until it has one.
                 (haskey(bindings, arg.name) || haskey(bindings, (_LoweringCaller, arg.name))) ||
@@ -198,6 +213,8 @@ function _lowering_slots!(slots, x, mod, bindings)
                 _lowering_slots!(slots, arg, mod, bindings) || return false
             end
         end
+    elseif x isa _CapturedRef
+        return false  # only expression slots can be relocated
     elseif x isa GlobalRef
         x.mod !== mod && _lowering_named_module(x.mod) || return false
         haskey(bindings, (x.mod, x.name)) && return true
@@ -222,10 +239,20 @@ function _lowering_slots!(slots, x, mod, bindings)
     return true
 end
 
-function _replay_lowering(entry::_LoweringEntry, mod)
+function _replay_lowering(entry::_LoweringEntry, mod, captures)
     plan, refs = deepcopy((entry.plan, entry.caller_refs))
+    # Repeated reads of one slot stay identical. In particular, two
+    # projections of the same call must still share a destructuring.
+    current = isempty(captures) ? nothing : Dict{Symbol,_CapturedRef}()
     for (ex, i) in refs
-        ex.args[i] = GlobalRef(mod, ex.args[i].name)
+        ref = ex.args[i]
+        if ref isa _CapturedRef
+            ex.args[i] = get!(current, ref.name) do
+                _CapturedRef(ref.name, captures[ref.name])
+            end
+        else
+            ex.args[i] = GlobalRef(mod, ref.name)
+        end
     end
     return plan
 end
@@ -293,7 +320,7 @@ function _remember_source!(cache, key, source, fitted, draws, next_name)
 end
 
 function _cached_lowering(cache::LoweringCache, ast, data, mod;
-        submodel_scopes, conditioned, array_entries, observing)
+        submodel_scopes, conditioned, array_entries, observing, captures)
     lower() = _lower_rkppl_once(ast, data, mod; submodel_scopes, conditioned,
         array_entries, observing)
     source = _lowering_key(ast, data, mod, conditioned, array_entries, observing)
@@ -302,7 +329,7 @@ function _cached_lowering(cache::LoweringCache, ast, data, mod;
     entry = lock(() -> get(cache.entries, key, nothing), cache.lock)
     if entry !== nothing
         names.count = entry.next_name
-        return _with(_replay_lowering(entry, mod); submodel_scopes)
+        return _with(_replay_lowering(entry, mod, captures); submodel_scopes)
     end
 
     plan = lower()
@@ -313,7 +340,9 @@ function _cached_lowering(cache::LoweringCache, ast, data, mod;
     if _lowering_slots!(slots, template, mod, bindings)
         template, slots = deepcopy((template, slots))
         for (ex, i) in slots
-            ex.args[i] = GlobalRef(_LoweringCaller, ex.args[i].name)
+            ref = ex.args[i]
+            ex.args[i] = ref isa _CapturedRef ? _CapturedRef(ref.name, nothing) :
+                GlobalRef(_LoweringCaller, ref.name)
         end
         lock(cache.lock) do
             get!(cache.entries, key, _LoweringEntry(template, slots, names.count))

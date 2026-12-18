@@ -581,6 +581,7 @@ const _SHAPE_INT_ARITH_FUNCTIONS = Set{Any}(Any[
 ])
 
 function _shape_try_callee(fn)
+    fn isa _CapturedRef && return fn.value
     if fn isa GlobalRef
         return isdefined(fn.mod, fn.name) ? getglobal(fn.mod, fn.name) : nothing
     elseif fn isa Symbol
@@ -805,7 +806,7 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
 
     function analyze_expr(ex; endpoints::Bool = false)::Symbol
         ex === _SHAPE_UNKNOWN && return :invariant
-        ex isa Union{Number,String,Char,AbstractArray,QuoteNode,GlobalRef} && return :invariant
+        ex isa Union{Number,String,Char,AbstractArray,QuoteNode,_SourceRef} && return :invariant
         ex === :(:) && return :invariant
         if ex isa Symbol
             endpoints && (ex === :begin || ex === :end) && return :invariant

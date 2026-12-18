@@ -177,7 +177,7 @@ function marginalize(m::RKPPLModel, names::Symbol...; predictive = (;), filtered
     request = _marginal_values_request(collect(Symbol, names), predictive, filtered, values)
     request === nothing || push!(values, request)
     return RKPPLModel(m.ast, m.mod, copy(m.fixed), copy(m.rewrites),
-        copy(m.conditioned), copy(m.documentation), out, copy(m.chains), values)
+        copy(m.conditioned), copy(m.documentation), out, copy(m.chains), values, _ModelBuilds(), m.bindings)
 end
 marginalize(m::RKPPLBoundModel, names::Symbol...; kwargs...) =
     RKPPLBoundModel(marginalize(m.model, names...; kwargs...), copy(m.data))

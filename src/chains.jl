@@ -85,7 +85,7 @@ function markov_chains(m::RKPPLModel, names::Symbol...)
     end
     return RKPPLModel(m.ast, m.mod, copy(m.fixed), copy(m.rewrites),
         copy(m.conditioned), copy(m.documentation), copy(m.marginalized), out,
-        copy(m.marginal_values))
+        copy(m.marginal_values), _ModelBuilds(), m.bindings)
 end
 markov_chains(m::RKPPLBoundModel, names::Symbol...) =
     RKPPLBoundModel(markov_chains(m.model, names...), copy(m.data))
