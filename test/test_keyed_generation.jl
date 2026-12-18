@@ -108,6 +108,36 @@ const NORMALS = (:theta_new, :yrep, :ynew, :z, :shift, :grid)
         (; g = (; e = 0.3 + 1.5 * random_normal(random_fold(9, 2), 0)))
 end
 
+# Each of a value's ReactiveKernelsPPL structs, rebuilt from its fields, as the
+# plan comparisons of test_merge.jl and test_submodels_full.jl rebuild a plan.
+_keyed_rebuilt(x) = x
+function _keyed_rebuilt(x::T) where {T}
+    (parentmodule(T) === ReactiveKernelsPPL && isstructtype(T) && fieldcount(T) > 0) ||
+        return x
+    return T((_keyed_rebuilt(getfield(x, f)) for f in fieldnames(T))...)
+end
+
+# The recipe a plan keeps to lower its model again is data, like the rest of
+# the plan. As a closure it could not be rebuilt, and those comparisons threw
+# on every plan.
+@testset "a plan rebuilt from its fields keeps its keyed draws" begin
+    ast = KeyedFixtures.HIERARCHY.ast
+    data = (; KEYED_DATA..., y = KEYED_Y)
+    plans = (; call = keyed_fit(),
+        data = bind_data(lower_rkppl(ast, data; mod = KeyedFixtures, conditioned = (:y,)), data),
+        names = bind_data(lower_rkppl(ast, keys(data); mod = KeyedFixtures,
+            conditioned = (:y,)), data))
+    built = build_kernel(keyed_fit())
+    u = randn(Xoshiro(2), length(coordinate_names(built.layout)))
+    draw_keys = (; theta_new = 11, yrep = [101, 102, 103], ynew = 12, z = 13, grid = 14)
+    expected = prepare_generated(keyed_fit(), NORMALS; keyed = true)(u, draw_keys, 3)
+    for (how, plan) in pairs(plans)
+        rebuilt = _keyed_rebuilt(plan)
+        @test getfield(rebuilt, :draw_source).relower isa ReactiveKernelsPPL._KeyedRelower
+        @test prepare_generated(rebuilt, NORMALS; keyed = true)(u, draw_keys, 3) == expected
+    end
+end
+
 @testset "keyed draws follow their law" begin
     fit = keyed_fit()
     built = build_kernel(fit)
