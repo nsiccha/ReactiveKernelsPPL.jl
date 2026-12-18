@@ -1817,7 +1817,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         bound::Bool)
     ex isa Number && return nothing
     ex isa LineNumberNode && return nothing
-    ex isa GlobalRef && return nothing  # a module constant
+    ex isa _SourceRef && return nothing  # a module constant
     if ex isa Symbol
         (_is_array_param(plan, ex) || ex in _union_name_set(plan)) &&
             return push!(refs, ex)
@@ -1860,7 +1860,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         fn = ex.args[1]
         # A module call takes and returns whole values, just as it does
         # inside scalar and observation expressions (functions as values).
-        (fn isa GlobalRef || _constructed_endpoint_head(fn)) &&
+        (fn isa _SourceRef || _constructed_endpoint_head(fn)) &&
             return _collect_opaque_refs!(refs, ex, plan, label, bound)
         # A reduction over a data column inside an array expression is a
         # scalar subterm (`mean(x) .* z`).
@@ -1877,10 +1877,10 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         return nothing
     end
     if head === :.
-        length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
+        length(ex.args) == 2 && ex.args[1] isa Union{Symbol,_SourceRef} &&
             ex.args[2] isa Expr && ex.args[2].head === :tuple || _fail(label,
             "field access does not lower in array expressions")
-        (ex.args[1] isa GlobalRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS) ||
+        (ex.args[1] isa _SourceRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS) ||
             ex.args[1] === :ifelse) ||
             _fail(label, "`$(ex.args[1]).` " *
             "is not in the elementwise vocabulary")
@@ -1986,7 +1986,7 @@ function _may_hold_matrix(ex, plan::StructuralPlan,
     end
     ex isa Expr || return true
     if _is_dotted_call(ex)
-        ex.args[1] isa GlobalRef && return true
+        ex.args[1] isa _SourceRef && return true
         return any(a -> _may_hold_matrix(a, plan, known), ex.args[2].args)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             (_symbol_in(ex.args[1], ELEMENTWISE_OPS) || _symbol_in(ex.args[1], (:+, :-)))

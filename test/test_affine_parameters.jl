@@ -317,6 +317,7 @@ module _MCProvider
 module Tools
 const offset = 2.0
 const shifts = [0.3, -0.1, 0.4]
+const label = "two"
 scale(t) = 2t
 end
 end
@@ -377,4 +378,28 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
             end
         end
     end
+    # The same term bound with a captured model instead of read from a module.
+    captured = RKPPLModel(quote
+        a ~ Normal(0, 1)
+        w = a .* x .+ offset
+        y .~ Normal.(w, 1)
+    end; mod = _MCProvider, bindings = (; offset = 2.0))
+    @testset "captured offset" begin
+        bound = bind_data(lower_rkppl(captured, data; conditioned = keys(data)), data)
+        built = build_kernel(bound)
+        oracle = v -> logpdf(Normal(), v[1]) +
+            sum(logpdf.(Normal.(v[1] .* x .+ 2.0, 1), y))
+        @test _query(built.spec, bound, :posterior, u) ≈ oracle(u)
+        _check_gradient(built.spec, bound, u)
+    end
+    # A law argument is a real value (decision `0qvzfus`): a binding whose
+    # value is not real is still refused, naming the binding.
+    err = try
+        mc_build(:(w = a .* x .+ Tools.label))
+        nothing
+    catch e
+        e
+    end
+    @test err isa SurfaceLoweringError
+    @test occursin("Tools.label", sprint(showerror, err))
 end

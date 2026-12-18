@@ -924,8 +924,15 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     append!(stmts, _log_jacobian_statements(plan, layout; density_sites))
     push!(stmts, :(posterior::Float64 = prior + likelihood + log_jacobian))
     push!(stmts, :(return posterior))
+    body = Expr(:block, stmts...)
+    if plan.draw_source !== nothing && !isempty(plan.draw_source.bindings)
+        for (port, value) in pairs(_capture_arguments(plan))
+            push!(args, Expr(:(::), port, Core.Typeof(value)))
+        end
+        body = _capture_reads(body)
+    end
     sig = Expr(:call, name, args...)
-    return Expr(:(=), sig, Expr(:block, stmts...))
+    return Expr(:(=), sig, body)
 end
 
 # A generated kernel is read in order, as a Julia function body is. A
@@ -1024,6 +1031,9 @@ function _program_identity(def)
         get!(() -> Symbol("##", length(names) + 1), names, x) : x
     rename(x::Union{Module,GlobalRef}) = owner(x)
     rename(x::QuoteNode) = QuoteNode(quoted(x.value))
+    # A spliced child is part of the mathematical program. Snapshot its
+    # revision so mutating the graph cannot change an earlier comparison key.
+    rename(x::KernelSpec) = kernel_revision(x)
     rename(x::Expr) = Expr(x.head, Any[rename(a) for a in x.args]...)
     rename(x) = x
     return rename(def)
@@ -2156,8 +2166,8 @@ end
 
 function _called_kernel_spec(rhs::Expr)
     head = rhs.args[1]
-    head isa GlobalRef && isdefined(head.mod, head.name) || return nothing
-    value = getglobal(head.mod, head.name)
+    head isa _CapturedRef || head isa GlobalRef && isdefined(head.mod, head.name) || return nothing
+    value = _binding_value(head)
     return value isa KernelSpec ? value : nothing
 end
 
@@ -2660,10 +2670,8 @@ end
 # entire plate an input to a separate recipe and force every row to run.
 function _authored_plate_result(ex)
     Meta.isexpr(ex, :call) || return false
-    fn = ex.args[1]
-    fn isa GlobalRef && isdefined(fn.mod, fn.name) || return false
-    spec = getfield(fn.mod, fn.name)
-    spec isa KernelSpec || return false
+    spec = _called_kernel_spec(ex)
+    spec === nothing && return false
     wants = outputs(spec)
     length(wants) == 1 || return false
     graph = kernel_graph(spec)
@@ -3000,7 +3008,7 @@ end
 
 # The inverse link a definition's value is, by the head of its call.
 _definition_link_of(head::Symbol) = get(_AUXILIARY_LINKS, head, nothing)
-function _definition_link_of(head::GlobalRef)
+function _definition_link_of(head::_SourceRef)
     head == GlobalRef(PPLGeneratedModels, :_ppl_logistic) && return LogitLink
     name = _inverse_link_head(head)
     return name === nothing ? nothing : _AUXILIARY_LINKS[name]
@@ -4194,7 +4202,7 @@ end
 
 function _mixture_graph_component_call(component, inputs, y)
     args = component.args
-    ports = Any[value isa Number || value isa GlobalRef || value isa QuoteNode ? value :
+    ports = Any[value isa Number || value isa _SourceRef || value isa QuoteNode ? value :
         _thread_ref!(inputs, value) for value in _external_arguments(args)]
     keywords = _external_cell_keywords!(inputs, args)
     if component.builtin !== nothing

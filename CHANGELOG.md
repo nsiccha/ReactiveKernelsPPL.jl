@@ -16,14 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.74
+
+A module binding (`Tools.offset`) or a binding of a captured model is
+accepted as a bare additive term of a predictor, as it already was inside a
+call or through a definition. `w = a .* x .+ Tools.offset` lowers with
+`Tools.offset`'s value, and so do `.- Tools.offset`, a leading
+`Tools.offset .+ …`, an array constant read whole, and `offset` bound with
+`RKPPLModel(main; mod, bindings = (; offset))`. Such a term was refused with
+"not affine in data", although it reads no data. A binding whose value is
+neither a real number nor an array of real numbers is refused with "a law
+argument cannot use … as a real value".
+
 ## 0.2.73
 
-A binding read through a module path is accepted as a bare additive term of a
-predictor, as it already was inside a call or through a definition:
-`w = a .* x .+ Tools.offset` lowers with `Tools.offset`'s value, and so do
-`.- Tools.offset`, a leading `Tools.offset .+ …` and an array constant read
-whole. Such a term was refused with "not affine in data", although it reads no
-data.
+- Capture a runtime model block with `RKPPLModel(main; mod, bindings)` and
+  a complete submodel definition with `RKPPLSubmodel(def; mod, bindings)`.
+  Each definition can supply its own helpers, kernels, constants and nested
+  submodels without installing names in a module. The captured models
+  support `merge`, and literal docstrings on a submodel and its declarations
+  keep their source locations.
+- A keyed generated query (`prepare_generated(bound[, names]; keyed = true)`)
+  of a captured model lowers it again with the same bindings.
 
 ## 0.2.72
 

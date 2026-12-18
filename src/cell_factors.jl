@@ -332,10 +332,10 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
                     (base0, active0, slots, cell0, term0)
     have = outer ?
         (:_ppl_cell_base, :_ppl_cell_sums, :_ppl_cell_active, :_ppl_cell_slots,
-         _query_columns(f.plan)..., _frozen_graph_names(f.plan)..., _CELL_PORT,
+         _query_bound_names(f.plan)..., _CELL_PORT,
          _cell_frontier_names(f.shared)...) :
         (:_ppl_cell_base, :_ppl_cell_active, :_ppl_cell_slots,
-         _query_columns(f.plan)..., _frozen_graph_names(f.plan)..., _CELL_PORT, :_ppl_cell_term,
+         _query_bound_names(f.plan)..., _CELL_PORT, :_ppl_cell_term,
          _cell_frontier_names(f.shared)...)
     kernel = Base.invokelatest(_prepare_cached, f.plan, spec; have, want, bound = _cell_factor_bound(f),
                               on_error = f.on_error, exemplars = (point..., shared_values...))
