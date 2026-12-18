@@ -44,12 +44,53 @@ draw
 `q(U, keys, positions)` takes one column of `U` and one entry of
 `positions` per draw and gives every value an extra trailing axis.
 
+## Rows of a correlated block
+
+An `eachrow` block of `MvNormalCholesky` rows takes one key per row, and
+`keyed_sites(q)` lists it as `:rows`. Row `i` is
+`location + F * random_normals(random_fold(key_i, position), 0, k)`, so it
+depends on its own key alone. A broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))` takes row `i`'s location from row
+`i` of `M`.
+
+With `retained = (:b,)`, each call can keep part of the rows, as
+[`RetainedRows`](@ref ReactiveKernelsPPL.RetainedRows) does in the RNG form.
+Row `i` keeps `values[rows[i], columns]` exactly. Its other columns are drawn
+from their Gaussian law given those, with the standard normals at the first
+counters of its key. A `missing` row is drawn whole.
+
+```@example keyed
+rows = @rkppl begin
+    mu[1:2] .~ Normal.(0, 1)
+    y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
+    eachrow(b[1:n, 1:2]) .~ MvNormalCholesky(mu, F)
+end
+F = [1.0 0.0; 0.6 0.8]
+fitted = rows(; n = 3, x = [0.0, 1.0, 2.0], F) | (; y = [0.3, 1.1, 2.2])
+qb = prepare_generated(fitted, (:b,); keyed = true, retained = (:b,))
+bfit = [0.4 -0.5; -1.0 0.3; 1.2 0.8]
+kept = ReactiveKernelsPPL.RetainedRows(bfit, [1, 2, missing], [1])
+ub = unconstrain(build_kernel(fitted).layout, (; mu = [0.1, 0.5]))
+b = qb(ub, (; b = [31, 32, 33]), 1; retained = (; b = kept)).b
+@assert b[1:2, 1] == bfit[1:2, 1]
+@assert b[3, :] == [0.1, 0.5] .+ F * random_normals(random_fold(33, 1), 0, 2)
+b
+```
+
+The batched call takes one `RetainedRows` for every draw, or a vector of
+them with one per column of `U`. Student-t rows need a keyed Gamma draw,
+so they are refused for now.
+
+## C++ and limits
+
 `cpp_source(q; name)` and `cpp_entry(q; name)` give the C++ entry.
 It takes `unconstrained`, the data and the values the data entry prepares,
 as `cpp_source(built, bound)` does (see `entry_data(q)`). Then it takes the
-keys in `keyed_sites` order, a vector with its length for a plate site,
-and finally the position. Compile with `-ffp-contract=off` for the same digits
-as native Julia (RK's random draws). A site with any law other than
-`Normal` is refused when the query is prepared, naming the site and its
-law. So is a site in a nested plate or a recurrence. A selection that
-reads no such site still prepares.
+keys in `keyed_sites` order, a vector with its length for a plate or rows
+site. Each retained site follows with its values, its row map (0 for a new
+row) and its columns, and the position comes last. Compile with
+`-ffp-contract=off` for the same digits as native Julia (RK's random
+draws); the rows' conditional law needs Eigen. Any other law is refused
+when the query is prepared, naming the site and its law. So is a site in a
+nested plate or a recurrence. A selection that reads no such site still
+prepares.

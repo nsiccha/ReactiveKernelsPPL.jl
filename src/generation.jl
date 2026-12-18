@@ -1829,32 +1829,65 @@ only what they read. A site whose law has no draw, such as one with an
 improper `Flat()` density, fails the draw that asks for it; a query that
 names neither it nor a quantity reading it does not ask.
 
-    prepare_generated(bound[, names]; keyed = true)
+    prepare_generated(bound[, names]; keyed = true, retained = ())
 
 Prepare the keyed form: the generated quantities' `Normal` draws are part of
 the RK graph, drawn with ReactiveKernels' counter-based random numbers, so
 the query batches over posterior draws and translates to C++. Call
 `q(u, keys, position)`. `keys` maps each site [`keyed_sites`](@ref) lists to
-an `Int64` key, or, for a site directly inside one `@plate`, to a vector of
-`Int64` keys indexed by the plate's index, one per member. `position` is the
-`Int64` number of the draw. A draw is a pure function of its key, the
-position and its entry: entry `j` (column-major, from 1) of a site's value
-`x ~ Normal(m, s)` or `x .~ Normal.(m, s)` is `m + s * z` with
-`z = random_normal(random_fold(key, position), j - 1)`. A member's key draws
-its member's value alone. A site whose law has no keyed draw, any law but
-`Normal`, is refused when the query is prepared, by its name and law; so are
-sites of nested plates and recurrences. See the docs page `generated-quantities`.
+an `Int64` key; for a site directly inside one `@plate`, to a vector of
+`Int64` keys indexed by the plate's index, one per member; and for an
+`eachrow` block of `MvNormalCholesky` rows, to a vector of `Int64` keys, one
+per row. `position` is the `Int64` number of the draw. A draw is a pure
+function of its key, the position and its entry: entry `j` (column-major,
+from 1) of a site's value `x ~ Normal(m, s)` or `x .~ Normal.(m, s)` is
+`m + s * z` with `z = random_normal(random_fold(key, position), j - 1)`. Row
+`i` of `eachrow(B[1:n, 1:k]) .~ MvNormalCholesky(m, F)` is `m + F * z` with
+`z = random_normals(random_fold(key_i, position), 0, k)`; a broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))` takes row `i`'s location from `M`.
+A member's or a row's key draws its member or row alone.
+
+`retained` names `eachrow` sites whose rows each call keeps in part, as
+[`RetainedRows`](@ref) does in the RNG form: call
+`q(u, keys, position; retained = (; B = RetainedRows(values, rows, columns)))`.
+Row `i` keeps `x_r = values[rows[i], columns]` exactly and draws its other
+columns, in increasing order, from their Gaussian law given `x_r`:
+`m_o + L_or * (L_rr \\ (x_r - m_r)) + L_oo * z`. Here `_r` selects the
+retained columns and `_o` the others, `L` is the lower Cholesky factor of
+`F * F'` with the retained columns ordered first, and `z` is the standard
+normals at the counters `0:k-length(columns)-1` of the row's key. A
+`missing` row is drawn whole. The batched call
+`q(U, keys, positions; retained)` takes one `RetainedRows` for every draw or
+a vector of them, one per column of `U`.
+
+A site whose law has no keyed draw is refused when the query is prepared, by
+its name and law: any law but `Normal` and `eachrow` blocks of
+`MvNormalCholesky` rows, including Student-t rows, which need a keyed Gamma
+draw. So are sites of nested plates and recurrences. See the docs page
+`generated-quantities`.
 """
-prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false, keyed::Bool = false) =
-    keyed ? Base.invokelatest(_prepare_keyed, plan, nothing, with_logdensity) :
+function _keyed_only(keyed, retained)
+    keyed || isempty(retained) || throw(ArgumentError("`retained` declares the keyed " *
+        "query's RetainedRows sites; the RNG form takes RetainedRows in the draw"))
+    return nothing
+end
+function prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false,
+        keyed::Bool = false, retained = ())
+    _keyed_only(keyed, retained)
+    keyed ? Base.invokelatest(_prepare_keyed, plan, nothing, with_logdensity, retained) :
     Base.invokelatest(_prepare_draw, plan, Val(:generated); with_logdensity)
-prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false, keyed::Bool = false) =
-    keyed ? Base.invokelatest(_prepare_keyed, plan, collect(Symbol, names), with_logdensity) :
+end
+function prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false,
+        keyed::Bool = false, retained = ())
+    _keyed_only(keyed, retained)
+    keyed ? Base.invokelatest(_prepare_keyed, plan, collect(Symbol, names), with_logdensity, retained) :
     Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names), with_logdensity)
-prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false, keyed::Bool = false) =
-    prepare_generated(bind_data(bound); with_logdensity, keyed)
-prepare_generated(bound::RKPPLBoundModel, names; with_logdensity::Bool = false, keyed::Bool = false) =
-    prepare_generated(bind_data(bound), names; with_logdensity, keyed)
+end
+prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false, keyed::Bool = false,
+    retained = ()) = prepare_generated(bind_data(bound); with_logdensity, keyed, retained)
+prepare_generated(bound::RKPPLBoundModel, names; with_logdensity::Bool = false,
+    keyed::Bool = false, retained = ()) =
+    prepare_generated(bind_data(bound), names; with_logdensity, keyed, retained)
 
 _draw_values(q, flat) = isempty(q.paths) ? flat :
     _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])

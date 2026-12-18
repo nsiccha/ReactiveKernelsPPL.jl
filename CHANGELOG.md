@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.77
+
+The keyed generated query draws `eachrow` blocks of `MvNormalCholesky` rows,
+`eachrow(b[1:n, 1:k]) .~ MvNormalCholesky(location, F)` or a broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))`. Such a site takes a vector of
+`Int64` keys, one per row, and `keyed_sites(q)` lists it as `:rows`. Row `i`
+is `location + F * random_normals(random_fold(keys[i], position), 0, k)`.
+`prepare_generated(bound[, names]; keyed = true, retained = (:b,))` keeps part
+of such rows per call: `q(u, keys, position; retained = (; b = RetainedRows(values, rows, columns)))`
+returns `values[rows[i], columns]` exactly and draws the other columns from
+their Gaussian law given those. The batched call takes one `RetainedRows` for
+every draw or a vector of them, one per column of `U`. The C++ entry takes
+each retained site's values, row map (0 for a new row) and columns after the
+keys, and needs Eigen. `MvTDistCholesky` rows, `eachcol` blocks, RetainedRows
+weights and `retained` without `keyed = true` are refused by name. The keyed
+draws moved to their own guide page, Keyed draws.
+
+Fixed: the C++ entry of a keyed dotted site without declared axes, such as
+`fresh .~ Normal.(mu .+ x, sigma)` or `Normal.(mu, sigma .* x)`, compiles. In
+0.2.72 it took `length` of the number among the law's arguments, which the
+C++ entry has no translation of.
+
 ## 0.2.76
 
 The `:observations` record of a dotted `@plate` cell holds each cell's own
