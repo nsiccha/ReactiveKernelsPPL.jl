@@ -1018,7 +1018,7 @@ function _cell_dirichlet_terms!(cells, value, block, args, shape, pos, prior, ja
     # Taking log of the rounded simplex would lose finite tails.
     ref(f) = GlobalRef(@__MODULE__, f)
     density = ref(length(args) == 1 ? :_cell_dirichlet_logprior : :_cell_symmetric_dirichlet_logprior)
-    push!(cells, :($logp = $(ref(:_simplex_log))($block)),
+    push!(cells, :($logp = $(ref(:_simplex_log_kernel))($block)),
         :($value = $(ref(:_ppl_cell_joint_checked))(exp.($logp), $shape, $pos)),
         :($prior = $density($logp, $(last(args)))),
         :($jac = sum($logp) + log(length($logp)) / 2))

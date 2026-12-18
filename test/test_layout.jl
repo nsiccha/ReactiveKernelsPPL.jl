@@ -401,7 +401,7 @@ end
     plan = _vector_layout_plan()
     layout = assign_layout(plan)
     entry = layout.entries[2]
-    # Ordered: one call of the native ordered kernel over the packed slice.
+    # Ordered: one call of the polymorphic `@kernel` over the packed slice.
     # The slice and the Jacobian's tail are reads of their own, so the
     # structural footprint is the block, not the whole packed vector.
     @test transform_statements(entry) == Expr[
@@ -409,7 +409,7 @@ end
             view(unconstrained, 2:3)),
         :(y_cutpoints::AbstractVector{Float64} =
             $(GlobalRef(ReactiveKernelsPPL, :_ordered_constrain_kernel))(
-                _ppl_vector_block_y_cutpoints, 1, 2)),
+                _ppl_vector_block_y_cutpoints)),
         :(_ppl_ordered_tail_y_cutpoints::AbstractVector{Float64} =
             view(unconstrained, 3:3)),
     ]
@@ -423,16 +423,17 @@ end
     @test transform_statements(ientry) == Expr[
         :(t::AbstractVector{Float64} = unconstrained[4:5])]
     @test jacobian_term(ientry) === nothing
-    # Simplex: one native kernel returns the simplex and its
-    # log-Jacobian together (K=3 here).
+    # Simplex: one polymorphic `@kernel` computes the log-simplex, from which
+    # both the simplex and its log-Jacobian follow (K=3 here).
     sentry = LayoutEntry(:vector, nothing, :s, [:s_1, :s_2], 6, 2, :simplex)
     @test transform_statements(sentry) == Expr[
         :(_ppl_vector_block_s::AbstractVector{Float64} = view(unconstrained, 6:7)),
-        :(_ppl_simplex_pair_s =
-            $(GlobalRef(ReactiveKernelsPPL, :_simplex_constrain_logjac_kernel))(
-                _ppl_vector_block_s, 1, 2)),
-        :(s::AbstractVector{Float64} = _ppl_simplex_pair_s[1]),
-        :(_ppl_simplex_logjac_s::Float64 = _ppl_simplex_pair_s[2]),
+        :(_ppl_simplex_log_s =
+            $(GlobalRef(ReactiveKernelsPPL, :_simplex_log_kernel))(
+                _ppl_vector_block_s)),
+        :(s::AbstractVector{Float64} = exp.(_ppl_simplex_log_s)),
+        :(_ppl_simplex_logjac_s::Float64 =
+            sum(_ppl_simplex_log_s) + 0.5 * log(length(_ppl_simplex_log_s))),
     ]
     @test jacobian_term(sentry) === :_ppl_simplex_logjac_s
     # A 1-simplex emits its constant; an empty ordered/identity pack emits

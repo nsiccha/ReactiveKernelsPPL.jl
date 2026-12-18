@@ -726,83 +726,42 @@ for K probabilities; threshold vectors pack their size."""
 _vector_constrained_size(e::LayoutEntry) =
     e.transform === :simplex ? e.size + 1 : e.size
 
+# The ordered transform, `y = cumsum([u[1], exp(u[2]), …])`. Host calls,
+# whole-vector parameters and the JAX and C++ exporters all use this kernel.
+@kernel _ordered_constrain_kernel(u) = begin
+    n = length(u)
+    y = cumsum(vcat(view(u, 1:min(1, n)), exp.(view(u, 2:n))))
+    return y
+end
+
 """
     ordered_constrain(u) -> Vector
 
 Host-side ordered transform (Stan `ordered`): `y[1] = u[1]`,
-`y[i] = y[i-1] + exp(u[i])`. The in-graph transform uses the same
-recurrence.
+`y[i] = y[i-1] + exp(u[i])`. Generated programs run the same `@kernel`
+(`_ordered_constrain_kernel`).
 Like every host transform, it follows the input's number type and returns
 `Float64` values for plain reals.
 """
 function ordered_constrain(u::AbstractVector{<:Real})
     T = _host_eltype(u)
-    y = Vector{T}(undef, length(u))
-    for (i, x) in enumerate(u)
-        y[i] = i == 1 ? convert(T, x) : y[i-1] + exp(convert(T, x))
-    end
-    return y
+    v = eltype(u) === T ? u : collect(T, u)
+    return _ordered_constrain_kernel(v)
 end
 
-# The packed sampler input stays read-only. Native execution builds the
-# constrained vector in one buffer of its own, then reuses it for the prefix
-# sum. A non-allocating kernel passes its previous result as that buffer
-# (`src/mutating.jl`).
-@inline _ordered_constrain_native(u::AbstractVector{Float64}) =
-    _ordered_constrain_native!(Vector{Float64}(undef, length(u)), u)
-
-@inline function _ordered_constrain_native!(y::Vector{Float64},
-                                            u::AbstractVector{Float64})
-    isempty(u) && return y
-    y[1] = u[1]
-    @inbounds @simd for i in 2:length(u)
-        y[i] = exp(u[i])
-    end
-    @inbounds for i in 2:length(u)
-        y[i] = y[i-1] + y[i]
-    end
-    return y
+# Polymorphic log-simplex transform, Stan's (`simplex_constrain`, Stan 2.37+):
+# with `w[j] = u[j] / sqrt(j * (j + 1))`, `z[1] = 0` and
+# `z[j + 1] = -(w[1] + … + w[j] + j * w[j])`; returns `z .- logsumexp(z)`.
+# Shared across host transforms, whole-vector simplex parameters, and ragged
+# `@plate` Dirichlet cells, and translated by ReactiveKernels to native Julia,
+# JAX, and C++ without per-backend copies.
+@kernel _simplex_log_kernel(u) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    z = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+    logp = z .- logsumexp(z)
+    return logp
 end
-
-@inline _ordered_constrain_kernel(u::AbstractVector{Float64}, lo::Int, hi::Int) =
-    _ordered_constrain_native(view(u, lo:hi))
-
-# Build the native simplex and its log-Jacobian in one pass over the result
-# buffer. Only the result buffer is written; the packed coordinates remain
-# read-only. The loop count is the runtime block length, including when that
-# length came from bound data. The transform is `simplex_constrain`'s, Stan's:
-# the buffer first holds the log weights before normalization, then the
-# simplex.
-@inline _simplex_constrain_logjac_native(u::AbstractVector{Float64},
-                                         lo::Int, hi::Int) =
-    _simplex_constrain_logjac_native!(Vector{Float64}(undef, hi - lo + 2),
-                                      u, lo, hi)
-
-# The same pass into `p`, of length `hi - lo + 2`, which a non-allocating
-# kernel passes as its previous result.
-@inline function _simplex_constrain_logjac_native!(p::Vector{Float64},
-        u::AbstractVector{Float64}, lo::Int, hi::Int)
-    n = hi - lo + 1
-    K = n + 1
-    total = 0.0
-    p[1] = 0.0
-    @inbounds for j in 1:n
-        w = u[lo + j - 1] / sqrt(j * (j + 1.0))
-        total += w
-        p[j + 1] = -(total + j * w)
-    end
-    r = logsumexp(p)
-    jac = 0.5 * log(K)
-    @inbounds for j in 1:K
-        l = p[j] - r
-        jac += l
-        p[j] = exp(l)
-    end
-    return p, jac
-end
-
-@inline _simplex_constrain_logjac_kernel(u::AbstractVector{Float64}, lo::Int, hi::Int) =
-    _simplex_constrain_logjac_native(u, lo, hi)
 
 """Inverse of [`ordered_constrain`](@ref)."""
 function ordered_unconstrain(y::AbstractVector{<:Real})
@@ -836,27 +795,19 @@ later): the softmax of the isometric sum-to-zero map of the K−1 coordinates
 constant that the softmax removes, `z[1] = 0` and
 `z[j + 1] = -(w[1] + … + w[j] + j w[j])`; the simplex is
 `exp.(z .- logsumexp(z))`. The origin `u = 0` is the uniform simplex. Empty
-input constrains to `[1.0]` (the deterministic 1-simplex, as in Stan). The
-in-graph transform computes the same values in one result buffer, with a
-scalar log-Jacobian.
+input constrains to `[1.0]` (the deterministic 1-simplex, as in Stan).
+Generated programs run the same `@kernel` (`_simplex_log_kernel`).
 Like every host transform, it follows the input's number type and returns
 `Float64` values for plain reals.
 """
 simplex_constrain(u::AbstractVector{<:Real}) = exp.(_simplex_log(u))
 
 # The log simplex `z .- logsumexp(z)` of `simplex_constrain`, which its value
-# and its log-Jacobian both read.
+# and its log-Jacobian both read. Delegates to `_simplex_log_kernel`.
 function _simplex_log(u::AbstractVector{<:Real})
     T = _host_eltype(u)
-    z = Vector{T}(undef, length(u) + 1)
-    z[1] = zero(T)
-    total = zero(T)
-    for (j, x) in enumerate(u)
-        w = convert(T, x) / sqrt(convert(T, j * (j + 1)))
-        total += w
-        z[j + 1] = -(total + j * w)
-    end
-    return z .- logsumexp(z)
+    v = eltype(u) === T ? u : collect(T, u)
+    return _simplex_log_kernel(v)
 end
 
 """Inverse of [`simplex_constrain`](@ref), Stan's `simplex_free`: the
@@ -2665,7 +2616,7 @@ end
 # entry. All `_ppl_`-hygienic.
 _vector_elt_name(name::Symbol, i::Int) = Symbol(:_ppl_v_, name, :_, i)
 _vector_elt(e::LayoutEntry, i::Int) = _vector_elt_name(e.name, i)
-_vector_simplex_pair(e::LayoutEntry) = Symbol(:_ppl_simplex_pair_, e.name)
+_vector_simplex_log(e::LayoutEntry) = Symbol(:_ppl_simplex_log_, e.name)
 _vector_simplex_logjac(e::LayoutEntry) = Symbol(:_ppl_simplex_logjac_, e.name)
 # The packed block of an ordered or simplex entry, and the coordinates an
 # ordered entry's Jacobian reads (all but the first). Each is read as a
@@ -2699,8 +2650,6 @@ _vector_ordered_tail_first(e::LayoutEntry) = Symbol(:_ppl_first_ordered_tail_, e
 # plate `:exp` bijector shape).
 function _vector_transform_statements(e::LayoutEntry)
     range = _entry_range(e)
-    # A data-sized vector takes its length from its own block.
-    size_read = e.positions === nothing ? e.size : _read_length(_vector_block(e))
     if e.transform === :exp
         bij = _bijector_name(:exp)
         return Expr[:($(_vector_elt(e, i))::Float64 =
@@ -2724,7 +2673,7 @@ function _vector_transform_statements(e::LayoutEntry)
             :($(let f = e.positions[1]; f isa Int ? f + 1 : _vector_ordered_tail_first(e) end):$(e.positions[2]))
         return Expr[
             :($block::AbstractVector{Float64} = view(unconstrained, $range)),
-            :($(e.name)::AbstractVector{Float64} = $f($block, 1, $size_read)),
+            :($(e.name)::AbstractVector{Float64} = $f($block)),
             # Read only by the Jacobian (`jacobian_term`); pruned otherwise.
             :($tail::AbstractVector{Float64} = view(unconstrained, $tail_range)),
         ]
@@ -2733,14 +2682,16 @@ function _vector_transform_statements(e::LayoutEntry)
     K = e.size + 1
     K == 1 && e.positions === nothing &&
         return Expr[:($(e.name)::AbstractVector{Float64} = ones(1))]
-    pair, jac = _vector_simplex_pair(e), _vector_simplex_logjac(e)
-    f = GlobalRef(@__MODULE__, :_simplex_constrain_logjac_kernel)
+    logp, jac = _vector_simplex_log(e), _vector_simplex_logjac(e)
+    f = GlobalRef(@__MODULE__, :_simplex_log_kernel)
     block = _vector_block(e)
+    # `logp` stays undeclared: a declared type would keep a converting alias of
+    # the kernel's result, which no partition can evaluate at a cell's rows.
     return Expr[
         :($block::AbstractVector{Float64} = view(unconstrained, $range)),
-        :($pair = $f($block, 1, $size_read)),
-        :($(e.name)::AbstractVector{Float64} = $pair[1]),
-        :($jac::Float64 = $pair[2]),
+        :($logp = $f($block)),
+        :($(e.name)::AbstractVector{Float64} = exp.($logp)),
+        :($jac::Float64 = sum($logp) + 0.5 * log(length($logp))),
     ]
 end
 

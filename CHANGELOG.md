@@ -16,6 +16,31 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.75
+
+- The ordered and simplex transforms are now each written once, as a
+  `ReactiveKernels.@kernel` (`_ordered_constrain_kernel` and
+  `_simplex_log_kernel`). The host functions `ordered_constrain`,
+  `simplex_constrain` and `simplex_logjac`, whole-vector parameters, ragged
+  `@plate` Dirichlet cells, and the native, JAX and C++ outputs all use them.
+  The separate Julia loops, `MutatingFunctions.apply!!` methods, JAX Python
+  strings and C++ strings are removed.
+- A whole-vector `Dirichlet` prior on a simplex now stays finite far in the
+  tail, as a `@plate` Dirichlet cell already did. At `[-800, 2, 0.1]` it
+  returned `NaN`, because `exp` underflowed to 0 and the density computed
+  `0 * log(0)`; it now reads the log weights directly.
+- `cpp_source` and `jax_source` now decide which inputs are data in one shared
+  place. A frozen definition whose value is held as a column now stays a data
+  input in both exporters, instead of being recomputed from fit inputs the
+  export does not have.
+- Ordered parameters are slower: native densities and gradients take about
+  1.2 to 1.5 times as long, and C++ gradients 1.7 times at 5 elements and
+  1.1 to 1.2 times from 20 elements on. C++ gradients with a simplex take
+  about 1.3 times as long. C++ densities take at most 1.25 times as long,
+  and native simplexes are as fast as before or faster. ReactiveKernels' C++
+  writes one array and loop for each vector operation of the transform,
+  where the removed C++ text used one.
+
 ## 0.2.74
 
 `authored_values(built, source)` lists only values that are a real number or
