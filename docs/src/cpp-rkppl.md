@@ -110,8 +110,9 @@ as in Julia.
 ## A joint latent per index
 
 From ReactiveKernelsPPL 0.2.78, a plate can draw
-[one simplex per index](cpp-rkppl-cells.md) with `theta[i] ~ Dirichlet(n, a)`.
-Observe `y` after the plate.
+[one simplex per index](cpp-rkppl-cells.md) with `theta[i] ~ Dirichlet(n, a)`,
+and from 0.2.80 [an array per index](cpp-rkppl-cells.md#An-array-per-index)
+and an observation inside its plate.
 
 ## The data entry
 
