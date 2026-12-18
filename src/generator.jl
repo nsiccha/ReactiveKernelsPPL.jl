@@ -3050,8 +3050,12 @@ function _linked_natural_value(plan::StructuralPlan, use::ScalePredictorRef, lan
     return name === nothing ? _inverse_link_expr(use.link, lane) : name
 end
 
+# `named`: a link-space scale reads the natural value the model names for it
+# (`_linked_natural_value`). That name holds the whole model's value, so a
+# dotted cell, whose fields read the index's own lanes, writes the inverse link
+# over the lane instead (`_cell_broadcast_stmts`; snag observations-que-b71ec114).
 function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
-        rs::Vector{Expr})
+        rs::Vector{Expr}; named::Bool = true)
     law = _location_scale_law(r.family)
     if law === nothing
         i = findlast(st -> _assigned_name(st) === _observation_argument_node(r), rs)
@@ -3069,7 +3073,8 @@ function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
     if r.scale isa ScalePredictorRef
         graph = getglobal(law.binding.mod, law.binding.name)
         port = _law_coordinate(graph, :scale, r.scale.link)
-        port === :scale || (scale = _linked_natural_value(plan, r.scale, scale))
+        port === :scale || (scale = named ? _linked_natural_value(plan, r.scale, scale) :
+            _inverse_link_expr(r.scale.link, scale))
     end
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
@@ -3111,7 +3116,7 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # The response's predictor nodes lie on its observation axis, here the
     # indices.
     pointstmts, pointvalue = _ordinal_pointwise_stmts(r, plan; grouped = true)
-    arguments = _observation_argument_inputs(r, plan, stmts)
+    arguments = _observation_argument_inputs(r, plan, stmts; named = false)
     # The flat tuple is rebuilt below from each parameter's group shape.
     stmts = filter(st -> _assigned_name(st) !== _observation_argument_node(r), stmts)
     return _cell_broadcast_group(plan, r.response, _lik_name(r.label), _pw_name(r.label),
@@ -3354,7 +3359,9 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         # copy per index.
         arguments = Pair{Symbol,Any}[field =>
             deepcopy(_hsubst(value, numbers; shadow = true)) for (field, value) in arguments]
-        grouped(x) = x isa Symbol && x in argument_pergroup
+        # A field is per index when its value reads a per-index value: a
+        # lane, or an expression over one (a scale's inverse link).
+        grouped(x) = !isdisjoint(_statement_value_reads!(Set{Symbol}(), x), argument_pergroup)
         append!(result, shared_argument_pre)
         groupfields = filter(p -> grouped(last(p)), arguments)
         if !isempty(groupfields)

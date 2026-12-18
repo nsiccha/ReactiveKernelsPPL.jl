@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.76
+
+The `:observations` record of a dotted `@plate` cell holds each cell's own
+scale when its location-scale law reads the scale through an inverse link, as
+in `sigma = exp.(log_sigma)` with `y[i] .~ Normal.(mu[i], sigma[i])`. A
+per-index scale gives one value per cell, a per-entry scale (`exp.(s .+ x[i])`)
+one per entry and a scale every cell shares one number. Before, every cell held
+the whole `sigma` vector, whether the model named it or wrote the link inline,
+and a per-entry scale threw `MethodError: no method matching exp(::Vector{Float64})`.
+The density and `:pointwise` were already right.
+
 ## 0.2.75
 
 - The ordered and simplex transforms are now each written once, as a
