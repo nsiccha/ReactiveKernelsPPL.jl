@@ -404,7 +404,34 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
         p.candidates, p.checks)
+    _cpp_check_cell_callbacks(plan, entry)
     entry, input_types, ports
+end
+
+# A cell latent whose geometry has a Julia callback as an endpoint the entry
+# calls: its cells read the endpoints through the value
+# `_ppl_cell_joint_endpoints(constructor, (arguments…))` computes from the
+# authored syntax, which C++ does not translate yet. `@kernel` endpoints are
+# composed into the program instead (`ParameterGeometry`), and translate.
+# `jax_source` translates callbacks.
+function _cpp_check_cell_callbacks(plan, entry)
+    geometries = Symbol[]
+    for r in entry.recipes
+        src = r.source
+        Meta.isexpr(src, :call) || continue
+        f = src.args[1]
+        f = f isa GlobalRef && isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : f
+        f === _ppl_cell_joint_endpoints || continue
+        append!(geometries, (Symbol(rstrip(String(o.name), '_')) for o in r.outputs))
+    end
+    isempty(geometries) && return nothing
+    names = sort!(unique!([c.name for c in values(plan.cell_geometries)
+        if Symbol(:_rkppl_latent_, c.name, :_geometry) in geometries]))
+    throw(ContractValidationError("[cpp] the geometry of cell latent " *
+        join(("`$n`" for n in (isempty(names) ? [:unknown] : names)), ", ") *
+        " has a Julia callback as its `constrain` or `logjac` endpoint, which has no C++ " *
+        "translation yet; a `ParameterGeometry` whose endpoints are `@kernel` graphs is " *
+        "composed into the program and translates (`jax_source` translates callbacks)"))
 end
 
 # The build of a bound `plan` and its model-wide data-versus-varying split
@@ -689,4 +716,144 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_rows), args)
         "static_cast<double>(rk_cpp::at($v, $k == 1 ? int64_t(1) : $i))")
     line("}")
     ReactiveKernels._CppValue(r, Vector{Float64}, true)
+end
+
+# --- The tables of a plate's cell latents ----------------------------------
+#
+# A cell latent's coordinates are one packed vector, read at each index of
+# its plate through tables computed from the data once per data set
+# (`_expand_cell_joint_latents`, src/cell_latent.jl): every index's shape and
+# packed size, the offsets of the blocks, the blocks and the packed total.
+# Each table is a run-time loop over the plate's indices with the checks
+# native evaluation makes, so one source serves every number of indices and
+# every shape; `jax_source` prepares the same tables on the host
+# (src/jax.jl).
+
+_cpp_cell_operand(ctx, a) = ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, a))
+_cpp_cell_extent_type(T) = T in (Int64, Int32)
+
+# Every index's shape of a joint latent (`_ppl_cell_joint_shapes`): its
+# geometry's extents there, each a nonnegative integer, else the argument
+# error (status 1; `std::invalid_argument` in the exception runtime), where
+# native evaluation throws an `ArgumentError`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_shapes), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_shapes` takes three operands")
+    cells = _cpp_cell_operand(ctx, args[2])
+    D = cells.T <: AbstractVector ? eltype(cells.T) : Any
+    D isa DataType && D <: Tuple && isconcretetype(D) && all(_cpp_cell_extent_type, fieldtypes(D)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's shapes from ", cells.T, " are not ",
+            "translated; from a vector of tuples of Int64 or Int32 they are")
+    N = fieldcount(D)
+    rank = args[3] isa ReactiveKernels._CppValue ? args[3].literal : args[3]
+    rank == N || ReactiveKernels._cpp_error(ctx, "a cell latent's geometry has ", N,
+        " dimensions at every index, its declaration ", something(rank, "a rank read at run time"))
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    c, n, out, k, e = name.((:cell_extents, :cell_count, :cell_shapes, :cell_index, :cell_entry))
+    shape = ReactiveKernels._cpp_type(NTuple{N,Int})
+    line("auto&& $c = $(cells.code);")
+    line("const int64_t $n = rk_cpp::length($c);")
+    line("auto $out = rk_cpp::filled<$shape>($n, $shape{});")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  const auto $e = rk_cpp::at($c, $k);")
+    N == 0 || ReactiveKernels._cpp_guard!(ctx, join(("std::get<$(i - 1)>($e) < 0" for i in 1:N), " || "), 1,
+        "std::invalid_argument(\"a cell latent's geometry has a negative extent\")")
+    ReactiveKernels._cpp_store!(ctx, out, k, "std::make_tuple(" *
+        join(("static_cast<int64_t>(std::get<$(i - 1)>($e))" for i in 1:N), ", ") * ")")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{NTuple{N,Int}}, true)
+end
+
+# The offsets of a joint latent's blocks (`_ppl_cell_joint_offsets`):
+# `[0; cumsum(sizes)]`, each size a nonnegative integer, else the argument
+# error as above.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_offsets), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_offsets` takes two operands")
+    sizes = _cpp_cell_operand(ctx, args[2])
+    sizes.T <: AbstractVector && _cpp_cell_extent_type(eltype(sizes.T)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's offsets from ", sizes.T, " are not ",
+            "translated; from a vector of Int64 or Int32 they are")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    s, n, out, k, m = name.((:cell_sizes, :cell_count, :cell_offsets, :cell_index, :cell_size))
+    line("auto&& $s = $(sizes.code);")
+    line("const int64_t $n = rk_cpp::length($s);")
+    line("auto $out = rk_cpp::filled<int64_t>($n + 1, int64_t(0));")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  const int64_t $m = static_cast<int64_t>(rk_cpp::at($s, $k));")
+    ReactiveKernels._cpp_guard!(ctx, "$m < 0", 1,
+        "std::invalid_argument(\"a cell latent's geometry has a negative packed dimension\")")
+    ReactiveKernels._cpp_store!(ctx, out, "$k + 1", "rk_cpp::at($out, $k) + $m")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{Int64}, true)
+end
+
+# Every index's block of the packed vector (`_ppl_cell_blocks`):
+# `(offsets[k] + 1):offsets[k + 1]`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_blocks), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_blocks` takes one operand")
+    offsets = _cpp_cell_operand(ctx, only(args))
+    offsets.T <: AbstractVector{Int64} || ReactiveKernels._cpp_error(ctx, "a cell latent's ",
+        "blocks from ", offsets.T, " are not translated; from a vector of Int64 they are")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    o, n, out, k = name.((:cell_offsets, :cell_count, :cell_blocks, :cell_index))
+    line("auto&& $o = $(offsets.code);")
+    line("const int64_t $n = std::max<int64_t>(rk_cpp::length($o) - 1, 0);")
+    line("auto $out = rk_cpp::filled<rk_cpp::range>($n, rk_cpp::range{1, 0});")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    ReactiveKernels._cpp_store!(ctx, out, k,
+        "rk_cpp::range{rk_cpp::at($o, $k) + 1, rk_cpp::at($o, $k + 1)}")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{UnitRange{Int}}, true)
+end
+
+# An index's position in its plate's domain (`_ppl_cell_scan_position`), which
+# picks its row of the tables: in a unit range, its offset from the first
+# entry, plus one, as `jax_source` computes it. Another domain is refused.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_scan_position), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_scan_position` takes two operands")
+    r, i = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    r.T <: AbstractUnitRange{Int64} && i.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "an index's position in a plate domain of type ", r.T, " is not translated; ",
+        "in a unit range of Int64 it is")
+    ReactiveKernels._CppValue("($(i.code) - ($(r.code)).first + 1)", Int64)
+end
+
+# The packed total of a cell latent (`_ppl_cell_latent_size`), the last offset.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_size), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_latent_size` takes one operand")
+    offsets = _cpp_cell_operand(ctx, only(args))
+    offsets.T <: AbstractVector{Int64} || ReactiveKernels._cpp_error(ctx, "a cell latent's ",
+        "packed total from ", offsets.T, " is not translated; from a vector of Int64 it is")
+    o = ReactiveKernels._cpp_name!(ctx, :cell_offsets)
+    ReactiveKernels._cpp_line!(ctx, "auto&& $o = $(offsets.code);")
+    ReactiveKernels._CppValue("rk_cpp::at($o, rk_cpp::length($o))", Int64)
+end
+
+# A joint latent's value checked against its shape at its index
+# (`_ppl_cell_joint_checked`): an array of that shape, else the argument error
+# as above. The value is the result. A value whose type cannot have the shape
+# is refused here: native evaluation throws for every index.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_checked), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_checked` takes three operands")
+    value, shape = _cpp_cell_operand(ctx, args[1]), _cpp_cell_operand(ctx, args[2])
+    shape.T <: Tuple && isconcretetype(shape.T) && all(==(Int64), fieldtypes(shape.T)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's shape of type ", shape.T, " is not ",
+            "translated; a tuple of Int64 is")
+    N = fieldcount(shape.T)
+    N == 0 ? value.T <: Number : value.T <: AbstractArray && ndims(value.T) == N ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's geometry constrains its coordinates ",
+            "to a ", value.T, ", which never has its shape of ", N, " dimensions")
+    N == 0 && return value
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    v, s = name(:cell_value), name(:cell_shape)
+    ReactiveKernels._cpp_line!(ctx, "auto&& $v = $(value.code);")
+    ReactiveKernels._cpp_line!(ctx, "const auto $s = $(shape.code);")
+    held = ReactiveKernels._CppValue(v, value.T, value.owned)
+    sizes = [ReactiveKernels._cpp_call(ctx, size, Any[held,
+        ReactiveKernels._cpp_literal(ctx, Int64(d))]).code for d in 1:N]
+    ReactiveKernels._cpp_guard!(ctx, join(("($(sizes[d])) != std::get<$(d - 1)>($s)" for d in 1:N), " || "), 1,
+        "std::invalid_argument(\"a cell latent's geometry constrained an index to the wrong shape\")")
+    held
 end

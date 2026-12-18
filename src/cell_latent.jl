@@ -1326,6 +1326,24 @@ function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector, rank::Int..
     end
     return _ppl_cell_latent_shapes(name, [map(Int, extents) for extents in cells], rank...)
 end
+# Extents of one integer tuple type at every index, as the geometry's shape
+# expressions give them: the table's type follows from the cells' type, so
+# inference over the binding's types gives it concretely. A data split keeps
+# that type for the table it prepares (`cpp_data_split`); the rank, a number,
+# would not give it.
+function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector{<:NTuple{N,Integer}},
+        rank::Int) where {N}
+    N == rank || throw(ArgumentError("cell latent `$name`: its geometry's shape " *
+        "has $N dimensions at every index, its declaration $rank"))
+    shapes = Vector{NTuple{N,Int}}(undef, length(cells))
+    for (k, extents) in enumerate(cells)
+        all(_ppl_cell_joint_extent, extents) || throw(ArgumentError(
+            "cell latent `$name`: its geometry's shape at index $k must be a tuple " *
+            "of nonnegative integers, got $(repr(extents))"))
+        shapes[k] = map(Int, extents)
+    end
+    return shapes
+end
 
 # Each index's packed block is `(offsets[k] + 1):offsets[k + 1]`.
 function _ppl_cell_joint_offsets(name::Symbol, sizes::AbstractVector)

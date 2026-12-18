@@ -16,6 +16,25 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.78
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's joint cell
+latents: one simplex per index, `theta[i] ~ Dirichlet(n, a)`,
+`Dirichlet(alpha)` or `Dirichlet(alpha[i])`, and a caller-owned
+`ParameterGeometry` whose `constrain` and `logjac` endpoints are `@kernel`
+graphs. The data entry computes each index's shape, the offsets of its block
+of the packed vector and the packed total, with the checks binding makes (a
+negative extent is status 1), and the sampler takes them. One source serves
+every number of indices and every shape, a plate of no indices and a simplex
+of length 1 included. A cell Dirichlet's sampler calls `loggamma`, so it
+needs the Boost headers. Before, `want = :sampler` stopped at
+`unsupported aggregate ABI type Any of _rkppl_latent_theta_shapes[]` and
+`want = :data` at `call to _ppl_cell_joint_shapes … has no C++ translation`
+(snag `cpp-entry-of-a-p-20574160`). A geometry with a Julia callback as an
+endpoint the entry calls is refused, naming the latent; `jax_source`
+translates callbacks. Dotted cell latents (`v[i] .~ …`), multivariate slices
+per index and a cell `LKJCholesky` have no C++ entry yet.
+
 ## 0.2.77
 
 The keyed generated query draws `eachrow` blocks of `MvNormalCholesky` rows,
