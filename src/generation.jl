@@ -1778,6 +1778,14 @@ Draws use the binding's frozen definitions as in [`prepare_generated`](@ref).
 prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:prior))
 prepare_prior(bound::RKPPLBoundModel) = prepare_prior(bind_data(bound))
 
+# `retained` is the keyed form's alone. Defined above `prepare_generated`'s
+# docstring, which documents the definition right after it.
+function _keyed_only(keyed, retained)
+    keyed || isempty(retained) || throw(ArgumentError("`retained` declares the keyed " *
+        "query's RetainedRows sites; the RNG form takes RetainedRows in the draw"))
+    return nothing
+end
+
 """
     prepare_generated(bound; with_logdensity=false)
 
@@ -1866,11 +1874,6 @@ its name and law: any law but `Normal` and `eachrow` blocks of
 draw. So are sites of nested plates and recurrences. See the docs page
 `generated-quantities`.
 """
-function _keyed_only(keyed, retained)
-    keyed || isempty(retained) || throw(ArgumentError("`retained` declares the keyed " *
-        "query's RetainedRows sites; the RNG form takes RetainedRows in the draw"))
-    return nothing
-end
 function prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false,
         keyed::Bool = false, retained = ())
     _keyed_only(keyed, retained)
