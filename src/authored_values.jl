@@ -74,7 +74,7 @@ function authored_values(built, plan::StructuralPlan;
         # prepare a port that is present must reach the caller.
         haskey(built.spec.ports, name) && !haskey(WORKFLOW_WANTS, name) || continue
         q = prepare_query(built, plan, (name,))
-        shape = _value_shape(Base.invokelatest(q, u, args...))
+        shape = _authored_shape(Base.invokelatest(q, u, args...))
         shape === nothing && continue
         reads = ReactiveKernels.partition_footprint(q, u, args...).unconstrained
         push!(records, (; name, shape,
@@ -90,9 +90,9 @@ _internal_name(n::Symbol) = _generated_value_name(n) || startswith(String(n), "_
 # real numbers, and `nothing` for any other value, which is not listed. A
 # tuple such as BRM's HSGP `<term>_basis` is not a number (snag
 # `ReactiveKernelsPPL/snags?sig=authored-values-275b5042`).
-_value_shape(::Real) = ()
-_value_shape(value::AbstractArray{<:Real}) = size(value)
-_value_shape(_) = nothing
+_authored_shape(::Real) = ()
+_authored_shape(value::AbstractArray{<:Real}) = size(value)
+_authored_shape(_) = nothing
 
 # The names the statements write, in order, and each plain definition's
 # right side (`r = exp(mu)`), which the positivity proof reads.

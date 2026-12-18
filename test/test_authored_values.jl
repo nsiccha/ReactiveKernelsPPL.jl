@@ -219,11 +219,11 @@ centre_lists(x, a) = [x, a .* x]
     A = only(filter(e -> e.name === :alpha, built.layout.entries)).offset
     @test byname[:bend].reads == [A]
     @test all(r -> r.shape isa Tuple{Vararg{Int}}, records)
-    @test ReactiveKernelsPPL._value_shape(1) == ()
-    @test ReactiveKernelsPPL._value_shape(fill(0.5, 2, 3)) == (2, 3)
-    @test ReactiveKernelsPPL._value_shape(Real[1, 2.5]) == (2,)
+    @test ReactiveKernelsPPL._authored_shape(1) == ()
+    @test ReactiveKernelsPPL._authored_shape(fill(0.5, 2, 3)) == (2, 3)
+    @test ReactiveKernelsPPL._authored_shape(Real[1, 2.5]) == (2,)
     for v in ((1.0, 2.0), (; a = 1.0), [[1.0], [2.0]], sin, "a", 1.0 + 2.0im)
-        @test ReactiveKernelsPPL._value_shape(v) === nothing
+        @test ReactiveKernelsPPL._authored_shape(v) === nothing
     end
 end
 
