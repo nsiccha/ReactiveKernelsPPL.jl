@@ -284,10 +284,13 @@ function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
         end
     end::StructuralPlan
     request.applied == 1 || error("a keyed lowering rewrote $(request.applied) programs")
-    # The same data, under the names the caller bound them by.
+    # The same data, under the names the caller bound them by. A captured
+    # callable is a typed port, not data: the keyed lowering has its own
+    # (`_capture_arguments`), from the bindings it lowered with.
     frozen = plan.frozen
+    ports = _capture_arguments(plan)
     columns = Dict{Symbol,Any}(k => v for (k, v) in pairs(entry_data(plan; derived = false))
-        if !haskey(frozen.values, k))
+        if !haskey(frozen.values, k) && !haskey(ports, k))
     bound = bind_data(keyed, columns; frozen, response_cell_ranks = _binding_cell_ranks(plan))
     built = build_kernel(bound)
     original = coordinate_names(assign_layout(plan))
