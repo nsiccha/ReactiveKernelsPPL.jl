@@ -67,15 +67,26 @@ _KeyedRequest(selection) = _KeyedRequest(selection,
 const _KEYED_LOWERING = :_rkppl_keyed_lowering
 _keyed_request() = get(task_local_storage(), _KEYED_LOWERING, nothing)::Union{Nothing,_KeyedRequest}
 
+# How to lower a plan's model again: `r()` returns the unbound plan, lowered as
+# the original call lowered it. A deep copy of the plan copies the recipe as it
+# copies the plan's other code: the modules the source resolves in are shared,
+# and the data the call captured are copied with the plan's own, so a copy
+# still owns its data (`deepcopy` itself refuses a module).
+struct _KeyedRelower{F}
+    lower::F
+end
+(r::_KeyedRelower)() = r.lower()
+Base.deepcopy_internal(r::_KeyedRelower, stackdict::IdDict) =
+    _KeyedRelower(ReactiveKernels._deepcopy_code_fields(r.lower, stackdict))
+
 # Keep a lowering's recipe with its draws, so that a keyed query can lower the
-# same model again. `relower()` returns the unbound plan, lowered as the
-# original call lowered it. A keyed lowering records none.
+# same model again. A keyed lowering records none.
 function _with_keyed_lowering(relower, plan::StructuralPlan)
     src = getfield(plan, :draw_source)
     (src === nothing || _keyed_request() !== nothing) && return plan
     return _with(plan; draw_source = _DrawSource(src.model, src.mod, src.inputs, src.observed,
         src.scopes, src.generated, src.generated_sites, src.generated_readers, src.draws,
-        src.fitted, src.unreached, src.scoped_edits, relower))
+        src.fitted, src.unreached, src.scoped_edits, _KeyedRelower(relower)))
 end
 
 # The model a recipe lowers again, without the original's builds: a keyed

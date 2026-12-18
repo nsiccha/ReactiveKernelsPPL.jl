@@ -68,6 +68,10 @@ const NORMALS = (:theta_new, :yrep, :ynew, :z, :shift, :grid)
     @test r.z == stream(13, 4)
     @test r.shift == r.theta_new .+ r.z
     @test r.grid == c.mu .+ 2.0 .* reshape(stream(14, 8), 2, 4)
+    # A deep copy of the binding owns its data and prepares the same query.
+    copied = deepcopy(fit)
+    @test copied.columns[:y] !== fit.columns[:y]
+    @test prepare_generated(copied, NORMALS; keyed = true)(u, keys, position) == r
     # A submodel's site is named by its author path, as `authored_roles` lists it.
     scoped = KeyedFixtures.SCOPED() | (; y = [0.1, 0.4])
     sq = prepare_generated(scoped; keyed = true)
