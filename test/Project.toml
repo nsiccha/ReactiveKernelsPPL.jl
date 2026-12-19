@@ -7,6 +7,7 @@ Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
 DataAPI = "9a962f9c-6df0-11e9-0e5d-c546b8b5ee8a"
 DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+DocStringExtensions = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
 Eigen_jll = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
@@ -18,18 +19,26 @@ LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
+OptimizationBase = "bca83a33-5cc9-4baa-983d-23429ab6bcbb"
+OptimizationOptimJL = "36348300-93cb-4f02-beb5-3c3902f8871e"
 OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
+OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
+Pathfinder = "b1d3bc72-d0e7-4279-b92f-7fa5d6d2d454"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
+RecipesBase = "3cdcf5f2-1ef4-517c-9805-6587b60abb01"
+ReparametrizableDistributions = "7d03e222-df96-4b80-bcdc-d089be88b5f2"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
+SciMLOperators = "c0aeaf25-5076-4817-a8d5-81caf7dfa961"
 SciMLSensitivity = "1ed8b502-d754-442c-8d5d-10ac956f44a1"
 Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+SparseConnectivityTracer = "9f842d2f-2579-4b1d-911e-f412cf18a3f5"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
@@ -71,17 +80,27 @@ WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
 julia = "1.10"
 
-# Keep the dependency forks used by tests here, including WarmupHMC's
-# PrecompileTools and SciMLBase. LinearSolve's fork allows the
+# Keep the dependency forks used by tests here, including those WarmupHMC and
+# ReactiveKernels declare in their own [sources]: Julia 1.10 reads neither, and
+# test/environment.jl adds each one listed here. LinearSolve's fork allows the
 # DocStringExtensions 0.10 required by that closure.
 [sources]
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
+DocStringExtensions = {url = "https://github.com/JuliaDocs/DocStringExtensions.jl", rev = "7c7eb4eb364c26c3dbca3df57a46272aa5742377"}
 LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333b02512afdfa9d788106f8c5daa506b870d4d5"}
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
+OptimizationBase = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationBase"}
+OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationOptimJL"}
+OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
+Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad", subdir = "packages/ReactiveKernelsDistributionKernels"}
+RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
+ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}
+SciMLOperators = {url = "https://github.com/SciML/SciMLOperators.jl", rev = "1059c2d049d0270c8ca8283b3375fd01ec0a64c3"}
+SparseConnectivityTracer = {url = "https://github.com/JuliaDiff/SparseConnectivityTracer.jl", rev = "5470bb186f9ea73efa2807a9fafd11b866d832f8"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
