@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.74
+## 0.2.81
 
 A module binding (`Tools.offset`) or a binding of a captured model is
 accepted as a bare additive term of a predictor, as it already was inside a
@@ -27,6 +27,140 @@ call or through a definition. `w = a .* x .+ Tools.offset` lowers with
 "not affine in data", although it reads no data. A binding whose value is
 neither a real number nor an array of real numbers is refused with "a law
 argument cannot use … as a real value".
+
+## 0.2.80
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's dotted cell
+latents, `v[i] .~ Normal.(mu[i], 1)`: at each index an array of the shape its
+arguments have there, a vector or a matrix, and a sized declaration
+`v[i][1:n[i]] .~ …`. The data entry computes each index's dimensions, the
+offsets of its block, the packed length and each argument's entries at every
+index, and the sampler takes them. One source serves every number of indices
+and every shape, an index with an empty array and a plate of no indices
+included. Before, `want = :data` stopped at `call to _ppl_cell_latent_dims …
+has no C++ translation` and `want = :sampler` at `unsupported aggregate ABI type
+Any of _rkppl_latent_v_arg1`.
+
+A response observed inside a plate over its own indices
+(`@plate for i in eachindex(y); y[i] ~ …`, or `axes(y, 1)`) translates too: the
+data entry computes the indices binding holds from the response. Before, every
+entry was refused with `the program cannot compute _rkppl_range_y_resp from the
+data in the graph`.
+
+The data entry of a model with a conditioned scalar declaration (`near ~
+Normal(mu, 1)` with `near` given) translates. Before, it stopped at
+`_conditioned_scalar_value` having no C++ translation. A data entry, and so
+`entry_data`, no longer includes a value binding computed that the C ABI does
+not carry, such as a dotted latent's vector of ranges; the sampler computes it.
+
+Still refused with the pinned ReactiveKernels 0.2.52: multivariate slices,
+whose sampler needs ReactiveKernels 0.2.94; a cell `LKJCholesky`, whose `Char`
+ReactiveKernels translates from 0.2.122 (snag `cpp-source-char-39c56240`); a
+cell latent's Julia-callback endpoints; and the data entry of a dotted latent
+whose arguments broadcast together at an index (snag
+`cpp-source-axes-26eb8124`). The guide `cpp-rkppl-cells` shows the new forms.
+
+## 0.2.79
+
+A law family passed in runtime-capture `bindings` keeps its built-in lowering.
+`RKPPLModel(src; mod, bindings=(; Normal=Distributions.Normal))` read
+`y ~ Normal(mu, 1)` as an external law and failed with `sampling RHS Normal
+needs sampling_geometry for parameter use`, and in a captured submodel with
+`unknown distribution ##rkppl_capture_N_LogNormal`. A built-in spelling on the
+right side of `~` or `.~` (the law, a wrapper's or a mixture's components, and
+both arms of `c ? A : B`) now ignores a binding of its name, exactly as it
+ignores the model module's own binding. Everywhere else, including every value
+inside the law and every caller-owned law, `bindings` resolve names as before.
+
+## 0.2.78
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's joint cell
+latents: one simplex per index, `theta[i] ~ Dirichlet(n, a)`,
+`Dirichlet(alpha)` or `Dirichlet(alpha[i])`, and a caller-owned
+`ParameterGeometry` whose `constrain` and `logjac` endpoints are `@kernel`
+graphs. The data entry computes each index's shape, the offsets of its block
+of the packed vector and the packed total, with the checks binding makes (a
+negative extent is status 1), and the sampler takes them. One source serves
+every number of indices and every shape, a plate of no indices and a simplex
+of length 1 included. A cell Dirichlet's sampler calls `loggamma`, so it
+needs the Boost headers. Before, `want = :sampler` stopped at
+`unsupported aggregate ABI type Any of _rkppl_latent_theta_shapes[]` and
+`want = :data` at `call to _ppl_cell_joint_shapes … has no C++ translation`
+(snag `cpp-entry-of-a-p-20574160`). A geometry with a Julia callback as an
+endpoint the entry calls is refused, naming the latent; `jax_source`
+translates callbacks. Dotted cell latents (`v[i] .~ …`), multivariate slices
+per index and a cell `LKJCholesky` have no C++ entry yet.
+
+## 0.2.77
+
+The keyed generated query draws `eachrow` blocks of `MvNormalCholesky` rows,
+`eachrow(b[1:n, 1:k]) .~ MvNormalCholesky(location, F)` or a broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))`. Such a site takes a vector of
+`Int64` keys, one per row, and `keyed_sites(q)` lists it as `:rows`. Row `i`
+is `location + F * random_normals(random_fold(keys[i], position), 0, k)`.
+`prepare_generated(bound[, names]; keyed = true, retained = (:b,))` keeps part
+of such rows per call: `q(u, keys, position; retained = (; b = RetainedRows(values, rows, columns)))`
+returns `values[rows[i], columns]` exactly and draws the other columns from
+their Gaussian law given those. The batched call takes one `RetainedRows` for
+every draw or a vector of them, one per column of `U`. The C++ entry takes
+each retained site's values, row map (0 for a new row) and columns after the
+keys, and needs Eigen. `MvTDistCholesky` rows, `eachcol` blocks, RetainedRows
+weights and `retained` without `keyed = true` are refused by name. The keyed
+draws moved to their own guide page, Keyed draws.
+
+Fixed: the C++ entry of a keyed dotted site without declared axes, such as
+`fresh .~ Normal.(mu .+ x, sigma)` or `Normal.(mu, sigma .* x)`, compiles. In
+0.2.72 it took `length` of the number among the law's arguments, which the
+C++ entry has no translation of.
+
+## 0.2.76
+
+The `:observations` record of a dotted `@plate` cell holds each cell's own
+scale when its location-scale law reads the scale through an inverse link, as
+in `sigma = exp.(log_sigma)` with `y[i] .~ Normal.(mu[i], sigma[i])`. A
+per-index scale gives one value per cell, a per-entry scale (`exp.(s .+ x[i])`)
+one per entry and a scale every cell shares one number. Before, every cell held
+the whole `sigma` vector, whether the model named it or wrote the link inline,
+and a per-entry scale threw `MethodError: no method matching exp(::Vector{Float64})`.
+The density and `:pointwise` were already right.
+
+## 0.2.75
+
+- The ordered and simplex transforms are now each written once, as a
+  `ReactiveKernels.@kernel` (`_ordered_constrain_kernel` and
+  `_simplex_log_kernel`). The host functions `ordered_constrain`,
+  `simplex_constrain` and `simplex_logjac`, whole-vector parameters, ragged
+  `@plate` Dirichlet cells, and the native, JAX and C++ outputs all use them.
+  The separate Julia loops, `MutatingFunctions.apply!!` methods, JAX Python
+  strings and C++ strings are removed.
+- A whole-vector `Dirichlet` prior on a simplex now stays finite far in the
+  tail, as a `@plate` Dirichlet cell already did. At `[-800, 2, 0.1]` it
+  returned `NaN`, because `exp` underflowed to 0 and the density computed
+  `0 * log(0)`; it now reads the log weights directly.
+- `cpp_source` and `jax_source` now decide which inputs are data in one shared
+  place. A frozen definition whose value is held as a column now stays a data
+  input in both exporters, instead of being recomputed from fit inputs the
+  export does not have.
+- Ordered parameters are slower: native densities and gradients take about
+  1.2 to 1.5 times as long, and C++ gradients 1.7 times at 5 elements and
+  1.1 to 1.2 times from 20 elements on. C++ gradients with a simplex take
+  about 1.3 times as long. C++ densities take at most 1.25 times as long,
+  and native simplexes are as fast as before or faster. ReactiveKernels' C++
+  writes one array and loop for each vector operation of the transform,
+  where the removed C++ text used one.
+
+## 0.2.74
+
+`authored_values(built, source)` lists only values that are a real number or
+an array of real numbers (an `AbstractArray{<:Real}`) at `u0`. A tuple, a
+`NamedTuple`, a vector of vectors, a struct or a function that a statement
+defines is no longer listed: it was listed with `shape = ()`, the shape of a
+number, so a consumer that picks values by shape, such as PreWarmupHMC's
+automatic centre candidates, took it for a scalar. BRM's HSGP `<term>_basis`
+is such a tuple. Every record's `shape` is now `()` for a real number or the
+`size` of an array of real numbers; numbers and arrays of numbers keep their
+records unchanged. Query a value that is not listed directly with
+`prepare_query`.
 
 ## 0.2.73
 

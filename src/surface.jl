@@ -1528,9 +1528,8 @@ function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned)
     # A keyed generated query lowers the same call again (`_prepare_keyed`).
     _keyed_request() === nothing || return plan, values, world
     model, columns = _keyed_model(m), Dict{Symbol,Any}(pairs(supplied))
-    plan = _with_keyed_lowering(plan) do
-        first(_lower_model(model, columns; conditioned, frozen))
-    end
+    plan = _with_keyed_lowering(plan,
+        _KeyedRelower(model, columns, model.mod, conditioned, frozen))
     return plan, values, world
 end
 
@@ -1922,9 +1921,8 @@ Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, scalars, mod,
         conditioned, data, cache)::StructuralPlan
     columns = Dict{Symbol,Any}(data)
-    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
-        lower_rkppl(ast, columns; mod, conditioned, frozen)
-    end
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, columns, mod, conditioned, frozen))
 end
 
 Base.@nospecializeinfer function lower_rkppl(ast, data_names;
@@ -1937,9 +1935,8 @@ Base.@nospecializeinfer function lower_rkppl(ast, data_names;
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, Set{Symbol}(), mod,
         conditioned, nothing, cache)::StructuralPlan
     given = collect(data_names)
-    return _with_keyed_lowering(_with_frozen(plan, frozen)) do
-        lower_rkppl(ast, given; mod, conditioned, frozen)
-    end
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, given, mod, conditioned, frozen))
 end
 
 # The data a lowering with `frozen` reads: `data`, plus each input the record
@@ -12518,6 +12515,9 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
         head = Meta.isexpr(head, :block) ? Expr(:block, bindings...) : only(bindings)
         return Expr(:let, head, _hsubst(ex.args[2],
             _shadowed_map(map, bound, Any[ex.args[2]], ex); shadow))
+    elseif h === :call && length(ex.args) == 3 && _symbol_in(ex.args[1], (:~, :.~))
+        return Expr(:call, _hsubst_head(ex.args[1], map; shadow), sub(ex.args[2]),
+            _hsubst_law(ex.args[3], map; shadow))
     elseif h === :call && !isempty(ex.args)
         args = Any[_hsubst_head(ex.args[1], map; shadow)]
         for (k, a) in enumerate(ex.args)
@@ -12544,6 +12544,33 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
             Any[a isa LineNumberNode ? a : sub(a) for a in ex.args[2:end]]...)
     end
     return Expr(h, Any[sub(a) for a in ex.args]...)
+end
+
+# The right side of a sampling statement. A built-in law spelling is syntax,
+# not a call: the bare name keeps its lowering whatever the model module binds
+# it to (rkppl-use §2), and a runtime-captured binding is such a module binding
+# (§1). So no binding replaces a spelling head here: the law's own head, a
+# wrapper's or mixture's component heads, a link spelling, and the heads in
+# either arm of `c ? A : B`. Every value position substitutes as usual.
+function _hsubst_law(ex, map::AbstractDict; shadow::Bool = false)
+    ex isa Expr || return _hsubst(ex, map; shadow)
+    law(a) = _hsubst_law(a, map; shadow)
+    h = ex.head
+    if h in (:if, :elseif) && length(ex.args) >= 2
+        return Expr(h, _hsubst(ex.args[1], map; shadow), Any[law(a) for a in ex.args[2:end]]...)
+    elseif h === :block
+        return Expr(:block, Any[law(a) for a in ex.args]...)
+    elseif h === :call && !isempty(ex.args) && _rhs_spelling_head(ex.args[1], false)
+        return Expr(:call, ex.args[1], Any[law(a) for a in ex.args[2:end]]...)
+    elseif _is_dotted_call(ex) && _rhs_spelling_head(ex.args[1], true)
+        return Expr(:., ex.args[1], Expr(:tuple, Any[law(a) for a in ex.args[2].args]...))
+    elseif h === :parameters
+        return Expr(:parameters, Any[(a isa Symbol && _hsubst_haskey(map, a)) ?
+            Expr(:kw, a, _hsubst_getindex(map, a)) : law(a) for a in ex.args]...)
+    elseif h === :kw && length(ex.args) == 2
+        return Expr(:kw, ex.args[1], law(ex.args[2]))
+    end
+    return _hsubst(ex, map; shadow)
 end
 
 # A call head names a function, so only a binding replaces a name in it: the

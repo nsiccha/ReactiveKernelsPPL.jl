@@ -49,12 +49,13 @@ run(`$julia --project=$env $(joinpath(libenzyme, "canaries.jl"))`)
 run(`$julia --project=$env -e '
     using Enzyme
     isdefined(Enzyme, :require_dogfood_repairs) ||
-        error("ReactiveKernelsPPL test environment needs Enzyme dogfood 91aa18a0 or later (repairs inline_memory_phi, augmented_call_operand_types)")
+        error("ReactiveKernelsPPL test environment needs Enzyme dogfood 216b57fe or later (repairs inline_memory_phi, augmented_call_operand_types, ignored_call_primals)")
     Enzyme.require_dogfood_repairs(
         :frozen_constant_arguments,
         :shared_callee_roots_arguments,
         :inline_memory_phi,
-        :augmented_call_operand_types;
+        :augmented_call_operand_types,
+        :ignored_call_primals;
         requester = "ReactiveKernelsPPL test environment")
 '`)
 run(`$julia --project=$env -e 'using Pkg; Pkg.precompile()'`)

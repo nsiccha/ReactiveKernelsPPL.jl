@@ -216,3 +216,96 @@ end
         js.error === nothing && @test _op_close(js.value, obs)
     end
 end
+
+# A dotted cell whose Normal scale is the exp link of a per-index value, as
+# BayesianRegressionModels emits `log(sigma) ~ 1 + (1 | subject)`: the record
+# holds one location and one scale per cell, the values `:pointwise` scores
+# with, whether the model names the natural scale or writes it inline (snag
+# observations-que-b71ec114). A scale every cell shares stays one number, and a
+# scale per entry keeps the entries' shape.
+@testset "named observation parameters: a linked scale in a dotted cell" begin
+    cells = Dict(
+        "named" => quote
+            a ~ Normal(0, 1); s ~ Normal(0, 1)
+            z[1:K] .~ Normal.(0, 1)
+            mu = a .+ z
+            log_sigma = s .+ z
+            sigma = exp.(log_sigma)
+            @plate for i in eachindex(y)
+                y[i] .~ Normal.(mu[i], sigma[i])
+            end
+        end,
+        "inline" => quote
+            a ~ Normal(0, 1); s ~ Normal(0, 1)
+            z[1:K] .~ Normal.(0, 1)
+            mu = a .+ z
+            sigma = exp.(s .+ z)
+            @plate for i in eachindex(y)
+                y[i] .~ Normal.(mu[i], sigma[i])
+            end
+        end,
+        "shared" => quote
+            a ~ Normal(0, 1); s ~ Normal(0, 1)
+            z[1:K] .~ Normal.(0, 1)
+            mu = a .+ z
+            sigma = exp(s)
+            @plate for i in eachindex(y)
+                y[i] .~ Normal.(mu[i], sigma)
+            end
+        end,
+        "per entry" => quote
+            a ~ Normal(0, 1); s ~ Normal(0, 1)
+            z[1:K] .~ Normal.(0, 1)
+            mu = a .+ z
+            @plate for i in eachindex(y)
+                y[i] .~ Normal.(mu[i], exp.(s .+ x[i]))
+            end
+        end)
+    a, s = -0.3, -0.15
+    for (label, src) in cells
+        @testset "$label" begin
+            programs = Any[]
+            for y in ([[1.0, 2.0], [3.0], [1.5, 0.4, -0.2]],
+                    [[1.0, 2.0], Float64[], [1.5, 0.4, -0.2], [0.7], [0.1, 0.2, 0.3, 0.4]])
+                K = length(y)
+                x = [0.5 .* v for v in y]
+                data = Dict{Symbol,Any}(:y => y, :K => K, :x => x)
+                fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+                built = build_kernel(fit)
+                z = 0.15 .* (0:K-1)
+                u = unconstrain(built.layout, (; a, s, z = collect(z)))
+                obs = Base.invokelatest(prepare_query(built, fit, :observations), u).y
+                mu = a .+ z
+                sigma = label == "shared" ? exp(s) :
+                    label == "per entry" ? [exp.(s .+ v) for v in x] : exp.(s .+ z)
+                @test _op_close(obs.location, collect(mu))
+                @test _op_close(obs.scale, sigma isa Number ? sigma : collect(sigma))
+                scales = sigma isa Number ? fill(sigma, K) : sigma
+                pw = Base.invokelatest(prepare_query(built, fit, :pointwise), u).y
+                @test _op_close(pw, [logpdf.(Normal.(m, w), v) for (m, w, v) in zip(mu, scales, y)])
+                obs_scales = obs.scale isa Number ? fill(obs.scale, K) : obs.scale
+                @test _op_close(pw,
+                    [logpdf.(Normal.(m, w), v) for (m, w, v) in zip(obs.location, obs_scales, y)])
+                push!(programs, Base.remove_linenums!(kernel_expr(fit, built.layout)))
+                K == 3 || continue
+                # The scale's derivative in `s` is the scale; the location
+                # does not depend on `s`.
+                direction = zeros(length(u))
+                direction[findfirst(==(:s), coordinate_names(built.layout))] = 1.0
+                ad = prepare_query_ad(prepare_ad_pushforward, built, fit, :observations,
+                    AutoEnzyme(; mode = Enzyme.Forward), (direction,), u)
+                value, (tangent,) = ad_value_and_pushforward(ad, (direction,), u)
+                @test _op_close(value.y, obs)
+                @test _op_close(tangent.y.scale, obs.scale)
+                @test _op_close(tangent.y.location, zero(obs.location))
+                source = ReactiveKernels.js_source(prepare_query(built, fit, :observations);
+                    types = (; unconstrained = Vector{Float64}), name = :linked_cells)
+                js = only(ReactiveKernels.js_run(source, :linked_cells, [(u,)]))
+                @test js.error === nothing
+                js.error === nothing && @test _op_close(js.value.y, obs)
+            end
+            # More cells and entries bind the same program.
+            @test programs[1] == programs[2]
+        end
+    end
+end

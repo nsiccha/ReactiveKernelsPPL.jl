@@ -1244,8 +1244,9 @@ end
 # Frozen definitions (`frozen_values`) stay inputs, as their values come from
 # another binding.
 function _jax_data_definitions(plan::StructuralPlan, names)
-    exprs, derived = _definition_exprs(plan)
-    available = Set{Symbol}(names)
+    b = _data_boundary(plan, names)
+    exprs, derived = b.exprs, b.derived_exprs
+    available = b.available
     found = Dict{Symbol,Any}()
     definition(nm) = _bound_extent_indices(nm, nm in derived ?
         _guard_missing_observation_argument(nm, exprs[nm], plan, plan.columns) : exprs[nm], plan)
@@ -1253,15 +1254,14 @@ function _jax_data_definitions(plan::StructuralPlan, names)
     # sampled value. Export the same shape calculation over the raw data so
     # Python callers do not have to supply an internal binding column.
     function extent(input, iterator)
-        input in available || return
         shape = _value_axes(plan, iterator.args[2]; symbolic_data = true)
         shape === nothing && return
         sizes = map(_array_axis_read, shape)
         found[input] = length(iterator.args) == 2 ? foldl(_read_mul, sizes; init = 1) :
             iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
     end
-    for (_, iterator) in _value_plate_iterators(plan)
-        extent(_value_extent_input(iterator), iterator)
+    for (input, iterator) in b.extents
+        extent(input, iterator)
     end
     # A latent over an observation axis also has a binding-time count, so
     # native replay can omit the observation. When the module already takes
@@ -1276,10 +1276,7 @@ function _jax_data_definitions(plan::StructuralPlan, names)
     # Binding holds a response's own indices so native queries can reuse the
     # selected range. A Python caller supplies the raw response; reconstruct
     # those indices on the host instead of exposing the internal column.
-    for r in plan.responses
-        _response_indexed_range(r) || continue
-        input = _response_range_input(r.label)
-        input in available || continue
+    for (input, r) in b.ranges
         found[input] = :(collect($(_range_index_expr(r))))
     end
     # Each response with a presence mask: its mask from the raw value, then
@@ -1295,26 +1292,11 @@ function _jax_data_definitions(plan::StructuralPlan, names)
         push!(missing_responses,
               nm => :($_rkppl_fill_missing($nm, $(one(eltype(plan.columns[nm]))))))
     end
-    for nm in available
-        haskey(plan.frozen.values, nm) && continue
-        str = String(nm)
-        if startswith(str, "_rkppl_value_")
-            # The bound copy of a data value is that value, which the caller
-            # passes by its authored name, also when the program reads it
-            # only through the copy (`v = a .* r`).
-            authored = Symbol(chopprefix(str, "_rkppl_value_"))
-            _is_bound_value_call(get(exprs, authored, nothing)) && (found[nm] = authored)
-        elseif startswith(str, "_rkppl_conditioned_")
-            # The observed value of a conditioned declaration
-            # (`y ~ LogDensity(f, …)` bound `| (; y)`), which the program
-            # reads as `y = _rkppl_conditioned_y`: the caller passes it by
-            # its authored name, as it passes a response.
-            authored = Symbol(chopprefix(str, "_rkppl_conditioned_"))
-            authored in _conditioned_inputs(plan) && _conditioned_input(authored) === nm &&
-                !(authored in available) && (found[nm] = authored)
-        elseif haskey(exprs, nm) && !_is_bound_value_call(exprs[nm])
-            found[nm] = definition(nm)
-        end
+    for (nm, authored) in b.aliases
+        found[nm] = authored
+    end
+    for nm in b.definitions
+        found[nm] = definition(nm)
     end
     # The data-only values the program computes from a definition and the
     # binding holds no column of (`g = prep(labels)`, whose fields `g.n` and
@@ -1325,7 +1307,7 @@ function _jax_data_definitions(plan::StructuralPlan, names)
     held = plan.data_values === nothing ? Symbol[] :
         lock(() -> collect(Symbol, keys(plan.data_values.values)), plan.data_values.lock)
     for nm in held
-        nm in available || haskey(found, nm) || haskey(plan.frozen.values, nm) ||
+        nm in available || haskey(found, nm) || nm in b.frozen ||
             !haskey(exprs, nm) || _is_bound_value_call(exprs[nm]) ||
             (found[nm] = definition(nm))
     end
@@ -1337,7 +1319,7 @@ function _jax_data_definitions(plan::StructuralPlan, names)
         ex = found[pop!(queue)]
         ex isa ReactiveKernels.JAXEmissionError && continue
         for r in (ex isa Symbol ? (ex,) : _definition_reads(ex))
-            (r in available || haskey(found, r) || !haskey(exprs, r)) && continue
+            (r in available || haskey(found, r) || r in b.frozen || !haskey(exprs, r)) && continue
             _is_bound_value_call(exprs[r]) && continue
             found[r] = definition(r)
             push!(queue, r)
@@ -1779,14 +1761,6 @@ end
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_logistic)) = "jax.nn.sigmoid"
 ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "jsp.ndtr"
 
-# The packed-coordinate transforms, as vector expressions (`layout.jl`). `lo`
-# and `hi` are 1-based literal bounds of the block.
-const _JAX_ORDERED = """
-def _rk_ordered_constrain(u, lo, hi):
-    # RKPPL ordered transform: y[1] = u[lo], y[i] = y[i - 1] + exp(u[lo + i - 1]).
-    v = u[lo - 1:hi]
-    return jnp.cumsum(jnp.concatenate([v[:1], jnp.exp(v[1:])]))
-"""
 # Row remainders are sums of log(sech(u)). Exponentiate only when building
 # factor entries, keeping the prior and Jacobian in log space even when a
 # representable coordinate's factor diagonal underflows. The triangular
@@ -1849,56 +1823,6 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
             ReactiveKernels._py_atom(eta.code) * " - 2) * " *
             ReactiveKernels._py_atom(diagonal.code) * "[1:" * K.code * "]"
     ReactiveKernels._PyVal("jnp.sum(" * terms * ")", Float64)
-end
-
-const _JAX_SIMPLEX_LOG = """
-def _rk_simplex_log(v, length=None):
-    # Stan's log simplex of a packed block, as RKPPL's
-    # simplex_constrain: the softmax of the isometric sum-to-zero map,
-    # taken relative to its first entry. The normalizer is RK's
-    # _rk_logsumexp, of plain primitives: JAX's own is a custom_jvp, which
-    # the partitioned (indexed) evaluation has no row rule for.
-    K = v.shape[0] + 1
-    j = jnp.arange(1, K).astype(v.dtype)
-    w = v / jnp.sqrt(j * (j + 1))
-    z = jnp.concatenate([jnp.zeros(1, dtype=v.dtype), -(jnp.cumsum(w) + j * w)])
-    if length is None:
-        return z - _rk_logsumexp(z)
-    # A ragged plate pads coordinates on the right. The first log weight
-    # is always present, including when the block has no free coordinates.
-    valid = jnp.arange(K) < length
-    return jnp.where(valid, z - _rk_logsumexp(jnp.where(valid, z, -jnp.inf)), 0)
-"""
-const _JAX_SIMPLEX_PAIR = """
-def _rk_simplex_constrain_logjac(u, lo, hi):
-    v = u[lo - 1:hi]
-    K = hi - lo + 2
-    lp = _rk_simplex_log(v)
-    return (jnp.exp(lp), jnp.sum(lp) + 0.5 * jnp.log(jnp.asarray(K, dtype=v.dtype)))
-"""
-function _jax_simplex_log!(ctx)
-    ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp", ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
-    return ReactiveKernels._jax_helper!(ctx, "_rk_simplex_log", _JAX_SIMPLEX_LOG)
-end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_simplex_log), args::Vector{ReactiveKernels._PyVal})
-    block = only(args)
-    name = _jax_simplex_log!(ctx)
-    extent = isempty(block.extent) ? "" : "(" * block.extent * " + 1)"
-    code = name * "(" * block.code * (isempty(extent) ? "" : ", " * extent) * ")"
-    return ReactiveKernels._PyVal(code, Vector{Float64}, false, extent)
-end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ordered_constrain_kernel), args::Vector{ReactiveKernels._PyVal})
-    name = ReactiveKernels._jax_helper!(ctx, "_rk_ordered_constrain", _JAX_ORDERED)
-    ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")", Vector{Float64})
-end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_simplex_constrain_logjac_kernel), args::Vector{ReactiveKernels._PyVal})
-    _jax_simplex_log!(ctx)
-    name = ReactiveKernels._jax_helper!(ctx, "_rk_simplex_constrain_logjac", _JAX_SIMPLEX_PAIR)
-    ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
-                           Tuple{Vector{Float64},Float64})
 end
 
 ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,

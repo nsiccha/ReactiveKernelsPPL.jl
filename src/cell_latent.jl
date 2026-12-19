@@ -1018,7 +1018,7 @@ function _cell_dirichlet_terms!(cells, value, block, args, shape, pos, prior, ja
     # Taking log of the rounded simplex would lose finite tails.
     ref(f) = GlobalRef(@__MODULE__, f)
     density = ref(length(args) == 1 ? :_cell_dirichlet_logprior : :_cell_symmetric_dirichlet_logprior)
-    push!(cells, :($logp = $(ref(:_simplex_log))($block)),
+    push!(cells, :($logp = $(ref(:_simplex_log_kernel))($block)),
         :($value = $(ref(:_ppl_cell_joint_checked))(exp.($logp), $shape, $pos)),
         :($prior = $density($logp, $(last(args)))),
         :($jac = sum($logp) + log(length($logp)) / 2))
@@ -1238,6 +1238,19 @@ end
 # A sized declaration establishes its rank even when the plate has no cells.
 _ppl_cell_latent_shapes(::Symbol, cells::AbstractVector, rank::Int) =
     NTuple{rank,Int}[d for d in cells]
+# Extents of one integer tuple type at every index, as a column of each
+# index's dimensions gives them: the table's type follows from the cells'
+# type, so inference over the binding's types gives it concretely, and a data
+# split keeps that type for the table it prepares (`cpp_data_split`), as for
+# a joint latent's shapes (`_ppl_cell_joint_shapes`).
+_ppl_cell_latent_shapes(::Symbol, cells::AbstractVector{<:NTuple{N,Integer}}) where {N} =
+    NTuple{N,Int}[map(Int, d) for d in cells]
+function _ppl_cell_latent_shapes(name::Symbol, cells::AbstractVector{<:NTuple{N,Integer}},
+        rank::Int) where {N}
+    N == rank || throw(ArgumentError("cell latent `$name`: its indices hold arrays " *
+        "of $N dimensions, its declaration $rank"))
+    return NTuple{N,Int}[map(Int, d) for d in cells]
+end
 
 function _ppl_cell_latent_offsets(dims::AbstractVector{<:Tuple})
     offsets = Vector{Int}(undef, length(dims) + 1)
@@ -1294,10 +1307,14 @@ function _ppl_cell_latent_entries(x::AbstractArray, dims::Tuple, block)
     return out
 end
 
-# Every index's entries, in plate order, in one fresh vector.
-function _ppl_cell_latent_flatten(cells::AbstractVector, n::Int)
-    T = isempty(cells) ? Float64 : mapreduce(eltype, promote_type, cells)
-    out = Vector{T}(undef, n)
+# Every index's entries, in plate order, in one fresh vector. Entries of one
+# element type give it concretely, so a data split keeps the vector's type
+# (`cpp_data_split`); otherwise it is the entries' promoted type.
+_ppl_cell_latent_flatten(cells::AbstractVector, n::Int) = _ppl_cell_latent_flatten!(
+    Vector{isempty(cells) ? Float64 : mapreduce(eltype, promote_type, cells)}(undef, n), cells)
+_ppl_cell_latent_flatten(cells::AbstractVector{<:AbstractArray{T}}, n::Int) where {T} =
+    _ppl_cell_latent_flatten!(Vector{T}(undef, n), cells)
+function _ppl_cell_latent_flatten!(out::Vector, cells::AbstractVector)
     k = 0
     for c in cells, x in c
         out[k += 1] = x
@@ -1325,6 +1342,24 @@ function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector, rank::Int..
             "of nonnegative integers, got $(repr(extents))"))
     end
     return _ppl_cell_latent_shapes(name, [map(Int, extents) for extents in cells], rank...)
+end
+# Extents of one integer tuple type at every index, as the geometry's shape
+# expressions give them: the table's type follows from the cells' type, so
+# inference over the binding's types gives it concretely. A data split keeps
+# that type for the table it prepares (`cpp_data_split`); the rank, a number,
+# would not give it.
+function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector{<:NTuple{N,Integer}},
+        rank::Int) where {N}
+    N == rank || throw(ArgumentError("cell latent `$name`: its geometry's shape " *
+        "has $N dimensions at every index, its declaration $rank"))
+    shapes = Vector{NTuple{N,Int}}(undef, length(cells))
+    for (k, extents) in enumerate(cells)
+        all(_ppl_cell_joint_extent, extents) || throw(ArgumentError(
+            "cell latent `$name`: its geometry's shape at index $k must be a tuple " *
+            "of nonnegative integers, got $(repr(extents))"))
+        shapes[k] = map(Int, extents)
+    end
+    return shapes
 end
 
 # Each index's packed block is `(offsets[k] + 1):offsets[k + 1]`.

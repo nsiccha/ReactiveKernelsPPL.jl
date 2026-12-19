@@ -135,6 +135,74 @@ function _boundary_names(base)
     names
 end
 
+# Shared port classification for exporters (`_cpp_boundary` in `cpp.jl` and
+# `_jax_data_definitions` in `jax.jl`): classifies each port in `names` once
+# into parameters (`:unconstrained`, `:_ppl_discrete`), frozen values (both
+# graph-held and column-bound, which stay inputs by their own names),
+# caller-aliased inputs (`_rkppl_value_s => :s`, `_rkppl_conditioned_y => :y`),
+# data-only definitions, binder-derived internal columns (plate extents,
+# response ranges, presence masks), and ordinary raw inputs.
+function _data_boundary(plan::StructuralPlan, names)
+    exprs, derived_exprs = _definition_exprs(plan)
+    available = Set{Symbol}(names)
+    frozen = Set{Symbol}(keys(plan.frozen.values))
+    conditioned = _conditioned_inputs(plan)
+    extents = Pair{Symbol,Any}[]
+    extent_set = Set{Symbol}()
+    for (_, iterator) in _value_plate_iterators(plan)
+        input = _value_extent_input(iterator)
+        if input in available
+            push!(extent_set, input)
+            push!(extents, input => iterator)
+        end
+    end
+    ranges = Pair{Symbol,Any}[]
+    range_set = Set{Symbol}()
+    for r in plan.responses
+        _response_indexed_range(r) || continue
+        input = _response_range_input(r.label)
+        if input in available
+            push!(range_set, input)
+            push!(ranges, input => r)
+        end
+    end
+    masks = Set{Symbol}(_observed_mask_name(nm) for nm in available)
+    internal_set = union(extent_set, range_set, masks)
+
+    parameters = Symbol[]
+    frozen_inputs = Symbol[]
+    aliases = Pair{Symbol,Symbol}[]
+    definitions = Symbol[]
+    internal = Symbol[]
+    raw = Symbol[]
+    for nm in names
+        str = String(nm)
+        if nm === :unconstrained || nm === :_ppl_discrete
+            push!(parameters, nm)
+        elseif nm in frozen
+            push!(frozen_inputs, nm)
+        elseif startswith(str, "_rkppl_value_") &&
+                _is_bound_value_call(get(exprs, Symbol(chopprefix(str, "_rkppl_value_")), nothing))
+            push!(aliases, nm => Symbol(chopprefix(str, "_rkppl_value_")))
+        elseif startswith(str, "_rkppl_conditioned_") &&
+                let authored = Symbol(chopprefix(str, "_rkppl_conditioned_"))
+                    authored in conditioned && _conditioned_input(authored) === nm &&
+                        !(authored in available)
+                end
+            push!(aliases, nm => Symbol(chopprefix(str, "_rkppl_conditioned_")))
+        elseif haskey(exprs, nm)
+            # A bound value's own definition reads its copy above.
+            _is_bound_value_call(exprs[nm]) || push!(definitions, nm)
+        elseif nm in internal_set
+            push!(internal, nm)
+        else
+            push!(raw, nm)
+        end
+    end
+    return (; exprs, derived_exprs, available, frozen, parameters, frozen_inputs,
+        aliases, definitions, internal, raw, extents, ranges)
+end
+
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
     return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),

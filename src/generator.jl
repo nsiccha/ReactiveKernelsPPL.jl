@@ -357,7 +357,22 @@ _build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
     _build_binding(globals, ref, ref.mod, ref.name, _build_literal) ||
+    _build_library_kernel!(globals, ref, ref.mod, ref.name, _build_module) ||
     _build_library_function!(globals, ref)
+
+# A library kernel the program calls, e.g. the simplex transform or the
+# normalizer of a truncated law, is code. `@kernel` binds it non-const and its
+# graph is editable, so each hit compares both the binding and the revision the
+# build was made from (`_staged_binding_current`).
+function _build_library_kernel!(globals, key, mod, name, library_module)
+    library_module(mod) || return false
+    binding = ReactiveKernels._global_value(mod, name)
+    binding !== nothing && something(binding) isa KernelSpec &&
+        any(m -> ReactiveKernels._global_value(m, name) === binding,
+            (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
+    globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
+    return true
+end
 
 # A model's module reaches library functions through its imports: lowered in
 # `M`, `size(X, 2)` calls `M.size`, and with `using LogExpFunctions`,
@@ -537,17 +552,8 @@ function _stage_global!(globals, mod, name)
         globals[key] = binding
         return true
     end
-    if binding !== nothing && something(binding) isa KernelSpec
-        # A library kernel the expansion inlines, e.g. the normalizer of a
-        # truncated law, is code. `@kernel` binds it non-const and its graph is
-        # editable, so each hit compares both the binding and the revision the
-        # staged instructions were expanded from.
-        _stage_module(mod) &&
-            any(m -> ReactiveKernels._global_value(m, name) === binding,
-                (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
-        globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
-        return true
-    end
+    binding !== nothing && something(binding) isa KernelSpec &&
+        return _build_library_kernel!(globals, key, mod, name, _stage_module)
     if !_stage_module(mod)
         # A named singleton can also be imported from another package. Its
         # defining code is stable. Generated namespaces and closures still
@@ -769,7 +775,7 @@ function _model_build_spec(owner::_ModelBuilds, def, layout; public::Bool = true
         if !(entry !== nothing && entry.spec.graph.version == entry.version &&
              entry.packed_total === layout.packed_total &&
              (entry.reused === def || _same_program(entry.definition, def)) &&
-             all(p -> ReactiveKernels._global_value(p.first.mod, p.first.name) === p.second,
+             all(p -> _staged_binding_current((p.first.mod, p.first.name), p.second),
                  entry.globals))
             globals = Dict{GlobalRef,Any}()
             definition = ReactiveKernels._deepcopy_code(def, IdDict())
@@ -3044,8 +3050,12 @@ function _linked_natural_value(plan::StructuralPlan, use::ScalePredictorRef, lan
     return name === nothing ? _inverse_link_expr(use.link, lane) : name
 end
 
+# `named`: a link-space scale reads the natural value the model names for it
+# (`_linked_natural_value`). That name holds the whole model's value, so a
+# dotted cell, whose fields read the index's own lanes, writes the inverse link
+# over the lane instead (`_cell_broadcast_stmts`; snag observations-que-b71ec114).
 function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
-        rs::Vector{Expr})
+        rs::Vector{Expr}; named::Bool = true)
     law = _location_scale_law(r.family)
     if law === nothing
         i = findlast(st -> _assigned_name(st) === _observation_argument_node(r), rs)
@@ -3063,7 +3073,8 @@ function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
     if r.scale isa ScalePredictorRef
         graph = getglobal(law.binding.mod, law.binding.name)
         port = _law_coordinate(graph, :scale, r.scale.link)
-        port === :scale || (scale = _linked_natural_value(plan, r.scale, scale))
+        port === :scale || (scale = named ? _linked_natural_value(plan, r.scale, scale) :
+            _inverse_link_expr(r.scale.link, scale))
     end
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
@@ -3105,7 +3116,7 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # The response's predictor nodes lie on its observation axis, here the
     # indices.
     pointstmts, pointvalue = _ordinal_pointwise_stmts(r, plan; grouped = true)
-    arguments = _observation_argument_inputs(r, plan, stmts)
+    arguments = _observation_argument_inputs(r, plan, stmts; named = false)
     # The flat tuple is rebuilt below from each parameter's group shape.
     stmts = filter(st -> _assigned_name(st) !== _observation_argument_node(r), stmts)
     return _cell_broadcast_group(plan, r.response, _lik_name(r.label), _pw_name(r.label),
@@ -3348,7 +3359,9 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         # copy per index.
         arguments = Pair{Symbol,Any}[field =>
             deepcopy(_hsubst(value, numbers; shadow = true)) for (field, value) in arguments]
-        grouped(x) = x isa Symbol && x in argument_pergroup
+        # A field is per index when its value reads a per-index value: a
+        # lane, or an expression over one (a scale's inverse link).
+        grouped(x) = !isdisjoint(_statement_value_reads!(Set{Symbol}(), x), argument_pergroup)
         append!(result, shared_argument_pre)
         groupfields = filter(p -> grouped(last(p)), arguments)
         if !isempty(groupfields)

@@ -13,6 +13,7 @@ const SITE_PAGES = [
         "Integer parameters" => "integer-parameters.md",
         "Coordinate updates" => "coordinate-updates.md",
         "C++ of a probabilistic program" => "cpp-rkppl.md",
+        "Cell latents in C++" => "cpp-rkppl-cells.md",
         "Cuts of a probabilistic program" => "cpp-rkppl-cuts.md",
         "JAX submodels" => "jax-submodels.md",
         "JAX partial centering" => "jax-centering.md",

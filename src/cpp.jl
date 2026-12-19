@@ -329,47 +329,50 @@ end
 # and response ranges (passed as `keep` to `ReactiveKernels.cpp_data_split`).
 # Frozen values stay inputs by their own names: they come from another binding.
 function _cpp_boundary(plan::StructuralPlan, base)
-    exprs, _ = _definition_exprs(plan)
-    frozen = Set{Symbol}(keys(plan.frozen.values))
-    conditioned = _conditioned_inputs(plan)
-    internal = Set{Symbol}(_observed_mask_name(nm) for nm in base)
-    for (_, iterator) in _value_plate_iterators(plan)
-        push!(internal, _value_extent_input(iterator))
-    end
-    for r in plan.responses
-        _response_indexed_range(r) && push!(internal, _response_range_input(r.label))
-    end
-    inputs = Pair{Symbol,Symbol}[]
-    derived = Symbol[]
-    for nm in base
-        str = String(nm)
-        authored = startswith(str, "_rkppl_value_") ? Symbol(chopprefix(str, "_rkppl_value_")) :
-            startswith(str, "_rkppl_conditioned_") ? Symbol(chopprefix(str, "_rkppl_conditioned_")) :
-            nothing
-        if nm === :unconstrained || nm in frozen
-            push!(inputs, nm => nm)
-        elseif nm === :_ppl_discrete
-            throw(ContractValidationError("[cpp] a model with integer parameters has no " *
-                "C++ entry yet; its continuous parameters' queries do (`prepare_query`)"))
-        elseif authored !== nothing && startswith(str, "_rkppl_value_") &&
-                _is_bound_value_call(get(exprs, authored, nothing))
-            push!(inputs, nm => authored)
-        elseif authored !== nothing && authored in conditioned &&
-                _conditioned_input(authored) === nm && !(authored in base)
-            push!(inputs, nm => authored)
-        elseif haskey(exprs, nm)
-            # A bound value's own definition reads its copy above.
-            _is_bound_value_call(exprs[nm]) || push!(derived, nm)
-        elseif nm in internal
-            push!(derived, nm)
-        else
-            push!(inputs, nm => nm)
-        end
-    end
+    b = _data_boundary(plan, base)
+    :_ppl_discrete in b.parameters && throw(ContractValidationError(
+        "[cpp] a model with integer parameters has no " *
+        "C++ entry yet; its continuous parameters' queries do (`prepare_query`)"))
+    inputs = Pair{Symbol,Symbol}[
+        (nm => nm for nm in b.parameters)...,
+        (nm => nm for nm in b.frozen_inputs)...,
+        b.aliases...,
+        (nm => nm for nm in b.raw)...,
+    ]
+    derived = Symbol[b.definitions...; b.internal...]
     # `unconstrained` first, then the data by the names the caller passes,
     # then what the data entry computes, each in sorted order.
     sort!(inputs; by = p -> (first(p) !== :unconstrained, last(p)))
-    inputs, sort!(derived)
+    inputs, sort!(derived), b
+end
+
+# The program with a definition of each response's own indices that binding
+# holds (`_bind_response_range_indices!`): a response observed in a plate over
+# its own indices (`@plate for i in eachindex(y)`) reads them from a bound
+# column, which the graph takes as an input. The data entry computes them from
+# the response instead, `collect(eachindex(y))`, the indices binding holds, so the
+# caller passes the response alone; `jax_source` computes them on the host
+# (`_jax_data_definitions`).
+function _cpp_range_spec(spec, plan::StructuralPlan, ranges)
+    isempty(ranges) && return spec
+    ports = getfield(spec, :ports)
+    args = Dict{Symbol,Any}()
+    stmts = Expr[]
+    for (input, r) in ranges
+        source = _response_range_source(r)
+        haskey(ports, source) && haskey(ports, input) || continue
+        args[source] = ReactiveKernels.valtype(ports[source])
+        # The definition takes the input's declared type: composing turns an
+        # input into a local of the same declaration (`ReactiveKernels.compose`).
+        T = ReactiveKernels.valtype(ports[input])
+        push!(stmts, :($input::$T = collect($(_range_index_expr(r)))))
+    end
+    isempty(stmts) && return spec
+    push!(stmts, :(return $(first(first(ranges)))))
+    def = Expr(:(=), Expr(:call, :_ppl_cpp_response_indices,
+            (:($n::$(args[n])) for n in sort!(collect(keys(args))))...),
+        Expr(:block, stmts...))
+    ReactiveKernels.compose(spec, _eval_kernel_def(def))
 end
 
 # A selection's value ports, with the name each takes in an output record.
@@ -430,7 +433,34 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
         p.candidates, p.checks)
+    _cpp_check_cell_callbacks(plan, entry)
     entry, input_types, ports
+end
+
+# A cell latent whose geometry has a Julia callback as an endpoint the entry
+# calls: its cells read the endpoints through the value
+# `_ppl_cell_joint_endpoints(constructor, (arguments…))` computes from the
+# authored syntax, which C++ does not translate yet. `@kernel` endpoints are
+# composed into the program instead (`ParameterGeometry`), and translate.
+# `jax_source` translates callbacks.
+function _cpp_check_cell_callbacks(plan, entry)
+    geometries = Symbol[]
+    for r in entry.recipes
+        src = r.source
+        Meta.isexpr(src, :call) || continue
+        f = src.args[1]
+        f = f isa GlobalRef && isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : f
+        f === _ppl_cell_joint_endpoints || continue
+        append!(geometries, (Symbol(rstrip(String(o.name), '_')) for o in r.outputs))
+    end
+    isempty(geometries) && return nothing
+    names = sort!(unique!([c.name for c in values(plan.cell_geometries)
+        if Symbol(:_rkppl_latent_, c.name, :_geometry) in geometries]))
+    throw(ContractValidationError("[cpp] the geometry of cell latent " *
+        join(("`$n`" for n in (isempty(names) ? [:unknown] : names)), ", ") *
+        " has a Julia callback as its `constrain` or `logjac` endpoint, which has no C++ " *
+        "translation yet; a `ParameterGeometry` whose endpoints are `@kernel` graphs is " *
+        "composed into the program and translates (`jax_source` translates callbacks)"))
 end
 
 # The build of a bound `plan` and its model-wide data-versus-varying split
@@ -444,8 +474,14 @@ function _entry_split(built, plan, what)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] $what requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    inputs, keep = _cpp_boundary(plan, _query_have(plan))
-    spec = built.spec
+    inputs, keep, b = _cpp_boundary(plan, _query_have(plan))
+    bound = _query_bound(plan)
+    # A binding-derived value the C ABI does not carry (a dotted cell latent's
+    # blocks, a vector of ranges) is no output of the data entry: the sampler
+    # computes it from the prepared values it reads, as RK's split does for
+    # every value it does not prepare (`cpp_data_split`).
+    filter!(d -> _cpp_publishes(bound[d]), keep)
+    spec = _cpp_range_spec(built.spec, plan, b.ranges)
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
     base_have = Tuple(first(p) for p in inputs)
     # A binding-derived value the graph cannot compute from the data (the
@@ -464,7 +500,6 @@ function _entry_split(built, plan, what)
                 "so it has no C++ entry yet; binding computes it on the host"))
         end
     end
-    bound = _query_bound(plan)
     base_types = NamedTuple{base_have}(Tuple(
         p === :unconstrained ? Vector{Float64} : typeof(bound[p]) for p in base_have))
     split = if isempty(data_inputs)
@@ -491,6 +526,12 @@ function _entry_split(built, plan, what)
 end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
+
+# Whether a data entry publishes a value binding computed: one the C ABI
+# carries, or a unit range of integers, which it publishes as the vector of its
+# elements (`cpp_data_split`'s `keep`).
+_cpp_publishes(x) = x isa AbstractUnitRange{<:Integer} ||
+    ReactiveKernels._cpp_crosses_abi(_entry_type(x))
 
 # The type an entry's caller passes a given value as: an array dense, as the
 # C ABI takes it (a value the program computes may be a view), a tuple
@@ -613,77 +654,6 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_check_slice_vector_ar
     ReactiveKernels._CppValue("", Nothing)
 end
 
-# The simplex of `u[lo:hi]` and its log-Jacobian, Stan's transform step for
-# step as `_simplex_constrain_logjac_native!` (`layout.jl`) and `_JAX_SIMPLEX`
-# compute them: the log weights relative to the first into the result, their
-# `logsumexp` from the largest, then the simplex in place. Both are named
-# before the tuple reads them, so reading the tuple twice computes them once.
-function ReactiveKernels._cpp_external_call(ctx, ::typeof(_simplex_constrain_logjac_kernel), args)
-    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_simplex_constrain_logjac_kernel` takes three operands")
-    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
-    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
-        "the simplex transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
-    name(s) = ReactiveKernels._cpp_name!(ctx, s)
-    line(s) = ReactiveKernels._cpp_line!(ctx, s)
-    point, first, n, p, jac, total, top, r, j, w, z, l = name.((:simplex_point, :simplex_first,
-        :simplex_free, :simplex, :simplex_logjac, :simplex_total, :simplex_top, :simplex_log_norm,
-        :simplex_position, :simplex_step, :simplex_log_weight, :simplex_log_entry))
-    line("auto&& $point = $(u.code);")
-    line("const int64_t $first = $(lo.code);")
-    line("const int64_t $n = $(hi.code) - $first + 1;")
-    line("auto $p = rk_cpp::filled<double>($n + 1, 0.0);")
-    line("double $total = 0.0;")
-    line("double $top = 0.0;")
-    line("for (int64_t $j = 1; $j <= $n; ++$j) {")
-    line("  const double $w = rk_cpp::at($point, $first + $j - 1) / " *
-         "rk_cpp::sqrt(static_cast<double>($j) * static_cast<double>($j + 1));")
-    line("  $total += $w;")
-    line("  const double $z = -($total + static_cast<double>($j) * $w);")
-    ReactiveKernels._cpp_store!(ctx, p, "$j + 1", z)
-    line("  $top = std::max($top, $z);")
-    line("}")
-    line("double $r = 0.0;")
-    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
-    line("  $r += std::exp(rk_cpp::at($p, $j) - $top);")
-    line("}")
-    line("$r = $top + rk_cpp::log($r);")
-    line("double $jac = 0.5 * rk_cpp::log(static_cast<double>($n + 1));")
-    line("for (int64_t $j = 1; $j <= $n + 1; ++$j) {")
-    line("  const double $l = rk_cpp::at($p, $j) - $r;")
-    line("  $jac += $l;")
-    ReactiveKernels._cpp_store!(ctx, p, j, "std::exp($l)")
-    line("}")
-    ReactiveKernels._CppValue("std::make_tuple($p, $jac)", Tuple{Vector{Float64},Float64}, (true, false))
-end
-
-# The ordered vector of `u[lo:hi]`, step for step as `_ordered_constrain_native!`
-# (`layout.jl`) and `_JAX_ORDERED` compute it: `y[1] = u[lo]`, then
-# `y[i] = y[i - 1] + exp(u[lo + i - 1])`. Its length is read when the entry
-# runs, so one source serves every length, 0 and 1 included. The
-# log-Jacobian, `sum(u[lo + 1:hi])`, is the graph's own sum over the tail.
-function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ordered_constrain_kernel), args)
-    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ordered_constrain_kernel` takes three operands")
-    u, lo, hi = (ReactiveKernels._cpp_value(ctx, a) for a in args)
-    u.T <: AbstractVector{Float64} && lo.T === Int64 && hi.T === Int64 || ReactiveKernels._cpp_error(ctx,
-        "the ordered transform of ", (u.T, lo.T, hi.T), " is not translated; of a Float64 vector and two Int64 is")
-    name(s) = ReactiveKernels._cpp_name!(ctx, s)
-    line(s) = ReactiveKernels._cpp_line!(ctx, s)
-    point, first, n, y, i = name.((:ordered_point, :ordered_first, :ordered_length,
-        :ordered, :ordered_position))
-    line("auto&& $point = $(u.code);")
-    line("const int64_t $first = $(lo.code);")
-    line("const int64_t $n = $(hi.code) - $first + 1;")
-    line("auto $y = rk_cpp::filled<double>($n, 0.0);")
-    line("if ($n >= 1) {")
-    ReactiveKernels._cpp_store!(ctx, y, "1", "rk_cpp::at($point, $first)")
-    line("}")
-    line("for (int64_t $i = 2; $i <= $n; ++$i) {")
-    ReactiveKernels._cpp_store!(ctx, y, i,
-        "rk_cpp::at($y, $i - 1) + std::exp(rk_cpp::at($point, $first + $i - 1))")
-    line("}")
-    ReactiveKernels._CppValue(y, Vector{Float64}, true)
-end
-
 # A plain numeric C++ input has neither missing values nor a level pool.
 # DataAPI.levels therefore sorts the distinct labels. The recorded body of
 # _ppl_unique already gives first-occurrence order through RK's unique.
@@ -755,6 +725,17 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_one_distribution_argu
         "Broadcast the constructor (`D.(args...)`) to read it per element"))
 end
 
+# A conditioned scalar's value (`_conditioned_scalar_value`): the number its
+# input holds. Only binding's absence marker throws there, and an entry's
+# caller passes a number.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_conditioned_scalar_value), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_conditioned_scalar_value` takes one operand")
+    value = ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, only(args)))
+    value.T <: Number || ReactiveKernels._cpp_error(ctx, "a conditioned scalar of type ",
+        value.T, " is not translated; a number is")
+    value
+end
+
 # A location of unknown shape over its `n` observation rows (`_ppl_rows`), as
 # Julia's `ones(n) .* x` gives it: a fresh vector of `Float64`s. A number fills
 # the rows; a vector of `n` entries gives its entries, and one of one entry
@@ -786,4 +767,337 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_rows), args)
         "static_cast<double>(rk_cpp::at($v, $k == 1 ? int64_t(1) : $i))")
     line("}")
     ReactiveKernels._CppValue(r, Vector{Float64}, true)
+end
+
+# --- The tables of a plate's cell latents ----------------------------------
+#
+# A cell latent's coordinates are one packed vector, read at each index of
+# its plate through tables computed from the data once per data set
+# (`_expand_cell_joint_latents`, src/cell_latent.jl): every index's shape and
+# packed size, the offsets of the blocks, the blocks and the packed total.
+# Each table is a run-time loop over the plate's indices with the checks
+# native evaluation makes, so one source serves every number of indices and
+# every shape; `jax_source` prepares the same tables on the host
+# (src/jax.jl).
+
+_cpp_cell_operand(ctx, a) = ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, a))
+_cpp_cell_extent_type(T) = T in (Int64, Int32)
+
+# Every index's shape of a joint latent (`_ppl_cell_joint_shapes`): its
+# geometry's extents there, each a nonnegative integer, else the argument
+# error (status 1; `std::invalid_argument` in the exception runtime), where
+# native evaluation throws an `ArgumentError`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_shapes), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_shapes` takes three operands")
+    _cpp_cell_shapes(ctx, args[2], args[3])
+end
+
+# Every index's dimensions of a dotted or sliced cell latent
+# (`_ppl_cell_latent_shapes`), from the column of each index's dimensions:
+# with a declared rank, the cells must have it.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_shapes), args)
+    length(args) in (2, 3) || ReactiveKernels._cpp_error(ctx,
+        "`_ppl_cell_latent_shapes` takes two or three operands")
+    _cpp_cell_shapes(ctx, args[2], length(args) == 3 ? args[3] : nothing)
+end
+
+function _cpp_cell_shapes(ctx, operand, declared)
+    cells = _cpp_cell_operand(ctx, operand)
+    D = cells.T <: AbstractVector ? eltype(cells.T) : Any
+    D isa DataType && D <: Tuple && isconcretetype(D) && all(_cpp_cell_extent_type, fieldtypes(D)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's shapes from ", cells.T, " are not ",
+            "translated; from a vector of tuples of Int64 or Int32 they are")
+    N = fieldcount(D)
+    if declared !== nothing
+        rank = declared isa ReactiveKernels._CppValue ? declared.literal : declared
+        rank == N || ReactiveKernels._cpp_error(ctx, "a cell latent has ", N,
+            " dimensions at every index, its declaration ", something(rank, "a rank read at run time"))
+    end
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    c, n, out, k, e = name.((:cell_extents, :cell_count, :cell_shapes, :cell_index, :cell_entry))
+    shape = ReactiveKernels._cpp_type(NTuple{N,Int})
+    line("auto&& $c = $(cells.code);")
+    line("const int64_t $n = rk_cpp::length($c);")
+    line("auto $out = rk_cpp::filled<$shape>($n, $shape{});")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  const auto $e = rk_cpp::at($c, $k);")
+    N == 0 || ReactiveKernels._cpp_guard!(ctx, join(("std::get<$(i - 1)>($e) < 0" for i in 1:N), " || "), 1,
+        "std::invalid_argument(\"a cell latent's geometry has a negative extent\")")
+    ReactiveKernels._cpp_store!(ctx, out, k, "std::make_tuple(" *
+        join(("static_cast<int64_t>(std::get<$(i - 1)>($e))" for i in 1:N), ", ") * ")")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{NTuple{N,Int}}, true)
+end
+
+# The offsets of a joint latent's blocks (`_ppl_cell_joint_offsets`):
+# `[0; cumsum(sizes)]`, each size a nonnegative integer, else the argument
+# error as above.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_offsets), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_offsets` takes two operands")
+    sizes = _cpp_cell_operand(ctx, args[2])
+    sizes.T <: AbstractVector && _cpp_cell_extent_type(eltype(sizes.T)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's offsets from ", sizes.T, " are not ",
+            "translated; from a vector of Int64 or Int32 they are")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    s, n, out, k, m = name.((:cell_sizes, :cell_count, :cell_offsets, :cell_index, :cell_size))
+    line("auto&& $s = $(sizes.code);")
+    line("const int64_t $n = rk_cpp::length($s);")
+    line("auto $out = rk_cpp::filled<int64_t>($n + 1, int64_t(0));")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  const int64_t $m = static_cast<int64_t>(rk_cpp::at($s, $k));")
+    ReactiveKernels._cpp_guard!(ctx, "$m < 0", 1,
+        "std::invalid_argument(\"a cell latent's geometry has a negative packed dimension\")")
+    ReactiveKernels._cpp_store!(ctx, out, "$k + 1", "rk_cpp::at($out, $k) + $m")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{Int64}, true)
+end
+
+# Every index's block of the packed vector (`_ppl_cell_blocks`):
+# `(offsets[k] + 1):offsets[k + 1]`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_blocks), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_blocks` takes one operand")
+    offsets = _cpp_cell_operand(ctx, only(args))
+    offsets.T <: AbstractVector{Int64} || ReactiveKernels._cpp_error(ctx, "a cell latent's ",
+        "blocks from ", offsets.T, " are not translated; from a vector of Int64 they are")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    o, n, out, k = name.((:cell_offsets, :cell_count, :cell_blocks, :cell_index))
+    line("auto&& $o = $(offsets.code);")
+    line("const int64_t $n = std::max<int64_t>(rk_cpp::length($o) - 1, 0);")
+    line("auto $out = rk_cpp::filled<rk_cpp::range>($n, rk_cpp::range{1, 0});")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    ReactiveKernels._cpp_store!(ctx, out, k,
+        "rk_cpp::range{rk_cpp::at($o, $k) + 1, rk_cpp::at($o, $k + 1)}")
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{UnitRange{Int}}, true)
+end
+
+# An index's position in its plate's domain (`_ppl_cell_scan_position`), which
+# picks its row of the tables: in a unit range, its offset from the first
+# entry, plus one, as `jax_source` computes it. Another domain is refused.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_scan_position), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_scan_position` takes two operands")
+    r, i = (ReactiveKernels._cpp_value(ctx, a) for a in args)
+    r.T <: AbstractUnitRange{Int64} && i.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "an index's position in a plate domain of type ", r.T, " is not translated; ",
+        "in a unit range of Int64 it is")
+    ReactiveKernels._CppValue("($(i.code) - ($(r.code)).first + 1)", Int64)
+end
+
+# The packed total of a cell latent (`_ppl_cell_latent_size`), the last offset.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_size), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_latent_size` takes one operand")
+    offsets = _cpp_cell_operand(ctx, only(args))
+    offsets.T <: AbstractVector{Int64} || ReactiveKernels._cpp_error(ctx, "a cell latent's ",
+        "packed total from ", offsets.T, " is not translated; from a vector of Int64 it is")
+    o = ReactiveKernels._cpp_name!(ctx, :cell_offsets)
+    ReactiveKernels._cpp_line!(ctx, "auto&& $o = $(offsets.code);")
+    ReactiveKernels._CppValue("rk_cpp::at($o, rk_cpp::length($o))", Int64)
+end
+
+# A joint latent's value checked against its shape at its index
+# (`_ppl_cell_joint_checked`): an array of that shape, else the argument error
+# as above. The value is the result. A value whose type cannot have the shape
+# is refused here: native evaluation throws for every index.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_joint_checked), args)
+    length(args) == 3 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_joint_checked` takes three operands")
+    value, shape = _cpp_cell_operand(ctx, args[1]), _cpp_cell_operand(ctx, args[2])
+    shape.T <: Tuple && isconcretetype(shape.T) && all(==(Int64), fieldtypes(shape.T)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's shape of type ", shape.T, " is not ",
+            "translated; a tuple of Int64 is")
+    N = fieldcount(shape.T)
+    N == 0 ? value.T <: Number : value.T <: AbstractArray && ndims(value.T) == N ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's geometry constrains its coordinates ",
+            "to a ", value.T, ", which never has its shape of ", N, " dimensions")
+    N == 0 && return value
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    v, s = name(:cell_value), name(:cell_shape)
+    ReactiveKernels._cpp_line!(ctx, "auto&& $v = $(value.code);")
+    ReactiveKernels._cpp_line!(ctx, "const auto $s = $(shape.code);")
+    held = ReactiveKernels._CppValue(v, value.T, value.owned)
+    sizes = [ReactiveKernels._cpp_call(ctx, size, Any[held,
+        ReactiveKernels._cpp_literal(ctx, Int64(d))]).code for d in 1:N]
+    ReactiveKernels._cpp_guard!(ctx, join(("($(sizes[d])) != std::get<$(d - 1)>($s)" for d in 1:N), " || "), 1,
+        "std::invalid_argument(\"a cell latent's geometry constrained an index to the wrong shape\")")
+    held
+end
+
+# --- The tables of a dotted or sliced cell latent --------------------------
+#
+# A dotted cell latent `v[i] .~ D.(args…)` (or a multivariate slice of an
+# array per index) packs one array per index, of the dimensions its arguments
+# broadcast to there (`_expand_cell_array_latents`, `_expand_cell_slice_latents`,
+# src/cell_latent.jl). Its tables are each index's dimensions, the offsets and
+# blocks above, and each argument's entries at every index, flattened in plate
+# order. As above, each is a run-time loop with native evaluation's checks.
+
+# One index's dimensions (`_ppl_cell_latent_dims`): the lengths of its axes.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_dims), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_latent_dims` takes one operand")
+    axes = _cpp_cell_operand(ctx, only(args))
+    A = axes.T
+    A isa DataType && A <: Tuple && isconcretetype(A) && all(F -> F <: AbstractUnitRange, fieldtypes(A)) ||
+        ReactiveKernels._cpp_error(ctx, "a cell latent's dimensions from axes of type ", A,
+            " are not translated; from a tuple of unit ranges they are")
+    N = fieldcount(A)
+    t = ReactiveKernels._cpp_name!(ctx, :cell_axes)
+    ReactiveKernels._cpp_line!(ctx, "const auto $t = $(axes.code);")
+    ReactiveKernels._CppValue("std::make_tuple(" *
+        join(("rk_cpp::length(std::get<$(d - 1)>($t))" for d in 1:N), ", ") * ")", NTuple{N,Int})
+end
+
+# The rank of every index's dimensions, from the type of a table of them.
+function _cpp_cell_rank(ctx, dims, what)
+    D = dims.T <: AbstractVector ? eltype(dims.T) : dims.T
+    D isa DataType && D <: Tuple && isconcretetype(D) && all(==(Int64), fieldtypes(D)) ||
+        ReactiveKernels._cpp_error(ctx, what, " from ", dims.T, " are not translated; ",
+            "from tuples of Int64 they are")
+    fieldcount(D)
+end
+
+# The packed size of an index's dimensions, the product of its extents.
+_cpp_cell_size(e, N) = N == 0 ? "int64_t(1)" :
+    "(" * join(("std::get<$(d - 1)>($e)" for d in 1:N), " * ") * ")"
+
+# The offsets of a dotted latent's blocks (`_ppl_cell_latent_offsets`):
+# `[0; cumsum(prod.(dims))]`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_offsets), args)
+    length(args) == 1 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_latent_offsets` takes one operand")
+    dims = _cpp_cell_operand(ctx, only(args))
+    dims.T <: AbstractVector || ReactiveKernels._cpp_error(ctx, "a cell latent's offsets from ",
+        dims.T, " are not translated; from a vector of tuples of Int64 they are")
+    N = _cpp_cell_rank(ctx, dims, "a cell latent's offsets")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    d, n, out, k, e = name.((:cell_dims, :cell_count, :cell_offsets, :cell_index, :cell_entry))
+    line("auto&& $d = $(dims.code);")
+    line("const int64_t $n = rk_cpp::length($d);")
+    line("auto $out = rk_cpp::filled<int64_t>($n + 1, int64_t(0));")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  const auto $e = rk_cpp::at($d, $k);")
+    ReactiveKernels._cpp_store!(ctx, out, "$k + 1", "rk_cpp::at($out, $k) + " * _cpp_cell_size(e, N))
+    line("}")
+    ReactiveKernels._CppValue(out, Vector{Int64}, true)
+end
+
+# The axes of an earlier array latent of the cell at its position
+# (`_ppl_cell_latent_axes`): `map(Base.OneTo, dims[pos])`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_axes), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_cell_latent_axes` takes two operands")
+    dims, pos = (_cpp_cell_operand(ctx, a) for a in args)
+    dims.T <: AbstractVector && pos.T === Int64 || ReactiveKernels._cpp_error(ctx,
+        "the axes of a cell latent from ", dims.T, " at a ", pos.T, " are not translated; ",
+        "from a vector of tuples of Int64 at an Int64 they are")
+    N = _cpp_cell_rank(ctx, dims, "the axes of a cell latent")
+    e = ReactiveKernels._cpp_name!(ctx, :cell_entry)
+    ReactiveKernels._cpp_line!(ctx, "const auto $e = rk_cpp::at($(dims.code), $(pos.code));")
+    ReactiveKernels._CppValue("std::make_tuple(" *
+        join(("rk_cpp::range{1, std::get<$(d - 1)>($e)}" for d in 1:N), ", ") * ")",
+        NTuple{N,Base.OneTo{Int}})
+end
+
+# One index's entries of an argument broadcast to its dimensions, in
+# column-major order (`_ppl_cell_latent_entries`): a number fills the block;
+# a vector or matrix is read at each entry's position, a singleton axis
+# stretching, as broadcasting does. Axes that do not broadcast to the
+# dimensions are the dimension error (status 1; `std::invalid_argument` in the
+# exception runtime), where native evaluation throws a `DimensionMismatch`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_entries), args)
+    RK = ReactiveKernels
+    length(args) == 3 || RK._cpp_error(ctx, "`_ppl_cell_latent_entries` takes three operands")
+    x, dims, block = (_cpp_cell_operand(ctx, a) for a in args)
+    N = _cpp_cell_rank(ctx, dims, "a cell latent argument's dimensions")
+    block.T <: AbstractUnitRange{Int64} || RK._cpp_error(ctx, "a cell latent's block of type ",
+        block.T, " is not translated; a unit range of Int64 is")
+    name(s) = RK._cpp_name!(ctx, s)
+    line(s) = RK._cpp_line!(ctx, s)
+    numerical = Union{Bool,Integer,AbstractFloat}
+    if x.T <: numerical
+        return RK._cpp_call(ctx, fill, Any[x, RK._CppValue("rk_cpp::length($(block.code))", Int64)])
+    end
+    x.T <: Union{AbstractVector{<:numerical},AbstractMatrix{<:numerical}} || RK._cpp_error(ctx,
+        "a cell latent argument of type ", x.T, " is not translated yet; a number, ",
+        "a numerical vector or a numerical matrix is")
+    M = ndims(x.T)
+    E = eltype(x.T)
+    v, s, out, n, k, r = name.((:cell_argument, :cell_shape, :cell_entries, :cell_length,
+        :cell_position, :cell_rest))
+    line("auto&& $v = $(x.code);")
+    line("const auto $s = $(dims.code);")
+    held = RK._CppValue(v, x.T, x.owned)
+    sizes = String[]
+    for d in 1:M
+        z = name(:cell_argument_size)
+        line("const int64_t $z = $(RK._cpp_call(ctx, size, Any[held, RK._cpp_literal(ctx, Int64(d))]).code);")
+        push!(sizes, z)
+    end
+    # Each of the argument's axes is a singleton or the dimension's own; an
+    # axis past the dimensions is a singleton.
+    mismatch = join((d <= N ? "($(sizes[d]) != 1 && $(sizes[d]) != std::get<$(d - 1)>($s))" :
+                     "$(sizes[d]) != 1" for d in 1:M), " || ")
+    RK._cpp_guard!(ctx, mismatch, 1,
+        "std::invalid_argument(\"a cell latent argument does not broadcast to its index's dimensions\")")
+    line("const int64_t $n = rk_cpp::length($(block.code));")
+    line("auto $out = rk_cpp::filled<$(RK._cpp_type(E))>($n, $(RK._cpp_type(E))(0));")
+    line("for (int64_t $k = 1; $k <= $n; ++$k) {")
+    line("  int64_t $r = $k - 1;")
+    positions = map(1:M) do d
+        p = name(:cell_axis_position)
+        if d <= N
+            line("  const int64_t $p = $(sizes[d]) == 1 ? int64_t(1) : ($r % std::get<$(d - 1)>($s)) + 1;")
+            d < N && line("  $r = $r / std::get<$(d - 1)>($s);")
+        else
+            line("  const int64_t $p = int64_t(1);")
+        end
+        RK._CppValue(p, Int64)
+    end
+    entry = RK._cpp_call(ctx, getindex, Any[held, positions...])
+    RK._cpp_store!(ctx, out, k, "static_cast<$(RK._cpp_type(E))>($(entry.code))")
+    line("}")
+    RK._CppValue(out, Vector{E}, true)
+end
+
+# Every index's entries, in plate order, in one vector of `n` entries
+# (`_ppl_cell_latent_flatten`).
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_flatten), args)
+    RK = ReactiveKernels
+    length(args) == 2 || RK._cpp_error(ctx, "`_ppl_cell_latent_flatten` takes two operands")
+    cells, count = (_cpp_cell_operand(ctx, a) for a in args)
+    C = cells.T <: AbstractVector ? eltype(cells.T) : Any
+    C isa Type && C <: AbstractVector && isconcretetype(eltype(C)) && count.T === Int64 ||
+        RK._cpp_error(ctx, "a cell latent's entries from ", cells.T, " are not translated; ",
+            "from a vector of vectors they are")
+    E = eltype(C)
+    name(s) = RK._cpp_name!(ctx, s)
+    line(s) = RK._cpp_line!(ctx, s)
+    c, n, out, k, j, p, cell = name.((:cell_entries, :cell_total, :cell_flat, :cell_index,
+        :cell_entry, :cell_flat_position, :cell_entries_at))
+    line("auto&& $c = $(cells.code);")
+    line("const int64_t $n = $(count.code);")
+    line("auto $out = rk_cpp::filled<$(RK._cpp_type(E))>($n, $(RK._cpp_type(E))(0));")
+    line("int64_t $p = 0;")
+    line("for (int64_t $k = 1; $k <= rk_cpp::length($c); ++$k) {")
+    line("  auto&& $cell = rk_cpp::at($c, $k);")
+    line("  for (int64_t $j = 1; $j <= rk_cpp::length($cell); ++$j) {")
+    line("    ++$p;")
+    RK._cpp_store!(ctx, out, p, "rk_cpp::at($cell, $j)")
+    line("  }")
+    line("}")
+    RK._CppValue(out, Vector{E}, true)
+end
+
+# A dotted latent's value at an index, from its block (`_ppl_cell_latent_block`):
+# its one entry, the block itself, or the block reshaped to its dimensions.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_block), args)
+    RK = ReactiveKernels
+    length(args) == 2 || RK._cpp_error(ctx, "`_ppl_cell_latent_block` takes two operands")
+    block, dims = (_cpp_cell_operand(ctx, a) for a in args)
+    N = _cpp_cell_rank(ctx, dims, "a cell latent's value")
+    N == 0 && return RK._cpp_call(ctx, getindex, Any[block, RK._cpp_literal(ctx, Int64(1))])
+    N == 1 && return block
+    N == 2 || RK._cpp_error(ctx, "a dotted cell latent holding a rank-", N,
+        " array at each index is not translated yet; a number, a vector or a matrix is")
+    RK._cpp_call(ctx, reshape, Any[block, dims])
 end

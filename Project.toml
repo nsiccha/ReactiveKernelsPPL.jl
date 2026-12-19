@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.74"
+version = "0.2.81"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -121,6 +121,9 @@ PrecompileTools = "1.2"
 # statistics only for array-backed designs so lazy operators stay unread (0.2.27).
 # A covariance that cannot be factored is a FactorizationFailure there
 # (0.2.4); on 0.1, which has none, it stays an ArgumentError.
+# The single `@kernel` ordered and simplex transforms need 1D `cumsum` in the
+# C++ exception runtime (0.2.21), `logsumexp` in `cpp_source` (0.2.22) and
+# non-allocating 1D `cumsum` (0.2.23).
 # WarmupFit batches retained draws of custom Julia structs (0.2.41).
 # BindingCache shares child results with the enclosing plate at preparation.
 # Float32 jax_source casts literal values of branches that assign a local (0.2.52).

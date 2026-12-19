@@ -107,6 +107,13 @@ other lengths are status 1. A location is filled from a number or a vector.
 An undotted constructor's argument that a kernel computes must be a number,
 as in Julia.
 
+## A joint latent per index
+
+From ReactiveKernelsPPL 0.2.78, a plate can draw
+[one simplex per index](cpp-rkppl-cells.md) with `theta[i] ~ Dirichlet(n, a)`,
+and from 0.2.80 [an array per index](cpp-rkppl-cells.md#An-array-per-index)
+and an observation inside its plate.
+
 ## The data entry
 
 From RKPPL 0.2.61, [`ReactiveKernels.cpp_data_split`](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-data-split)
@@ -220,8 +227,8 @@ kernel's inputs as the fields of one record.
 
 ## What is not translated yet
 
-Each of these refuses with a `ContractValidationError` or a `CppEmissionError`
-that names it: integer parameters, a response with missing entries, and a
-definition whose computation reads a function with no C++ translation. ReactiveKernelsPPL gives its own operations C++
-translations, as it gives them JAX ones, and adds a missing one when a model
-needs it.
+Integer parameters, responses with missing entries and functions without C++
+translations raise a `ContractValidationError` or `CppEmissionError` naming the
+unsupported operation. See [plate limitations](cpp-rkppl-cells.md#Limitations)
+for cell latents and observations. ReactiveKernelsPPL supplies the C++
+translations for its own operations, as it does for JAX.

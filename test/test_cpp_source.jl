@@ -63,6 +63,34 @@ cpp_toy(; n = 5, K = 3) = CPP_TOY(; x = collect(range(0.1, 2.0; length = n)),
         cpp_source(built, bound; name = :toy_lp)
 end
 
+# A conditioned scalar declaration reads its value through
+# `_conditioned_scalar_value`, the number itself: the data entry of a model
+# that computes something else from its data translates beside it (before, it
+# stopped at `_conditioned_scalar_value` having no C++ translation).
+const CPP_SCALAR_OBSERVED = @rkppl begin
+    mu ~ Normal(0, 1)
+    lnrm = log(sum(cases) / length(cases))
+    near ~ Normal(mu + lnrm, 1.0)
+end
+
+@testset "cpp_source of a built @rkppl program: a conditioned scalar declaration" begin
+    bound = CPP_SCALAR_OBSERVED(; cases = [3.0, 4.0, 5.0]) | (; near = 0.1)
+    built = build_kernel(bound)
+    @test occursin("int scalar_observed_data(const double* rk_cases_data, int64_t rk_cases_size, " *
+        "double rk_near, double* rk_result_data);",
+        cpp_header(built, bound; want = :data, name = :scalar_observed_data))
+    @test entry_data(bound).lnrm ≈ log(4.0)
+    u = [0.3]
+    @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
+        prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    # Alone it computes nothing from its data, so it has no data entry.
+    alone = @rkppl(begin
+        mu ~ Normal(0, 1)
+        near ~ Normal(mu, 1.0)
+    end)() | (; near = 0.1)
+    @test_throws r"computes nothing from its data" cpp_source(build_kernel(alone), alone; want = :data)
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind
@@ -238,6 +266,8 @@ end
             prepare_query(sbuilt, simplex, :sampler)([0.0, 0.0, 0.0]) rtol = 1e-13
         boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
         flags = isempty(boost) ? String[] : ["-isystem", boost]
+        exc_source = cpp_source(sbuilt, simplex; name = :simplex_lp_exc, runtime = :exceptions)
+        @test occursin("simplex_lp_exc", exc_source)
         mktempdir() do dir
             probe = joinpath(dir, "boost.cpp")
             write(probe, "#include <boost/math/special_functions/digamma.hpp>\n")
@@ -245,6 +275,9 @@ end
                 @test_skip "Boost.Math headers are needed to compile a Dirichlet entry"
                 return
             end
+            exc_file = joinpath(dir, "simplex_exc.cpp")
+            write(exc_file, exc_source)
+            @test success(pipeline(`$compiler -std=c++17 -fsyntax-only $flags $exc_file`; stderr = devnull))
             file, library = joinpath(dir, "simplex.cpp"), joinpath(dir, "simplex." * Libdl.dlext)
             write(file, join((source, data_source), "\n"))
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $flags $file -o $library`)
@@ -283,9 +316,11 @@ end
                 # The same entry for a simplex of length 1: no coordinates.
                 @test call(Float64[], [2.0], [0.7]) == 0
                 @test value[] ≈ prepare_query(build_kernel(single), single, :sampler)(Float64[]) rtol = 1e-13
-                # An entry that underflows to 0 gives `0 * log(0)`, NaN, as natively.
+                # Far out in the tail where `exp(logp)` underflows to 0, `log(exp(logp))`
+                # simplifies to `logp`, so both C++ and native stay finite and match.
                 @test call([-800.0, 2.0, 0.1], alpha) == 0
-                @test isnan(value[]) && isnan(native([-800.0, 2.0, 0.1]))
+                @test isfinite(value[])
+                @test value[] ≈ native([-800.0, 2.0, 0.1]) rtol = 1e-13
                 # A concentration that is not positive: binding refuses it,
                 # `simplex_data` reports `valid == false` with status 0, and
                 # `simplex_lp` gives the graph's -Inf.
@@ -1309,7 +1344,13 @@ end
         @test_skip "a C++17 compiler is needed to call the emitted entries"
     else
         source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp)
+        exc_source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp_exc,
+            runtime = :exceptions)
+        @test occursin("ordered_lp_exc", exc_source)
         mktempdir() do dir
+            exc_file = joinpath(dir, "ordered_exc.cpp")
+            write(exc_file, exc_source)
+            @test success(pipeline(`$compiler -std=c++17 -fsyntax-only $exc_file`; stderr = devnull))
             file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
             write(file, source)
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)

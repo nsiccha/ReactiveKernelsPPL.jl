@@ -29,8 +29,135 @@
 @traceable _keyed_normal_like(key, position, location::Real, scale::Real) =
     _keyed_normal(key, position, location, scale)
 @traceable function _keyed_normal_like(key, position, location, scale)
-    n = max(length(location), length(scale))
+    n = max(_keyed_count(location), _keyed_count(scale))
     return location .+ scale .* random_normals(random_fold(key, position), 0, n)
+end
+# The entries a broadcast operand spans: one for a number, whose `length`
+# the C++ entry has no translation of.
+@traceable _keyed_count(x::Real) = 1
+@traceable _keyed_count(x) = length(x)
+
+# The rows of `eachrow(B[1:n, 1:k]) .~ MvNormalCholesky(location, factor)`,
+# one key per row. `location` is one vector, or a matrix holding row `i`'s in
+# its row `i` (`MvNormalCholesky.(eachrow(M), Ref(F))`). A row drawn whole
+# is `location + factor * z`, with `z` the standard normals at the counters
+# `0:k-1` of its key folded with the position.
+@traceable function _keyed_row_laws(keys, n, k, location, factor)
+    # One literal per message: `*` on strings emits C++ that does not compile
+    # (RK snag `cpp-source-strin-bd83b987`). C++ entries return a status; the
+    # message is for native Julia.
+    length(keys) == n || throw(DimensionMismatch("a keyed `eachrow` draw takes one \
+        key per row: $n rows, $(length(keys)) keys"))
+    if location isa AbstractMatrix
+        size(location, 1) == n && size(location, 2) == k || throw(DimensionMismatch(
+            "MvNormalCholesky rows have $n rows of length $k, but their locations \
+            have size ($(size(location, 1)), $(size(location, 2)))"))
+    else
+        length(location) == k || throw(DimensionMismatch("MvNormalCholesky slices \
+            have length $k, but the location has length $(length(location))"))
+    end
+    _keyed_check_factor(factor, k)
+    return nothing
+end
+# The checks `_cholesky_factor_logdet` makes of a row law's factor, with its
+# messages, written as throws that every backend translates.
+@traceable function _keyed_check_factor(F, k)
+    size(F, 1) == k && size(F, 2) == k || throw(DimensionMismatch("MvNormalCholesky or \
+        MvTDistCholesky slices have length $k, but the factor has size \
+        ($(size(F, 1)), $(size(F, 2)))"))
+    for i in 1:k
+        for j in 1:k
+            f = F[i, j]
+            isfinite(f) || throw(_FactorizationFailure(
+                "MvNormalCholesky or MvTDistCholesky factor has a non-finite entry"))
+            j == i && !(f > 0) && throw(_FactorizationFailure(
+                "MvNormalCholesky or MvTDistCholesky factor has a nonpositive diagonal entry"))
+            j > i && f != 0 && throw(ArgumentError(
+                "MvNormalCholesky or MvTDistCholesky factor is not lower triangular"))
+        end
+    end
+    return nothing
+end
+@traceable function _keyed_mvnormal_rows(keys, position, n, k, location, factor)
+    _keyed_row_laws(keys, n, k, location, factor)
+    rows = zeros(n, k)
+    for i in 1:n
+        mean = location isa AbstractMatrix ? location[i, :] : location
+        x = mean .+ factor * random_normals(random_fold(keys[i], position), 0, k)
+        for j in 1:k
+            rows[i, j] = x[j]
+        end
+    end
+    return rows
+end
+
+# The same rows with part of some retained (`RetainedRows`): row `i` keeps
+# `values[rows[i], columns]` exactly and draws its other columns, in
+# increasing order, conditional on them, or is drawn whole when `rows[i]`
+# is 0. With the retained columns ordered first, the lower Cholesky factor
+# `L` of the reordered scale matrix standardizes them (its leading block),
+# shifts the conditional mean (its lower left block) and colors the
+# independent residual, standard normals at the counters `0:k-m-1` (its
+# trailing block), as `_row_drawer` draws them from an RNG.
+@traceable function _keyed_retained_mvnormal_rows(keys, position, n, k, location, factor,
+        values, rows, columns)
+    _keyed_row_laws(keys, n, k, location, factor)
+    length(rows) == n && size(values, 2) == k || throw(DimensionMismatch(
+        "RetainedRows needs $n row indices and a matrix with $k columns"))
+    fitted = size(values, 1)
+    for i in 1:n
+        (rows[i] >= 0) & (rows[i] <= fitted) || throw(ArgumentError(
+            "RetainedRows row indices must name fitted rows or be missing"))
+    end
+    m = length(columns)
+    retained = zeros(Int64, k)
+    order = zeros(Int64, k)
+    for a in 1:m
+        c = columns[a]
+        (c >= 1) & (c <= k) && retained[c] == 0 || throw(ArgumentError(
+            "RetainedRows needs distinct column indices in 1:$k"))
+        retained[c] = 1
+        order[a] = c
+    end
+    free = m
+    for j in 1:k
+        if retained[j] == 0
+            free += 1
+            order[free] = j
+        end
+    end
+    fresh = order[m+1:k]
+    scale = factor * transpose(factor)
+    L = ReactiveKernels._cholesky_lower([scale[order[a], order[b]] for a in 1:k, b in 1:k],
+        _FactorizationFailure("MvNormalCholesky rows' scale matrix is not positive definite"))
+    leading = L[1:m, 1:m]
+    shift = L[m+1:k, 1:m]
+    residual = L[m+1:k, m+1:k]
+    draws = zeros(n, k)
+    for i in 1:n
+        mean = location isa AbstractMatrix ? location[i, :] : location
+        stream = random_fold(keys[i], position)
+        if (rows[i] == 0) | (m == 0)
+            x = mean .+ factor * random_normals(stream, 0, k)
+            for j in 1:k
+                draws[i, j] = x[j]
+            end
+        else
+            kept = values[rows[i], :][columns]
+            for a in 1:m
+                draws[i, columns[a]] = kept[a]
+            end
+            if m < k
+                standard = LinearAlgebra.LowerTriangular(leading) \ (kept .- mean[columns])
+                x = mean[fresh] .+ shift * standard .+
+                    residual * random_normals(stream, 0, k - m)
+                for b in 1:(k - m)
+                    draws[i, fresh[b]] = x[b]
+                end
+            end
+        end
+    end
+    return draws
 end
 
 # The given values' definitions. The query supplies each, so their values
@@ -38,8 +165,12 @@ end
 _keyed_key() = 0
 _keyed_member_keys() = Int[]
 _keyed_position() = 0
+_keyed_retained_values() = zeros(0, 0)
+_keyed_retained_rows() = Int[]
+_keyed_retained_columns() = Int[]
 
-const _KEYED_GIVEN = (:_keyed_key, :_keyed_member_keys, :_keyed_position)
+const _KEYED_GIVEN = (:_keyed_key, :_keyed_member_keys, :_keyed_position,
+    :_keyed_retained_values, :_keyed_retained_rows, :_keyed_retained_columns)
 _keyed_given_head(f::Symbol) = f in _KEYED_GIVEN
 _keyed_given_head(f::GlobalRef) = f.mod === @__MODULE__() && f.name in _KEYED_GIVEN
 _keyed_given_head(f::Expr) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode &&
@@ -52,41 +183,65 @@ _keyed_given(ex) = Meta.isexpr(ex, :call, 1) && _keyed_given_head(ex.args[1])
 const _KEYED_POSITION = :_rkppl_position
 _keyed_port(prefix, site::Symbol) = Symbol(prefix, replace(String(site), '.' => "__"))
 
-# A keyed lowering in progress: the generated quantities asked for, by the
-# names `authored_roles` lists, and what `_draw_source` records of the sites
-# it keys, in statement order.
+# A site the keyed form draws: its authored name, its name in the program,
+# the given value holding its key or keys, how it is keyed (`:site`, one
+# key; `:members`, one per member of its plate; `:rows`, one per row of an
+# `eachrow` block) and whether it retains rows (`RetainedRows`).
+const _KeyedSite = NamedTuple{(:site, :name, :port, :kind, :retained),
+    Tuple{Symbol,Symbol,Symbol,Symbol,Bool}}
+
+# The given values holding a retaining site's `RetainedRows`, in the order
+# the query and the C++ entry take them.
+_keyed_retained_ports(site::Symbol) = (_keyed_port("_rkppl_retained_values_", site),
+    _keyed_port("_rkppl_retained_rows_", site), _keyed_port("_rkppl_retained_columns_", site))
+
+# A keyed lowering in progress: the generated quantities asked for and the
+# sites that retain rows, by the names `authored_roles` lists, and what
+# `_draw_source` records of the sites it keys, in statement order.
 mutable struct _KeyedRequest
     selection::Union{Nothing,Vector{Symbol}}
-    sites::Vector{NamedTuple{(:site, :name, :port, :members),Tuple{Symbol,Symbol,Symbol,Bool}}}
+    retained::Vector{Symbol}
+    sites::Vector{_KeyedSite}
     outputs::Vector{Symbol}
     applied::Int
 end
-_KeyedRequest(selection) = _KeyedRequest(selection,
-    NamedTuple{(:site, :name, :port, :members),Tuple{Symbol,Symbol,Symbol,Bool}}[], Symbol[], 0)
+_KeyedRequest(selection, retained) = _KeyedRequest(selection, retained, _KeyedSite[], Symbol[], 0)
 
 const _KEYED_LOWERING = :_rkppl_keyed_lowering
 _keyed_request() = get(task_local_storage(), _KEYED_LOWERING, nothing)::Union{Nothing,_KeyedRequest}
 
 # How to lower a plan's model again: `r()` returns the unbound plan, lowered as
-# the original call lowered it. A deep copy of the plan copies the recipe as it
-# copies the plan's other code: the modules the source resolves in are shared,
-# and the data the call captured are copied with the plan's own, so a copy
-# still owns its data (`deepcopy` itself refuses a module).
-struct _KeyedRelower{F}
-    lower::F
+# the original call lowered it. `source` is the captured `RKPPLModel`, lowered
+# with its data columns `data`, or the program `lower_rkppl` lowered, with the
+# data columns or the data names the call gave. The recipe is data, not a
+# closure, like the rest of the plan: code that rebuilds a plan field by field
+# rebuilds it too. A deep copy of the plan copies the recipe as it copies the
+# plan's other code: the modules the source resolves in are shared, and the
+# data the call captured are copied with the plan's own, so a copy still owns
+# its data (`deepcopy` itself refuses a module).
+struct _KeyedRelower
+    source::Any
+    data::Any
+    mod::Module
+    conditioned::Any
+    frozen::Union{FrozenValues,Nothing}
 end
-(r::_KeyedRelower)() = r.lower()
+(r::_KeyedRelower)() = _keyed_relower(r.source, r)
+_keyed_relower(m::RKPPLModel, r::_KeyedRelower) =
+    first(_lower_model(m, r.data; r.conditioned, r.frozen))
+_keyed_relower(ast, r::_KeyedRelower) =
+    lower_rkppl(ast, r.data; r.mod, r.conditioned, r.frozen)
 Base.deepcopy_internal(r::_KeyedRelower, stackdict::IdDict) =
-    _KeyedRelower(ReactiveKernels._deepcopy_code_fields(r.lower, stackdict))
+    ReactiveKernels._deepcopy_code_fields(r, stackdict)
 
 # Keep a lowering's recipe with its draws, so that a keyed query can lower the
 # same model again. A keyed lowering records none.
-function _with_keyed_lowering(relower, plan::StructuralPlan)
+function _with_keyed_lowering(plan::StructuralPlan, relower::_KeyedRelower)
     src = getfield(plan, :draw_source)
     (src === nothing || _keyed_request() !== nothing) && return plan
     return _with(plan; draw_source = _DrawSource(src.model, src.mod, src.inputs, src.observed,
         src.scopes, src.generated, src.generated_sites, src.generated_readers, src.draws,
-        src.fitted, src.unreached, src.scoped_edits, src.bindings, _KeyedRelower(relower)))
+        src.fitted, src.unreached, src.scoped_edits, src.bindings, relower))
 end
 
 # The model a recipe lowers again, without the original's builds: a keyed
@@ -152,6 +307,49 @@ function _keyed_definition(st, name::Symbol, site::Symbol, key, index)
         "not arrays of $(length(axes)) axes")
 end
 
+# `(location, factor)` of the row law of an `eachrow` block, or a refusal. A
+# broadcast law takes row `i`'s location from `eachrow(M)` and one factor,
+# `Ref(F)`; the helper reads a matrix location row by row.
+function _keyed_row_arguments(rhs, site)
+    dotted = _is_dotted_call(rhs)
+    head = (Meta.isexpr(rhs, :call) || dotted) ? first(rhs.args) : nothing
+    head === :MvTDistCholesky && _keyed_refusal(site, "`MvTDistCholesky` rows need a " *
+        "keyed Gamma draw, which the keyed form does not draw yet; it draws " *
+        "`MvNormalCholesky` rows")
+    head === :MvNormalCholesky || _keyed_refusal(site, "$(_keyed_law_name(rhs)) has no " *
+        "ReactiveKernels draw; the keyed form draws `eachrow` blocks of `MvNormalCholesky` rows")
+    args = dotted ? rhs.args[2].args : rhs.args[2:end]
+    any(a -> Meta.isexpr(a, (:parameters, :kw)), args) && _keyed_refusal(site,
+        "`MvNormalCholesky` takes its location and factor by position in the keyed form")
+    length(args) == 2 || _keyed_refusal(site, "`MvNormalCholesky` takes a location and a factor")
+    dotted || return args[1], args[2]
+    wrapped(a, f) = Meta.isexpr(a, :call, 2) && a.args[1] === f
+    location, factor = args
+    wrapped(location, :eachrow) || wrapped(location, :Ref) || _keyed_refusal(site,
+        "a broadcast `MvNormalCholesky` row law takes its locations as `eachrow(M)` or `Ref(mu)`")
+    wrapped(factor, :Ref) || _keyed_refusal(site,
+        "a broadcast `MvNormalCholesky` row law takes one factor, `Ref(F)`")
+    return location.args[2], factor.args[2]
+end
+
+# The definition drawing the `eachrow` block `st` of the matrix `name`, one
+# key per row in `port`, retaining rows when `retained`.
+function _keyed_rows_definition(st, name::Symbol, site::Symbol, port, retained::Bool)
+    body = _unwrap_trivia(st)
+    lhs, rhs = body.args[2], body.args[3]
+    lhs.args[1] === :eachrow || _keyed_refusal(site,
+        "the keyed form draws `eachrow` blocks, not `eachcol`")
+    target = lhs.args[2]
+    Meta.isexpr(target, :ref, 3) && target.args[1] === name || _keyed_refusal(site,
+        "the keyed form draws `eachrow` of a declared matrix `$name[rows, columns]`")
+    location, factor = _keyed_row_arguments(rhs, site)
+    lengths = Any[Expr(:call, :length, a) for a in target.args[2:3]]
+    args = Any[port, _KEYED_POSITION, lengths..., location, factor]
+    retained && append!(args, _keyed_retained_ports(site))
+    helper = retained ? :_keyed_retained_mvnormal_rows : :_keyed_mvnormal_rows
+    return Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, helper), args...))
+end
+
 # The plates that enclose each statement, outermost first.
 function _keyed_plates!(out::IdDict{Any,Any}, st, loops::Tuple)
     loop = _plate_loop(st)
@@ -212,15 +410,33 @@ function _keyed_program(request::_KeyedRequest, roles, ast::Expr, source::_DrawS
         loops = get(plates, s.raw, ())
         length(loops) <= 1 || _keyed_refusal(site,
             "the keyed form draws inside one `@plate`, not nested plates")
-        members = length(loops) == 1
-        port = _keyed_port(members ? "_rkppl_member_keys_" : "_rkppl_key_", site)
-        _mentions_symbol(ast, port) && _sfail("keyed draw at `$site`: the internal name " *
-            "$port is already used by the model")
-        index = members ? first(loops).args[1].args[1] : nothing
-        replacement[s.raw] = _keyed_definition(s.raw, name, site, port, index)
-        push!(request.sites, (; site, name, port, members))
-        push!(given, Expr(:(=), port, Expr(:call,
-            GlobalRef(@__MODULE__, members ? :_keyed_member_keys : :_keyed_key))))
+        lhs = _unwrap_trivia(s.raw).args[2]
+        slices = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
+        retained = site in request.retained
+        retained && !slices && throw(ArgumentError(
+            "RetainedRows at `$site` needs a generated eachrow declaration"))
+        slices && !isempty(loops) && _keyed_refusal(site,
+            "the keyed form draws `eachrow` blocks outside plates")
+        kind = slices ? :rows : isempty(loops) ? :site : :members
+        port = _keyed_port(kind === :site ? "_rkppl_key_" :
+            kind === :members ? "_rkppl_member_keys_" : "_rkppl_row_keys_", site)
+        ports = retained ? (port, _keyed_retained_ports(site)...) : (port,)
+        for p in ports
+            _mentions_symbol(ast, p) && _sfail("keyed draw at `$site`: the internal name " *
+                "$p is already used by the model")
+        end
+        replacement[s.raw] = slices ? _keyed_rows_definition(s.raw, name, site, port, retained) :
+            _keyed_definition(s.raw, name, site, port,
+                kind === :members ? first(loops).args[1].args[1] : nothing)
+        push!(request.sites, (; site, name, port, kind, retained))
+        given_value(p, f) = push!(given, Expr(:(=), p, Expr(:call, GlobalRef(@__MODULE__, f))))
+        given_value(port, kind === :site ? :_keyed_key : :_keyed_member_keys)
+        if retained
+            values, rows, columns = _keyed_retained_ports(site)
+            given_value(values, :_keyed_retained_values)
+            given_value(rows, :_keyed_retained_rows)
+            given_value(columns, :_keyed_retained_columns)
+        end
     end
     _mentions_symbol(ast, _KEYED_POSITION) && _sfail("the keyed form's internal name " *
         "$(_KEYED_POSITION) is already used by the model")
@@ -238,32 +454,38 @@ struct _KeyedDrawQuery{K}
     plan::StructuralPlan
     built::NamedTuple
     prepared::K
-    # The sites in key order: authored name, given value, and whether the
-    # value is one key per plate member.
-    sites::Vector{NamedTuple{(:site, :name, :port, :members),Tuple{Symbol,Symbol,Symbol,Bool}}}
+    # The sites in key order.
+    sites::Vector{_KeyedSite}
     # The generated quantities returned, by their graph names, and the author
     # paths of submodel locals among them.
     want::Tuple
     paths::Dict{Symbol,Tuple{Vararg{Symbol}}}
-    batched::Base.RefValue{Any}
+    # The program vectorized over posterior draws, for each set of retained
+    # values that varies with them.
+    batched::Dict{Tuple{Vararg{Symbol}},Any}
 end
 
 # The given values of a keyed entry, in the order the query and the C++ entry
-# take them: the sites' keys, then the position.
-_keyed_have(q::_KeyedDrawQuery) = (Symbol[s.port for s in q.sites]..., _KEYED_POSITION)
+# take them: the sites' keys, each retaining site's `RetainedRows` (values,
+# rows, columns), then the position.
+_keyed_have(sites) = (Symbol[s.port for s in sites]...,
+    (p for s in sites if s.retained for p in _keyed_retained_ports(s.site))..., _KEYED_POSITION)
+_keyed_have(q::_KeyedDrawQuery) = _keyed_have(q.sites)
 
 """
     keyed_sites(q) -> Vector{Pair{Symbol,Symbol}}
 
 The sites a keyed generated query ([`prepare_generated`](@ref) with
 `keyed = true`) draws, in the order its C++ entry takes their keys: each
-`site => :site` takes one `Int64` key, and each `site => :members`, a site
+`site => :site` takes one `Int64` key, each `site => :members`, a site
 directly inside one `@plate`, takes a vector of `Int64` keys indexed by the
-plate's index. `site` is the name `authored_roles` lists.
+plate's index, and each `site => :rows`, an `eachrow` block of
+`MvNormalCholesky` rows, takes a vector of `Int64` keys, one per row.
+`site` is the name `authored_roles` lists.
 """
-keyed_sites(q::_KeyedDrawQuery) = [s.site => (s.members ? :members : :site) for s in q.sites]
+keyed_sites(q::_KeyedDrawQuery) = [s.site => s.kind for s in q.sites]
 
-function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
+function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool, retained)
     with_logdensity && throw(ArgumentError("a keyed generated query has no " *
         "`with_logdensity`; the RNG form scores its draws"))
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
@@ -274,7 +496,8 @@ function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
         "query: lower the model with `lower_rkppl` or a model call"))
     # Refuse an unknown name before lowering again.
     _generated_outputs(src, selection, plan)
-    request = _KeyedRequest(selection === nothing ? nothing : collect(Symbol, selection))
+    request = _KeyedRequest(selection === nothing ? nothing : collect(Symbol, selection),
+        unique!(collect(Symbol, retained)))
     # The keyed program names its generated values from its own source, so its
     # types never meet the fitted program's (`ReactiveKernels._kernel_gensym`).
     keyed = ReactiveKernels._with_kernel_names(
@@ -284,6 +507,10 @@ function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
         end
     end::StructuralPlan
     request.applied == 1 || error("a keyed lowering rewrote $(request.applied) programs")
+    for name in request.retained
+        any(s -> s.site === name, request.sites) || throw(ArgumentError("RetainedRows at " *
+            "`$name` needs a generated eachrow declaration that the query draws"))
+    end
     # The same data, under the names the caller bound them by. A captured
     # callable is a typed port, not data: the keyed lowering has its own
     # (`_capture_arguments`), from the bindings it lowered with.
@@ -297,22 +524,79 @@ function _prepare_keyed(plan::StructuralPlan, selection, with_logdensity::Bool)
     coordinate_names(built.layout) == original || error("the keyed program's coordinates " *
         "differ from the binding's")
     want = Tuple(request.outputs)
-    have = (_query_have(bound)..., (s.port for s in request.sites)..., _KEYED_POSITION)
+    have = (_query_have(bound)..., _keyed_have(request.sites)...)
     prepared = _prepare_cached(bound, built.spec; have, want, bound = _query_bound(bound))
     return _KeyedDrawQuery(bound, built, prepared, request.sites, want,
-        _scope_name_paths(src.scopes), Ref{Any}(nothing))
+        _scope_name_paths(src.scopes), Dict{Tuple{Vararg{Symbol}},Any}())
 end
 
 _keyed_value(s, keys) = haskey(keys, s.site) ? keys[s.site] : throw(ArgumentError(
-    "the keyed query needs a key for `$(s.site)`" * (s.members ? ", one per member" : "")))
-_keyed_argument(s, key::Integer) = s.members ? throw(ArgumentError(
-    "`$(s.site)` is drawn per member of its plate: give a vector of keys")) : Int64(key)
-_keyed_argument(s, keys::AbstractVector{<:Integer}) = s.members ? Vector{Int64}(keys) :
-    throw(ArgumentError("`$(s.site)` is drawn once: give one key"))
+    "the keyed query needs a key for `$(s.site)`" * _keyed_per(s)))
+_keyed_per(s) = s.kind === :members ? ", one per member" : s.kind === :rows ? ", one per row" : ""
+_keyed_argument(s, key::Integer) = s.kind === :site ? Int64(key) : throw(ArgumentError(
+    "`$(s.site)` is drawn per " * (s.kind === :members ? "member of its plate" : "row") *
+    ": give a vector of keys"))
+_keyed_argument(s, keys::AbstractVector{<:Integer}) = s.kind === :site ?
+    throw(ArgumentError("`$(s.site)` is drawn once: give one key")) : Vector{Int64}(keys)
 _keyed_argument(s, key) = throw(ArgumentError("the key of `$(s.site)` is an integer" *
-    (s.members ? " per member" : "") * ", got $(typeof(key))"))
+    (s.kind === :members ? " per member" : s.kind === :rows ? " per row" : "") *
+    ", got $(typeof(key))"))
 
-_keyed_arguments(q, keys) = Any[_keyed_argument(s, _keyed_value(s, keys)) for s in q.sites]
+# A retaining site's `RetainedRows` as the entry takes it: the values, the row
+# map with 0 for a new row, and the retained columns.
+function _keyed_retained_argument(s, r)
+    r isa RetainedRows || throw(ArgumentError("the keyed query retains rows of " *
+        "`$(s.site)`: give a `RetainedRows`, got $(typeof(r))"))
+    r.weights === nothing || throw(ArgumentError("RetainedRows weights apply only to Student-t rows"))
+    index(i) = i isa Integer && !(i isa Bool) && i >= 1
+    all(i -> ismissing(i) || index(i), r.rows) || throw(ArgumentError(
+        "RetainedRows row indices must name fitted rows or be missing"))
+    all(index, r.columns) || throw(ArgumentError("RetainedRows column indices are positive integers"))
+    r.values isa AbstractMatrix{<:Real} || throw(ArgumentError(
+        "RetainedRows values at `$(s.site)` are a real matrix"))
+    return Any[Matrix{Float64}(r.values), Int64[ismissing(i) ? 0 : Int64(i) for i in r.rows],
+        Vector{Int64}(r.columns)]
+end
+# For draws batched over the columns of `U`: one `RetainedRows` for all, or a
+# vector of them, one per column, each input stacked along a trailing axis.
+function _keyed_retained_argument(s, r::AbstractVector, draws::Integer)
+    length(r) == draws || throw(DimensionMismatch("the keyed query takes one " *
+        "RetainedRows per column of draws at `$(s.site)`: $draws columns, $(length(r)) RetainedRows"))
+    draws > 0 || throw(ArgumentError("the keyed query stacks RetainedRows at `$(s.site)` " *
+        "over at least one column of draws"))
+    parts = [_keyed_retained_argument(s, x) for x in r]
+    for k in 1:3
+        allequal(size(p[k]) for p in parts) || throw(DimensionMismatch("the RetainedRows " *
+            "at `$(s.site)` of every column of draws have the same sizes"))
+    end
+    return Any[stack(p[k] for p in parts) for k in 1:3]
+end
+_keyed_retained_argument(s, r, draws::Integer) = _keyed_retained_argument(s, r)
+
+# The given values after `unconstrained`, as `_keyed_have` orders them but the
+# position, and the retaining sites' ports that vary over `draws` columns.
+function _keyed_arguments(q, keys, retained, draws = nothing)
+    for name in _keyed_names(retained)
+        any(s -> s.site === name && s.retained, q.sites) || throw(ArgumentError(
+            "RetainedRows at `$name`: this query does not retain its rows; prepare it with " *
+            "`retained = (:$name,)`"))
+    end
+    args = Any[_keyed_argument(s, _keyed_value(s, keys)) for s in q.sites]
+    varying = Symbol[]
+    for s in q.sites
+        s.retained || continue
+        haskey(retained, s.site) || throw(ArgumentError("the keyed query retains rows of " *
+            "`$(s.site)`: give its `RetainedRows` in `retained`"))
+        r = retained[s.site]
+        append!(args, draws === nothing ? _keyed_retained_argument(s, r) :
+            _keyed_retained_argument(s, r, draws))
+        draws !== nothing && r isa AbstractVector && append!(varying, _keyed_retained_ports(s.site))
+    end
+    return args, varying
+end
+_keyed_names(x::NamedTuple) = keys(x)
+_keyed_names(x::AbstractDict) = keys(x)
+_keyed_names(x) = throw(ArgumentError("`retained` maps site names to `RetainedRows`, got $(typeof(x))"))
 
 function _keyed_result(q::_KeyedDrawQuery, values)
     flat = values isa NamedTuple ? values : NamedTuple{q.want}(values isa Tuple ? values : (values,))
@@ -320,15 +604,18 @@ function _keyed_result(q::_KeyedDrawQuery, values)
         _scope_namedtuple(Any[(get(q.paths, n, (n,)), v) for (n, v) in pairs(flat)])
 end
 
-function (q::_KeyedDrawQuery)(u::AbstractVector{<:Real}, keys, position::Integer)
-    values = q.prepared(Vector{Float64}(u), _keyed_arguments(q, keys)..., Int64(position))
+function (q::_KeyedDrawQuery)(u::AbstractVector{<:Real}, keys, position::Integer;
+        retained = (;))
+    args, _ = _keyed_arguments(q, keys, retained)
+    values = q.prepared(Vector{Float64}(u), args..., Int64(position))
     return _keyed_result(q, values)
 end
 
 # ── C++ ────────────────────────────────────────────────────────────────
 # A keyed query's entry is the cut of its program at the keys and the
 # position (`have`): it takes `unconstrained`, the data and what the data
-# entry prepares, then the keys in `keyed_sites` order and the position.
+# entry prepares, then the keys in `keyed_sites` order, each retaining site's
+# values, rows and columns, and the position.
 
 _keyed_wants(q::_KeyedDrawQuery) =
     NamedTuple{Tuple(_keyed_port("", _draw_site_name(q.paths, n)) for n in q.want)}(q.want)
@@ -344,16 +631,16 @@ ReactiveKernels.cpp_entry(q::_KeyedDrawQuery; name = :generated) =
 entry_data(q::_KeyedDrawQuery; kwargs...) = entry_data(q.built, q.plan; kwargs...)
 
 # Posterior draws as the columns of `U`, each at its own position: the
-# program vectorized over the coordinates and the position, once per query.
+# program vectorized over the coordinates, the position and the retained
+# rows given per draw, once per such set of ports.
 function (q::_KeyedDrawQuery)(U::AbstractMatrix{<:Real}, keys,
-        positions::AbstractVector{<:Integer})
+        positions::AbstractVector{<:Integer}; retained = (;))
     size(U, 2) == length(positions) || throw(DimensionMismatch("the keyed query takes " *
         "one position per column of draws: $(size(U, 2)) columns, $(length(positions)) positions"))
-    batch = q.batched[]
-    if batch === nothing
-        batch = q.batched[] = ReactiveKernels.vectorize(q.prepared;
-            batched = (:unconstrained, _KEYED_POSITION))
+    args, varying = _keyed_arguments(q, keys, retained, size(U, 2))
+    batch = get!(q.batched, Tuple(varying)) do
+        ReactiveKernels.vectorize(q.prepared; batched = (:unconstrained, varying..., _KEYED_POSITION))
     end
-    values = batch(Matrix{Float64}(U), _keyed_arguments(q, keys)..., Vector{Int64}(positions))
+    values = batch(Matrix{Float64}(U), args..., Vector{Int64}(positions))
     return _keyed_result(q, values)
 end
