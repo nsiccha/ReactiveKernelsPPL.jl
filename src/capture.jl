@@ -12,6 +12,11 @@ Base.deepcopy_internal(ref::_CapturedRef, ::IdDict) = ref
 Base.show(io::IO, ref::_CapturedRef) = print(io, ref.name)
 _binding_value(ref::GlobalRef) = getglobal(ref.mod, ref.name)
 _binding_value(ref::_CapturedRef) = ref.value
+# ReactiveKernels reads a call's metadata, and the inputs a kernel's output axes
+# follow, from the callee's value. A captured callee carries that value, as a
+# `GlobalRef` names its module's.
+ReactiveKernels._metadata_callable(ref::_CapturedRef, ::Module, shadowed) =
+    _binding_value(ref)
 
 # Snapshot the associations, not the objects they associate. A builder can
 # reuse its table for another model without changing an earlier capture.
