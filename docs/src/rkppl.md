@@ -172,8 +172,8 @@ using Main.Tutorials
 Tutorials.html(model_view(built; bound))
 ```
 
-[`entry_data`](@ref) lists the data by the caller's names. `bound.columns`
-is internal and also holds computed values.
+[`entry_data`](@ref) lists the data by the caller's names. [`bound_inputs`](@ref)
+returns the graph's fixed inputs. `bound.columns` is internal.
 
 ```@example ppl
 entry_data(bound; derived = false)

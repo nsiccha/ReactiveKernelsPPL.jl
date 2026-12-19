@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.85
+
+`bound_inputs(plan)` returns the fixed inputs for `ReactiveKernels.prepare`
+under the graph's names. Unlike `plan.columns`, it includes captured helpers
+and frozen graph values. Pass the record as `bound` and include its keys in
+`have`. Use `entry_data` for data under the caller's names instead.
+
 ## 0.2.84
 
 `RKPPLModel` and `RKPPLSubmodel` now resolve a caller-owned law supplied

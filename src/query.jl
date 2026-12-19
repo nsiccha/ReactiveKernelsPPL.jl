@@ -209,6 +209,25 @@ function _query_bound(plan::StructuralPlan)
         _capture_arguments(plan), _frozen_graph_values(plan))
 end
 
+"""
+    bound_inputs(plan) -> NamedTuple
+
+Return the fixed inputs of a bound plan under the names used by its kernel.
+To call `ReactiveKernels.prepare(built.spec; have, want, bound)` directly,
+pass the record as `bound` and include its keys in `have`. A continuous model
+also needs `:unconstrained` in `have`, as `(:unconstrained, keys(bound)...)`.
+
+Includes supplied columns, captured callables and frozen graph values, not
+live parameters or absent observations. Treat the values as read-only.
+Use [`entry_data`](@ref) for data under the caller's names, and
+[`prepare_query`](@ref) with `inputs` to vary data and refresh derived values.
+"""
+function bound_inputs(plan::StructuralPlan)
+    isbound(plan) || throw(ContractValidationError(
+        "[query] bound_inputs requires a bound plan (bind_data first)"))
+    return _query_bound(plan)
+end
+
 # One binding owns the interpreter's named values. Each graph owns its prefix
 # results, weakly keyed by the binding, so discarded catalogues release their
 # graphs and caches. Graph copies share authored data definitions through their
