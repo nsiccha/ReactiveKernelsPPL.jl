@@ -477,7 +477,8 @@ end
 
 # Decode only the literal syntax emitted by _sampling_ast_literal. Do not
 # evaluate arbitrary expressions or look up model-local values here.
-_sampling_read_literal(x::Union{Number,AbstractString,Char,Nothing,Module}, mod) = x
+_sampling_read_literal(x::Union{Number,AbstractString,Char,Nothing,Module,Type}, mod) = x
+_sampling_read_literal(ref::_CapturedRef, mod) = _binding_value(ref)
 _sampling_read_literal(x::QuoteNode, mod) = x.value
 _sampling_read_literal(x::Union{Symbol,GlobalRef}, mod) =
     ReactiveKernels._kernel_resolve_binding(mod, x)
@@ -520,13 +521,31 @@ function _sampling_graph_arguments(spec, arguments, keywords)
     end
     return ordered
 end
+# A geometry or density graph is selected while the program is built. A captured
+# value that takes part in the selection stands there itself: an input of the
+# program has no value yet. A constant function is named through its module, so
+# the printed source reads it back.
+function _sampling_ast_literal(ref::_CapturedRef)
+    value = _binding_value(ref)
+    value isa Type && return value
+    if value isa Function && Base.issingletontype(typeof(value))
+        owner, name = parentmodule(value), nameof(value)
+        isconst(owner, name) && getglobal(owner, name) === value && return GlobalRef(owner, name)
+    end
+    return QuoteNode(value)
+end
+# The law itself is a reference, not quoted syntax.
+_sampling_graph_constructor(head) = head
+_sampling_graph_constructor(head::_CapturedRef) = _sampling_ast_literal(head)
+_sampling_graph_constructor(head::Expr) = _map_expr_args(_sampling_graph_constructor, head)
+
 function _sampling_graph_call(g, edge, geometry_expr, arguments, keywords)
     endpoint = getproperty(g, edge)
     endpoint isa _SamplingGraphEndpoint || return nothing
     ordered = _sampling_graph_arguments(endpoint.graph, arguments, keywords)
     ordered === nothing && return nothing
     callee = Expr(:call, GlobalRef(@__MODULE__, :_sampling_graph_endpoint),
-        geometry_expr.args[2:end]..., QuoteNode(edge))
+        _sampling_graph_constructor(geometry_expr.args[2]), geometry_expr.args[3:end]..., QuoteNode(edge))
     return Expr(:call, callee, ordered...)
 end
 
@@ -655,7 +674,8 @@ function _external_graph_density(args)
                 Any[:_value, _external_arguments(args)...], _external_keywords(args))
             ordered === nothing && return nothing
             endpoint = Expr(:call, GlobalRef(@__MODULE__, :_sampling_distribution_endpoint),
-                constructor, Expr(:tuple, (_sampling_ast_literal(a) for a in authored)...))
+                _sampling_graph_constructor(constructor),
+                Expr(:tuple, (_sampling_ast_literal(a) for a in authored)...))
             return (endpoint=endpoint, constructor=nothing, first_argument=1, graph=object)
         end
         isempty(_external_keywords(args)) || return nothing

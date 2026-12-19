@@ -1,6 +1,5 @@
 # A resolved lexical reference. Keep the actual value available to the data
-# interpreter, just as a GlobalRef gives it a module binding. A graph reads a
-# capture through an input port, except for a child graph which RK splices.
+# interpreter, just as a GlobalRef gives it a module binding.
 # Two definitions may bind the same value today and different values on
 # replay. Keep the identity of the lexical slot independent of its value.
 mutable struct _CapturedRef
@@ -103,12 +102,13 @@ function _capture_inputs(ast, values, data)
     return program, inputs
 end
 
-# Numerical inputs follow the ordinary column, shape and rebinding path.
-# Other values have their own typed ports, outside user-supplied data.
+_splice_capture(value) = value isa Union{KernelSpec,Type}
+
 function _capture_arguments(plan)
     src = plan.draw_source
     (src === nothing || isempty(src.bindings)) && return (;)
-    names = sort!(Symbol[n for (n,v) in src.bindings if !(v isa Union{ColumnData,KernelSpec})])
+    names = sort!(Symbol[name for (name,value) in src.bindings
+        if !(value isa ColumnData) && !_splice_capture(value)])
     return NamedTuple{Tuple(names)}(Tuple(Any[src.bindings[n] for n in names]))
 end
 
@@ -118,7 +118,7 @@ function _capture_reads(x; draw = false, inputs = nothing)
     if x isa _CapturedRef
         if inputs !== nothing
             inputs[x.name] = x.value
-        elseif !draw && x.value isa KernelSpec
+        elseif !draw && _splice_capture(x.value)
             return x.value
         end
         return x.name
