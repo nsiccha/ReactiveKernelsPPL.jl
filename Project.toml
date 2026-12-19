@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.83"
+version = "0.2.84"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -56,8 +56,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3a8c15e7a86c55b01c9196b5f93bbd089c5d3f08"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3a8c15e7a86c55b01c9196b5f93bbd089c5d3f08", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -130,11 +130,13 @@ PrecompileTools = "1.2"
 # Cell factor graphs run their bound data prefix through the frontend data store (0.2.59),
 # and runtime constructors/data prefixes survive downstream similar/zip methods (0.2.60).
 # Reverse gradients of plates no active input reaches infer again (0.2.62).
-# When moving past 0.2.62: from 0.2.63 to 0.2.71, a plate whose kernel runs in
-# another plate's cell can stop with "objects of type Nothing are not callable",
-# and one 0.2.72 commit still does.
-ReactiveKernels = "0.2.62"
-# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
-ReactiveKernelsDistributionKernels = "0.1.37"
+# From 0.2.63 to 0.2.72 a plate whose kernel runs in another plate's cell could
+# stop with "objects of type Nothing are not callable". Nested anonymous calls in
+# a sampler infer concretely (0.2.69), and a kernel object interpolated into a
+# definition contributes its endpoint graph (0.2.128).
+ReactiveKernels = "0.2.128"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
+# 0.1.39 is the version beside ReactiveKernels 0.2.128.
+ReactiveKernelsDistributionKernels = "0.1.39"
 SpecialFunctions = "2"
 julia = "1.10"

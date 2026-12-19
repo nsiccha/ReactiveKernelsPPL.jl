@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.84
+
+ReactiveKernels 0.2.128 and ReactiveKernelsDistributionKernels 0.1.39 are
+required, and this package pins ReactiveKernels 0.2.136. An environment that
+pins ReactiveKernels 0.2.62 to 0.2.127 is refused when it resolves: move its
+pin to 0.2.128 or later.
+
 ## 0.2.83
 
 This release corrects four cases where a model could silently compute the
