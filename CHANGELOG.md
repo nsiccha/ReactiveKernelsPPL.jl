@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.90
+## 0.2.91
 
 `marginalize` sums out an integer array that a count response reads one element
 at a time: `y .~ Poisson.(k .+ 1.0)`, `y .~ Binomial.(n, p)` and
@@ -36,6 +36,16 @@ stopped with "no method matching isless(::Float64, ::Vector{Float64})" for
 
 `prepare_predictive` on a summed-out integer array no longer warns that its
 laws are not concretely typed.
+
+## 0.2.90
+
+A literal range of a computed vector, such as `(c .* z)[4:10]`, can now be the
+only term beside an intercept, or a whole predictor, in a location or under an
+inverse link. `y .~ Normal.(a .+ (c .* z)[4:10], 1.0)` and
+`y .~ Normal.(a, exp.((c .* z)[4:10]))` stopped at binding with "term
+references missing column _rkppl_leaf_1". Beside another term with one value
+per row, the same range already worked. The slice is Julia's: one that does not
+broadcast with the rows is still refused when the data are bound.
 
 ## 0.2.89
 

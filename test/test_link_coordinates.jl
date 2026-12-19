@@ -131,6 +131,31 @@ end
 include(pkgdir(DK, "test", "prepared_program_calls.jl"))
 using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
 
+# The same decision where the non-allocating program states it by the test's
+# recorded body, `abs(log_scale) <= log(floatmax(Float64))`, instead of a call
+# of the test. ReactiveKernels 1c73171e2 gives the work a plate's rows share
+# the step rule, which writes a recorded helper out. The Student-t plate still
+# kept the call at bed6f155e (0.1.381) and no longer does at 0.2.22; which
+# commit between them changed that is not known. The shared reader knows only
+# the call (ReactiveKernels snag `decides-represen-ba1e3f20`).
+function written_decisions(prepared)
+    found = Int[]
+    calls(ex, f, n) = ex isa Expr && ex.head === :call && length(ex.args) == n + 1 &&
+        ReactiveKernels._rw_resolve(first(ex.args), ReactiveKernels) === f
+    function visit(ex, depth)
+        ex isa ReactiveKernels._PlateProgram && return visit(ex.ast, depth)
+        ex isa Expr || return
+        ex.head in (:quote, :inert, :meta, :line) && return
+        calls(ex, <=, 2) && calls(ex.args[2], abs, 1) && calls(ex.args[3], log, 1) &&
+            calls(ex.args[3].args[2], floatmax, 1) && push!(found, depth)
+        foreach(a -> visit(a, depth + (ex.head in (:for, :while))),
+            PreparedProgramCalls.read_parts(ex))
+    end
+    visit(code_expr(prepared), 0)
+    found
+end
+decisions(prepared) = vcat(decides_representable(prepared), written_decisions(prepared))
+
 # One scale for every row, written through `exp`, reaches the law as its log
 # scale. Whatever the spelling and the law, the rows share one reciprocal
 # scale: the prepared program takes its exponential outside every loop and
@@ -184,7 +209,7 @@ using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
             # exponential or selects.
             taken = exponential_calls(sampler.kernel)
             @test !isempty(taken) && all(==((0, 1)), taken)
-            decided = decides_representable(sampler.kernel)
+            decided = decisions(sampler.kernel)
             @test !isempty(decided) && all(==(0), decided)
             @test isempty(calls_of(DK._scaled_residual, sampler.kernel))
             for point in (u, zero(u), -2 .* u)
@@ -200,7 +225,7 @@ using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
     sampler, literal, u = samplers(regression(:LogNormal, :(exp(ls))), exp.(y))
     taken = exponential_calls(sampler.kernel)
     @test !isempty(taken) && all(==((0, 1)), taken)
-    decided = decides_representable(sampler.kernel)
+    decided = decisions(sampler.kernel)
     @test !isempty(decided) && all(==(0), decided)
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
@@ -215,7 +240,7 @@ using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
         y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
     end)
     @test all(c -> first(c) > 0, exponential_calls(sampler.kernel))
-    @test all(>(0), decides_representable(sampler.kernel))
+    @test all(>(0), decisions(sampler.kernel))
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
 end
@@ -609,50 +634,86 @@ end
     @test results[2][2] ≈ results[3][2] rtol = 1e-11
 end
 
-# The predictor lowering can take an argument whose leaf the contract then
-# refuses: a ranged read `(c .* z)[1:7]` is a leaf to the composition, and the
-# assignment rule does not take its range. The trial cannot ask the contract,
-# which reads the plan, so the plan's leaves are put to the contract's own
-# rule: an argument with a leaf it refuses is the value it is written as, as on
-# a tree without link coordinates (this model raised
-# "[_rkppl_leaf_1] function : not in the slice-1 assignment allowlist"). A
-# location, which no inverse link wraps, keeps that refusal.
-@testset "an argument whose leaf the contract refuses keeps its value route" begin
+# A literal range of a computed vector, `(c .* z)[1:7]`, is a slice: an array
+# of its own, whatever the length of the vector it reads. The assignment rule
+# refused its range until fd0bc5ba (0.1.400) read literal ranges as positions;
+# before that an argument holding one kept its value route and a location was
+# refused. Since then it reaches the law as any other leaf of a predictor does,
+# also as the only term beside an intercept, which binding refused until
+# 0.2.90 (the slice had the shape of a scalar: "term references missing column
+# _rkppl_leaf_1"). Every spelling has the density of the written model.
+@testset "a literal range of a computed vector is a leaf of a predictor" begin
     x = [-0.4, 0.3, 1.1, -0.9, 0.2, 0.7, -1.3]
     z = [0.5, -1.2, 0.3, 0.8, -0.1, 1.4, 0.0]
+    longer = vcat(z, [2.3, -0.7, 0.45, -1.6, 0.9])
     y = [-0.2, 0.7, 0.9, -1.5, 0.4, 0.1, -0.6]
-    data = (; x, z, y)
-    lowered(location, scale) = lower_rkppl(quote
+    lowered(location, scale, data) = lower_rkppl(quote
         a ~ Normal(0, 1)
         c ~ Normal(0, 1)
         d ~ Normal(0, 1)
         y .~ Normal.($location, $scale)
     end, data; conditioned = (:y,))
-    plan = lowered(:(a .+ 0.5 .* x), :(exp.((c .* z)[1:7] .+ d .* x)))
-    @test only(plan.responses).scale isa Symbol
-    # Nothing of the refused attempt reaches the plan.
-    @test Set(p.name for p in plan.predictors) ==
-        Set(p.name for p in lowered(:(a .+ 0.5 .* x), 1.0).predictors)
-    @test !any(a -> startswith(String(a.name), "_rkppl_leaf"), plan.assignments)
-    bound = bind_data(plan, data)
-    built = build_kernel(bound)
-    names = coordinate_names(built.layout)
-    a, c, d = 0.3, -0.2, 0.45
-    u = [a, c, d][indexin(names, [:a, :c, :d])]
-    sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
-    expected(a, c, d) = sum(D.logpdf.(D.Normal(0, 1), (a, c, d))) +
-        sum(D.logpdf.(D.Normal.(a .+ 0.5 .* x, exp.((c .* z)[1:7] .+ d .* x)), y))
-    value, g = sampler_value_and_gradient!(sampler, similar(u), u)
-    @test value ≈ expected(a, c, d) rtol = 1e-13
-    h = 1e-6
-    @test g[indexin([:a, :c, :d], names)] ≈
-        [(expected(a + h, c, d) - expected(a - h, c, d)) / 2h,
-         (expected(a, c + h, d) - expected(a, c - h, d)) / 2h,
-         (expected(a, c, d + h) - expected(a, c, d - h)) / 2h] rtol = 1e-6
-    # The same argument without the ranged read is the law's predictor.
-    @test only(lowered(:(a .+ 0.5 .* x), :(exp.(c .* z .+ d .* x))).responses).scale isa ScalePredictorRef
-    # The ranged read where no link wraps it.
-    @test_throws ReactiveKernelsPPL.ContractValidationError lowered(:(a .+ (c .* z)[1:7]), 1.0)
+    # The density and its slopes from the written model, in extended
+    # precision. A site nothing else reads is no coordinate of the density.
+    function reference(location, scale, data, names)
+        f(p) = sum(v -> -v^2 / 2 - log(2 * big(pi)) / 2,
+                [p[i] for (i, n) in enumerate((:a, :c, :d)) if n in names]) +
+            sum(@. -((data.y - $location(p...)) / $scale(p...))^2 / 2 -
+                log($scale(p...)) - log(2 * big(pi)) / 2; init = big(0.0))
+        point, h = big.([0.3, -0.2, 0.45]), big"1e-25"
+        slope(i) = (f(point .+ h .* (1:3 .== i)) - f(point .- h .* (1:3 .== i))) / 2h
+        Float64(f(point)), Dict(zip((:a, :c, :d), Float64.(slope.(1:3))))
+    end
+    function check(location, scale, data, location_value, scale_value)
+        plan = lowered(location, scale, data)
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        names = coordinate_names(built.layout)
+        u = [0.3, -0.2, 0.45][indexin(names, [:a, :c, :d])]
+        sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+        expected, slopes = reference(location_value, scale_value, data, names)
+        @test value ≈ expected rtol = 1e-13
+        @test g ≈ [slopes[n] for n in names] rtol = 1e-11
+        (; plan, text = string(kernel_expr(bound, built.layout)))
+    end
+    line(a, c, d) = a .+ 0.5 .* x
+    unit(a, c, d) = 1.0
+    short, long = (; x, z, y), (; x, z = longer, y)
+    # In a scale: the law reads the argument in link space. The second range
+    # reads seven of twelve entries.
+    for (data, read, range) in ((short, :((c .* z)[1:7]), 1:7), (long, :((c .* z)[4:10]), 4:10))
+        (; plan) = check(:(a .+ 0.5 .* x), :(exp.($read .+ d .* x)), data, line,
+            (a, c, d) -> exp.((c .* data.z)[range] .+ d .* x))
+        linked = only(plan.responses).scale
+        @test linked isa ScalePredictorRef && linked.link == ReactiveKernelsPPL.LogLink
+        @test Set(p.name for p in plan.predictors) == Set([linked.predictor, :y_eta])
+    end
+    # As a location's only other term, as a whole predictor, backwards, and
+    # with one entry, which broadcasts.
+    check(:(a .+ (c .* z)[1:7]), 1.0, short, (a, c, d) -> a .+ (c .* z)[1:7], unit)
+    check(:(a .- (c .* z)[7:-1:1]), :(exp.((d .* z)[4:10])), long,
+        (a, c, d) -> a .- (c .* longer)[7:-1:1], (a, c, d) -> exp.((d .* longer)[4:10]))
+    check(:((c .* z)[end-6:end]), :(exp.(a .+ (d .* z)[2:2])), long,
+        (a, c, d) -> (c .* longer)[end-6:end], (a, c, d) -> exp.(a .+ (d .* longer)[2:2]))
+    # More data change no part of the program, and no data leave an empty sum.
+    grown = map((7, 70)) do n
+        data = (; x = sin.(1:n), z = cos.(1:n+5), y = 0.3 .* sin.(2 .* (1:n)))
+        check(:(a .+ (c .* z)[3:end-3]), :(exp.((d .* z)[3:end-3])), data,
+            (a, c, d) -> a .+ (c .* data.z)[3:end-3],
+            (a, c, d) -> exp.((d .* data.z)[3:end-3])).text
+    end
+    @test allequal(grown)
+    check(:(a .+ (c .* z)[1:0]), :(exp.((c .* z)[1:0] .+ d .* x)),
+        (; x = Float64[], z = longer, y = Float64[]),
+        (a, c, d) -> a .+ (c .* longer)[1:0], (a, c, d) -> exp.((c .* longer)[1:0]))
+    # refused: a slice that does not broadcast with the rows, as in Julia
+    # (`DimensionMismatch`).
+    for (location, scale) in ((:(a .+ (c .* z)[1:5]), 1.0),
+            (:(a .+ 0.5 .* x), :(exp.((c .* z)[1:5] .+ d .* x))))
+        @test_throws ReactiveKernelsPPL.ContractValidationError bind_data(
+            lowered(location, scale, short), short)
+    end
 end
 
 # A definition the model names and a law consumes through its inverse link
