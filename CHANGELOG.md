@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.86
+
+`prepare_predictive` works again for a model whose summed-out integer array
+has no elements, for example `marginalize(model(; trials = Int[]), :k)` with
+`k[axes(trials, 1)] .~ Binomial.(trials, 0.35)` and `y = Float64[]`. Its draws
+and laws of `y` are empty, as before ReactiveKernels 0.2.41. With that version
+and later it stopped with "type Array has no field `y`".
+
 ## 0.2.85
 
 `bound_inputs(plan)` returns the fixed inputs for `ReactiveKernels.prepare`

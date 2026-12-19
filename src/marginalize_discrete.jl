@@ -1130,7 +1130,10 @@ _integer_predictive_owners(x::AbstractArray{<:Integer}) = x
 _integer_predictive_owners(x::Integer) = fill(Int(x), 1)
 
 function _integer_array_law_columns(cells, dims)
-    isempty(cells) && 0 in dims && return ReactiveKernels._replicated_output(eltype(cells), 0)
+    # Without elements there is no candidate value, so no cell to stack: the
+    # empty columns come from the cells' type.
+    isempty(cells) && 0 in dims &&
+        return ReactiveKernels._replicated_empty_output(eltype(cells))
     return _integer_conditional_columns(cells)
 end
 
