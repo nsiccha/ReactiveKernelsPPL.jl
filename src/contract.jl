@@ -949,15 +949,17 @@ ArrayParameter(name::ParamName, family::Symbol, args::NamedTuple,
 One scalar temporary (slice 1): `expr` may reference scalar names and
 whole-column reductions only. Row-varying (elementwise) assignments fail
 closed emitter-side with "precompute the column". A bare `Symbol` aliases
-another scalar name; a bare `Real` is a folded literal.
+another scalar name; a bare `Real` is a folded literal. A bare module or
+captured binding (`Tools.offset` as a `GlobalRef`, or a `_CapturedRef`) is
+that binding's whole value, as the same reference is inside an `Expr`.
 """
 struct AssignmentSpec
     name::Symbol
-    expr::Union{Expr,Symbol,Real}
+    expr::Union{Expr,Symbol,Real,_SourceRef}
     label::Symbol
 end
 """Provenance defaults to the assignment's own name."""
-AssignmentSpec(name::Symbol, expr::Union{Expr,Symbol,Real}) =
+AssignmentSpec(name::Symbol, expr::Union{Expr,Symbol,Real,_SourceRef}) =
     AssignmentSpec(name, expr, name)
 
 """

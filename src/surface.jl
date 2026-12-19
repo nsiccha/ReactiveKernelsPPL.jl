@@ -15531,10 +15531,19 @@ end
 # Both a named argument and a leaf of a composed location become an
 # AssignmentSpec. Diagnose a non-real literal before constructing one.
 function _law_argument_assignment(name, rhs)
-    rhs isa Union{Expr,Symbol,Real} || _sfail(
+    rhs isa Union{Expr,Symbol,Real} || _real_binding(rhs) || _sfail(
         "a law argument cannot use $(repr(rhs)) as a real value. " *
         "Supply a real number or a real-valued expression (decision `0qvzfus`)")
     return AssignmentSpec(name, rhs, name)
+end
+
+# A module or captured binding (`Tools.offset`) already holds its value, so
+# it is a real value when that value is a real number or an array of them.
+function _real_binding(rhs)
+    rhs isa _SourceRef || return false
+    rhs isa GlobalRef && !isdefined(rhs.mod, rhs.name) && return false
+    value = _binding_value(rhs)
+    return value isa Real || value isa AbstractArray{<:Real}
 end
 
 function _named_argument_value(rhs, ctx)
@@ -17291,6 +17300,12 @@ end
 function _classify_summand(pname, core, sign::Int, ctx)
     core isa Number && return _extract_summand(pname, core, sign, ctx)
     core isa Symbol && return _classify_symbol(pname, core, sign, ctx)
+    # A binding read through a module path (`Tools.offset`, resolved to a
+    # `GlobalRef`) or captured with the model (`bindings = (; offset)`) is
+    # that binding's whole Julia value, as it is named by a definition
+    # (`off = Tools.offset`) or read inside a call: neither a data column nor
+    # a coefficient.
+    core isa _SourceRef && return _extract_summand(pname, core, sign, ctx)
     core isa Expr || _sfail("predictor $pname: $(repr(core)) is not affine " *
                             "in data (terms are bare coefficients, " *
                             "`coefficient .* column`, " *

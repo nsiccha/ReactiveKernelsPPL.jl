@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.82
+
+A module binding (`Tools.offset`) or a binding of a captured model is
+accepted as a bare additive term of a predictor, as it already was inside a
+call or through a definition. `w = a .* x .+ Tools.offset` lowers with
+`Tools.offset`'s value, and so do `.- Tools.offset`, a leading
+`Tools.offset .+ …`, an array constant read whole, and `offset` bound with
+`RKPPLModel(main; mod, bindings = (; offset))`. Such a term was refused with
+"not affine in data", although it reads no data. A binding whose value is
+neither a real number nor an array of real numbers is refused with "a law
+argument cannot use … as a real value".
+
 ## 0.2.81
 
 `jax_source(q)` emits a JAX module of the keyed generated query `q`.
