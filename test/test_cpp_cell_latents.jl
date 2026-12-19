@@ -135,6 +135,13 @@ const INPLATE_AXES = @rkppl begin
         y[i] ~ Normal(theta[i][1], 0.2)
     end
 end
+const INPLATE_RAGGED = @rkppl begin
+    sigma ~ Exponential(1.0)
+    m ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(y)
+        y[i] .~ Normal.(m, sigma)
+    end
+end
 
 # Data sets of each program: other numbers of indices, other lengths, a
 # simplex of length 1 (no coordinates) and a plate of no indices.
@@ -160,7 +167,11 @@ const DOTTED_CASES = (
     (:inplate, INPLATE, [(; n = 3, a = 1.5, m = 3), (; n = 2, a = 0.8, m = 5),
                          (; n = 3, a = 1.5, m = 0)]),
     (:inplate_axes, INPLATE_AXES, [(; n = 3, a = 1.5, m = 3), (; n = 2, a = 0.8, m = 1)]),
+    (:inplate_ragged, INPLATE_RAGGED, [(; y = [[1.0, 2.0], [0.5], [1.5, 0.2, 0.3]]),
+                                       (; y = [[0.7]]),
+                                       (; y = [[1.0], Float64[], [2.0, 3.0]])]),
 )
+binding_of(model, data::NamedTuple{(:y,)}) = model() | data
 binding_of(model, d) = model(; (k => v for (k, v) in pairs(d) if k !== :m)...) | (; y = ys(d.m))
 point(total) = [0.4 * sin(1.3k) for k in 1:total]
 

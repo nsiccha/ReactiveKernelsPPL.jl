@@ -142,6 +142,9 @@ A response observed inside a plate over its own indices
 data entry computes the indices binding holds from the response. Before, every
 entry was refused with `the program cannot compute _rkppl_range_y_resp from the
 data in the graph`.
+So does a response whose cells observe vectors of their own lengths, an empty
+one included: `y[i] .~ Normal.(m, sigma)` with `y` a vector of vectors (snag
+`cpp-ragged-plate-2ad1b9aa`).
 
 The data entry of a model with a conditioned scalar declaration (`near ~
 Normal(mu, 1)` with `near` given) translates. Before, it stopped at
