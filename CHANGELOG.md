@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.88
+
+- **Breaking:** for models whose density was wrong. After
+  `@plate for j in 1:3; w[j] = s * k[j]; end` (or over a data-bound range
+  `1:n`), `w` always keeps only the entries of its range, even when later
+  statements only index it rather than reading it whole. Out-of-range indexed
+  reads — literal (`w[4]`, `w[end + 1]`, `w[2:4]`), data-indexed (`w[g[i]]`,
+  `w[g]`, `w[i + 1]`), or reads across a wider plate or `@scan` — now fail at
+  lowering or `bind_data` naming the range (`1:3`), instead of returning a
+  value computed from `k[4]`. A generated quantity that reads such an entry
+  through data fails when it is drawn. `w[end]` reads entry 3, unvisited
+  entries of `k` are never evaluated, lazy branch arms keep runtime semantics,
+  and in-range reads keep their speed (parameters already declared on the same
+  range need no slice).
+
 ## 0.2.87
 
 `bound_value_inputs(plan)` is new. It tells which inputs a binding holds under

@@ -2074,6 +2074,11 @@ function validate_data(plan::StructuralPlan)
     _validate_submodel_broadcasts(plan)
     for s in plan.scans
         _scan_length(plan, s)
+        if !isempty(_plate_output_ranges(plan))
+            for st in (s.setup..., s.step...), expr in _scan_reads(st)
+                _check_expr_plate_range_refs!(expr, plan, :scan)
+            end
+        end
     end
     return nothing
 end
@@ -4598,6 +4603,7 @@ function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
     length(ex.args) == 2 && _check_gather_index(ex, plan, label, false)
     _collect_array_ref!(refs, ex, plan, label, bound;
         allow_gather=false) && return nothing
+    bound && _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
     obj = ex.args[1]
     if obj isa Symbol && _is_derived(plan, obj)
         # A gather reads its gathered value whole, as a module call's
@@ -4684,7 +4690,8 @@ _assigned_symbols!(out::Set{Symbol}, lhs) = out
 # vector parameters alike, in any expression. Collects the plan names read
 # (bound columns are inputs, not nodes); keyword names and function values
 # are not reads.
-function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
+function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool;
+        check_bounds::Bool = true)
     # An interpolated `nothing` or `missing` is Base's value, as its name is.
     ex isa Union{Number,LineNumberNode,_SourceRef,QuoteNode,String,Char,Nothing,Missing} &&
         return nothing
@@ -4699,7 +4706,16 @@ function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     ex isa Expr || _fail(label, "unsupported literal $(repr(ex)) in a " *
                                 "module function call")
     if ex.head === :kw && length(ex.args) == 2
-        return _collect_opaque_refs!(refs, ex.args[2], plan, label, bound)
+        return _collect_opaque_refs!(refs, ex.args[2], plan, label, bound; check_bounds)
+    end
+    # Only the condition of a lazy branch runs unconditionally; arms keep
+    # their runtime bounds checks.
+    if _is_lazy_value(ex)
+        _collect_opaque_refs!(refs, ex.args[1], plan, label, bound; check_bounds)
+        for a in ex.args[2:end]
+            _collect_opaque_refs!(refs, a, plan, label, bound; check_bounds = false)
+        end
+        return nothing
     end
     # A function written in the argument (`(i,) -> w[i]`, a `do` block's), a
     # `let` and a generator bind their own names: only what they read from
@@ -4707,15 +4723,17 @@ function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     if _is_scope_expr(ex)
         reads = _scope_reads!(Set{Symbol}(), ex) do set, e
             inner = Symbol[]
-            _collect_opaque_refs!(inner, e, plan, label, bound)
+            _collect_opaque_refs!(inner, e, plan, label, bound; check_bounds = false)
             union!(set, inner)
         end
         append!(refs, sort!(collect(reads)))
         return nothing
     end
+    bound && check_bounds && ex.head === :ref &&
+        _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
     if _constructed_endpoint_call(ex)
         for a in ex.args[1].args[1].args[2:end]
-            _collect_opaque_refs!(refs, a, plan, label, bound)
+            _collect_opaque_refs!(refs, a, plan, label, bound; check_bounds)
         end
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
@@ -4725,7 +4743,7 @@ function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     end
     for a in args
         ex.head === :tuple && (a = _tuple_field_value(a))
-        _collect_opaque_refs!(refs, a, plan, label, bound)
+        _collect_opaque_refs!(refs, a, plan, label, bound; check_bounds)
     end
     return nothing
 end
@@ -5041,6 +5059,7 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
         # Gather (`cum[c]`): a whole model-level value indexed by a
         # row-varying integer column keeps n_obs.
         _check_gather_index(ex, plan, label, bound)
+        bound && _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
         _collect_opaque_refs!(refs, ex.args[1], plan, label, bound)
         _collect_vector_refs!(refs, ex.args[2], plan, label, bound)
         return nothing
@@ -7824,8 +7843,36 @@ function _validate_response_data(plan::StructuralPlan)
     return nothing
 end
 
+function _single_offset_column(plan::StructuralPlan, value::Symbol)
+    i = findfirst(p -> p.name === value, plan.predictors)
+    i === nothing && return value
+    p = plan.predictors[i]
+    length(p.terms) == 1 && p.terms[1].kind === OffsetTerm &&
+        return only(p.terms[1].columns)
+    return value
+end
+
 function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan;
         cell::Bool = false)
+    if !cell && r.range isa Expr && r.response in plan.indexed_observations &&
+            !isempty(_plate_output_ranges(plan))
+        indices = _response_range_indices(plan, r)
+        mask = _response_observed_mask(plan, r)
+        active = mask === nothing || length(mask) != length(indices) ? indices :
+            [idx for (idx, ok) in zip(indices, mask) if ok]
+        if !isempty(active)
+            for value in _indexed_row_operands(r, plan)
+                value === r.response && continue
+                _selected_cell_value(plan, r, value) && continue
+                col = _single_offset_column(plan, value)
+                rr = _bound_plate_output_range(plan, col)
+                rr === nothing && continue
+                all(in(rr), active) || _fail(r.label,
+                    "indexed operand `$col` has indices `$rr`, which does not " *
+                    "cover the authored response range $(repr(indices))")
+            end
+        end
+    end
     if _plain_gaussian_constructor(r) && haskey(plan.columns, r.response) &&
             _supplied(plan.columns[r.response])
         constructor = _gaussian_constructor_axes(plan, r; cell)
@@ -8079,10 +8126,20 @@ _plain_gaussian_constructor(r::LikelihoodSpec) =
 
 function _gaussian_constructor_axes(plan::StructuralPlan, r::LikelihoodSpec;
         cell::Bool)
+    indexed = !cell && r.range isa Expr && r.response in plan.indexed_observations
     return try
         location = _gaussian_argument_axes(plan, r.predictor; cell)
         scale = _gaussian_argument_axes(plan, r.scale; cell)
         (location === nothing || scale === nothing) && return nothing
+        if indexed
+            n = length(_response_range_indices(plan, r))
+            location != () && !_selected_cell_value(plan, r, _location_node(r, plan)) &&
+                (location = (Base.OneTo(n),))
+            scale_node = r.scale isa ScalePredictorRef ? r.scale.predictor : r.scale
+            scale != () && scale_node isa Symbol &&
+                !_selected_cell_value(plan, r, scale_node) &&
+                (scale = (Base.OneTo(n),))
+        end
         Base.Broadcast.broadcast_shape(location, scale)
     catch e
         e isa DimensionMismatch || rethrow()
@@ -8693,6 +8750,23 @@ end
 # authored range, so a `BoundsError` there is that column not covering the
 # range: the refusal names the column, as the response's own operand check
 # does, not the generated name of the column that read it.
+function _plate_range_bounds_error(plan::StructuralPlan, columns::AbstractDict,
+        memo::AbstractDict, nm::Symbol, e)
+    e isa BoundsError || return nothing
+    ranges = _plate_output_ranges(plan)
+    isempty(ranges) && return nothing
+    bound = _with(plan; columns = columns)
+    for (col, range) in ranges
+        _range_from_one(range) || continue
+        val = get(memo, col, get(columns, col, nothing))
+        val === e.a || continue
+        r = _bound_range(bound, range)
+        r === nothing && continue
+        _fail(:bind, "data definition `$nm` reads `$col` at index $(repr(e.i)), outside `$r`")
+    end
+    return nothing
+end
+
 function _selected_column_bounds(exprs, nm::Symbol, e)
     e isa BoundsError && _generated_value_name(nm) || return nothing
     ex = get(exprs, nm, nothing)
@@ -10525,6 +10599,7 @@ function _materialize_module_data!(plan::StructuralPlan,
                     columns; frozen)
         catch e
             e isa ContractValidationError && rethrow()
+            _plate_range_bounds_error(plan, columns, memo, nm, e)
             _selected_column_bounds(exprs, nm, e)
             if e isa ArgumentError && _generated_value_name(nm) &&
                     haskey(exprs, nm) && _contains_earlier_index(exprs[nm])

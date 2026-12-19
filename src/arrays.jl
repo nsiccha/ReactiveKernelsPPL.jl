@@ -1591,6 +1591,7 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
     if _is_array_assignment(plan, base)
         idx = ex.args[2:end]
         if !isempty(idx) && all(i -> _is_slice_index(plan, i), idx)
+            bound && _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
             push!(refs, base)
             return true
         end
@@ -1625,6 +1626,7 @@ function _collect_array_ref!(refs, ex::Expr, plan::StructuralPlan, label,
         elseif bound
             d = _gather_axis(plan, ex)
             _data_check(plan) do plan
+                _check_plate_range_ref!(ex, plan, label)
                 if d === nothing
                     # An opaque result can depend on parameter values; its
                     # size is checked by Julia indexing at evaluation time.
@@ -1763,12 +1765,165 @@ function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
     return nothing
 end
 
+# Authored colon ranges of `@plate` outputs (`@plate for j in R; w[j] = …; end`)
+# and elementwise definitions over them, once per structure.
+function _plate_output_ranges(plan::StructuralPlan)
+    src = plan.draw_source
+    src === nothing && return Dict{Symbol,Any}()
+    return _structural(plan, (:plate_output_ranges,); columns = :none, fresh = false) do
+        ranges = _RangeOutputs()
+        scalars = _scalar_parameter_names(src.model.args)
+        for st in src.model.args
+            st isa Expr || continue
+            loop = _plate_loop(st)
+            if loop !== nothing
+                range = _plate_colon_range(loop)
+                range === nothing ||
+                    foreach(name -> ranges[name] = range, _plate_columns(loop))
+            elseif Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+                range = _elementwise_range(st.args[2], ranges, scalars)
+                range === nothing || (ranges[st.args[1]] = range)
+            end
+        end
+        ranges.ranges
+    end
+end
+
+# Bound concrete range `1:n` of a one-based colon-range `@plate` output, or `nothing`.
+function _bound_plate_output_range(plan::StructuralPlan, name::Symbol)
+    ranges = _plate_output_ranges(plan)
+    haskey(ranges, name) || return nothing
+    range = ranges[name]
+    _range_from_one(range) || return nothing
+    return _bound_range(plan, range)
+end
+
+# Check a positional or data-indexed read `w[…]` of a one-based colon-range
+# `@plate` output against its bound range `1:n`.
+function _check_plate_range_ref!(ex::Expr, plan::StructuralPlan, label)
+    length(ex.args) == 2 && ex.args[1] isa Symbol || return nothing
+    name, idx = ex.args[1]::Symbol, ex.args[2]
+    idx === :(:) && return nothing
+    r = _bound_plate_output_range(plan, name)
+    r === nothing && return nothing
+    lo, hi = first(r), last(r)
+    if idx isa Int
+        idx in r || _fail(label, "`$(repr(ex))` is out of bounds: `$name` has indices `$r`")
+    elseif _is_endpoint_position(idx)
+        v = _endpoint_value(idx, lo, hi)
+        v in r || _fail(label, "`$(repr(ex))` is out of bounds: `$name` has indices `$r`")
+    elseif _is_value_position(plan, idx)
+        v = _position_value(plan, idx, lo, hi)
+        if v === nothing
+            _fail(label, "`$(repr(ex))` reads the position $(repr(idx)), which must be an integer")
+        elseif !ismissing(v) && !(v in r)
+            _fail(label, "`$(repr(ex))` is out of bounds: $(repr(idx)) is $v, outside `$r`")
+        end
+    elseif _is_range_position(idx)
+        slice = _range_value(idx, lo, hi)
+        isempty(slice) || (first(slice) in r && last(slice) in r) ||
+            _fail(label, "`$(repr(ex))` is out of bounds: $(repr(idx)) reads positions " *
+                "$(repr(slice)), outside `$r`")
+    elseif idx isa Symbol && haskey(plan.columns, idx)
+        col = plan.columns[idx]
+        if col isa Integer && !(col isa Bool)
+            col in r || _fail(label, "`$(repr(ex))` is out of bounds: `$idx` is $col, outside `$r`")
+        elseif col isa AbstractArray && _holds_integers(col)
+            all(in(r), col) ||
+                _fail(label, "`$name[$idx]`: `$idx` holds indices outside `$r`")
+        end
+    else
+        resolved = _own_ends(idx, Dict{Symbol,Any}(:begin => lo, :end => hi))
+        syms = _value_symbols(resolved)
+        all_names = _all_name_set(plan)
+        if all(n -> _holds_bound_value(plan, plan.columns, n) ||
+                _reads_data_only(plan, n, all_names, Set{Symbol}()), syms)
+            val = try
+                _bound_data_value(plan, resolved, label, "the index $(repr(idx)) of `$name`")
+            catch
+                nothing
+            end
+            if val isa Integer && !(val isa Bool)
+                val in r || _fail(label, "`$(repr(ex))` is out of bounds: $(repr(idx)) is $val, outside `$r`")
+            elseif val isa AbstractArray && _holds_integers(val)
+                all(in(r), val) || _fail(label, "`$(repr(ex))` is out of bounds: $(repr(idx)) holds indices outside `$r`")
+            end
+        end
+    end
+    return nothing
+end
+
+# Check unconditional reads of one-based colon-range `@plate` outputs inside an
+# expression (e.g., `@scan` setup/step), skipping lazy branch arms and scopes.
+function _check_expr_plate_range_refs!(ex, plan::StructuralPlan, label)
+    ex isa Expr || return nothing
+    if _is_lazy_value(ex)
+        return _check_expr_plate_range_refs!(ex.args[1], plan, label)
+    elseif _is_scope_expr(ex) || ex.head in (:quote, :inert, :meta, :line)
+        return nothing
+    end
+    ex.head === :ref && _check_plate_range_ref!(ex, plan, label)
+    foreach(a -> _check_expr_plate_range_refs!(a, plan, label), ex.args)
+    return nothing
+end
+
+# Check a cell index expression that depends on the loop index `ivar` (such as
+# `i + 1` or `g[i] + 1`) against the bound range `r` at each active cell.
+function _check_cell_plate_range_index!(plan::StructuralPlan, owner, name::Symbol,
+        idx, ivar::Symbol, cell_locals::Dict{Symbol,Symbol}, active, r)
+    lo, hi = first(r), last(r)
+    resolved = _own_ends(idx, Dict{Symbol,Any}(:begin => lo, :end => hi))
+    syms = _value_symbols(resolved)
+    all(n -> n === ivar || haskey(cell_locals, n) ||
+            _holds_bound_value(plan, plan.columns, n) ||
+            _is_data_only_assignment(plan, n), syms) || return nothing
+    linearized = Dict{Symbol,Any}(k => vec(plan.columns[v]) for (k, v) in cell_locals
+        if haskey(plan.columns, v))
+    for c in active
+        lookup(n::Symbol) = n === ivar ? c :
+            haskey(linearized, n) ? linearized[n] :
+            _holds_bound_value(plan, plan.columns, n) ? _bound_value(plan, plan.columns, n) :
+            _bound_data_value(plan, n, owner, "index of `$name`")
+        val = try
+            _eval_value_expr(resolved, lookup, owner)
+        catch
+            continue
+        end
+        if val isa Integer && !(val isa Bool)
+            val in r || _fail(owner, "the read `$name[…]` reads index $val, outside `$r`")
+        elseif val isa AbstractArray && _holds_integers(val)
+            all(in(r), val) || _fail(owner, "the read `$name[…]` reads indices outside `$r`")
+        end
+    end
+    return nothing
+end
+
+# Active cells (and optional observed-row mask) of a retained plate definition `d`
+# at binding, excluding rows skipped by a missing-observation guard.
+function _active_plate_cells(plan::StructuralPlan, d, it)
+    cells = _bound_data_value(plan, it, d.label, "the cells of $(d.label)")
+    guarded = _guard_missing_observation_argument(d.name, d.expr, plan, plan.columns)
+    guarded === d.expr && return cells, nothing
+    if length(guarded.args[1].args) == length(d.expr.args[1].args) + 1
+        mask = _bound_data_value(plan, guarded.args[1].args[end], d.label,
+            "the observed mask of $(d.label)")
+        return [c for (c, ok) in zip(cells, mask) if ok], mask
+    end
+    filtered = _selected_plate_indices(guarded)
+    return (filtered === nothing ? cells :
+        _bound_data_value(plan, filtered, d.label, "the cells of $(d.label)")), nothing
+end
+
 # A latent prior's gathered argument (`scale[index[j]]` in a `@plate` cell)
 # is lowered as a retained plate over the loop's cells, each reading
 # `scale[vec(index)[i]]`. The index every selected cell reads must be a
 # position of `scale` (Julia's bounds), checked at binding as the whole-column
-# gather `scale[index]` is; entries no cell selects are never read.
+# gather `scale[index]` is; entries no cell selects are never read. The same
+# check covers reads of one-based colon-range `@plate` outputs (`w[g[i]]`,
+# `w[i]`, `w[4]`, or a hoisted data-only index lane) so out-of-range indices
+# fail at binding naming the range.
 function _validate_cell_gathers(plan::StructuralPlan)
+    range_outputs = _plate_output_ranges(plan)
     for d in _definitions(plan)
         it = _selected_plate_indices(d.expr)
         it === nothing && continue
@@ -1779,24 +1934,78 @@ function _validate_cell_gathers(plan::StructuralPlan)
             _expr_value_symbols(it)) || continue
         lambda = d.expr.args[2]
         Meta.isexpr(lambda, :->) && Meta.isexpr(lambda.args[1], :tuple) &&
-            length(lambda.args[1].args) == 1 || continue
+            !isempty(lambda.args[1].args) || continue
+        lvars = lambda.args[1].args
+        ivar = first(lvars)
+        inputs = d.expr.args[1].args[2:end]
+        lane_inputs = Dict{Symbol,Any}()
+        for k in 2:min(length(lvars), length(inputs))
+            lvars[k] isa Symbol && (lane_inputs[lvars[k]] = inputs[k])
+        end
         gathers = Tuple{Symbol,Symbol}[]
+        range_reads = Tuple{Symbol,Any,Dict{Symbol,Symbol},Dict{Symbol,Any}}[]
         _cell_gathers!(gathers, Dict{Symbol,Symbol}(), lambda.args[2],
-            only(lambda.args[1].args), plan)
-        cells = nothing
+            ivar, plan; range_outputs, range_reads, lanes = copy(lane_inputs))
+        cells_mask = nothing
+        load_cells() = cells_mask === nothing ? (cells_mask = _active_plate_cells(plan, d, it)) : cells_mask
         for (name, g) in unique!(gathers)
+            r = _bound_plate_output_range(plan, name)
+            if r !== nothing
+                col = plan.columns[g]
+                _holds_integers(col) || continue
+                active, _ = load_cells()
+                isempty(active) && continue
+                linear = vec(col)
+                selected = [linear[c] for c in active if checkbounds(Bool, linear, c)]
+                all(in(r), selected) || _fail(_cell_gather_owner(plan, d),
+                    "the read `$name[$g[…]]` reads `$g` at the loop's cells, " *
+                    "and `$g` holds indices outside `$r` there")
+                continue
+            end
             axs = _value_axes(plan, name)
             axs === nothing && continue
             col = plan.columns[g]
             _holds_integers(col) || continue
             K = prod(_array_dim_size(plan, name, d.label, a) for a in axs)
-            cells === nothing && (cells = _bound_data_value(plan, it, d.label,
-                "the cells of $(d.label)"))
+            active, _ = load_cells()
             linear = vec(col)
-            selected = [linear[c] for c in cells if checkbounds(Bool, linear, c)]
+            selected = [linear[c] for c in active if checkbounds(Bool, linear, c)]
             _within_positions(selected, K) || _fail(_cell_gather_owner(plan, d),
                 "the prior argument `$name[$g[…]]` reads $g at the loop's cells, " *
                 "and $g holds indices outside 1:$K there")
+        end
+        for (name, idx, cell_locals, cell_lanes) in range_reads
+            r = _bound_plate_output_range(plan, name)
+            r === nothing && continue
+            active, mask = load_cells()
+            isempty(active) && continue
+            owner = _cell_gather_owner(plan, d)
+            if idx === ivar
+                all(in(r), active) || _fail(owner,
+                    "the read `$name[…]` reads indices outside `$r`")
+            elseif idx isa Symbol && haskey(cell_lanes, idx)
+                src = cell_lanes[idx]
+                src_syms = _expr_value_symbols(src)
+                if all(n -> _holds_bound_value(plan, plan.columns, n) ||
+                        _reads_data_only(plan, n, names, Set{Symbol}()), src_syms)
+                    vals = try
+                        _bound_data_value(plan, src, owner, "the cell index of `$name`")
+                    catch
+                        nothing
+                    end
+                    if vals isa AbstractArray && _holds_integers(vals)
+                        selected = mask !== nothing && length(vals) == length(mask) ?
+                            [v for (v, ok) in zip(vals, mask) if ok] : vals
+                        all(in(r), selected) || _fail(owner,
+                            "the read `$name[…]` reads indices outside `$r`")
+                    end
+                end
+            elseif _expr_has_sym(idx, ivar)
+                _check_cell_plate_range_index!(plan, owner, name, idx, ivar,
+                    cell_locals, active, r)
+            else
+                _check_plate_range_ref!(Expr(:ref, name, idx), plan, owner)
+            end
         end
     end
     return nothing
@@ -1811,15 +2020,22 @@ function _cell_gather_owner(plan::StructuralPlan, d)
 end
 
 # `(array, column)` for each `array[column[i]]` the cell `i` reads, through a
-# local that linearizes the column (`l = vec(column)`).
-function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
+# local that linearizes the column (`l = vec(column)`), and `(array, idx)` for
+# direct reads of one-based colon-range `@plate` outputs.
+function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan;
+        range_outputs::Dict{Symbol,Any} = Dict{Symbol,Any}(),
+        range_reads::Vector{Tuple{Symbol,Any,Dict{Symbol,Symbol},Dict{Symbol,Any}}} =
+            Tuple{Symbol,Any,Dict{Symbol,Symbol},Dict{Symbol,Any}}[],
+        lanes::Dict{Symbol,Any} = Dict{Symbol,Any}())
     ex isa Expr || return gathers
     # Only the condition of a lazy expression is guaranteed to run. Checking
     # either arm here would reject an invalid index that Julia never reads.
     # Conditional assignments also make earlier local aliases uncertain.
     if _is_lazy_value(ex)
-        _cell_gathers!(gathers, locals, first(ex.args), i, plan)
+        _cell_gathers!(gathers, locals, first(ex.args), i, plan;
+            range_outputs, range_reads, lanes)
         empty!(locals)
+        empty!(lanes)
         return gathers
     end
     # A nested scope may defer its body, run it zero times, or shadow `i`.
@@ -1827,6 +2043,7 @@ function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
     if Meta.isexpr(ex, (:->, :function, :quote, :for, :while, :try,
             :generator, :comprehension, :let))
         empty!(locals)
+        empty!(lanes)
         return gathers
     end
     if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
@@ -1840,14 +2057,25 @@ function _cell_gathers!(gathers, locals, ex, i::Symbol, plan::StructuralPlan)
         else
             delete!(locals, name)
         end
+        if rhs isa Symbol && haskey(lanes, rhs)
+            lanes[name] = lanes[rhs]
+        else
+            delete!(lanes, name)
+        end
     end
-    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol &&
-            Meta.isexpr(ex.args[2], :ref, 2) && ex.args[2].args[2] === i
-        l = ex.args[2].args[1]
-        g = l isa Symbol ? get(locals, l, haskey(plan.columns, l) ? l : nothing) : nothing
-        g === nothing || push!(gathers, (ex.args[1], g))
+    if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol
+        name = ex.args[1]::Symbol
+        idx = ex.args[2]
+        if Meta.isexpr(idx, :ref, 2) && idx.args[2] === i
+            l = idx.args[1]
+            g = l isa Symbol ? get(locals, l, haskey(plan.columns, l) ? l : nothing) : nothing
+            g === nothing || push!(gathers, (name, g))
+        elseif haskey(range_outputs, name) && _range_from_one(range_outputs[name])
+            push!(range_reads, (name, idx, copy(locals), copy(lanes)))
+        end
     end
-    foreach(a -> _cell_gathers!(gathers, locals, a, i, plan), ex.args)
+    foreach(a -> _cell_gathers!(gathers, locals, a, i, plan;
+        range_outputs, range_reads, lanes), ex.args)
     return gathers
 end
 
