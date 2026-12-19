@@ -179,6 +179,11 @@ returns the graph's fixed inputs. `bound.columns` is internal.
 entry_data(bound; derived = false)
 ```
 
+```@example ppl
+# The inputs held under a name of RKPPL's own, each with the caller's name.
+bound_value_inputs(bound)
+```
+
 Compiled callers may need `Base.invokelatest` for `prepare_query` results.
 `prepare_sampler` handles world age. See the [PPL reference](ppl-api.md).
 

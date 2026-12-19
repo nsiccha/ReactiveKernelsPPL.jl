@@ -66,6 +66,8 @@ end
 _bound_value(x) = x
 _bound_array_value(x::AbstractArray) = x
 _bound_value_input(name::Symbol) = Symbol("_rkppl_value_", name)
+# The caller's name of that input.
+_bound_value_name(input::Symbol) = Symbol(chopprefix(String(input), "_rkppl_value_"))
 # A latent plate iterating a value (not bound data) selects its prior
 # inputs at `1:n`, where `n` is the latent's own cell count. Binding
 # supplies `n` under this internal input (`_bind_plate_extents!`).
@@ -10396,13 +10398,53 @@ function _route_bound_values!(plan::StructuralPlan,
         columns::Dict{Symbol,ColumnData})
     for input in _bound_value_inputs(plan)
         haskey(columns, input) && continue
-        name = Symbol(chopprefix(String(input), "_rkppl_value_"))
+        name = _bound_value_name(input)
         haskey(columns, name) || throw(ContractValidationError(
             "[bind] data value $name is missing (the model reads it as a " *
             "model-level value)"))
         columns[input] = pop!(columns, name)
     end
     return columns
+end
+
+"""
+    bound_value_inputs(plan) -> Dict{Symbol,Symbol}
+
+The inputs that the binding `plan` holds under a name of RKPPL's own, each
+with the name the caller passed its value by. Binding does this for a number
+the model reads as one value (`s` in `a ~ Normal(0, s)`), often beside an input
+`s`, and for the value of a conditioned declaration (`b` in `b ~ Normal(a, 1)`,
+observed). Every other input is no key. The dictionary is empty when there is
+no such input, and each call returns a new one.
+
+Use it to list the inputs of a binding once each, without RKPPL's own names
+for the caller's values, when the list must keep the inputs the binding leaves
+without a value, such as the response when predicting at new data:
+
+    own = bound_value_inputs(plan)
+    unique(get(own, name, name) for name in names)
+
+where `names` are the inputs you hold. [`entry_data`](@ref) gives the values by
+the caller's names and [`bound_inputs`](@ref) by the names used here, but both
+only of inputs that have one. Look a key up; its spelling can change between
+releases.
+
+An input without a value is a key too. `plan` is a bound plan, a model bound to
+its data, or a model with nothing to bind. The call reads no values and does
+not build the model.
+"""
+function bound_value_inputs(plan::StructuralPlan)
+    isbound(plan) || throw(ContractValidationError(
+        "[bind] bound_value_inputs requires a bound plan (bind_data first)"))
+    own = Dict{Symbol,Symbol}()
+    for input in _bound_value_inputs(plan)
+        haskey(plan.columns, input) && (own[input] = _bound_value_name(input))
+    end
+    for name in _conditioned_inputs(plan)
+        input = _conditioned_input(name)
+        haskey(plan.columns, input) && (own[input] = name)
+    end
+    return own
 end
 
 # Check supplied values first (at their input for `_bound_value`), then
