@@ -80,6 +80,25 @@ normal(mean, y = y) = sum(logpdf.(Normal.(mean, 1), y))
     end
 end
 
+@testset "one entry of a stepped range is read outside a plate" begin
+    data = merge(DATA, (; hi = 4, t = 4))
+    w(u, j) = exp(u[1]) * j
+    for (range, reads) in ((:(1:2:4), (:(w[3]) => 3, :(w[begin]) => 1, :(w[end]) => 3, :(w[n]) => 3)),
+            (:(lo:2:hi), (:(w[4]) => 4, :(w[begin]) => 2, :(w[end]) => 4, :(w[t]) => 4, :(w[t - 2]) => 2)),
+            (:(1:2:6), (:(w[end]) => 5,))), (read, j) in reads
+        stepped = plate(range, :(w[j] = s * j))
+        check(model(stepped, :(y .~ Normal.($read, 1))), u -> normal(w(u, j)); data)
+        check(model(stepped, :(m = $read), :(y .~ Normal.(m, 1))), u -> normal(w(u, j)); data)
+    end
+    stepped = plate(:(lo:2:hi), :(w[j] = s * j))
+    check(model(stepped, :(y .~ Normal.(w[v], 1))), u -> normal(w.(Ref(u), [2, 4, 4, 2]));
+        data = merge(data, (; v = [2, 4, 4, 2])))
+    @test_throws "has the indices `1:2:4`" bound(model(plate(:(1:2:4), :(w[j] = s * j)), :(y .~ Normal.(w[2], 1))))
+    for read in (:(w[3]), :(w[t]))
+        @test_throws BoundsError bound(model(stepped, :(y .~ Normal.($read, 1))); data = merge(data, (; t = 3)))
+    end
+end
+
 @testset "ranges carry through later definitions" begin
     w(u) = Entries(j -> exp(u[1]) * j, 2:4)
     first_plate = plate(:(2:4), :(w[j] = s * j))

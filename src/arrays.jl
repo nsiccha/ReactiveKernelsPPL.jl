@@ -1511,9 +1511,25 @@ function _is_position_term(plan::StructuralPlan, i, known::Dict{Symbol,Bool})
             end
         end
     end
+    operands = _stepped_range_operands(i)
+    operands === nothing ||
+        return all(a -> _is_position_term(plan, a, known), operands)
     return Meta.isexpr(i, :call) && length(i.args) >= 2 &&
         _symbol_in(i.args[1], _ENDPOINT_OPS) &&
         all(a -> _is_position_term(plan, a, known), i.args[2:end])
+end
+
+# Lowering writes an index `e` into a `@plate` output over a stepped range as
+# `_ppl_range_position(lo:s:hi, e)`, and that range's last index as
+# `last(lo:s:hi)`. Each is one position when the numbers it reads are: the
+# range's three, then `e`. `nothing` for any other expression.
+function _stepped_range_operands(i)
+    Meta.isexpr(i, :call) && length(i.args) >= 2 || return nothing
+    i.args[1] === GlobalRef(@__MODULE__, :_ppl_range_position) && length(i.args) == 3 ||
+        i.args[1] === GlobalRef(Base, :last) && length(i.args) == 2 || return nothing
+    range = i.args[2]
+    Meta.isexpr(range, :call, 4) && range.args[1] === :(:) || return nothing
+    return Any[range.args[2:end]; i.args[3:end]]
 end
 
 # An index of one element: a literal position or a bound number's.
@@ -1546,10 +1562,14 @@ function _position_value(plan::StructuralPlan, i, first::Int, last::Int)
         end
         return _position_value(plan, d.expr, first, last)
     end
-    args = Any[_position_value(plan, a, first, last) for a in i.args[2:end]]
+    operands = _stepped_range_operands(i)
+    args = Any[_position_value(plan, a, first, last)
+        for a in (operands === nothing ? i.args[2:end] : operands)]
     any(ismissing, args) && return missing
     any(isnothing, args) && return nothing
-    return getfield(Base, i.args[1])(args...)
+    operands === nothing && return getfield(Base, i.args[1])(args...)
+    range = args[1]:args[2]:args[3]
+    return length(args) == 3 ? Base.last(range) : _ppl_range_position(range, args[4])
 end
 
 # Binding checks a bound number's position as Julia indexing would: an

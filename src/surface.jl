@@ -8073,8 +8073,12 @@ end
 function _range_position(range, e; cell::Bool)
     lo = range.args[2]
     n, m = _static_count(e), _static_count(lo)
-    length(range.args) == 4 &&
+    if length(range.args) == 4
+        static = _static_range(range)
+        static !== nothing && n !== nothing && n in static &&
+            return _ppl_range_position(static, n)
         return Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_position), range, e)
+    end
     m === nothing && return _shifted_index(e, Expr(:call, :-, lo, 1), cell)
     return n === nothing ? _shifted_index(e, m - 1, cell) : n - m + 1
 end
