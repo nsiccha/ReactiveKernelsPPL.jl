@@ -220,6 +220,15 @@ end
 # value of a conditioned declaration. `entry_data(plan; derived = false)` lists
 # the data by the names the caller passed, wherever the program reads them.
 squared(x, t) = x .* t
+# The same names from the inputs the binding holds, with or without a value:
+# `bound_value_inputs` names RKPPL's own copies, and what binding computed is
+# left out.
+function given_names(plan)
+    own = bound_value_inputs(plan)
+    held = unique(get(own, name, name) for name in keys(plan.columns))
+    computed = setdiff(keys(entry_data(plan; derived = :binding)), keys(entry_data(plan; derived = false)))
+    return sort!(setdiff(held, computed))
+end
 @testset "entry_data lists a binding's data by the caller's names" begin
     cases = [
         "numbers in a prior, a location and a call" => (@rkppl(begin
@@ -265,6 +274,7 @@ squared(x, t) = x .* t
             expected = NamedTuple{names}(all)
             @test entry_data(plan; derived = false) == expected
             @test entry_data(build_kernel(plan), plan; derived = false) == expected
+            @test given_names(plan) == collect(names)
         end
     end
 end
@@ -310,6 +320,95 @@ end
     # refused: only these three levels exist
     @test_throws ArgumentError entry_data(plan; derived = :data)
     @test_throws ArgumentError entry_data(built, plan; derived = :data)
+end
+
+# With `bound_value_inputs` a tool lists every input once, also one the binding
+# leaves without a value, which `entry_data` omits (snag
+# `bound-copies-of-c3fbea88`, decision `13ydidw`).
+@testset "bound_value_inputs gives the caller's name of each input RKPPL names" begin
+    normal = @rkppl begin
+        a ~ Normal(0.0, s)
+        y .~ Normal.(a .* x, tau)
+    end
+    data, observed = (; s = 2.0, tau = 0.5, x = [1.0, 2.0]), (; y = [0.1, 0.2])
+    plan = normal(; data...) | observed
+    own = bound_value_inputs(plan)
+    @test own isa Dict{Symbol,Symbol}
+    @test sort!(collect(values(own))) == [:s, :tau]
+    @test all(plan.columns[input] === data[name] for (input, name) in own)
+    @test given_names(plan) == [:s, :tau, :x, :y]
+    # It also names the inputs of `bound_inputs`, which the graph takes.
+    @test issubset(keys(own), keys(bound_inputs(plan)))
+    # The caller owns the dictionary.
+    empty!(own)
+    @test length(bound_value_inputs(plan)) == 2
+
+    @testset "a copy without an input of the caller's name beside it" begin
+        model = @rkppl begin
+            a ~ Normal(0.0, 1.0)
+            f = squared(x, a * tau)
+            y .~ Normal.(f, 1.0)
+        end
+        alone = model(; data.tau, data.x) | observed
+        @test haskey(plan.columns, :tau) && !haskey(alone.columns, :tau)
+        @test collect(values(bound_value_inputs(alone))) == [:tau]
+        @test given_names(alone) == [:tau, :x, :y]
+    end
+    @testset "an input without a value" begin
+        design = bind_data(plan, Dict{Symbol,Any}(pairs(data)))
+        @test !haskey(entry_data(design; derived = :binding), :y)
+        @test bound_value_inputs(design) == bound_value_inputs(plan)
+        @test given_names(design) == [:s, :tau, :x, :y]
+    end
+    @testset "a missing entry" begin
+        partly = normal(; data...) | (; y = [0.1, missing])
+        @test bound_value_inputs(partly) == bound_value_inputs(plan)
+        @test given_names(partly) == [:s, :tau, :x, :y]
+    end
+    @testset "a conditioned declaration, with and without its value" begin
+        model = @rkppl begin
+            a ~ Normal(0.0, 1.0)
+            b ~ Normal(a, s)
+            y .~ Normal.(b, 1.0)
+        end
+        plan = model(; s = 1.5) | (; b = 0.3, y = [0.1, 0.2])
+        @test sort!(collect(values(bound_value_inputs(plan)))) == [:b, :s]
+        design = bind_data(plan, Dict{Symbol,Any}(:s => 1.5))
+        @test !haskey(entry_data(design; derived = :binding), :b)
+        @test bound_value_inputs(design) == bound_value_inputs(plan)
+        @test given_names(design) == given_names(plan) == [:b, :s, :y]
+    end
+    @testset "ordinary data, computed and frozen values are no keys" begin
+        program = quote
+            centre = sum(x) / length(x)
+            a ~ Normal(0.0, 1.0)
+            y .~ Normal.(a .* (x .- centre), 1.0)
+        end
+        data = (; x = [1.0, 2.0, 6.0], y = [0.1, 0.2, 0.4])
+        lowered(data; kw...) =
+            bind_data(lower_rkppl(program, data; conditioned = (:y,), mod = @__MODULE__, kw...), data)
+        fit = lowered(data)
+        @test haskey(fit.columns, :centre)
+        @test bound_value_inputs(fit) == Dict{Symbol,Symbol}()
+        design = lowered((; x = [5.0]); frozen = frozen_values(fit, (:centre,)))
+        @test design.columns[:centre] == 3.0
+        @test bound_value_inputs(design) == Dict{Symbol,Symbol}()
+    end
+    @testset "a model bound to its data, or with nothing to bind" begin
+        prior = @rkppl begin
+            a ~ Normal(0.0, s)
+        end
+        @test collect(values(bound_value_inputs(prior(; s = 2.0)))) == [:s]
+        @test isempty(bound_value_inputs(@rkppl begin
+            a ~ Normal(0.0, 1.0)
+        end))
+    end
+    # refused: an unbound plan holds no inputs to name
+    unbound = lower_rkppl(quote
+        a ~ Normal(0.0, s)
+        y .~ Normal.(a, 1.0)
+    end, (; s = 2.0, y = [0.1]); conditioned = (:y,), mod = @__MODULE__)
+    @test_throws ContractValidationError bound_value_inputs(unbound)
 end
 
 # Binding stores a missing observation as a number beside a presence mask. The
