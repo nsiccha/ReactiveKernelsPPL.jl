@@ -313,7 +313,7 @@ function _term_plate(plan, statements, term, dependent)
     st === nothing && return nothing
     rhs = st.args[2]
     return Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ?
-        rhs.args[2] : nothing
+        rhs.args[2]::Symbol : nothing
 end
 
 # The plate of a density term (`_term_plate`) when its cells read the array
