@@ -135,15 +135,15 @@ same_gradient(a, b) = isapprox(a, b; rtol = 1e-13)
     @test bytes(reference, g_reference) - bytes(q, g) >= 40 * 12 * 8
 end
 
-# For a dense matrix read from outside an array-valued plate's cells,
+# An array-valued plate's cells read a row of a dense matrix in place too
+# (ReactiveKernels 0.2.79), under `prepare_nonallocating` as in an ordinary
+# `PreparedKernel` (`nonallocating = false`). Under `RK_READONLY_SLICES=0`,
 # `prepare_nonallocating` copies the row into one buffer the cells reuse, which
-# allocates nothing per cell and keeps dense multi-read performance (ReactiveKernels
-# 0.2.24). `RK_READONLY_SLICES=0` runs that same reused-buffer program, while an
-# ordinary `PreparedKernel` (`nonallocating = false`) reads the dense row in place.
-@testset "a vector-valued cell reading a dense row reuses its buffer without per-cell copies" begin
+# allocates nothing per cell, so `reference` is compared by value, not by bytes.
+@testset "a vector-valued cell reads a dense row in place without per-cell copies" begin
     fix = fixture(:channels)
     q, reference = sampler(fix), copying(fix)
-    @test !in_place(q)
+    @test in_place(q)
     @test !in_place(reference)
     u = copy(fix.u)
     @test q(fix.u) == reference(fix.u)
@@ -151,7 +151,7 @@ end
     value, _ = sampler_value_and_gradient!(q, g, fix.u)
     value_reference, _ = sampler_value_and_gradient!(reference, g_reference, fix.u)
     @test value == value_reference
-    @test g == g_reference
+    @test same_gradient(g, g_reference)
     @test fix.u == u
     ordinary(f) = prepare_sampler(f.built, f.bound, f.u; backend = BACKEND, nonallocating = false)
     ord = ordinary(fix)
