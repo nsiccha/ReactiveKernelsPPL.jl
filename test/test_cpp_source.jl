@@ -63,6 +63,34 @@ cpp_toy(; n = 5, K = 3) = CPP_TOY(; x = collect(range(0.1, 2.0; length = n)),
         cpp_source(built, bound; name = :toy_lp)
 end
 
+# A conditioned scalar declaration reads its value through
+# `_conditioned_scalar_value`, the number itself: the data entry of a model
+# that computes something else from its data translates beside it (before, it
+# stopped at `_conditioned_scalar_value` having no C++ translation).
+const CPP_SCALAR_OBSERVED = @rkppl begin
+    mu ~ Normal(0, 1)
+    lnrm = log(sum(cases) / length(cases))
+    near ~ Normal(mu + lnrm, 1.0)
+end
+
+@testset "cpp_source of a built @rkppl program: a conditioned scalar declaration" begin
+    bound = CPP_SCALAR_OBSERVED(; cases = [3.0, 4.0, 5.0]) | (; near = 0.1)
+    built = build_kernel(bound)
+    @test occursin("int scalar_observed_data(const double* rk_cases_data, int64_t rk_cases_size, " *
+        "double rk_near, double* rk_result_data);",
+        cpp_header(built, bound; want = :data, name = :scalar_observed_data))
+    @test entry_data(bound).lnrm ≈ log(4.0)
+    u = [0.3]
+    @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
+        prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    # Alone it computes nothing from its data, so it has no data entry.
+    alone = @rkppl(begin
+        mu ~ Normal(0, 1)
+        near ~ Normal(mu, 1.0)
+    end)() | (; near = 0.1)
+    @test_throws r"computes nothing from its data" cpp_source(build_kernel(alone), alone; want = :data)
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind

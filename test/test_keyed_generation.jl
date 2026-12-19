@@ -480,6 +480,18 @@ end
     @test occursin("not lower triangular", message(() -> upper(Float64[], keys, 1)))
 end
 
+@testset "prepare_generated keeps its docstring" begin
+    # The docs' `[prepare_generated](@ref)` links resolve to it. In 0.2.77 a helper
+    # defined between the docstring and the method took it, and Docs.yml failed.
+    # `Base.Docs.hasdoc` needs Julia 1.11; the module's docstring table does not.
+    documented(name) = haskey(Base.Docs.meta(ReactiveKernelsPPL),
+                              Base.Docs.Binding(ReactiveKernelsPPL, name))
+    @test documented(:prepare_generated)
+    @test occursin("prepare_generated(bound[, names]; keyed = true, retained = ())",
+                   string(Base.Docs.doc(prepare_generated)))
+    @test !documented(:_keyed_only)
+end
+
 @testset "a keyed eachrow entry in C++ agrees with native Julia" begin
     compiler = Sys.which("c++")
     if compiler === nothing

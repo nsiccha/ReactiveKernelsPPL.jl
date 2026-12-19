@@ -81,6 +81,26 @@ The batched call takes one `RetainedRows` for every draw, or a vector of
 them with one per column of `U`. Student-t rows need a keyed Gamma draw,
 so they are refused for now.
 
+## JAX
+
+`jax_source(q)` emits the same draws as a JAX module. `prepare_data(**raw)`
+prepares the data, and `generated(u, given..., **prepared)` returns a dict
+of the draws. `given` holds what the C++ entry takes after its data: the
+keys in `keyed_sites` order, the retained values, rows and columns, and the
+position. `INPUTS` names them, and `KEYED_SITES` lists the sites. The draws
+equal the native query's to rounding:
+
+```@example keyed
+lines = split(string(jax_source(qb)), '\n')
+print(join(filter(startswith(r"INPUTS|KEYED_SITES"), lines), "\n"))
+```
+
+JAX draws only at static lengths: an input's length, a literal or what
+`prepare_data` computes from the data. A draw whose length the program
+computes at run time, such as from a parameter, has no JAX translation.
+`jax_source(q)` refuses it and names the site; the native query and
+`cpp_source(q)` still draw it.
+
 ## C++ and limits
 
 `cpp_source(q; name)` and `cpp_entry(q; name)` give the C++ entry.

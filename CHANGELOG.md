@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.79
+## 0.2.83
 
 This release corrects four cases where a model could silently compute the
 wrong density. Check existing fits that use any of the patterns below.
@@ -90,6 +90,71 @@ wrong density. Check existing fits that use any of the patterns below.
   no longer discards the compiled code that builds models. Its 0.2.62 repairs
   reverse gradients that allocated, or that Enzyme refused, for a plate no
   parameter reaches.
+
+## 0.2.81
+
+`jax_source(q)` emits a JAX module of the keyed generated query `q`.
+`prepare_data(**raw)` prepares the data, and `generated(u, given..., **prepared)`
+returns a dict of the draws, equal to `q`'s to rounding, nested by submodel.
+`given` holds what the C++ entry takes after its data: the keys in
+`keyed_sites` order, each retaining site's values, row map and columns, and
+the position. The constant `KEYED_SITES` lists the sites and their kinds. A
+plate member site of ragged lengths returns its members as the rows of a
+padded matrix, with their lengths under `<site>_lengths`. JAX draws only at a
+static length (an input's length, a literal or what `prepare_data` computes
+from the data): a draw whose length the program computes at run time is
+refused with a `JAXEmissionError` naming its site.
+
+`jax_source(built, plan; have)` cuts the module as `cpp_source(built, plan; have)`
+does. Every function takes the given values after `unconstrained` (and the
+integer state and `chart`), in the order `have` names them, under the Python
+names `INPUTS` lists; `prepare_data` is unchanged. `have` refuses what
+`cpp_source`'s refuses, each by name, with a `[jax]` prefix. Without `have`
+the module is unchanged.
+
+## 0.2.80
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's dotted cell
+latents, `v[i] .~ Normal.(mu[i], 1)`: at each index an array of the shape its
+arguments have there, a vector or a matrix, and a sized declaration
+`v[i][1:n[i]] .~ …`. The data entry computes each index's dimensions, the
+offsets of its block, the packed length and each argument's entries at every
+index, and the sampler takes them. One source serves every number of indices
+and every shape, an index with an empty array and a plate of no indices
+included. Before, `want = :data` stopped at `call to _ppl_cell_latent_dims …
+has no C++ translation` and `want = :sampler` at `unsupported aggregate ABI type
+Any of _rkppl_latent_v_arg1`.
+
+A response observed inside a plate over its own indices
+(`@plate for i in eachindex(y); y[i] ~ …`, or `axes(y, 1)`) translates too: the
+data entry computes the indices binding holds from the response. Before, every
+entry was refused with `the program cannot compute _rkppl_range_y_resp from the
+data in the graph`.
+
+The data entry of a model with a conditioned scalar declaration (`near ~
+Normal(mu, 1)` with `near` given) translates. Before, it stopped at
+`_conditioned_scalar_value` having no C++ translation. A data entry, and so
+`entry_data`, no longer includes a value binding computed that the C ABI does
+not carry, such as a dotted latent's vector of ranges; the sampler computes it.
+
+Still refused with the pinned ReactiveKernels 0.2.52: multivariate slices,
+whose sampler needs ReactiveKernels 0.2.94; a cell `LKJCholesky`, whose `Char`
+ReactiveKernels translates from 0.2.122 (snag `cpp-source-char-39c56240`); a
+cell latent's Julia-callback endpoints; and the data entry of a dotted latent
+whose arguments broadcast together at an index (snag
+`cpp-source-axes-26eb8124`). The guide `cpp-rkppl-cells` shows the new forms.
+
+## 0.2.79
+
+A law family passed in runtime-capture `bindings` keeps its built-in lowering.
+`RKPPLModel(src; mod, bindings=(; Normal=Distributions.Normal))` read
+`y ~ Normal(mu, 1)` as an external law and failed with `sampling RHS Normal
+needs sampling_geometry for parameter use`, and in a captured submodel with
+`unknown distribution ##rkppl_capture_N_LogNormal`. A built-in spelling on the
+right side of `~` or `.~` (the law, a wrapper's or a mixture's components, and
+both arms of `c ? A : B`) now ignores a binding of its name, exactly as it
+ignores the model module's own binding. Everywhere else, including every value
+inside the law and every caller-owned law, `bindings` resolve names as before.
 
 ## 0.2.78
 

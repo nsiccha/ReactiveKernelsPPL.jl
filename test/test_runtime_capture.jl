@@ -1,6 +1,6 @@
 module RuntimeCaptureTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
-using Distributions: Normal, logpdf
+using Distributions: Normal, LogNormal, logpdf
 using Random: Xoshiro
 
 # Deliberate collision. A helper supplied as a value must win without
@@ -436,5 +436,64 @@ end
     end; mod=Provider, bindings=(; helper=times(4.0)))
     r = prepare_generated(n() | (; y=0.7), (:ynew,); keyed=true)(u, (; ynew=5), 2)
     @test r.ynew ≈ 4.0 * u[1] + random_normal(random_fold(5, 2), 0)
+end
+
+@testset "captured law families keep their built-in lowerings" begin
+    # A built-in law spelling is syntax: a module's own binding of the name
+    # is not consulted (rkppl-use §2), and a captured binding is such a
+    # binding (§1). Provider imports no Distributions, so only the spelling
+    # makes `Normal` the built-in law here. Snag `rkppl-captured-b-6dc0de84`.
+    check(() -> RKPPLModel(main; mod=Provider,
+        bindings=(; helper=times(4.0), Normal)), (; y=0.7), 4.0)
+    dotted = quote
+        a ~ Normal(0, 1)
+        mu = helper(a)
+        y .~ Normal.(mu, 1)
+    end
+    for law in (Normal, x -> error("a law spelling consulted its binding"))
+        check(() -> RKPPLModel(dotted; mod=Provider,
+            bindings=(; helper=times(4.0), Normal=law)), (; y=[0.1, 0.4]), 4.0)
+    end
+    # The same values and gradients as the module-visible spellings, inside
+    # a captured submodel, in a child whose caller holds the binding, and in
+    # both arms of a law chosen by a condition.
+    function same_target(captured, reference, data, observed, us)
+        for u in us
+            pc = prepare_sampler(captured(; data...) | observed, u; backend)
+            pr = prepare_sampler(reference(; data...) | observed, u; backend)
+            vc, gc = sampler_value_and_gradient!(pc, similar(u), u)
+            vr, gr = sampler_value_and_gradient!(pr, similar(u), u)
+            @test vc ≈ vr
+            @test gc ≈ gr
+        end
+    end
+    child = :(scale_of(x) = begin
+        rho ~ LogNormal(0, 1)
+        return rho * x
+    end)
+    parent = quote
+        a ~ Normal(0, 1)
+        q ~ scale_of(a)
+        y .~ Normal.(q, 1)
+    end
+    laws = (; LogNormal, Normal)
+    reference = RKPPLModel(parent; mod=Provider,
+        bindings=(; scale_of=RKPPLSubmodel(child; mod=Provider)))
+    own = RKPPLModel(parent; mod=Provider, bindings=(; Normal,
+        scale_of=RKPPLSubmodel(child; mod=Provider, bindings=laws)))
+    callers = RKPPLModel(parent; mod=Provider,
+        bindings=merge(laws, (; scale_of=RKPPLSubmodel(child; mod=Provider))))
+    us = ([0.3, -0.2], [-0.5, 0.4])
+    same_target(own, reference, (;), (; y=[0.1, 0.4]), us)
+    same_target(callers, reference, (;), (; y=[0.1, 0.4]), us)
+    chosen = quote
+        x ~ fam == 1 ? LogNormal(m0, 1) : restricted(Normal(m0, 1), 0, Inf)
+        y .~ Normal.(x, 1.0)
+    end
+    for fam in (0, 1)
+        same_target(RKPPLModel(chosen; mod=Provider, bindings=laws),
+            RKPPLModel(chosen; mod=Provider), (; fam, m0=0.2), (; y=[1.2, 0.7]),
+            ([0.1], [-0.3]))
+    end
 end
 end

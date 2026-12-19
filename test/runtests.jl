@@ -59,6 +59,7 @@ const _PPL_TEST_FILES = (
     "test_host_draw_queries.jl",
     "test_generation.jl",
     "test_keyed_generation.jl",
+    "test_keyed_jax.jl",
     "test_activity_roles.jl",
     "test_contract.jl",
     "test_layout.jl",

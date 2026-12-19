@@ -109,29 +109,10 @@ as in Julia.
 
 ## A joint latent per index
 
-A plate's joint cell latent, one simplex per index, translates from
-ReactiveKernelsPPL 0.2.78:
-
-```julia
-@plate for i in eachindex(y)
-    theta[i] ~ Dirichlet(n, a)       # or Dirichlet(alpha), Dirichlet(alpha[i])
-end
-y .~ Normal.(getindex.(theta, 1), 0.2)
-```
-
-Its coordinates are one packed vector. The data entry computes, once per data
-set, each index's shape, the offsets of the indices' blocks of that vector and
-its length, with the checks binding makes: a negative extent is status 1. The
-sampler takes them, so one source serves every number of indices and every
-shape, a plate of no indices and a simplex of length 1 among them. Each index's
-simplex is Stan's transform of its block, as for `w ~ Dirichlet(alpha)` above.
-Its prior calls `loggamma`, so the sampler needs the Boost headers.
-
-A caller-owned `ParameterGeometry` per index translates when its `constrain`
-and `logjac` endpoints are `@kernel` graphs, which the program composes (see
-`ParameterGeometry`). An entry that calls an endpoint given as a Julia
-callback is refused with a `ContractValidationError` that names the latent;
-`jax_source` translates callbacks.
+From ReactiveKernelsPPL 0.2.78, a plate can draw
+[one simplex per index](cpp-rkppl-cells.md) with `theta[i] ~ Dirichlet(n, a)`,
+and from 0.2.80 [an array per index](cpp-rkppl-cells.md#An-array-per-index)
+and an observation inside its plate.
 
 ## The data entry
 
@@ -246,13 +227,8 @@ kernel's inputs as the fields of one record.
 
 ## What is not translated yet
 
-Each of these refuses with a `ContractValidationError` or a `CppEmissionError`
-that names it: integer parameters, a response with missing entries, a
-definition whose computation reads a function with no C++ translation, and a
-cell latent's geometry with a Julia callback as an endpoint. Dotted cell
-latents (`v[i] .~ Normal.(mu[i], 1)`), multivariate slices per index, a cell
-`LKJCholesky`, and a response observed inside a plate over its own indices
-(`@plate for i in eachindex(y); y[i] ~ …`) have no C++ entry yet; write the
-observation after the plate (`y .~ Normal.(…)`). ReactiveKernelsPPL gives its own operations C++
-translations, as it gives them JAX ones, and adds a missing one when a model
-needs it.
+Integer parameters, responses with missing entries and functions without C++
+translations raise a `ContractValidationError` or `CppEmissionError` naming the
+unsupported operation. See [plate limitations](cpp-rkppl-cells.md#Limitations)
+for cell latents and observations. ReactiveKernelsPPL supplies the C++
+translations for its own operations, as it does for JAX.
