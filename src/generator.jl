@@ -25,7 +25,10 @@ Assembly can include the package's distribution and parameter-transform endpoint
 Direct positional calls over distinct named ports splice the supplied child
 or bind the named Julia function on each build. A Julia function's call may
 also pass numbers, such as `c = f(45.9)`: the number is part of the program,
-so a build over another number gets instructions of its own. A child kernel with computed
+so a build over another number gets instructions of its own. Bind a number that
+changes between builds, such as a fitted constant, as data: with `c = f(loc)`,
+builds over any `loc` of one type share the instructions, also those kept in a
+package image, and their samplers share one preparation. A child kernel with computed
 arguments, including one inside a plate, is described by its ports alone, so
 each build splices the current child without expanding the program again.
 Each plate's cell is prepared once and reused by later builds while the
@@ -112,15 +115,16 @@ _build_kernel_private(plan::StructuralPlan) =
 # (`_with_build_structural_cache`). The plan is validated once: `_kernel_expr`
 # emits the plan this function has just validated.
 function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=true)
-    validate_plan(plan)
+    analysis = public ? plan : _build_analysis_plan(plan)
+    # Only the model's private lowering keeps what a build computes: a caller
+    # can edit its own plan in place between two builds.
+    kept = analysis !== plan
+    kept ? _validate_private_build(analysis) : validate_plan(analysis)
     isbound(plan) || throw(ContractValidationError(
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
-    source = _kernel_expr(plan, layout; validated = true, aliases = ())
-    ordinary = _declare_alternative_producers(source)
-    program = _program_identity(ordinary)
-    aliases = _frozen_aliases(plan)
-    def = isempty(aliases) ? ordinary : _alias_definition(source, aliases)
+    (; source, aliases, def, program) = kept ? _private_build_definitions(analysis, layout) :
+        _build_definitions(analysis, layout)
     # This build generated `program` from `plan`, so the first query of the
     # build need not generate it again to check it (`_check_built_program`).
     _record_checked_program!(plan, program)
@@ -140,6 +144,120 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing, public::Bool=
         _record_alias_build!(spec, source, aliases)
     end
     return (; spec, layout, program)
+end
+
+# The definition a build evaluates and the program it records. A public build
+# keeps the uncut `source` as well, for a binding that freezes other aliases.
+function _build_definitions(plan::StructuralPlan, layout::LayoutTable)
+    source = _kernel_expr(plan, layout; validated = true, aliases = ())
+    ordinary = _declare_alternative_producers(source)
+    program = _program_identity(ordinary)
+    aliases = _frozen_aliases(plan)
+    def = isempty(aliases) ? ordinary : _alias_definition(source, aliases)
+    return (; source, aliases, def, program)
+end
+
+# A private build's definitions are read, never edited or handed out. On the
+# model's private lowering (`_build_analysis_plan`), a binding that answers
+# every read of the generator as an earlier one did takes the definitions that
+# one generated (`_binding_analysis`). Besides the plan, the generator reads
+# this binding's layout, the methods and the bindings of the model's names:
+# each is a recorded fact too. A read of a field of the layout that
+# `_build_layout_reads` does not state is noted, as a read of the binding is.
+function _private_build_definitions(plan::StructuralPlan, layout::LayoutTable)
+    task_local_storage(_BUILD_LAYOUT, layout) do
+        _binding_analysis(plan, (:build_definitions,); same = _same_definitions) do
+            _record_plan_globals(plan)
+            _data_fact(_build_layout_reads, plan)
+            _layout_reads_fixed(layout) || _note_binding_read(:layout)
+            # Only a public build reads the uncut source: keep none.
+            (; _build_definitions(plan, layout)..., source = nothing)
+        end
+    end
+end
+_same_definitions(a, b) = a.aliases == b.aliases &&
+    _same_program(a.program, b.program)
+
+# `validate_plan`, whose structure checks read the binding's column types and
+# sizes but seldom its values. The data checks run for every binding.
+function _validate_private_build(plan::StructuralPlan)
+    _binding_analysis(plan, (:validated_structure,)) do
+        _record_plan_globals(plan)
+        validate_structure(plan)
+        true
+    end
+    isbound(plan) && validate_data(plan)
+    return nothing
+end
+
+# What the generator reads of a layout: its blocks, the named reads and the
+# authored paths. A recorded reader takes the layout of the binding being
+# built, never the one it was recorded with.
+const _BUILD_LAYOUT = :rkppl_build_layout
+function _build_layout_reads(::StructuralPlan)
+    layout = task_local_storage(_BUILD_LAYOUT)::LayoutTable
+    return _ContentFact(Any[layout.packed_total, layout.reads,
+        sort!(Any[k => v for (k, v) in layout.name_paths]; by = first),
+        map(_entry_reads, layout.entries)])
+end
+# A caller's geometry, or bounds given as an array, can change in place: no
+# recorded fact would show it.
+_layout_reads_fixed(layout::LayoutTable) = all(_entry_reads_fixed, layout.entries)
+_entry_reads_fixed(e::LayoutEntry) = !(e.lo isa AbstractArray) && !(e.hi isa AbstractArray) &&
+    e.sampling === nothing && all(_entry_reads_fixed, e.scan_blocks)
+_entry_reads(e::LayoutEntry) = Any[f === :scan_blocks ? map(_entry_reads, e.scan_blocks) :
+    f === :labels ? _entry_label_names(_held_labels(e)) : getfield(e, f)
+    for f in fieldnames(LayoutEntry)]
+_entry_label_names(labels::_IndexedLabels) = Any[labels.name, labels.dims]
+_entry_label_names(labels) = labels
+
+# The methods and module bindings an analysis of `plan` can read. Assigning a
+# global leaves the world age alone on Julia 1.10 and 1.11, so the values are a
+# fact of their own. A value that can change in place (an array, an editable
+# kernel, a closure) has no such fact, and the analysis runs again.
+function _record_plan_globals(plan::StructuralPlan)
+    _data_fact(_ -> _caller_world(), plan)
+    values = _data_fact(_plan_global_values, plan)
+    all(v -> v === nothing || _fixed_global(something(v)), values) ||
+        _note_binding_read(:globals)
+    return nothing
+end
+_fixed_global(x) = isbits(x) || x isa Union{Type,Module,Symbol,String,
+    KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton} ||
+    (x isa Function && Base.issingletontype(typeof(x)))
+
+function _plan_global_values(plan::StructuralPlan)
+    refs = _structural(plan, (:global_refs,); columns = :none, fresh = false) do
+        found = Set{Tuple{Module,Symbol}}()
+        seen = Base.IdSet{Any}()
+        foreach(x -> _collect_global_refs!(found, x, seen), (_structure_fields(plan), plan.assignments))
+        collect(found)
+    end
+    return Any[ReactiveKernels._global_value(mod, name) for (mod, name) in refs]
+end
+_collect_global_refs!(found, x::GlobalRef, seen) = (push!(found, (x.mod, x.name)); nothing)
+_collect_global_refs!(found, x::Expr, seen) = _collect_global_refs!(found, x.args, seen)
+_collect_global_refs!(found, x::QuoteNode, seen) = _collect_global_refs!(found, x.value, seen)
+_collect_global_refs!(found, x::Union{Symbol,Number,String,Nothing,Module,Type,LineNumberNode}, seen) =
+    nothing
+function _collect_global_refs!(found, x::Union{AbstractArray,AbstractSet,AbstractDict,Tuple,NamedTuple}, seen)
+    x isa AbstractArray{<:Union{Symbol,Number,String}} && return nothing
+    if !(x isa Union{Tuple,NamedTuple})
+        x in seen && return nothing
+        push!(seen, x)
+    end
+    foreach(a -> _collect_global_refs!(found, a, seen), x)
+end
+_collect_global_refs!(found, x::Pair, seen) =
+    foreach(a -> _collect_global_refs!(found, a, seen), (x.first, x.second))
+function _collect_global_refs!(found, x::T, seen) where {T}
+    isstructtype(T) && parentmodule(T) === (@__MODULE__) || return nothing
+    x in seen && return nothing
+    push!(seen, x)
+    for f in fieldnames(T)
+        isdefined(x, f) && _collect_global_refs!(found, getfield(x, f), seen)
+    end
+    return nothing
 end
 
 _fresh_build_spec(def, layout) = _register_packed_check!(_eval_declared_kernel_def(def), layout)
@@ -176,12 +294,18 @@ _alias_definition(source, aliases) =
 # program used for comparison cannot be evaluated. Only a public build that
 # can be rebound across an alias cut needs this record. As with the model
 # owner, retain only the last alternate graph, never a binding or its values.
+struct _AliasAlternate
+    aliases::Tuple{Vararg{Symbol}}
+    spec::Any
+    revision::Any
+end
+
 mutable struct _AliasBuild
     const source::Expr
-    const aliases::Tuple
+    const aliases::Tuple{Vararg{Symbol}}
     const revision
     const lock::ReentrantLock
-    alternate::Union{Nothing,NamedTuple}
+    alternate::Union{Nothing,_AliasAlternate}
 end
 const _ALIAS_BUILDS = _WeakIdentityTable{_AliasBuild}()
 
@@ -210,7 +334,7 @@ function _alias_build(built, plan)
             kernel_revision(alt.spec) == alt.revision && return alt.spec
         def = _alias_definition(record.source, aliases)
         graph = Base.invokelatest(_fresh_build_spec, def, built.layout)
-        record.alternate = (; aliases, spec = graph, revision = kernel_revision(graph))
+        record.alternate = _AliasAlternate(aliases, graph, kernel_revision(graph))
         graph
     end
     merge(built, (; spec))
@@ -233,7 +357,22 @@ _build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
     _build_binding(globals, ref, ref.mod, ref.name, _build_literal) ||
+    _build_library_kernel!(globals, ref, ref.mod, ref.name, _build_module) ||
     _build_library_function!(globals, ref)
+
+# A library kernel the program calls, e.g. the simplex transform or the
+# normalizer of a truncated law, is code. `@kernel` binds it non-const and its
+# graph is editable, so each hit compares both the binding and the revision the
+# build was made from (`_staged_binding_current`).
+function _build_library_kernel!(globals, key, mod, name, library_module)
+    library_module(mod) || return false
+    binding = ReactiveKernels._global_value(mod, name)
+    binding !== nothing && something(binding) isa KernelSpec &&
+        any(m -> ReactiveKernels._global_value(m, name) === binding,
+            (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
+    globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
+    return true
+end
 
 # A model's module reaches library functions through its imports: lowered in
 # `M`, `size(X, 2)` calls `M.size`, and with `using LogExpFunctions`,
@@ -413,17 +552,8 @@ function _stage_global!(globals, mod, name)
         globals[key] = binding
         return true
     end
-    if binding !== nothing && something(binding) isa KernelSpec
-        # A library kernel the expansion inlines, e.g. the normalizer of a
-        # truncated law, is code. `@kernel` binds it non-const and its graph is
-        # editable, so each hit compares both the binding and the revision the
-        # staged instructions were expanded from.
-        _stage_module(mod) &&
-            any(m -> ReactiveKernels._global_value(m, name) === binding,
-                (ReactiveKernels, @__MODULE__, DistributionKernelSources)) || return false
-        globals[key] = _StagedKernel(binding, kernel_revision(something(binding)))
-        return true
-    end
+    binding !== nothing && something(binding) isa KernelSpec &&
+        return _build_library_kernel!(globals, key, mod, name, _stage_module)
     if !_stage_module(mod)
         # A named singleton can also be imported from another package. Its
         # defining code is stable. Generated namespaces and closures still
@@ -641,15 +771,21 @@ end
 function _model_build_spec(owner::_ModelBuilds, def, layout; public::Bool = true)
     lock(owner.lock) do
         entry = owner.entry
+        # A private build's reused definition is the very object last compared.
         if !(entry !== nothing && entry.spec.graph.version == entry.version &&
-             entry.packed_total === layout.packed_total && _same_program(entry.definition, def) &&
-             all(p -> ReactiveKernels._global_value(p.first.mod, p.first.name) === p.second,
+             entry.packed_total === layout.packed_total &&
+             (entry.reused === def || _same_program(entry.definition, def)) &&
+             all(p -> _staged_binding_current((p.first.mod, p.first.name), p.second),
                  entry.globals))
             globals = Dict{GlobalRef,Any}()
-            _build_source!(globals, def) || return _fresh_build_spec(def, layout)
-            spec = _fresh_build_spec(def, layout)
             definition = ReactiveKernels._deepcopy_code(def, IdDict())
-            entry = _ModelBuildEntry(definition, globals, layout.packed_total, spec, spec.graph.version,
+            # A private build's definition may serve later builds too, so
+            # evaluation gets its own copy.
+            source = public ? def : ReactiveKernels._deepcopy_code(def, IdDict())
+            _build_source!(globals, def) || return _fresh_build_spec(source, layout)
+            spec = _fresh_build_spec(source, layout)
+            entry = _ModelBuildEntry(definition, public ? nothing : def, globals,
+                layout.packed_total, spec, spec.graph.version,
                 WeakKeyDict{Graph,Tuple{Int,Dict{Symbol,Value}}}())
             owner.entry = entry
         end
@@ -794,8 +930,15 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     append!(stmts, _log_jacobian_statements(plan, layout; density_sites))
     push!(stmts, :(posterior::Float64 = prior + likelihood + log_jacobian))
     push!(stmts, :(return posterior))
+    body = Expr(:block, stmts...)
+    if plan.draw_source !== nothing && !isempty(plan.draw_source.bindings)
+        for (port, value) in pairs(_capture_arguments(plan))
+            push!(args, Expr(:(::), port, Core.Typeof(value)))
+        end
+        body = _capture_reads(body)
+    end
     sig = Expr(:call, name, args...)
-    return Expr(:(=), sig, Expr(:block, stmts...))
+    return Expr(:(=), sig, body)
 end
 
 # A generated kernel is read in order, as a Julia function body is. A
@@ -894,6 +1037,9 @@ function _program_identity(def)
         get!(() -> Symbol("##", length(names) + 1), names, x) : x
     rename(x::Union{Module,GlobalRef}) = owner(x)
     rename(x::QuoteNode) = QuoteNode(quoted(x.value))
+    # A spliced child is part of the mathematical program. Snapshot its
+    # revision so mutating the graph cannot change an earlier comparison key.
+    rename(x::KernelSpec) = kernel_revision(x)
     rename(x::Expr) = Expr(x.head, Any[rename(a) for a in x.args]...)
     rename(x) = x
     return rename(def)
@@ -1325,10 +1471,10 @@ end
 # column `g`, optionally shifted to address a leading zero coefficient.
 function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
     indices = Dict{Symbol,_OS.ValueInfo}()
-    for (name, idx) in plan.columns
-        idx isa Vector{<:Integer} && !(eltype(idx) <: Bool) &&
-            axes(idx, 1) == Base.OneTo(length(idx)) || continue
-        indices[name] = _OS.value_info(idx)
+    for name in _column_names(plan)
+        T = _column_type(plan, name)
+        T <: Vector{<:Integer} && !(eltype(T) <: Bool) || continue
+        indices[name] = _column_metadata(plan, name)
     end
     for st in stmts
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
@@ -1337,9 +1483,10 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
         Meta.isexpr(rhs, :call) && length(rhs.args) in (3, 4) &&
             rhs.args[1] === :_declared_codes &&
             !_symbol_in(rhs.args[1], bound_names) && rhs.args[2] isa Symbol || continue
-        column = get(plan.columns, rhs.args[2], nothing)
-        column isa AbstractVector || continue
-        indices[name] = _OS.vector_info(Int, length(column))
+        column = rhs.args[2]
+        _column_type(plan, column) <: AbstractVector || continue
+        indices[name] = _OS.vector_info(Int, _data_fact(
+            plan -> length(plan.columns[column]), plan, (:column_length, column)))
     end
     return indices
 end
@@ -1352,7 +1499,7 @@ _compiler_value_name(name::Symbol) =
 function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
     stmts = def.args[2].args
     values = Dict{Symbol,_PointwiseValue}()
-    bound_names = Set{Symbol}(keys(plan.columns))
+    bound_names = Set{Symbol}(_column_names(plan))
     for st in stmts
         Meta.isexpr(st, :(=), 2) || continue
         lhs = st.args[1]
@@ -1374,8 +1521,8 @@ function _pointwise_arithmetic_plates(plan::StructuralPlan, def::Expr)
         values[name] = state
     end
     columns = Dict{Tuple{Symbol,Int},Symbol}()
-    for (name, value) in plan.columns
-        values[name] = _PointwiseValue(_OS.value_info(value), false)
+    for name in _column_names(plan)
+        values[name] = _PointwiseValue(_column_metadata(plan, name), false)
     end
     for st in stmts
         Meta.isexpr(st, :(=), 2) || continue
@@ -1503,8 +1650,7 @@ function _affine_coefficient_statements(plan::StructuralPlan, layout::LayoutTabl
     stmts = Expr[]
     for p in plan.predictors
         _parameter_terms(p) && !_has_factor_terms(p) || continue
-        shape = design_shape(p, plan.columns; levelmaps = plan.levelmaps,
-            matrices = plan.matrices)
+        shape = _bound_design_shape(plan, p)
         chunks = Any[]
         scalar_chunks = Any[]
         legacy_offset = 0
@@ -1632,8 +1778,25 @@ function _coef_reassembly_statements(plan::StructuralPlan, layout::LayoutTable)
     return stmts
 end
 
+# The definition `name = ex` as the presence of its observations guards it, and
+# whether a guarded one reads only bound values. Which entries are present is
+# data, so the outcome is a fact of the binding (`_binding_analysis`).
+function _guarded_observation_argument(name::Symbol, ex, plan::StructuralPlan)
+    _is_observation_argument(name, ex, plan) || return ex, false
+    guarded = _data_fact(plan) do plan
+        cell = _guard_missing_observation_argument(name, ex, plan, plan.columns)
+        cell === ex ? nothing :
+            _ContentFact((cell, _guarded_argument_is_bound(cell, plan.columns)))
+    end
+    guarded === nothing && return ex, false
+    cell, bound = guarded.value
+    return deepcopy(cell), bound
+end
+
+# The columns in the program's order, for what their types alone decide
+# (`_data_arg`).
 _ordered_columns(plan::StructuralPlan) =
-    sort!(collect(plan.columns); by = first)
+    sort!(collect(getfield(plan, :columns)); by = first)
 
 # The element type and rank come from the column's type parameters, so this
 # compiles no generic `eltype`/`ndims` call that other packages' array methods
@@ -1886,14 +2049,13 @@ function _assignment_statements(plan::StructuralPlan;
     # Binding supplies cached data definitions (including reduced scales) as
     # arguments. Keep their producers too: a query can cut at a cached result
     # or compute it from its inputs without rebuilding the model.
-    dataonly = Set{Symbol}(keys(plan.columns))
+    dataonly = Set{Symbol}(_column_names(plan))
     order = Symbol[]
     rewritten = Dict{Symbol,Any}()
     for name in topological_order(plan)
         haskey(by_name, name) || continue
-        ex = _guard_missing_observation_argument(name, by_name[name].expr, plan, plan.columns)
-        ex === by_name[name].expr || !_guarded_argument_is_bound(ex, plan.columns) ||
-            (ex = _concrete_guarded_argument(ex))
+        ex, bound = _guarded_observation_argument(name, by_name[name].expr, plan)
+        bound && (ex = _concrete_guarded_argument(ex))
         ex = _selected_elementwise_plate(ex, plan)
         push!(order, name)
         rewritten[name] = _bound_extent_indices(name,
@@ -2010,8 +2172,8 @@ end
 
 function _called_kernel_spec(rhs::Expr)
     head = rhs.args[1]
-    head isa GlobalRef && isdefined(head.mod, head.name) || return nothing
-    value = getglobal(head.mod, head.name)
+    head isa _CapturedRef || head isa GlobalRef && isdefined(head.mod, head.name) || return nothing
+    value = _binding_value(head)
     return value isa KernelSpec ? value : nothing
 end
 
@@ -2205,8 +2367,7 @@ end
 function _predictor_statements(plan::StructuralPlan)
     stmts = Expr[]
     for pred in plan.predictors
-        shape = design_shape(pred, plan.columns; levelmaps = plan.levelmaps,
-            matrices = plan.matrices)
+        shape = _bound_design_shape(plan, pred)
         lp = pred.name
         if _scalar_column_plate_eligible(plan, pred, shape)
             coef = _affine_block_name(pred)
@@ -2416,7 +2577,7 @@ function _composed_rewrite(node, subs::Vector{Symbol}, plan::StructuralPlan,
         pred::Symbol)
     if _is_plate_column_expr(node)
         original = node
-        node = _guard_missing_observation_argument(pred, node, plan, plan.columns)
+        node, _ = _guarded_observation_argument(pred, node, plan)
         lifted = _selected_elementwise_plate(node, plan)
         lifted === node || return _value_math_rewrite(lifted)
         value = Expr(:do, Expr(:call, :plate, node.args[1].args[2:end]...),
@@ -2515,10 +2676,8 @@ end
 # entire plate an input to a separate recipe and force every row to run.
 function _authored_plate_result(ex)
     Meta.isexpr(ex, :call) || return false
-    fn = ex.args[1]
-    fn isa GlobalRef && isdefined(fn.mod, fn.name) || return false
-    spec = getfield(fn.mod, fn.name)
-    spec isa KernelSpec || return false
+    spec = _called_kernel_spec(ex)
+    spec === nothing && return false
     wants = outputs(spec)
     length(wants) == 1 || return false
     graph = kernel_graph(spec)
@@ -2763,7 +2922,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         # Presence is bound data beside the owned observation
         # (`_prepare_missing_external_observation!`), selected as it is.
         present = _observed_mask_name(p.name)
-        if !haskey(plan.columns, present)
+        if !_has_column(plan, present)
             present = nothing
         elseif observation !== p.name
             mask = present
@@ -2855,7 +3014,7 @@ end
 
 # The inverse link a definition's value is, by the head of its call.
 _definition_link_of(head::Symbol) = get(_AUXILIARY_LINKS, head, nothing)
-function _definition_link_of(head::GlobalRef)
+function _definition_link_of(head::_SourceRef)
     head == GlobalRef(PPLGeneratedModels, :_ppl_logistic) && return LogitLink
     name = _inverse_link_head(head)
     return name === nothing ? nothing : _AUXILIARY_LINKS[name]
@@ -2891,8 +3050,12 @@ function _linked_natural_value(plan::StructuralPlan, use::ScalePredictorRef, lan
     return name === nothing ? _inverse_link_expr(use.link, lane) : name
 end
 
+# `named`: a link-space scale reads the natural value the model names for it
+# (`_linked_natural_value`). That name holds the whole model's value, so a
+# dotted cell, whose fields read the index's own lanes, writes the inverse link
+# over the lane instead (`_cell_broadcast_stmts`; snag observations-que-b71ec114).
 function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
-        rs::Vector{Expr})
+        rs::Vector{Expr}; named::Bool = true)
     law = _location_scale_law(r.family)
     if law === nothing
         i = findlast(st -> _assigned_name(st) === _observation_argument_node(r), rs)
@@ -2910,7 +3073,8 @@ function _observation_argument_inputs(r::LikelihoodSpec, plan::StructuralPlan,
     if r.scale isa ScalePredictorRef
         graph = getglobal(law.binding.mod, law.binding.name)
         port = _law_coordinate(graph, :scale, r.scale.link)
-        port === :scale || (scale = _linked_natural_value(plan, r.scale, scale))
+        port === :scale || (scale = named ? _linked_natural_value(plan, r.scale, scale) :
+            _inverse_link_expr(r.scale.link, scale))
     end
     arguments = Pair{Symbol,Any}[:location => deepcopy(inputs[2]), :scale => scale]
     n = 2 + !(r.scale isa Real) + (r.nu !== nothing && !(r.nu isa Real))
@@ -2952,7 +3116,7 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # The response's predictor nodes lie on its observation axis, here the
     # indices.
     pointstmts, pointvalue = _ordinal_pointwise_stmts(r, plan; grouped = true)
-    arguments = _observation_argument_inputs(r, plan, stmts)
+    arguments = _observation_argument_inputs(r, plan, stmts; named = false)
     # The flat tuple is rebuilt below from each parameter's group shape.
     stmts = filter(st -> _assigned_name(st) !== _observation_argument_node(r), stmts)
     return _cell_broadcast_group(plan, r.response, _lik_name(r.label), _pw_name(r.label),
@@ -3195,7 +3359,9 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         # copy per index.
         arguments = Pair{Symbol,Any}[field =>
             deepcopy(_hsubst(value, numbers; shadow = true)) for (field, value) in arguments]
-        grouped(x) = x isa Symbol && x in argument_pergroup
+        # A field is per index when its value reads a per-index value: a
+        # lane, or an expression over one (a scale's inverse link).
+        grouped(x) = !isdisjoint(_statement_value_reads!(Set{Symbol}(), x), argument_pergroup)
         append!(result, shared_argument_pre)
         groupfields = filter(p -> grouped(last(p)), arguments)
         if !isempty(groupfields)
@@ -3287,7 +3453,7 @@ function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
     column === nothing && return nothing
     index, shared = column
     reads = _statement_value_reads!(Set{Symbol}(), shared)
-    index in reads && return nothing
+    _symbol_in(index, reads) && return nothing
     isdisjoint(reads, pergroup) || return nothing
     _proven_scalar(plan, shared) || return nothing
     return deepcopy(shared)
@@ -3546,17 +3712,10 @@ function _row_operands(r, location)
     return rows
 end
 
-# A vector's own one-dimensional index set selects it unchanged. A loop
-# also indexes its operands: only omit that selection if each one is shared
-# or was already computed on this very iterator. This proof survives rebinding
-# at different lengths; matrix slices and foreign iterators keep their gather.
+# A loop also indexes its operands. Omit that selection only if each operand
+# is shared or can be used directly on this iterator.
 function _whole_response_range(plan, r)
-    Meta.isexpr(r.range, :ref, 2) || return false
-    y = get(plan.columns, r.response, nothing)
-    y isa AbstractVector && axes(y, 1) isa Base.OneTo || return false
-    index = r.range.args[2]
-    (index === :(:) || index == Expr(:call, :eachindex, r.response) ||
-        index == Expr(:call, :axes, r.response, 1)) || return false
+    _full_vector_axis(plan, r) || return false
     r.response in plan.indexed_observations || return true
     _categorical_logit_slices(r) && return false
     return all(_indexed_row_operands(r, plan)) do value
@@ -3676,7 +3835,7 @@ end
 # Full response axes and all model declarations remain intact.
 function _mask_response_stmts(r, plan, stmts)
     mask = _observed_mask_name(r.response)
-    haskey(plan.columns, mask) || return stmts
+    _has_column(plan, mask) || return stmts
     pre = Expr[]
     if r.range isa Expr
         selected = Symbol(:_ppl_present_range_, r.label)
@@ -4049,7 +4208,7 @@ end
 
 function _mixture_graph_component_call(component, inputs, y)
     args = component.args
-    ports = Any[value isa Number || value isa GlobalRef || value isa QuoteNode ? value :
+    ports = Any[value isa Number || value isa _SourceRef || value isa QuoteNode ? value :
         _thread_ref!(inputs, value) for value in _external_arguments(args)]
     keywords = _external_cell_keywords!(inputs, args)
     if component.builtin !== nothing
@@ -4634,7 +4793,12 @@ _is_plate_do(ex) = Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) &&
 
 _name_plate_cells(x, aliases) = x
 function _name_plate_cells(ex::Expr, aliases)
-    ex = Expr(ex.head, Any[_name_plate_cells(a, aliases) for a in ex.args]...)
+    args = ex.args
+    ex = Expr(ex.head)
+    resize!(ex.args, length(args))
+    for i in eachindex(args)
+        ex.args[i] = _name_plate_cells(args[i], aliases)
+    end
     _is_plate_do(ex) || return ex
     return _name_plate_cell(ex, (p, input) ->
         _cell_argument_name(input isa Symbol ? get(aliases, input, input) : input))
@@ -4654,7 +4818,7 @@ function _elide_named_location_aliases(plan::StructuralPlan, def::Expr)
         value === nothing || (aliases[pred.name] = value)
     end
     isempty(aliases) && return def
-    defined = Set{Symbol}(keys(plan.columns))
+    defined = Set{Symbol}(_column_names(plan))
     active = Dict{Symbol,Any}()
     stmts = Any[]
     for st in def.args[2].args
@@ -4761,12 +4925,11 @@ function _plate_sum_stmts(pointwise::Symbol, node::Symbol, inputs::Vector{Any},
     return Expr[:($pointwise = $doex), :($node::Float64 = sum($pointwise))]
 end
 
-# C++ entries take the folded normalizers as named inputs in sorted order
-# (`_entry_normalizers`). Preserve the published binomial-coefficient field
-# for exactly the inputs that previously used a whole-vector reduction.
+# C++ entries prepare these data-only normalizer sums once per data set through
+# `ReactiveKernels.cpp_data_split`. Preserve the published binomial-coefficient
+# field for exactly the inputs that previously used a whole-vector reduction.
 _normalizer_name(label) = Symbol(:_ppl_lnorm_, label)
 _lchoose_name(label) = Symbol(:_ppl_lchoose_, label)
-_normalizer_names(label) = (_normalizer_name(label), _lchoose_name(label))
 
 # Called only for split likelihoods. A scalar trial count or one per row,
 # with a matching vector of logits, used the lchoose field. A singleton
@@ -5012,8 +5175,8 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     end
     endpoint(method, value) = Expr(:call,
         Expr(:., object, QuoteNode(method)), port(value))
-    observations = get(plan.columns, r.response, nothing)
-    if r.weights === nothing && r.evidence.kind === :none && observations isa AbstractArray &&
+    observations = _column_type(plan, r.response)
+    if r.weights === nothing && r.evidence.kind === :none && observations <: AbstractArray &&
             observation_logdensity_split(getglobal(ref.mod, ref.name), eltype(observations))
         density = method -> :($valid ? $(endpoint(method, yv)) : -Inf)
         normalizer = Expr(:call, Expr(:., :($ctor(;)), QuoteNode(:lognormalizer)),
@@ -6273,8 +6436,7 @@ function _parameter_prior_input(ps, plan, layout)
     names = [p.name for p in ps]
     for pred in plan.predictors
         _has_factor_terms(pred) && continue
-        shape = design_shape(pred, plan.columns; levelmaps = plan.levelmaps,
-            matrices = plan.matrices)
+        shape = _bound_design_shape(plan, pred)
         terms = [t for (t, b) in zip(pred.terms, shape.blocks) if b.width > 0]
         all(t -> _parameter_term(t) && t.options.sign == 1, terms) || continue
         length(terms) == length(names) &&
@@ -6401,8 +6563,7 @@ function _prior_statements(plan::StructuralPlan, layout::LayoutTable;
     terms = Any[]
     for pred in plan.predictors
         pred = _legacy_predictor(pred)
-        shape = design_shape(pred, plan.columns; levelmaps = plan.levelmaps,
-            matrices = plan.matrices)
+        shape = _bound_design_shape(plan, pred)
         shape.width == 0 && continue
         node = Symbol(:_ppl_prior_, pred.name)
         pw = Symbol(:_ppl_pw_prior_, pred.name)
@@ -6594,7 +6755,7 @@ function _vector_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
     pre = Expr[]
     corr = _support_correction(family, threaded_support, argvals; pre, stem = name,
         open_bounds)
-    corr === nothing || (cell = :($cell + $corr))
+    cell = _normalized_density(cell, corr)
     if conditioned || get(SAMPLED_SUPPORT, family, nothing) === :integer
         cell = _conditioned_support_guard(tv, threaded_support,
             isempty(pre) ? cell : Expr(:block, pre..., cell))
@@ -6768,6 +6929,23 @@ function _support_correction(family::Symbol, ov::SupportOverride, argvals;
     return :(log(2))  # :positive half
 end
 
+# A law's log density `base` plus its support correction `corr` (from
+# `_support_correction`, or minus an observation's truncation mass). Where the
+# law already rejects the point, `base == -Inf`, the sum is `-Inf` and the
+# correction is not evaluated: a lazy branch, so neither the value nor the
+# derivative reads it. That is the case at a parameter outside the law's
+# domain, which DistributionKernels answers with `-Inf` and a zero slope while
+# its tails, and so the mass, keep their standalone behaviour there: a
+# `DomainError`, or a zero mass whose `-Inf + Inf` is `NaN` (decision
+# `0ltkp6f`). A constant correction (a half prior's `log(2)`) reads no tail.
+function _normalized_density(base, corr)
+    corr === nothing && return base
+    (corr isa Real || corr == :(log(2))) && return :($base + $corr)
+    density = ReactiveKernels._kernel_gensym(:_ppl_law_logdensity)
+    return Expr(:block, :($density = $base),
+        :($density == -Inf ? -Inf : $density + $corr))
+end
+
 # One normalized scalar prior body, shared by parameter and hyper-prior slots.
 function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], conditioned = false,
         float64_args = ())
@@ -6791,7 +6969,7 @@ function _sampled_prior_expr(p::SampledParameter; pre::Vector{Expr} = Expr[], co
     guarded = conditioned || _integer_parameter(p)
     local_pre = guarded ? Expr[] : pre
     corr = _support_correction(p.family, p.support_override, argvals; pre = local_pre, stem = p.name)
-    rhs = corr === nothing ? base : :($base + $corr)
+    rhs = _normalized_density(base, corr)
     return guarded ? _conditioned_support_guard(p.name, p.support_override,
         isempty(local_pre) ? rhs : Expr(:block, local_pre..., rhs)) : rhs
 end
@@ -7005,7 +7183,7 @@ function _scan_density!(pre::Vector{Expr}, st, translate, x, stem::Symbol)
         (st.support[1], map(translate, Base.tail(st.support))...) : st.support
     base = _family_logpdf_expr(st.family, args, x)
     corr = _support_correction(st.family, support, args; pre, stem)
-    return corr === nothing ? base : :($base + $corr)
+    return _normalized_density(base, corr)
 end
 
 # The model values a scan's seeds and steps may read by name: parameters,

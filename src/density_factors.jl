@@ -755,10 +755,15 @@ A selection takes the union of its events' supports, including hyperparameters
 and transform inputs. Use [`factor_coordinates`](@ref) for ownership.
 
 The compiler follows bound indices and both branch arms. A Julia function
-that receives a view of a cell's coordinates may read any of them, so the
-support can include the whole block even when a caller's `logjac` returns a
-constant without indexing the view. `u0` supplies only an exemplar. A zero
-value or derivative there does not rule out a read at another point.
+that receives a view of a cell's coordinates adds none of them when it
+provably never uses that argument, also through a forwarding wrapper whose
+target the binding fixes. A caller's `logjac` that returns a constant
+therefore contributes only the values passed beside the view. Otherwise the
+whole block counts: when the function indexes or copies the view, reads it
+in either branch arm, even one that is never taken, or is chosen by dispatch
+at run time, and for Base, Core or generated callees. `u0` supplies only an
+exemplar. A zero value or derivative there does not rule out a read at
+another point.
 """
 function factor_support(s::FactorSelection; u0 = nothing)
     c = s.catalogue
@@ -801,6 +806,7 @@ end
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selection::FactorSelection, backend, exemplars...; on_error = nothing,
         locality = :error, coordinates = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     plan = _factor_integer_plan(built, plan, selection.catalogue)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
@@ -831,6 +837,7 @@ Single-selection calls retain their bound-program validation.
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         selections::AbstractVector{<:FactorSelection}, backend, exemplars...;
         on_error = nothing, locality = :error, coordinates = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     isempty(exemplars) && throw(ArgumentError("prepare_query_ad needs a packed exemplar"))
     u0 = _query_exemplar(built.layout, last(exemplars))

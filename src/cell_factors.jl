@@ -53,6 +53,7 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
     _check_built_program(built, plan)
     _refuse_absent_cells(plan, (observation,))
     spec, want = _cell_query_spec(built, plan, (observation,); locality)
+    spec = _without_whole_selections(spec, plan, observation)
     have = (_query_have(plan)..., _CELL_PORT)
     rule = _query_partition_rule(plan, built.layout, partitioned, nothing)
     parts = _query_shared_parts(spec, plan, have, want, rule, (_CELL_PORT,), on_error)
@@ -115,6 +116,35 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
     end
     CellFactors(factors.spec, plan, built.layout, observation, want, reductions, enclosing,
                 on_error, locality, shared, exemplar)
+end
+
+# A loop over the response's indices reads an earlier plate's `loc[i]` through a
+# selection of `loc`'s cells, since `loc` may have others (`_whole_response_range`).
+# Factors are prepared for one binding. Where its data show that the selection
+# takes every cell of `loc` in order, it is `loc` itself, and the plate that
+# computes `loc` composes into the observation's cell with the sums it holds.
+function _without_whole_selections(spec, plan::StructuralPlan, observation::Symbol)
+    RK = ReactiveKernels
+    i = findfirst(r -> r.response === observation && r.range isa Expr, plan.responses)
+    i === nothing && return spec
+    indices = _response_range_indices(plan, plan.responses[i])
+    position = Symbol(:_ppl_range_indices_, plan.responses[i].label)
+    whole = filter(spec.graph.recipes) do r
+        Meta.isexpr(r.source, :call, 3) && length(r.outputs) == 1 &&
+            _is_named_callee(r.source.args[1], :_ppl_range_values) &&
+            r.source.args[3] === position || return false
+        value = r.source.args[2]
+        value isa Symbol && haskey(spec.ports, value) || return false
+        axes = _value_axes(plan, value; data_axes = true)
+        axes !== nothing && length(axes) == 1 && only(axes) isa Int &&
+            indices == Base.OneTo(only(axes))
+    end
+    isempty(whole) && return spec
+    spec = RK._copy_cell_factor_spec(spec; omit = Set(only(r.outputs).id for r in whole))
+    for r in whole
+        RK._kernel_alias!(spec.graph, only(r.outputs), spec[r.source.args[2]], identity, 0.0)
+    end
+    return spec
 end
 
 struct CellFactors{S,P,L,R,N,E,C,H}
@@ -303,6 +333,7 @@ at preparation and always form a vector, including a single reduction.
 function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int}, backend, exemplars...;
         cell0::Int = 1, term0::Int = 1)
+    _check_gradient_backend(:prepare_cell_factor_ad, backend)
     _check_compact_cell_indices(base0, indices0, indices0, f.layout.total)
     _check_cell_local_selection(f.shared, indices0)
     shared_values = Base.invokelatest(_refresh_cell_shared!, f.shared, base0)
@@ -331,10 +362,10 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
                     (base0, active0, slots, cell0, term0)
     have = outer ?
         (:_ppl_cell_base, :_ppl_cell_sums, :_ppl_cell_active, :_ppl_cell_slots,
-         _query_columns(f.plan)..., _frozen_graph_names(f.plan)..., _CELL_PORT,
+         _query_bound_names(f.plan)..., _CELL_PORT,
          _cell_frontier_names(f.shared)...) :
         (:_ppl_cell_base, :_ppl_cell_active, :_ppl_cell_slots,
-         _query_columns(f.plan)..., _frozen_graph_names(f.plan)..., _CELL_PORT, :_ppl_cell_term,
+         _query_bound_names(f.plan)..., _CELL_PORT, :_ppl_cell_term,
          _cell_frontier_names(f.shared)...)
     kernel = Base.invokelatest(_prepare_cached, f.plan, spec; have, want, bound = _cell_factor_bound(f),
                               on_error = f.on_error, exemplars = (point..., shared_values...))

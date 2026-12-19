@@ -114,7 +114,10 @@ function _evidence_cell(::Val{:truncated}, base, y, lo, hi, cdf, ccdf, discrete;
         logcdf=b -> _evidence_logtail(cdf(b)), logccdf=b -> _evidence_logtail(ccdf(b)))
     below = lo === nothing ? nothing : _evidence_below(lo, discrete)
     at = hi === nothing ? nothing : _evidence_at(hi, discrete)
-    result = :($base - $(_evidence_open_logmass(logcdf, logccdf, lo, below, hi, at)))
+    # Where the law rejects the observation's parameters, `-Inf` without the
+    # mass, whose tails would throw or give NaN there (`_normalized_density`).
+    result = _normalized_density(base,
+        :(-$(_evidence_open_logmass(logcdf, logccdf, lo, below, hi, at))))
     return _evidence_window(result, y, lo, hi)
 end
 

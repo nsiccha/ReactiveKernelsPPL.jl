@@ -71,6 +71,30 @@ function gaussian_filter(;phi=0.8,q=0.3,r=0.5)
     prepare_filter(model;model_id="lg",parameters=(;phi,q,r))
 end
 
+function prepare_and_start_filter()
+    before = Base.get_world_counter()
+    target = gaussian_filter()
+    rebuilt = gaussian_filter()
+    @test Base.get_world_counter() == before
+    @test typeof(rebuilt.advance) === typeof(target.advance)
+
+    initial = initialize_filter(target; rng=Xoshiro(42), particles=8)
+    observation = (; y=0.2)
+    carry, score = @inferred target.advance(copy(initial.rng), initial.carries[1],
+        target.parameters, target.data, (;), observation, 1, target.operations, (;), (;))
+    @test carry.h[1] == rand(copy(initial.rng), Normal())
+    @test score ≈ logpdf(Normal(carry.h[1], target.parameters.r), observation.y)
+    @test carry.h !== initial.carries[1].h
+    started = filter_step(initial, observation)
+    restored = resume_filter(rebuilt, roundtrip_filter(filter_checkpoint(started)))
+    @test filter_checkpoint(filter_step(restored, observation)) ==
+          filter_checkpoint(filter_step(started, observation))
+end
+
+@testset "Prepared filter runs in the caller's world" begin
+    prepare_and_start_filter()
+end
+
 function kalman_reference(y;phi=0.8,q=0.3,r=0.5)
     m,v=0.0,1.0
     means,vars,scores=Float64[],Float64[],Float64[]
@@ -172,6 +196,11 @@ end
     target=prepare_filter(model;model_id="groups",parameters=(;gain=0.5),groups=(;g=1:3),
         data=(;g=zeros(1000)))
     @test isempty(target.data) # a loop binder does not retain a same-named training column
+    larger=prepare_filter(model;model_id="groups",parameters=(;gain=0.25),groups=(;g=1:32))
+    @test typeof(larger.advance) === typeof(target.advance)
+    expanded=initialize_filter(larger;rng=Xoshiro(1),particles=2)
+    @test filter_step(expanded,(;y=zeros(32));groups=(;g=[32])).predictive_logscore ≈
+          logpdf(Normal(8.0,0.5),0.0)
     s=initialize_filter(target;rng=Xoshiro(1),particles=8)
     s=filter_step(s,(;y=[0.5,1.0,1.5]))
     @test s.group_times.g == [1,1,1]
@@ -320,7 +349,7 @@ end
     frozen=frozen_values(bound,(:center,))
     target=prepare_filter(model;model_id="provider",parameters=(;gain=0.6),inputs=(:x,),
         frozen,data=(;obs_scale=0.5))
-    @test Base.invokelatest(inferred_filter_transition,target,target.prototype,(;x=0.2),(;y=0.1)) isa Tuple
+    @test inferred_filter_transition(target,target.prototype,(;x=0.2),(;y=0.1)) isa Tuple
     @test !haskey(target.data,:x_fit)
     frombound=prepare_filter(model,bound;model_id="provider",parameters=(;gain=0.6),inputs=(:x,),frozen)
     @test frombound.data==target.data
@@ -370,7 +399,7 @@ end
     target=prepare_filter(model,bound;model_id="design",parameters=pars,inputs=(:x,),frozen)
     @test Set(keys(target.data))==Set((:center,:spread))
     @test isempty(target.prototype)
-    @test Base.invokelatest(inferred_filter_transition,target,target.prototype,(;x=0.2),(;y=0.1)) isa Tuple
+    @test inferred_filter_transition(target,target.prototype,(;x=0.2),(;y=0.1)) isa Tuple
     s=initialize_filter(target;rng=Xoshiro(13),particles=4)
     for i in eachindex(x)
         s=filter_step(s,(;y=y[i]);inputs=(;x=x[i]))
@@ -407,9 +436,9 @@ end
     @test !haskey(target.data,:y_cell_input_y)
     @test !haskey(target.data,:y)
     @test !haskey(target.data,:T)
-    @test Base.invokelatest(inferred_filter_transition,target,target.prototype,(;),(;y=[0.1,0.2]);
+    @test inferred_filter_transition(target,target.prototype,(;),(;y=[0.1,0.2]);
         times=(;i=[0,0]),active=(;i=[1,2])) isa Tuple
-    @test Base.invokelatest(inferred_filter_transition,target,target.prototype,(;),(;);
+    @test inferred_filter_transition(target,target.prototype,(;),(;);
         times=(;i=[0,0]),active=(;i=Int[]))==(target.prototype,0.0)
     s=initialize_filter(target;rng=Xoshiro(37),particles=8192,history_limit=2)
     means=zeros(2); variances=zeros(2); counts=zeros(Int,2)

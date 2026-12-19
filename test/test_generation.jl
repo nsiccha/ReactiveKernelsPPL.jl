@@ -512,6 +512,30 @@ end
     @test_throws "normalized conditional" prepare_prior(flat())
 end
 
+@testset "selecting a coefficient upstream of a joint response" begin
+    model = quote
+        a ~ Normal(0, 1)
+        mu = a .+ x
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu, x)), Ref(F))
+        residual = y2 .- x
+    end
+    data = (; x = [0.5, 1.0], F = [1.0 0.0; 0.2 1.0])
+    bound = bind_data(lower_rkppl(model, data; conditioned=()), data)
+    expected = rand(Xoshiro(11), Normal())
+    @test prepare_generated(bound, (:a,))((;), Xoshiro(11)) == (; a=expected)
+    q = prepare_generated(bound, (:mu,); with_logdensity=true)
+    draw = q((;), Xoshiro(11))
+    @test draw.values == (; mu=expected .+ data.x)
+    @test draw.logdensity ≈ logpdf(Normal(), expected)
+
+    # Neither column has an individual draw law. A request that reaches one
+    # must report it as a sampled site, even when only a definition reads it.
+    @test_throws "site `y1` needs an explicit sampling declaration" prepare_generated(bound, (:y1,))
+    @test_throws "site `y2` needs an explicit sampling declaration" prepare_generated(bound, (:residual,))
+    @test_throws "with a generation law" prepare_generated(bound)
+    @test_throws "with a generation law" prepare_prior(bound)
+end
+
 # A value a fitted `@plate` defines is the model's array, one entry per cell
 # in the range's order. A prior draw that reads it runs the plate's cell,
 # computing its definitions from the draws above them.
@@ -701,4 +725,48 @@ end
         @generate b ~ Normal(a, 1)
     end
     @test_throws "`@generate` was removed" lower_rkppl(source, (;); mod = @__MODULE__)
+end
+
+# A cell reads its own column as Julia's loop does: an earlier cell's entry is
+# there. The column read without an index is not complete yet, and is refused.
+@testset "a generated cell reads an earlier entry of its own column" begin
+    x = [1.0, 3.0]
+    earlier = @rkppl begin
+        theta ~ Normal(0, 1)
+        y ~ Normal(theta, 1)
+        shift ~ Normal(theta, 1)
+        @plate for i in eachindex(x)
+            v[i] = x[i] + shift
+            u[i] = v[1]
+        end
+    end
+    p = earlier(; x) | (; y = 0.7)
+    @test authored_roles(p).generated == [:shift, :v, :u]
+    draw = prepare_generated(p)((; theta = 1.25), Xoshiro(1))
+    @test draw.shift == rand(Xoshiro(1), Normal(1.25, 1))
+    @test draw.v == x .+ draw.shift
+    @test draw.u == fill(first(draw.v), length(x))
+    function refusal(cell)
+        source = quote
+            theta ~ Normal(0, 1)
+            y ~ Normal(theta, 1)
+            shift ~ Normal(theta, 1)
+            @plate for i in eachindex(groups)
+                $(cell.args...)
+            end
+        end
+        data = (; groups = [1.0, 3.0], y = 0.7)
+        try
+            plan = lower_rkppl(source, data; mod = @__MODULE__, conditioned = (:y,))
+            prepare_generated(bind_data(plan, data))
+        catch e
+            e isa ReactiveKernelsPPL.SurfaceLoweringError || rethrow()
+            return sprint(showerror, e)
+        end
+        return "prepared"
+    end
+    @test occursin("reads `x` without an index", refusal(quote
+        x[i] = groups[i] + shift
+        u[i] = sum(x)
+    end))
 end

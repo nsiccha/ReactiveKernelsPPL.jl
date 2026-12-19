@@ -194,9 +194,16 @@ end
     @test all(isnan, result.g)
 end
 
-# Folds over a generator inside a plate cell and inside a scan step: at this
-# version the build evaluates them as closures, which defines methods newer
-# than the function that builds, prepares and calls.
+# Folds over a generator inside a plate cell and inside a scan step, built,
+# prepared and called in one function. That function is older than the latest
+# world exactly when methods were defined after it started, and then calls
+# through the latest world. Whether the build defines any is ReactiveKernels'
+# choice, and it has changed: up to 0.1.682 these sums were closures; 0.1.683
+# ran a single-clause generator sum as a loop and defined none; on 0.2.5 the
+# plate-cell build defines methods again and the scan-step build does not. So
+# the function also evaluates a method of its own first (`define = true`),
+# which makes it older whatever the build does. The query answers the same
+# either way.
 const GENERATOR_CELL = @rkppl begin
     b ~ Normal(0, 1)
     @plate for j in eachindex(y)
@@ -216,13 +223,16 @@ const GENERATOR_STEP = @rkppl begin
     y .~ Normal.(p, 1.0)
 end
 
-function _built_and_called(plan, u)
+function _built_and_called(plan, u, define)
+    started = Base.get_world_counter()
+    define && Core.eval(Module(gensym(:DefinedFirst)), :(defined_first() = nothing))
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, u; backend = BACKEND)
+    moved = Base.get_world_counter() > started
     older = !PPL._sampler_direct(q)
     g = zeros(length(u))
     value, _ = sampler_value_and_gradient!(q, g, u)
-    return (; q, older, density = q(u), value, gradient = copy(g))
+    return (; q, moved, older, density = q(u), value, gradient = copy(g))
 end
 
 @testset "generator folds built, prepared and called in one function" begin
@@ -248,9 +258,11 @@ end
                 end
                 lp = -log(r) - log(0.3) - log(2pi) / 2 - (u[1] / 0.3)^2 / 2 + u[1]  # LogNormal(0, 0.3) at r = exp(u), with its Jacobian u
                 lp + sum(-(ystep .- p) .^ 2 ./ 2 .- log(2pi) / 2)
-            end))
-        r = _built_and_called(plan, u)
-        @test r.older
+            end)), define in (false, true)
+        # Each call starts in the latest world, as a call from top level does.
+        r = Base.invokelatest(_built_and_called, plan, u, define)
+        @test r.older == r.moved
+        define && @test r.older
         @test r.density ≈ expected(u)
         @test r.value ≈ expected(u)
         step_size = 1e-6

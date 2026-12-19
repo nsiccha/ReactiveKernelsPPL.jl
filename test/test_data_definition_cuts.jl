@@ -10,6 +10,7 @@ row_totals(X) = vec(sum(X; dims = 2))
 
 const LEVEL_CALLS = Ref(0)
 const OTHER_CALLS = Ref(0)
+offset(s) = s >= 0 ? s : fill(-s, 3)
 struct UnreadableVector <: AbstractVector{Float64}
     n::Int
 end
@@ -183,4 +184,47 @@ end
     # Body size and the generated model stay independent of data length.
     @test allequal(counts)
     @test all(p -> ReactiveKernelsPPL._same_program(p, first(programs)), programs)
+end
+
+@testset "a computed broadcast operand read bare in a scalar plate cell" begin
+    src = quote
+        c = offset(scale)
+        shifted = x .- c
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        mu = a .+ b .* shifted
+        @plate for i in eachindex(mu)
+            v[i] = mu[i] + c
+        end
+        y .~ Normal.(v, 1)
+    end
+    data = (; x = [2., 3., 4.], y = [1., 0., 2.], scale = 2.)
+    plan = lower_rkppl(src, data; conditioned = (:y,), mod = _DGC)
+    fit = bind_data(plan, data)
+    state = frozen_values(fit, :c)
+    @test state.values == (; c = 2.)
+    # Same input type, same axes as mu. Silently zipping c with mu would
+    # change the authored scalar addition into a different computation.
+    @test_throws "index it (`c[i]`)" bind_data(plan, merge(data, (; scale = -2.)))
+
+    counts = Int[]
+    u = [0.2, -0.3]
+    for (n, scale) in ((0, 1.0), (3, nothing), (37, 1.5))
+        x, y = collect(1.0:n), sin.(1.0:n)
+        bound = isnothing(scale) ? bind_data(fit, (; x, y); frozen = state) :
+            bind_data(plan, (; x, y, scale))
+        c = something(scale, data.scale)
+        built = build_kernel(bound)
+        pointwise = prepare_query(built, bound, :pointwise)
+        push!(counts, _dgc_nodes(code_expr(pointwise)))
+        r = [y[i] - (u[1] + u[2] * (x[i] - c) + c) for i in eachindex(x)]
+        ll = @. -(log(2π) + r^2) / 2
+        @test _dgc_call(pointwise, u).y ≈ ll
+        sampler = prepare_sampler(built, bound, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ sum(ll) - log(2π) - sum(abs2, u) / 2
+        @test g ≈ [sum(r), sum(r .* (x .- c))] .- u
+    end
+    @test allequal(counts)
 end

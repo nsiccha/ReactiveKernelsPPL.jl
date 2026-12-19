@@ -59,6 +59,81 @@ mixture_likelihood(z) = sum(logpdf(Normal(MU[z[i]], 1.0), Y[i]) for i in eachind
         logpdf(Dirichlet(ones(2)), W) + sum(logpdf.(Normal(0, 5), MU)) + log(W[1]) rtol=1e-12
 end
 
+# The selected entry shifts every observation. Keep the observations distinct
+# across lengths so that grouping repeated rows does not change the kernel.
+const LONG_Y = collect(range(-2.0, 2.0; length=50))
+nodes(x::Expr) = 1 + sum(nodes, x.args; init=0)
+nodes(x) = 1
+
+function check_data_entry(plan, y, entry; discrete=nothing, logmass=0.0)
+    built = build_kernel(plan)
+    u = [0.3]
+    target(x) = logpdf(Normal(0, 1), only(x)) + logmass +
+        sum(logpdf.(Normal(entry + only(x), 0.8), y))
+    joint = prepare_query(built, plan, :sampler)
+    @test (discrete === nothing ? joint(u) : joint(u, discrete)) ≈ target(u) rtol=1e-12
+    sampler = prepare_sampler(built, plan, u; backend=BACKEND, discrete)
+    value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+    @test value ≈ target(u) rtol=1e-12
+    @test g ≈ fdgrad(target, u) rtol=1e-5 atol=1e-7
+    # Check both the generated program and the size of the prepared kernel.
+    return Base.remove_linenums!(deepcopy(kernel_expr(plan, built.layout))),
+        nodes(code_expr(sampler.kernel))
+end
+
+@testset "a matrix entry beside a sampled scalar has no observation axis" begin
+    inline = @rkppl begin
+        m ~ Normal(0, 1)
+        y .~ Normal.(M[1, end] .+ m, 0.8)
+    end
+    named = @rkppl begin
+        m ~ Normal(0, 1)
+        loc = M[1, end]
+        y .~ Normal.(loc .+ m, 0.8)
+    end
+    for model in (inline, named)
+        M = [1.0 2.0; 3.0 4.0]
+        wider = hcat(M, [-1.0, 5.0])
+        body = check_data_entry(model(; M) | (; y=Y), Y, M[1, end])
+        for y in (LONG_Y, Float64[])
+            @test check_data_entry(model(; M=wider) | (; y), y, wider[1, end]) == body
+        end
+    end
+end
+
+@testset "integer arithmetic selects one data entry in a law" begin
+    inline = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Categorical(w)
+        y .~ Normal.(centers[k + 1] .+ m, 0.8)
+    end
+    named = @rkppl begin
+        m ~ Normal(0, 1)
+        k ~ Categorical(w)
+        r = centers[k + 1]
+        y .~ Normal.(r .+ m, 0.8)
+    end
+    centers = [9.0, -2.0, 2.0]
+    for model in (inline, named), observed in (false, true)
+        bodies = map((1, 2)) do k
+            y = k == 1 ? Y : LONG_Y
+            data = k == 1 ? centers : vcat(centers, 7.0)
+            plan = model(; centers=data, w=W) | (observed ? (; y, k) : (; y))
+            check_data_entry(plan, y, centers[k + 1];
+                discrete=observed ? nothing : (; k), logmass=log(W[k]))
+        end
+        @test first(bodies) == last(bodies)
+    end
+    # Julia rejects centers[2.0 + 1]. An integer position stays a runtime
+    # read, so changing k can also move that same read out of bounds.
+    @test_throws ArgumentError centers[2.0 + 1]
+    @test_throws ReactiveKernelsPPL.ContractValidationError inline(; centers, w=W) | (; y=Y, k=2.0)
+    plan = inline(; centers=MU, w=W) | (; y=Y)
+    q = prepare_query(build_kernel(plan), plan, :likelihood)
+    @test q([0.3], (; k=1)) ≈ sum(logpdf.(Normal(MU[2] + 0.3, 0.8), Y))
+    @test_throws BoundsError q([0.3], (; k=2))
+end
+
 @testset "an integer array indexes one entry per element" begin
     dotted = @rkppl begin
         w ~ Dirichlet(ones(K))

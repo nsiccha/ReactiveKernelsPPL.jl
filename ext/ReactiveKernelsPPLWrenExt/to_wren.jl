@@ -39,16 +39,33 @@ function RKPPLProgram(block, mod, values, observed)
 end
 
 function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
-    isempty(m.rewrites) && isempty(m.marginalized) && isempty(m.chains) || _refuse(
-        "a model with scoped rewrites, marginalized arrays or Markov chains is not translated")
+    isempty(m.marginalized) && isempty(m.chains) || _refuse(
+        "a model with marginalized arrays or Markov chains is not translated")
+    isempty(m.rewrites) || _refuse_scoped_edit(first(m.rewrites))
+    scoped = sort!(Symbol[k for k in Iterators.flatten((keys(m.fixed), keys(data),
+        keys(m.conditioned))) if occursin('.', String(k))])
+    isempty(scoped) || _refuse_scoped_edit(first(scoped))
     values = Dict{Symbol,Any}(pairs(m.fixed))
     merge!(values, data, m.conditioned)
     return RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned)))
 end
 _program(b::RKPPLBoundModel) = _program(b.model, b.data)
+
+# A model's own pin, condition or replacement of a local of a submodel call,
+# named by its path (`var"k.b" = 0.25`, per cell `var"col.b" = [0.1, 0.2]`,
+# `k.b = 0.25`). A translation writes each call from its definition
+# (`_authored_calls`, `_SubmodelCall`), so it would leave the local as the
+# definition states it. A variant's own pins and edits are part of its
+# definition and translate (`_scoped_variants`).
+_refuse_scoped_edit(edit) = _refuse("`" * (edit isa Symbol ? "var\"$edit\"" : _shown(edit)) *
+    "`: a model's pin, condition or replacement of a local of a submodel call is " *
+    "not translated yet, since each call is written from its definition. " *
+    "A pin on a submodel variant applies the same value to every call of that variant.")
+
 function _program(plan::StructuralPlan)
     source = plan.draw_source
     source === nothing && _refuse("this plan was not lowered from an `@rkppl` program")
+    isempty(source.scoped_edits) || _refuse_scoped_edit(first(source.scoped_edits))
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
     # A conditioned declaration (`b[1:K] ~ MvNormal(…)` bound `| (; b)`) is stored
     # as `_rkppl_conditioned_b`, which the program reads as `b`: that column is

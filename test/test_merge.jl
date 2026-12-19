@@ -868,7 +868,7 @@ const merge_cell_levels_variant = Base.merge(merge_cell_levels, quote
 end)
 
 # A variant that pins a nested call's local, called per cell, and the
-# definition its refusal names instead.
+# definition it equals.
 const merge_cell_pinned_nested = Base.merge(merge_scoped_nested, (; var"s.t" = 0.7))
 const merge_cell_defined_nested = Base.merge(merge_scoped_nested, :(s.t = 0.7))
 
@@ -905,8 +905,8 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
         @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v[i].n = 2)))
         # refused: an indexed assignment writes an element and never declares a name (merge docstring; single assignment, §9).
         @test_throws SurfaceLoweringError got.lower(Base.merge(law, :(v[i].c[1] = 2.0)))
-        # refused: a pin removes a declaration from the program, and a per-cell call's locals are not pinned (rkppl-use §12).
-        @test_throws "merge(model, :(v[i].tau = 0.3))" got.lower(Base.merge(law, (; var"v.tau" = 0.3)))
+        # refused: a pin of a per-cell call's local is its column, one entry per cell (decision 1dmzw88); a number is no column.
+        @test_throws "merge(model, :(v[i].tau = value))" got.lower(Base.merge(law, (; var"v.tau" = 0.3)))
         # The definition that refusal names replaces the declaration in every cell.
         @test got.coordinates(Base.merge(law, :(v[i].tau = 0.3))) ==
             Symbol.(["v.b.1.1", "v.b.1.2", "v.b.2.1", "v.b.2.2", "v.b.2.3"])
@@ -920,12 +920,150 @@ _merge_cell_model(call) = RKPPLModel(Expr(:block,
             v[i].s.t = exp(v[i].s.w)
         end, twins, (; y = data.y), (:y,))
         @test got.names == Symbol.(["v.s.w.1", "v.s.w.2"])
-        # refused: a variant's pin of a nested local would apply at every cell; per-cell pins are not supported (rkppl-use §12).
-        @test_throws "merge(merge_scoped_nested, :(s.t = 0.7))" got.lower(model(:merge_cell_pinned_nested))
-        # The definition that refusal names leaves no parameter in any cell.
+        # A variant's pin of a nested local is the value of each call, so it
+        # leaves no parameter in any cell, as the definition does.
         @test got.centred == Symbol.(["v.s.t.1", "v.s.t.2"])
+        @test isempty(got.coordinates(model(:merge_cell_pinned_nested)))
         @test isempty(got.coordinates(model(:merge_cell_defined_nested)))
     end
+end
+
+# A pin of a per-cell call's local written for the model gives the local's
+# column `v.tau`, one entry per cell, as draws hold it; each entry replaces
+# that cell's declaration whole (decision `1dmzw88`). A variant's pin is the
+# value of each of its calls, the same in every cell (rkppl-use §12,
+# variants). Each equals the plate whose cells receive the value as an
+# argument, and an independent density.
+@rkppl merge_cell_levels_given(n, tau) = begin
+    b[1:n] .~ Normal.(0, tau)
+    return sum(b)
+end
+@rkppl merge_cell_shifted(n) = begin
+    tau ~ Exponential(1)
+    b[1:n] .~ Normal.(0, tau)
+    return tau + sum(b)
+end
+@rkppl merge_cell_shifted_given(b) = begin
+    tau ~ Exponential(1)
+    return tau + sum(b)
+end
+@rkppl merge_cell_scale_given(t) = begin
+    return t
+end
+const merge_cell_levels_pinned = Base.merge(merge_cell_levels, (; tau = 0.3))
+
+# Coordinates, sampler density and ordinary reverse gradient of each model,
+# bound to its own inputs and observed at `y`.
+function _merge_cell_pin_values(models_and_inputs, y)
+    map(models_and_inputs) do (m, inputs)
+        plan = m(; inputs...) | (; y)
+        built = build_kernel(plan)
+        u = [0.3 * sin(k) for k in 1:built.layout.total]
+        (; names = collect(coordinate_names(built.layout)),
+            density = _query(built.spec, plan, :posterior, u),
+            gradient = isempty(u) ? u : _check_gradient(built.spec, plan, u),
+            u, plan, built)
+    end
+end
+
+@testset "merge pins a local of a call made in a plate cell" begin
+    n, y = [2, 3], [0.4, -0.2]
+    law = _merge_cell_model(:(merge_cell_levels(n[i])))
+    before = deepcopy(law.ast)
+    @testset "a scale per cell, one entry per cell" begin
+        taus = [0.3, 0.5]
+        got = _merge_cell_pin_values((
+            (Base.merge(law, (; var"v.tau" = taus)), (; n)),
+            (law, (; n, var"v.tau" = taus)),
+            (Base.merge(law, :(v[i].tau = taus[i])), (; n, taus)),
+            (_merge_cell_model(:(merge_cell_levels_given(n[i], taus[i]))), (; n, taus))), y)
+        for other in got[2:end]
+            @test other.names == got[1].names
+            @test other.density ≈ got[1].density
+            @test other.gradient ≈ got[1].gradient
+        end
+        @test got[1].names == Symbol.(["v.b.1.1", "v.b.1.2", "v.b.2.1", "v.b.2.2", "v.b.2.3"])
+        cells = (view(got[1].u, 1:2), view(got[1].u, 3:5))
+        @test got[1].density ≈ sum(sum(logpdf.(Normal(0, taus[k]), cells[k])) +
+            logpdf(Normal(sum(cells[k]), 1), y[k]) for k in 1:2)
+        @test got[1].gradient ≈ vcat([y[k] - sum(cells[k]) .- cells[k] ./ taus[k]^2
+            for k in 1:2]...)
+        # The pinned column is the local `v.tau`, read as the cell reads it.
+        @test _query(got[1].built.spec, got[1].plan, Symbol("v.tau"), got[1].u) == taus
+    end
+    @testset "a ragged local, one array per cell" begin
+        bs = [[0.1, -0.2], [0.3, 0.0, 0.5]]
+        # Pinning b removes the only use of tau in the original law. Activity
+        # analysis therefore excludes tau from the posterior as well.
+        inactive = only(_merge_cell_pin_values(((Base.merge(law, (; var"v.b" = bs)), (; n)),), y))
+        @test isempty(inactive.names)
+        @test inactive.density ≈ sum(logpdf.(Normal.(sum.(bs), 1), y))
+        # Here tau still affects the likelihood through the return value.
+        shifted = _merge_cell_model(:(merge_cell_shifted(n[i])))
+        got = _merge_cell_pin_values((
+            (Base.merge(shifted, (; var"v.b" = bs)), (; n)),
+            (_merge_cell_model(:(merge_cell_shifted_given(bs[i]))), (; bs,))), y)
+        @test got[2].names == got[1].names == Symbol.(["v.tau.1", "v.tau.2"])
+        @test got[2].density ≈ got[1].density
+        @test got[2].gradient ≈ got[1].gradient
+        u = got[1].u
+        @test got[1].density ≈ sum(logpdf(Exponential(1), exp(u[k])) + u[k] +
+            logpdf(Normal(exp(u[k]) + sum(bs[k]), 1), y[k]) for k in 1:2)
+    end
+    @testset "no cells" begin
+        got = _merge_cell_pin_values((
+            (Base.merge(law, (; var"v.tau" = Float64[])), (; n = Int[])),
+            (_merge_cell_model(:(merge_cell_levels_given(n[i], taus[i]))),
+                (; n = Int[], taus = Float64[]))), Float64[])
+        @test isempty(got[1].names) && isempty(got[2].names)
+        @test got[1].density == got[2].density == 0
+    end
+    @testset "the cell count stays data" begin
+        # Two and five cells lower to the same program text.
+        text(k) = (plan = Base.merge(law, (; var"v.tau" = fill(0.4, k)))(;
+            n = fill(2, k)) | (; y = zeros(k)); string(kernel_expr(plan, build_kernel(plan).layout)))
+        @test text(2) == text(5)
+    end
+    @testset "a nested call's local" begin
+        nested = _merge_cell_model(:(merge_scoped_nested()))
+        ts = [0.7, 0.9]
+        got = _merge_cell_pin_values((
+            (Base.merge(nested, (; var"v.s.t" = ts)), (;)),
+            (Base.merge(nested, :(v[i].s.t = ts[i])), (; ts)),
+            (_merge_cell_model(:(merge_cell_scale_given(ts[i]))), (; ts))), y)
+        @test all(g -> isempty(g.names), got)
+        @test got[1].density ≈ got[2].density ≈ got[3].density ≈
+            sum(logpdf.(Normal.(ts, 1), y))
+        # The model's column wins over a variant's pin of the same local.
+        pinned = _merge_cell_model(:(merge_cell_pinned_nested()))
+        both = _merge_cell_pin_values(((Base.merge(pinned, (; var"v.s.t" = ts)), (;)),), y)
+        @test only(both).density ≈ got[1].density
+    end
+    @testset "a variant's pin, the same in every cell" begin
+        got = _merge_cell_pin_values((
+            (_merge_cell_model(:(merge_cell_levels_pinned(n[i]))), (; n)),
+            (Base.merge(law, :(v[i].tau = 0.3)), (; n)),
+            (law, (; n, var"v.tau" = [0.3, 0.3]))), y)
+        for other in got[2:end]
+            @test other.names == got[1].names
+            @test other.density ≈ got[1].density
+            @test other.gradient ≈ got[1].gradient
+        end
+        nested = _merge_cell_pin_values((
+            (_merge_cell_model(:(merge_cell_pinned_nested())), (;)),
+            (_merge_cell_model(:(merge_cell_defined_nested())), (;))), y)
+        @test nested[1].density ≈ nested[2].density ≈ sum(logpdf.(Normal(0.7, 1), y))
+    end
+    lower(m, inputs) = lower_rkppl(m, Base.merge(inputs, (; y)); conditioned = (:y,))
+    # refused: the value is the column, one entry per cell (decision 1dmzw88); a matrix is no vector of entries.
+    @test_throws "one entry per cell" lower(Base.merge(law, (; var"v.tau" = [0.3 0.5])), (; n))
+    # refused: a pin removes a statement, so it must name a local of the call (merge docstring).
+    @test_throws "matches no scoped statement" lower(Base.merge(law, (; var"v.absent" = [0.3, 0.5])), (; n))
+    # refused: binding reads one entry per cell (decision 1dmzw88); these columns have one and three entries for two cells.
+    bound(taus) = build_kernel(Base.merge(law, (; var"v.tau" = taus))(; n) | (; y))
+    @test_throws "has 1 entry for the 2 cells" bound([0.3])
+    @test_throws "has 3 entries for the 2 cells" bound([0.3, 0.5, 0.7])
+    @test law.ast == before && isempty(law.fixed)
 end
 
 # A one-column effect matrix per cell, the law BRM states for a collection

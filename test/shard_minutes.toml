@@ -125,6 +125,7 @@
 "test_query_inputs.jl" = 1.7
 "test_sampler_logdensity.jl" = 1.3
 "test_sampler_numerical_failure.jl" = 0.7
+"test_truncated_invalid_parameters.jl" = 2.0
 "test_sampler_direct_calls.jl" = 3.6
 "test_model_view.jl" = 0.6
 "test_emitted_names.jl" = 10.1

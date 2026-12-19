@@ -1,7 +1,7 @@
 using ReactiveKernelsPPL
 using Test
 
-@testset "scalar evidence bounds remain univariate" begin
+@testset "joint Gaussian responses observe all columns and reject scalar bounds" begin
     # Independent generic declarations, rather than the retired statistical
     # LKJCovarianceFactor fixture, exercise the joint-likelihood IR boundary.
     plan = lower_rkppl(quote
@@ -17,6 +17,12 @@ using Test
     @test validate_structure(plan) === nothing
     @test isempty(plan.vector_parameters)
     @test length(plan.array_parameters) == 2
+
+    roles = authored_roles(plan)
+    @test roles.observed == [:y1, :y2]
+    @test roles.fitted == [:a, :b, :sd, :C, :F, :mu1, :mu2]
+    bound = bind_data(plan, (; x = [0.5, 1.0], y1 = [1.0, 2.0], y2 = [3.0, 4.0]))
+    @test authored_roles(bound) == roles
 
     response = only(plan.responses)
     for evidence in (
@@ -46,4 +52,13 @@ using Test
             sprint(showerror, err))
     end
     @test validate_structure(plan) === nothing
+end
+
+@testset "joint counts follow column order, independent of binding order" begin
+    model = @rkppl begin
+        p ~ Dirichlet([1.0, 2.0, 3.0])
+        eachrow(hcat(c3, c1, c2)) .~ Multinomial.(N, Ref(p))
+    end
+    binding = model(; N = [6, 6]) | (; c1 = [1, 2], c2 = [2, 1], c3 = [3, 3])
+    @test authored_roles(binding).observed == [:c3, :c1, :c2]
 end

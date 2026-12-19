@@ -151,6 +151,7 @@ caller, including its owner and associated cell operators.
 """
 function prepare_cell_pullback(owner::Union{CellFactors,CompactCellAD,CellFactorAD}, backend,
         u0::AbstractVector{Float64})
+    _check_gradient_backend(:prepare_cell_pullback, backend)
     shared = owner.shared
     shared === nothing && throw(ContractValidationError(
         "[query] prepare cell pullbacks from an owner with partitioned coordinates"))
@@ -270,6 +271,7 @@ for all operators participating in a [`cell_pullback!`](@ref) pass.
 function prepare_cell_accumulator(q::Union{CompactCellAD,CellFactorAD}, backend,
         u0::AbstractVector{Float64}; order::Integer = 0, cell0::Int = 1,
         term0::Int = 1, sums0 = nothing)
+    _check_gradient_backend(:prepare_cell_accumulator, backend)
     q.shared === nothing && throw(ContractValidationError(
         "[query] a cell accumulator requires a query prepared with partitioned coordinates"))
     _check_cell_local_selection(q.shared, q.selected)

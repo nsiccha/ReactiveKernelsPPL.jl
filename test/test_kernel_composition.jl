@@ -151,19 +151,33 @@ end
     end
 end
 
+function check_prepared_subject(kernel)
+    @test structure(kernel) == [(:plate, 0), (:scan, 1), (:plate, 0)]
+    depths = Int[]
+    function visit(node, depth)
+        node isa ReactiveKernels._PlateProgram && return visit(node.ast, depth)
+        node isa Expr || return
+        if node.head in (:for, :while)
+            push!(depths, depth)
+            depth += 1
+        end
+        foreach(arg -> visit(arg, depth), node.args)
+    end
+    visit(code_expr(kernel), 0)
+    @test count(iszero, depths) == 1
+    @test 1 in depths
+end
+
 @testset "PPL subject plates contain the original child scan" begin
     counts = Int[]
     for (n, groups) in ((0, 2), (3, 2), (11, 5))
         bound, built, data = build_subject_case(n, groups)
         original = deepcopy(data)
-        # The subject plate holds the child scan in its body in the built
-        # graph, its printed-source replay, and once the data are bound. The
-        # second top-level plate is the observation plate; preparation
-        # composes it into the subject plate, its sole producer. The third is
-        # the observation's law plate (`prepare_predictive`), which the
-        # sampler does not read, so preparation leaves it out.
+        # The sampler drops the predictive law plate. Its residual plan still
+        # lists the subject and observation plates separately. Lowering fuses
+        # them, so check code_expr for one outer loop with the scan inside.
+        # The scan can emit different loops for its first-step handling.
         subject_structure = [(:plate, 0), (:scan, 1), (:plate, 0), (:plate, 0)]
-        prepared_structure = [(:plate, 0), (:scan, 1)]
         @test structure(built.spec) == subject_structure
         entries = recipe_inventory(built.spec)
         child = only(entry for entry in entries if entry.kind === :scan)
@@ -173,10 +187,10 @@ end
                     plate_body(subject.recipe).recipes) == 1
         replayed = ReactiveKernelsPPL._eval_kernel_def(kernel_expr(bound, built.layout))
         @test structure(replayed) == subject_structure
-        @test structure(prepare(replayed; bound=data)) == prepared_structure
+        check_prepared_subject(prepare(replayed; bound=data))
         push!(counts, length(built.spec.graph.recipes))
         sampler = prepare_sampler(built, bound, [0.2]; backend=BACKEND)
-        @test structure(sampler.kernel) == prepared_structure
+        check_prepared_subject(sampler.kernel)
         for a in (0.2, -0.4)
             value = Base.invokelatest(sampler.kernel, [a])
             @test value ≈ subject_reference(data, a)
@@ -189,7 +203,7 @@ end
     end
     @test all(==(first(counts)), counts)
 end
-function grouped_case(n)
+function grouped_case(n; captured=false)
     xs = [i == 2 ? Float64[] : sin.(1:mod(i, 4)+1) for i in 1:n]
     index = reverse(collect(1:n))
     data = (; n, xs, index, y=cos.(1:sum(length, xs)) .* 0.2)
@@ -202,7 +216,14 @@ function grouped_case(n)
         loc = ragged_reader(n, xs, gains)
         y .~ Normal.(loc, 0.8)
     end
-    bound = bind_data(lower_rkppl(ast, data; conditioned=(:y,), mod=Models), data)
+    plan = if captured
+        bindings = (; Models.scaled_values, Models.read_column, Models.ragged_reader)
+        m = RKPPLModel(ast; mod=@__MODULE__(), bindings)
+        lower_rkppl(m, data; conditioned=(:y,))
+    else
+        lower_rkppl(ast, data; conditioned=(:y,), mod=Models)
+    end
+    bound = bind_data(plan, data)
     bound, build_kernel(bound), data
 end
 
@@ -226,10 +247,10 @@ function grouped_reference(data, u)
     value, grad
 end
 
-@testset "computed submodel results enter transparent ragged readers" begin
+@testset "computed submodel results enter transparent ragged readers (captured=$captured)" for captured in (false, true)
     counts = Int[]
     for n in (3, 7, 19)
-        bound, built, data = grouped_case(n)
+        bound, built, data = grouped_case(n; captured)
         original = deepcopy(data)
         @test built.layout.total == n + 2
         # The subject plate: its domain and the two vectors its cells read.

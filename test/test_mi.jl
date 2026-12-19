@@ -140,8 +140,11 @@ end
     # These original scalar plans omit the tensor families' required
     # simplex/trials or covariance factor. Valid packed
     # counterparts are numerical fixtures in test_capability_packed_tensor.
+    # A joint MvNormalCholesky requires its `factor_corr` in every
+    # `factor_kind` and its `factor_scales` in all but `:unit`, so with both
+    # absent `_validate_joint_response` names `factor_corr` (since 0.2.8).
     for (family, diagnostic) in ((MultinomialFam, "simplex"),
-            (MvNormalCholeskyFam, "factor_scales"))
+            (MvNormalCholeskyFam, "factor_corr"))
         pred = PredictorSpec(:mu, IdentityLink, _mi_terms(), :mu)
         plan = StructuralPlan(
             LikelihoodSpec[LikelihoodSpec(family, IdentityLink, :y, :mu,

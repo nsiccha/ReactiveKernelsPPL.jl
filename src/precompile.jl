@@ -61,16 +61,17 @@ function _precompile_lowering_calls()
     definitions = Dict{Symbol,Any}
     shapes = Dict{Symbol,Symbol}
     for (f, types) in (
-            (_canonical_expr, (Expr, symbols, definitions, shapes, _ShapeEnv, String, Bool)),
-            (_mentions_array, (Symbol, StructuralPlan, symbols, Bool)),
+            (_canonical_expr, (Expr, symbols, definitions, shapes, _ShapeEnv, String, Bool,
+                _ShapeWalk)),
+            (_mentions_array, (Symbol, StructuralPlan, Dict{Symbol,Bool}, Bool)),
             (_value_metadata, (StructuralPlan, Expr, symbols, Bool, Bool, Bool,
                 _WalkedDefinitions)),
             (VectorAssignmentSpec, (Symbol, Expr, Symbol)),
             (_AbsentArray{Float64,1}, (Symbol, Tuple{Int})),
-            (_obs_axis, (Expr, symbols, definitions, shapes, symbols, _ShapeEnv)),
+            (_obs_axis, (Expr, symbols, definitions, shapes, _ShapeWalk, _ShapeEnv)),
             (_program_value_names!, (symbols, Symbol)),
             (_resolve_module_calls, (Symbol, Module, symbols, String)),
-            (_shape_of, (Symbol, symbols, definitions, shapes, symbols)),
+            (_shape_of, (Symbol, symbols, definitions, shapes, _ShapeWalk, _ShapeEnv)),
             (_symbols_in, (Symbol,)),
             (_value_symbols, (Symbol,)),
             (_whole_name_reads!, (symbols, Symbol)))
@@ -79,7 +80,7 @@ function _precompile_lowering_calls()
     # Take the lowering context's concrete NamedTuple type from the
     # construction above, without duplicating its field list here.
     for (f, types) in ((_composed_root, (Symbol, NamedTuple)),
-                       (_reads_array_value, (Symbol, NamedTuple, symbols)))
+                       (_reads_array_value, (Symbol, NamedTuple, Dict{Symbol,Bool})))
         for instance in Base.specializations(which(f, types))
             sig = instance.specTypes
             isconcretetype(sig) && sig <: Tuple{typeof(f),types...} || continue

@@ -59,7 +59,7 @@ end
 # Dependencies of named definitions. A value matrix is already a column at
 # evaluation time, but its operands are the inputs a saved binding describes.
 # Matrix terms instead read their columns directly in the predictor.
-_binding_definition_reads(plan::StructuralPlan) =
+_binding_definition_reads(plan::StructuralPlan)::Dict{Symbol,Set{Symbol}} =
     _structural(plan, (:binding_definition_reads,); columns = :none, fresh = false) do
         defs = _binding_dependencies(plan, _value_design_matrix_names(plan))
         Dict{Symbol,Set{Symbol}}(name => _definition_reads(ex) for (name, ex) in defs)
@@ -72,7 +72,7 @@ function _frozen_sources(plan::StructuralPlan, names)
         _check_frozen_definition(plan, reads, nm)
     end
     seen = Set{Symbol}()
-    function reach(nm)
+    function reach(nm::Symbol)
         nm in seen && return nothing
         push!(seen, nm)
         haskey(reads, nm) && foreach(reach, reads[nm])
@@ -176,7 +176,7 @@ end
 # reads: every plan slot but the definition tables, then each definition a
 # read value is, except a given one, whose value the binding supplies (a
 # frozen value, or an absent derived response, `_absent_derived_responses!`).
-_live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol}) =
+_live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol})::Set{Symbol} =
     _structural(plan, (:live_names, _sorted_names(given), _sorted_names(inputs));
             columns = :none) do
         reads = _binding_definition_reads(plan)

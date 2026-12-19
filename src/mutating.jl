@@ -7,22 +7,6 @@
 # bitwise unchanged, and falls back to the ordinary helper when the shape
 # changed.
 
-@inline function MutatingFunctions.apply!!(y::Vector{Float64},
-        ::typeof(_ordered_constrain_kernel), u::AbstractVector{Float64},
-        lo::Int, hi::Int)
-    v = view(u, lo:hi)
-    length(y) == length(v) || return _ordered_constrain_kernel(u, lo, hi)
-    _ordered_constrain_native!(y, v)
-end
-
-@inline function MutatingFunctions.apply!!(cache::Tuple{Vector{Float64},Float64},
-        ::typeof(_simplex_constrain_logjac_kernel), u::AbstractVector{Float64},
-        lo::Int, hi::Int)
-    p = cache[1]
-    length(p) == hi - lo + 2 || return _simplex_constrain_logjac_kernel(u, lo, hi)
-    _simplex_constrain_logjac_native!(p, u, lo, hi)
-end
-
 # The `MvNormal` covariance's lower Cholesky factor and the slices' solved
 # margins, the two arrays its density builds.
 @inline function MutatingFunctions.apply!!(F::Matrix{Float64},

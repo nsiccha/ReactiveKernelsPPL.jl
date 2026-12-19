@@ -1,6 +1,13 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
 using DifferentiationInterface, Enzyme
+import Eigen_jll
 using ReactiveKernels: cpp_source, cpp_header
+
+# Dense matrix-vector products in portable C++ default to Eigen; honor
+# `RK_CPP_EIGEN_INCLUDE` when set, else use `Eigen_jll`.
+const CPP_EIGEN_INCLUDE = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
+    isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
+end
 
 # Portable C++ of built `@rkppl` programs (snag `rkppl-portable-c-480e6ade`,
 # decision `0iahc5y`): one source per program serves every data set, the
@@ -56,6 +63,34 @@ cpp_toy(; n = 5, K = 3) = CPP_TOY(; x = collect(range(0.1, 2.0; length = n)),
         cpp_source(built, bound; name = :toy_lp)
 end
 
+# A conditioned scalar declaration reads its value through
+# `_conditioned_scalar_value`, the number itself: the data entry of a model
+# that computes something else from its data translates beside it (before, it
+# stopped at `_conditioned_scalar_value` having no C++ translation).
+const CPP_SCALAR_OBSERVED = @rkppl begin
+    mu ~ Normal(0, 1)
+    lnrm = log(sum(cases) / length(cases))
+    near ~ Normal(mu + lnrm, 1.0)
+end
+
+@testset "cpp_source of a built @rkppl program: a conditioned scalar declaration" begin
+    bound = CPP_SCALAR_OBSERVED(; cases = [3.0, 4.0, 5.0]) | (; near = 0.1)
+    built = build_kernel(bound)
+    @test occursin("int scalar_observed_data(const double* rk_cases_data, int64_t rk_cases_size, " *
+        "double rk_near, double* rk_result_data);",
+        cpp_header(built, bound; want = :data, name = :scalar_observed_data))
+    @test entry_data(bound).lnrm ≈ log(4.0)
+    u = [0.3]
+    @test prepare(entry_kernel(built, bound))(u, entry_data(bound)) ≈
+        prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    # Alone it computes nothing from its data, so it has no data entry.
+    alone = @rkppl(begin
+        mu ~ Normal(0, 1)
+        near ~ Normal(mu, 1.0)
+    end)() | (; near = 0.1)
+    @test_throws r"computes nothing from its data" cpp_source(build_kernel(alone), alone; want = :data)
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind
@@ -86,6 +121,26 @@ end
 const CPP_SIMPLEX = @rkppl begin
     w ~ Dirichlet(alpha)
     y .~ Normal.(sum(w .* x), 1.0)
+end
+
+struct CppSimplexVec
+    data::Ptr{Cdouble}
+    length::Int64
+end
+struct CppSimplexDataInputs
+    alpha::CppSimplexVec
+    x::CppSimplexVec
+    y::CppSimplexVec
+end
+struct CppSimplexOutVec
+    data::Ptr{Cdouble}
+    capacity::Int64
+    length::Int64
+end
+struct CppSimplexDataOutputs
+    valid::Bool
+    powers::CppSimplexOutVec
+    normalizer::Cdouble
 end
 
 struct CppGatherInputs
@@ -196,11 +251,23 @@ end
                 Libdl.dlclose(handle)
             end
         end
-        # A Dirichlet prior's `loggamma` brings Boost.Math's digamma, whose
-        # headers `RK_CPP_BOOST_INCLUDE` names when the compiler lacks them.
+        # A Dirichlet prior's data-only validity, normalizer (`loggamma`) and
+        # powers are prepared once per data set by `want = :data`; `simplex_lp`
+        # calls no `loggamma`. Boost.Math's digamma headers (`RK_CPP_BOOST_INCLUDE`)
+        # are needed for `simplex_data`.
+        sbuilt = build_kernel(simplex)
+        source = cpp_source(sbuilt, simplex; name = :simplex_lp)
+        data_source = cpp_source(sbuilt, simplex; want = :data, name = :simplex_data)
+        @test count(r"loggamma\(rk_context,", source) == 0
+        @test count(r"loggamma\(rk_context,", data_source) > 0
+        @test keys(entry_data(simplex)) ==
+            (:alpha, :x, :y, :_ppl_dirichlet_valid_w, :_ppl_dirichlet_powers_w, :_ppl_dirichlet_normalizer_w)
+        @test prepare(entry_kernel(sbuilt, simplex))([0.0, 0.0, 0.0], entry_data(simplex)) ≈
+            prepare_query(sbuilt, simplex, :sampler)([0.0, 0.0, 0.0]) rtol = 1e-13
         boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
         flags = isempty(boost) ? String[] : ["-isystem", boost]
-        source = cpp_source(build_kernel(simplex), simplex; name = :simplex_lp)
+        exc_source = cpp_source(sbuilt, simplex; name = :simplex_lp_exc, runtime = :exceptions)
+        @test occursin("simplex_lp_exc", exc_source)
         mktempdir() do dir
             probe = joinpath(dir, "boost.cpp")
             write(probe, "#include <boost/math/special_functions/digamma.hpp>\n")
@@ -208,33 +275,59 @@ end
                 @test_skip "Boost.Math headers are needed to compile a Dirichlet entry"
                 return
             end
+            exc_file = joinpath(dir, "simplex_exc.cpp")
+            write(exc_file, exc_source)
+            @test success(pipeline(`$compiler -std=c++17 -fsyntax-only $flags $exc_file`; stderr = devnull))
             file, library = joinpath(dir, "simplex.cpp"), joinpath(dir, "simplex." * Libdl.dlext)
-            write(file, source)
+            write(file, join((source, data_source), "\n"))
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $flags $file -o $library`)
             handle = Libdl.dlopen(library)
             try
-                simplex_lp, value = Libdl.dlsym(handle, :simplex_lp), Ref(NaN)
-                call(u, alpha) = ccall(simplex_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble},
-                    Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
-                    u, length(u), alpha, length(alpha), sx, length(sx), y, length(y), value)
-                native = prepare_query(build_kernel(simplex), simplex, :sampler)
+                simplex_lp = Libdl.dlsym(handle, :simplex_lp)
+                simplex_data = Libdl.dlsym(handle, :simplex_data)
+                value = Ref(NaN)
+                function prepare_simplex(a, x_in)
+                    powers = fill(NaN, length(a))
+                    in_rec = Ref(CppSimplexDataInputs(
+                        CppSimplexVec(pointer(a), length(a)),
+                        CppSimplexVec(pointer(x_in), length(x_in)),
+                        CppSimplexVec(pointer(y), length(y))))
+                    out_rec = Ref(CppSimplexDataOutputs(false,
+                        CppSimplexOutVec(pointer(powers), length(powers), -1), NaN))
+                    status = GC.@preserve a x_in y powers ccall(simplex_data, Cint,
+                        (Ref{CppSimplexDataInputs}, Ref{CppSimplexDataOutputs}), in_rec, out_rec)
+                    status, out_rec[].valid, powers[1:out_rec[].powers.length], out_rec[].normalizer
+                end
+                function call(u, a, x_in = sx)
+                    st, valid, powers, norm = prepare_simplex(a, x_in)
+                    @test st == 0
+                    ccall(simplex_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble},
+                        Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                        Bool, Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}),
+                        u, length(u), a, length(a), x_in, length(x_in), y, length(y),
+                        valid, powers, length(powers), norm, value)
+                end
+                native = prepare_query(sbuilt, simplex, :sampler)
                 # The origin, inside, and far out of the transform.
                 for u in ([0.0, 0.0, 0.0], [-0.3, 0.4, 1.2], [30.0, -40.0, 5.0])
                     @test call(u, alpha) == 0
                     @test value[] ≈ native(u) rtol = 1e-13
                 end
                 # The same entry for a simplex of length 1: no coordinates.
-                @test ccall(simplex_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
-                    Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
-                    Float64[], 0, [2.0], 1, [0.7], 1, y, length(y), value) == 0
+                @test call(Float64[], [2.0], [0.7]) == 0
                 @test value[] ≈ prepare_query(build_kernel(single), single, :sampler)(Float64[]) rtol = 1e-13
-                # An entry that underflows to 0 gives `0 * log(0)`, NaN, as natively.
+                # Far out in the tail where `exp(logp)` underflows to 0, `log(exp(logp))`
+                # simplifies to `logp`, so both C++ and native stay finite and match.
                 @test call([-800.0, 2.0, 0.1], alpha) == 0
-                @test isnan(value[]) && isnan(native([-800.0, 2.0, 0.1]))
-                # A concentration that is not positive: binding refuses it, and
-                # the entry, which takes it as data, gives the graph's -Inf.
+                @test isfinite(value[])
+                @test value[] ≈ native([-800.0, 2.0, 0.1]) rtol = 1e-13
+                # A concentration that is not positive: binding refuses it,
+                # `simplex_data` reports `valid == false` with status 0, and
+                # `simplex_lp` gives the graph's -Inf.
                 negative = [1.0, -2.0, 3.0, 0.5]
                 @test_throws ContractValidationError CPP_SIMPLEX(; alpha = negative, x = sx) | (; y)
+                st_neg, valid_neg, _, _ = prepare_simplex(negative, sx)
+                @test st_neg == 0 && !valid_neg
                 @test call([0.1, 0.2, 0.3], negative) == 0
                 @test value[] == -Inf
             finally
@@ -492,8 +585,8 @@ cpp_counts(; N = 5) = CPP_COUNTS(; x = collect(range(-1.0, 1.0; length = N)),
     (; y = [mod(3i, 7) for i in 1:N], z = [mod(5i, 9) for i in 1:N],
        m = [mod(i, 7) for i in 1:N], k = [mod(2i, 7) for i in 1:N])
 
-const CPP_COUNT_SUMS = (:_ppl_lchoose_k_resp, :_ppl_lnorm_m_resp, :_ppl_lnorm_y_resp,
-                        :_ppl_lnorm_z_resp)
+const CPP_COUNT_SUMS = (:_ppl_lnorm_y_resp, :_ppl_lnorm_z_resp, :_ppl_lnorm_m_resp,
+                        :_ppl_lchoose_k_resp)
 
 const CPP_POISSON = @rkppl begin
     a ~ Normal(0, 1)
@@ -525,10 +618,10 @@ struct CountsDataInputs
     z::CountsArray{Int64}
 end
 struct CountsDataOutputs
-    lchoose_k::Cdouble
-    lnorm_m::Cdouble
     lnorm_y::Cdouble
     lnorm_z::Cdouble
+    lnorm_m::Cdouble
+    lchoose_k::Cdouble
 end
 
 cpp_logfactorial(k) = sum(log, 1:k; init = 0.0)
@@ -537,15 +630,15 @@ cpp_logchoose(n, k) = cpp_logfactorial(n) - cpp_logfactorial(k) - cpp_logfactori
 @testset "count likelihoods: the data entry computes the normalizer sums" begin
     bound = cpp_counts()
     built = build_kernel(bound)
-    # Every entry takes the sums after the data, in sorted order, and the
-    # data entry returns them.
+    # Every entry takes the sums after the data, in `cpp_data_split`'s
+    # deterministic order, and the data entry returns them.
     header = cpp_header(built, bound; name = :counts_lp)
-    @test occursin("const int64_t* rk_z_data, int64_t rk_z_size, double rk__ppl_lchoose_k_resp, " *
-        "double rk__ppl_lnorm_m_resp, double rk__ppl_lnorm_y_resp, double rk__ppl_lnorm_z_resp, " *
+    @test occursin("const int64_t* rk_z_data, int64_t rk_z_size, double rk__ppl_lnorm_y_resp, " *
+        "double rk__ppl_lnorm_z_resp, double rk__ppl_lnorm_m_resp, double rk__ppl_lchoose_k_resp, " *
         "double* rk_result_data);", header)
-    @test occursin("typedef struct counts_data_outputs {\n  double rk__ppl_lchoose_k_resp;\n" *
-        "  double rk__ppl_lnorm_m_resp;\n  double rk__ppl_lnorm_y_resp;\n" *
-        "  double rk__ppl_lnorm_z_resp;\n} counts_data_outputs;",
+    @test occursin("typedef struct counts_data_outputs {\n  double rk__ppl_lnorm_y_resp;\n" *
+        "  double rk__ppl_lnorm_z_resp;\n  double rk__ppl_lnorm_m_resp;\n" *
+        "  double rk__ppl_lchoose_k_resp;\n} counts_data_outputs;",
         cpp_header(built, bound; want = :data, name = :counts_data))
     source = cpp_source(built, bound; name = :counts_lp)
     @test !occursin("_ppl_pwn_", source)
@@ -630,16 +723,16 @@ cpp_logchoose(n, k) = cpp_logfactorial(n) - cpp_logfactorial(k) - cpp_logfactori
                         CountsDataInputs(arr(d.k), arr(d.m), arr(d.n), arr(d.w), arr(d.x),
                                          arr(d.y), arr(d.z)), sums)
                     @test status == 0
-                    lchoose_k, lnorm_m, lnorm_y, lnorm_z = sums[].lchoose_k, sums[].lnorm_m,
-                        sums[].lnorm_y, sums[].lnorm_z
-                    @test all(isapprox.((lchoose_k, lnorm_m, lnorm_y, lnorm_z),
+                    lnorm_y, lnorm_z, lnorm_m, lchoose_k = sums[].lnorm_y, sums[].lnorm_z,
+                        sums[].lnorm_m, sums[].lchoose_k
+                    @test all(isapprox.((lnorm_y, lnorm_z, lnorm_m, lchoose_k),
                         Tuple(d[s] for s in CPP_COUNT_SUMS); rtol = 1e-13, atol = 1e-12))
                     value = Ref(NaN)
                     @test ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Int64},
                         Int64, Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
                         Ptr{Int64}, Int64, Ptr{Int64}, Int64, Cdouble, Cdouble, Cdouble, Cdouble,
                         Ref{Cdouble}), u, length(u), d.k, N, d.m, N, d.n, N, d.w, N, d.x, N,
-                        d.y, N, d.z, N, lchoose_k, lnorm_m, lnorm_y, lnorm_z, value) == 0
+                        d.y, N, d.z, N, lnorm_y, lnorm_z, lnorm_m, lchoose_k, value) == 0
                     @test value[] ≈ prepare_query(bb, b, :sampler)(u) rtol = 1e-13
                 end
             finally
@@ -867,6 +960,19 @@ const CPP_LAW = @rkppl begin
 end
 const CPP_LAW_Y = [1.2, 0.7, 1.9]
 
+# The scalar scale reaches Normal as a log scale. Its reciprocal can
+# overflow even when the target and its derivative are finite.
+const CPP_POS_SCALE = @rkppl begin
+    a ~ Normal(0.0, 1.0)
+    s = exp.(a)
+    y .~ Normal.(0, s)
+end
+const CPP_NEG_SCALE = @rkppl begin
+    a ~ Normal(0.0, 1.0)
+    s = exp.((-).(a))
+    y .~ Normal.(0, s)
+end
+
 # `gradient = :unconstrained` adds the value-and-gradient entry, which static
 # Enzyme differentiates (ReactiveKernels `docs/src/cpp-gradient.md`).
 @testset "cpp_source of a built @rkppl program: gradient entry" begin
@@ -915,6 +1021,26 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
     @test_throws CppEmissionError cpp_source(built, bound; want = (:sampler, :prior),
         gradient = :unconstrained)
 
+    scales = ((CPP_POS_SCALE, 1, :pos_scale), (CPP_NEG_SCALE, -1, :neg_scale))
+    obs = [-0.3, 0.2, 1.1]
+    scale_sources = map(scales) do (model, _, name)
+        function emit(y)
+            b = model | (; y)
+            cpp_source(build_kernel(b), b; want = :sampler, name, gradient = :unconstrained)
+        end
+        src = emit(obs)
+        @test emit(repeat(obs, 17)) == src
+        @test emit(Float64[]) == src
+        # Check both signatures before calling either entry through a pointer.
+        args = "const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+            "const double* rk_y_data, int64_t rk_y_size, double* rk_result_data"
+        h = cpp_header(src)
+        occursin("int $name($args);", h) &&
+            occursin("int $(name)_gradient($args, double* rk_unconstrained_gradient);", h) ||
+            error("Unexpected Normal sampler signatures for $name:\n$h")
+        src
+    end
+
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -925,14 +1051,14 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
         law_built = build_kernel(law)
         unit = join((source, cpp_source(built, bound; want = :data, name = :toy_data),
                      cpp_source(law_built, law; name = :law_lp, gradient = :unconstrained),
-                     cpp_source(law_built, law; want = :data, name = :law_data)), "\n")
+                     cpp_source(law_built, law; want = :data, name = :law_data), scale_sources...), "\n")
         mktempdir() do dir
             file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
             primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
             write(file, unit)
-            # At -O2, as a consumer compiles it. The toy's `eta` is an array
-            # the entry allocates and fills in a loop; at -O2 such a loop can
-            # need libEnzyme cb5597b1 or later (RK `docs/src/cpp-gradient.md`).
+            # At -O2, as a consumer compiles it. The toy allocates `eta` and
+            # has a parameter with two finite bounds, so it needs libEnzyme
+            # 105f4496 or later (RK `docs/src/cpp-gradient.md`).
             run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
             log = joinpath(dir, "enzyme.log")
             success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
@@ -979,6 +1105,40 @@ const CPP_LAW_Y = [1.2, 0.7, 1.9]
                     @test toy_gradient(u, value, du) == 2
                     @test value[] == 7.0
                     @test du == zeros(length(u))
+                end
+
+                # Use one compiled pair per spelling across all sizes. A tiny
+                # residual keeps the standardized residual finite on both
+                # sides of the reciprocal overflow boundary. At 1500 the
+                # law uses sign and log(abs(delta)) for nonzero residuals.
+                cutoff = Base.log(floatmax(Float64))
+                for (model, direction, name) in scales
+                    primal_lp = Libdl.dlsym(handle, name)
+                    grad_lp = Libdl.dlsym(handle, Symbol(name, :_gradient))
+                    for (y, ts) in ((obs, (0.25, 800.0, -800.0, 1500.0)), ([0.0], (-800.0,)),
+                                    ([1e-310], (-prevfloat(cutoff), -cutoff, -nextfloat(cutoff), -720.0)),
+                                    ([-1e-310], (-720.0,)),
+                                    (Float64[], (-800.0,)))
+                        b = model | (; y)
+                        bb = build_kernel(b)
+                        for t in ts
+                            u = [direction * t]
+                            result, value, du = Ref(NaN), Ref(NaN), [NaN]
+                            @test ccall(primal_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                                Ref{Cdouble}), u, length(u), y, length(y), result) == 0
+                            @test ccall(grad_lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                                Ref{Cdouble}, Ptr{Cdouble}), u, length(u), y, length(y), value, du) == 0
+                            expected, g = cpp_native_gradient(bb, b, u)
+                            if y === obs && t == -800.0
+                                @test expected == -Inf && only(g) == direction * Inf
+                            else
+                                @test isfinite(expected) && isfinite(only(g))
+                            end
+                            @test result[] ≈ expected rtol = 1e-13
+                            @test value[] ≈ expected rtol = 1e-13
+                            @test only(du) ≈ only(g) rtol = 1e-12 atol = 1e-12
+                        end
+                    end
                 end
 
                 law_lp_gradient, law_data = (Libdl.dlsym(handle, s) for s in (:law_lp_gradient, :law_data))
@@ -1032,7 +1192,7 @@ end
         out
     end
 end
-@kernel cpp_rec_basis_noise(basis::Matrix{Float64}, b::Vector{Float64}) = begin
+@kernel cpp_rec_basis_noise(basis::Matrix{Float64}, b::AbstractVector{Float64}) = begin
     noise = basis * b
 end
 const CPP_REC_BASIS = @rkppl begin
@@ -1098,7 +1258,7 @@ end
             file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
             primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
             write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $CPP_EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
             log = joinpath(dir, "enzyme.log")
             success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
                 stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
@@ -1184,7 +1344,13 @@ end
         @test_skip "a C++17 compiler is needed to call the emitted entries"
     else
         source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp)
+        exc_source = cpp_source(build_kernel(cpp_ordered(0)), cpp_ordered(0); name = :ordered_lp_exc,
+            runtime = :exceptions)
+        @test occursin("ordered_lp_exc", exc_source)
         mktempdir() do dir
+            exc_file = joinpath(dir, "ordered_exc.cpp")
+            write(exc_file, exc_source)
+            @test success(pipeline(`$compiler -std=c++17 -fsyntax-only $exc_file`; stderr = devnull))
             file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
             write(file, source)
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
@@ -1548,6 +1714,287 @@ end
     end
 end
 
+# Data-only arrays computed inside called kernels and nested submodels
+# (snag `cpp-entry-gradie-35444b0c`, decision `07f4ibi`): `cpp_data_split`
+# hoists `f.PHI` and `f.w.omega2` (pushing back `d = size(omega2, 2)` and the
+# `Base.OneTo` range `axes(omega2, 1)`) into `want = :data` and `entry_data`,
+# so `:sampler` and its Enzyme gradient never rebuild the basis.
+@kernel cpp_hsgp_scale(m::Int64, L::Float64, kind::Int64, rho::Float64, sigma::Float64) = begin
+    omega2 = [(Float64(j) * pi / (2.0 * L))^2 for j in 1:m, _ in 1:1]
+    d = size(omega2, 2)
+    rows = axes(omega2, 1)
+    out = [kind == 1 ? sigma * sqrt(1.0 / (1.0 + rho^2 * omega2[j, 1] * Float64(d))) :
+                       sigma * exp(-0.5 * rho^2 * omega2[j, 1]) for j in rows]
+    return out
+end
+@kernel cpp_hsgp_eval(x::AbstractVector{Float64}, m::Int64, L::Float64, kind::Int64,
+                      rho::Float64, sigma::Float64, beta::AbstractVector{Float64}) = begin
+    PHI = [sin(Float64(j) * pi * (x[i] + L) / (2.0 * L)) for i in eachindex(x), j in 1:m]
+    w = cpp_hsgp_scale(m, L, kind, rho, sigma)
+    val = PHI * (w .* beta)
+    return val
+end
+const CPP_SUBMODEL_BASIS = @rkppl begin
+    rho ~ LogNormal(0, 0.5)
+    sigma ~ Exponential(1.0)
+    beta[1:m] .~ Normal.(0, 1)
+    f = cpp_hsgp_eval(x, m, L, kind, rho, sigma, beta)
+    traj = exp.(f)
+    y .~ Normal.(f, 1.0)
+end
+const CPP_TWO_BASES = @rkppl begin
+    rho ~ LogNormal(0, 0.5)
+    sigma ~ Exponential(1.0)
+    b1[1:m1] .~ Normal.(0, 1)
+    b2[1:m2] .~ Normal.(0, 1)
+    f1 = cpp_hsgp_eval(x, m1, L, 1, rho, sigma, b1)
+    f2 = cpp_hsgp_eval(x, m2, L, 2, rho, sigma, b2)
+    y .~ Normal.(f1 .+ f2, 1.0)
+end
+const CPP_PRIOR_ONLY = @rkppl begin
+    a ~ Normal(0, 1)
+    s ~ Exponential(1)
+end
+cpp_submodel_basis(; n = 5, m = 3, kind = 1, L = 1.5) =
+    CPP_SUBMODEL_BASIS(; x = collect(range(-1.0, 1.0; length = n)), m, L, kind) |
+    (; y = collect(range(1.0, Float64(n); length = n)))
+
+struct CppHsgpVec
+    data::Ptr{Cdouble}
+    length::Int64
+end
+struct CppHsgpMat
+    data::Ptr{Cdouble}
+    rows::Int64
+    cols::Int64
+end
+struct CppHsgpOutMat
+    data::Ptr{Cdouble}
+    capacity::Int64
+    rows::Int64
+    cols::Int64
+end
+struct CppHsgpDataInputs
+    L::Cdouble
+    kind::Int64
+    m::Int64
+    x::CppHsgpVec
+    y::CppHsgpVec
+end
+struct CppHsgpDataOutputs
+    PHI::CppHsgpOutMat
+    omega2::CppHsgpOutMat
+end
+struct CppHsgpLpInputs
+    unconstrained::CppHsgpVec
+    L::Cdouble
+    kind::Int64
+    m::Int64
+    x::CppHsgpVec
+    y::CppHsgpVec
+    PHI::CppHsgpMat
+    omega2::CppHsgpMat
+end
+
+@testset "cpp_source of a built @rkppl program: data-only arrays inside called kernels" begin
+    bound = cpp_submodel_basis()
+    built = build_kernel(bound)
+    other = cpp_submodel_basis(; n = 7, m = 4, kind = 2, L = 2.0)
+    other_built = build_kernel(other)
+
+    # `entry_data` and `want = :data` hoist both `f.PHI` and `f.w.omega2` (via
+    # iterative push-back past `d = size(omega2, 2)` and `axes(omega2, 1)`),
+    # without hoisting O(1) scalars or ranges.
+    d = entry_data(bound)
+    @test keys(d) == (:L, :kind, :m, :x, :y, Symbol("f.PHI"), Symbol("f.w.omega2"))
+    @test keys(entry_data(bound; derived = false)) == (:L, :kind, :m, :x, :y)
+    @test entry_data(built, bound) == d
+    @test size(d[Symbol("f.PHI")]) == (5, 3)
+    @test size(d[Symbol("f.w.omega2")]) == (3, 1)
+
+    # One consistent data record feeds `:data`, `:sampler`, `:traj` and `:prior`.
+    u = [0.2, -0.3, 0.4, -0.1, 0.5]
+    data_k = prepare(entry_kernel(built, bound; want = :data))
+    lp_k = prepare(entry_kernel(built, bound))
+    traj_k = prepare(entry_kernel(built, bound; want = :traj))
+    prior_k = prepare(entry_kernel(built, bound; want = :prior))
+    for (b, bb, uu) in ((bound, built, u),
+                        (other, other_built, [0.1, -0.2, 0.3, -0.4, 0.5, -0.1]))
+        db = entry_data(bb, b)
+        prep = data_k(entry_data(b; derived = false))
+        @test prep[1] ≈ db[Symbol("f.PHI")] rtol = 1e-13
+        @test prep[2] ≈ db[Symbol("f.w.omega2")] rtol = 1e-13
+        @test lp_k(uu, db) ≈ prepare_query(bb, b, :sampler)(uu) rtol = 1e-13
+        @test traj_k(uu, db) ≈ prepare_query(bb, b, (:traj,))(uu) rtol = 1e-13
+        @test prior_k(uu, db) ≈ prepare_query(bb, b, :prior)(uu) rtol = 1e-13
+    end
+
+    # The emitted density takes `rk_f_PHI` and `rk_f_w_omega2` and never calls
+    # `rk_cpp::sin(`; the data entry computes both and does call `rk_cpp::sin(`.
+    lp_entry = cpp_entry(built, bound; name = :hsgp_lp, gradient = :unconstrained)
+    data_entry = cpp_entry(built, bound; want = :data, name = :hsgp_data)
+    traj_entry = cpp_entry(built, bound; want = :traj, name = :hsgp_traj)
+    @test lp_entry.source == cpp_source(other_built, other; name = :hsgp_lp, gradient = :unconstrained)
+    @test data_entry.source == cpp_source(other_built, other; want = :data, name = :hsgp_data)
+    @test count("rk_cpp::sin(", lp_entry.source) == 0
+    @test count("rk_cpp::sin(", data_entry.source) > 0
+    @test occursin("rk_f_PHI", cpp_header(lp_entry))
+    @test occursin("rk_f_w_omega2", cpp_header(lp_entry))
+    @test data_entry.record.want == [Symbol("f.PHI"), Symbol("f.w.omega2")]
+    @test lp_entry.record.have[end-1:end] == data_entry.record.want
+    # Prepared internal values are already data inputs, so `have` and `gradient` refuse them.
+    @test_throws r"`have` names `f\.PHI`, which comes from the data" cpp_entry(built, bound;
+        have = (Symbol("f.PHI"),), want = :traj)
+    @test_throws r"`gradient` names `f\.PHI`, a data input" cpp_entry(built, bound;
+        gradient = Symbol("f.PHI"))
+
+    # Distinct calls get distinct hierarchical prepared port names.
+    two = CPP_TWO_BASES(; x = collect(-1.0:0.5:1.0), m1 = 2, m2 = 3, L = 1.5) |
+        (; y = [1.0, 2.0, 3.0, 4.0, 5.0])
+    @test keys(entry_data(two)) == (:L, :m1, :m2, :x, :y,
+        Symbol("f1.PHI"), Symbol("f1.w.omega2"), Symbol("f2.PHI"), Symbol("f2.w.omega2"))
+
+    # A prior-only model with zero data inputs translates cleanly and has no data entry.
+    pbuilt = build_kernel(CPP_PRIOR_ONLY)
+    @test entry_data(CPP_PRIOR_ONLY) === NamedTuple()
+    @test occursin("int prior_only_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, double* rk_result_data);",
+        cpp_header(pbuilt, CPP_PRIOR_ONLY; name = :prior_only_lp))
+    @test_throws ContractValidationError cpp_source(pbuilt, CPP_PRIOR_ONLY; want = :data)
+
+    # R and WebAssembly bindings include the prepared matrices.
+    @test occursin("SEXP rk_r_hsgp_data(SEXP inputs)", cpp_r_bindings([data_entry, lp_entry, traj_entry]))
+    @test occursin("rk_r_hsgp_lp_gradient", cpp_r_registration([data_entry, lp_entry, traj_entry]; package = "rkhsgp"))
+    @test occursin("f.PHI", cpp_wasm_bindings(lp_entry).js)
+
+    # Compiled C++ value + static Enzyme reverse gradient across two sizes from one binary.
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        unit = join((lp_entry.source, data_entry.source), "\n")
+        mktempdir() do dir
+            file, library = joinpath(dir, "hsgp.cpp"), joinpath(dir, "hsgp." * Libdl.dlext)
+            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
+            write(file, unit)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $CPP_EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
+            log = joinpath(dir, "enzyme.log")
+            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
+                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
+            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
+            run(`$clang -shared -fPIC $optimized -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                lp = Libdl.dlsym(handle, :hsgp_lp)
+                lp_grad = Libdl.dlsym(handle, :hsgp_lp_gradient)
+                data_fn = Libdl.dlsym(handle, :hsgp_data)
+                for (n, m, kind, L, uu) in (
+                        (5, 3, 1, 1.5, [0.2, -0.3, 0.4, -0.1, 0.5]),
+                        (7, 4, 2, 2.0, [0.1, -0.2, 0.3, -0.4, 0.5, -0.1]))
+                    b = cpp_submodel_basis(; n, m, kind, L)
+                    bb = build_kernel(b)
+                    db = entry_data(bb, b)
+                    phi_buf = fill(NaN, n * m)
+                    om_buf = fill(NaN, m)
+                    din = Ref(CppHsgpDataInputs(L, kind, m,
+                        CppHsgpVec(pointer(db.x), n), CppHsgpVec(pointer(db.y), n)))
+                    dout = Ref(CppHsgpDataOutputs(
+                        CppHsgpOutMat(pointer(phi_buf), length(phi_buf), -1, -1),
+                        CppHsgpOutMat(pointer(om_buf), length(om_buf), -1, -1)))
+                    @test GC.@preserve db phi_buf om_buf ccall(data_fn, Cint,
+                        (Ref{CppHsgpDataInputs}, Ref{CppHsgpDataOutputs}), din, dout) == 0
+                    @test (dout[].PHI.rows, dout[].PHI.cols) == (n, m)
+                    @test (dout[].omega2.rows, dout[].omega2.cols) == (m, 1)
+                    phi_mat = reshape(copy(phi_buf), n, m)
+                    om_mat = reshape(copy(om_buf), m, 1)
+                    @test phi_mat ≈ db[Symbol("f.PHI")] rtol = 1e-13
+                    @test om_mat ≈ db[Symbol("f.w.omega2")] rtol = 1e-13
+                    lpin(pt) = CppHsgpLpInputs(CppHsgpVec(pointer(pt), length(pt)),
+                        L, kind, m, CppHsgpVec(pointer(db.x), n), CppHsgpVec(pointer(db.y), n),
+                        CppHsgpMat(pointer(phi_mat), n, m), CppHsgpMat(pointer(om_mat), m, 1))
+                    val, du, pval = [NaN], fill(NaN, length(uu)), [NaN]
+                    @test GC.@preserve uu db phi_mat om_mat val du ccall(lp_grad, Cint,
+                        (Ref{CppHsgpLpInputs}, Ptr{Cdouble}, Ptr{Cdouble}), lpin(uu), val, du) == 0
+                    @test GC.@preserve uu db phi_mat om_mat pval ccall(lp, Cint,
+                        (Ref{CppHsgpLpInputs}, Ptr{Cdouble}), lpin(uu), pval) == 0
+                    @test val[1] === pval[1]
+                    nval, ndu = cpp_native_gradient(bb, b, uu)
+                    @test val[1] ≈ nval rtol = 1e-13
+                    @test du ≈ ndu rtol = 1e-12
+                    # Wrong packed length: status 2, value preserved, gradient zeroed.
+                    bad = uu[1:end-1]
+                    bval, bdu = [7.0], fill(7.0, length(bad))
+                    @test GC.@preserve bad db phi_mat om_mat bval bdu ccall(lp_grad, Cint,
+                        (Ref{CppHsgpLpInputs}, Ptr{Cdouble}, Ptr{Cdouble}), lpin(bad), bval, bdu) == 2
+                    @test bval == [7.0] && bdu == zeros(length(bad))
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+
+    R = Sys.which("R")
+    if R === nothing
+        @test_skip "R bindings need R"
+    else
+        entries = [data_entry, cpp_entry(built, bound; name = :hsgp_lp), traj_entry]
+        rlit(v::AbstractVector) = "c(" * join(repr.(v), ", ") * ")"
+        rlit(v::Integer) = string(v, "L")
+        rlit(v::Real) = repr(Float64(v))
+        rlist(nt) = "list(" * join(("$k = $(rlit(v))" for (k, v) in pairs(nt)), ", ") * ")"
+        sets = ((5, 3, 1, 1.5, [0.2, -0.3, 0.4, -0.1, 0.5]),
+                (7, 4, 2, 2.0, [0.1, -0.2, 0.3, -0.4, 0.5, -0.1]))
+        script = IOBuffer()
+        print(script, raw"""
+            args <- commandArgs(trailingOnly = TRUE)
+            ns <- asNamespace(args[1])
+            call <- function(f, inputs) .Call(get(f, envir = ns), inputs)
+            out <- function(key, x) cat(key, "|", paste(sprintf("%a", as.numeric(x)), collapse = ","), "\n", sep = "")
+            """)
+        for (i, (n, m, kind, L, uu)) in enumerate(sets)
+            b = cpp_submodel_basis(; n, m, kind, L)
+            raw = entry_data(b; derived = false)
+            println(script, "d <- ", rlist(raw))
+            println(script, "prep <- call(\"rk_r_hsgp_data\", d)")
+            println(script, "cat(\"names_$i|\", paste(names(prep), collapse = \",\"), \"\\n\", sep = \"\")")
+            println(script, "inputs <- c(list(unconstrained = $(rlit(uu))), d, prep)")
+            println(script, "out(\"lp_$i\", call(\"rk_r_hsgp_lp\", inputs))")
+            println(script, "out(\"traj_$i\", call(\"rk_r_hsgp_traj\", inputs))")
+        end
+        hexes(s) = [parse(Float64, h) for h in split(s, ",")]
+        mktempdir() do dir
+            package, library = joinpath(dir, "rkhsgpbind"), joinpath(dir, "library")
+            mkpath(joinpath(package, "src")); mkpath(library)
+            write(joinpath(package, "DESCRIPTION"), "Package: rkhsgpbind\nVersion: 0.0.1\nTitle: Test\n" *
+                "Description: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
+            write(joinpath(package, "NAMESPACE"), "useDynLib(rkhsgpbind, .registration = TRUE)\n")
+            write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions -isystem $CPP_EIGEN_INCLUDE\n")
+            write(joinpath(package, "src", "entries.cpp"), join(getfield.(entries, :source), "\n"))
+            write(joinpath(package, "src", "bindings.c"), cpp_r_bindings(entries))
+            write(joinpath(package, "src", "registration.c"), cpp_r_registration(entries; package = "rkhsgpbind"))
+            install_log = joinpath(dir, "install.log")
+            success(pipeline(Cmd(`$R CMD INSTALL --library=$library $package`; dir); stdout = install_log,
+                stderr = install_log)) || error("R CMD INSTALL failed:\n" * read(install_log, String))
+            file = joinpath(dir, "check.R")
+            write(file, String(take!(script)))
+            libraries = split(read(`Rscript --vanilla -e "cat(.libPaths(), sep='\n')"`, String), '\n'; keepempty = false)
+            text = withenv("R_LIBS_USER" => join([library; libraries], ':')) do
+                read(`Rscript --vanilla $file rkhsgpbind`, String)
+            end
+            t = Dict(first(p) => last(p) for p in (split(l, "|"; limit = 2) for l in split(chomp(text), "\n")))
+            for (i, (n, m, kind, L, uu)) in enumerate(sets)
+                b = cpp_submodel_basis(; n, m, kind, L)
+                bb = build_kernel(b)
+                @test t["names_$i"] == "f.PHI,f.w.omega2"
+                @test only(hexes(t["lp_$i"])) ≈ prepare_query(bb, b, :sampler)(uu) rtol = 1e-13
+                @test hexes(t["traj_$i"]) ≈ prepare_query(bb, b, (:traj,))(uu) rtol = 1e-13
+            end
+        end
+    end
+end
+
 # The compiler and flags of a libc++ build, or `nothing`: wasi-sdk's libc++
 # (`RK_WASI_SYSROOT` with clang++-21, as ReactiveKernels'
 # `test/test_cpp_bindings.jl` compiles for wasm32), else the host's
@@ -1596,18 +2043,26 @@ end
             "same family" => cpp_source(build_kernel(same), same; name = :same_lp, gradient = :unconstrained),
             "vector literal" => cpp_source(build_kernel(vect), vect; name = :vect_lp, gradient = :unconstrained),
             "vector literal data" => cpp_source(build_kernel(vect), vect; want = :data, name = :vect_data),
-            "vector literal rows" => cpp_source(build_kernel(rows), rows; name = :rows_lp, gradient = :unconstrained)]
-        # A Dirichlet prior's `loggamma` brings Boost.Math's digamma, whose
-        # headers `RK_CPP_BOOST_INCLUDE` names when the compiler lacks them.
+            "vector literal rows" => cpp_source(build_kernel(rows), rows; name = :rows_lp, gradient = :unconstrained),
+            "submodel basis" => cpp_source(build_kernel(cpp_submodel_basis()), cpp_submodel_basis();
+                name = :hsgp_lp, gradient = :unconstrained),
+            "submodel basis data" => cpp_source(build_kernel(cpp_submodel_basis()), cpp_submodel_basis();
+                want = :data, name = :hsgp_data)]
+        # A Dirichlet prior's data entry calls `loggamma`, which brings Boost.Math's
+        # digamma; `RK_CPP_BOOST_INCLUDE` names its headers when the compiler lacks them.
         boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        flags = ["-isystem", CPP_EIGEN_INCLUDE]
+        isempty(boost) || append!(flags, ("-isystem", boost))
         mktempdir() do dir
             probe = joinpath(dir, "boost.cpp")
             write(probe, "#include <boost/math/special_functions/digamma.hpp>\n")
             if success(pipeline(`$compiler -fsyntax-only $flags $probe`; stdout = devnull, stderr = devnull))
                 simplex = CPP_SIMPLEX(; alpha = [1.0, 2.0, 3.0, 0.5], x = [0.5, 1.0, 2.0, -1.0]) | (; y = [0.3, 0.5])
-                push!(sources, "simplex" => cpp_source(build_kernel(simplex), simplex; name = :simplex_lp,
+                sbuilt = build_kernel(simplex)
+                push!(sources, "simplex" => cpp_source(sbuilt, simplex; name = :simplex_lp,
                     gradient = :unconstrained))
+                push!(sources, "simplex data" => cpp_source(sbuilt, simplex; want = :data,
+                    name = :simplex_data))
             else
                 @test_skip "Boost.Math headers are needed to compile a Dirichlet entry against libc++"
             end

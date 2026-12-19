@@ -16,6 +16,556 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.83
+
+This release corrects four cases where a model could silently compute the
+wrong density. Check existing fits that use any of the patterns below.
+
+- **Breaking:** A value defined in a
+  `@plate` over a range is read at the range's own indices. After
+
+  ```julia
+  @plate for j in 2:4
+      w[j] = s * j
+  end
+  ```
+
+  `w[2]` is `2s`. It gave `3s`, the second value computed, without an error, and
+  `w[4]` threw a `BoundsError`. The same held for ranges such as `0:3` and
+  `1:2:5`, and for generated values. A read at an index outside
+  the range is an error. `eachindex(w)` is `2:4`, `lastindex(w)` is 4, and
+  `sum(w)`, `length(w)` and `exp.(w)` work. To broadcast with a one-based
+  vector `k` of three entries, write `collect(w) .* k` so the indices match.
+- **Breaking:** After
+  `@plate for j in 1:3; w[j] = s * k[j]; end`, `w` has three entries when `k` has
+  more. `sum(w)` and `length(w)` counted one for every entry of `k`.
+- A loop over part of a latent array now reads the requested entries. The
+  following model used to throw a `BoundsError` when evaluating its density.
+
+  ```julia
+  @plate for j in 1:4
+      z[j] ~ Normal(0, 1)
+  end
+  @plate for i in 2:4
+      y[i] ~ Normal(z[i], 1)
+  end
+  ```
+
+- **Breaking:** A `@plate` cell that
+  defines `x[c] = ...` and then reads `x` without an index is refused. In Julia
+  that is the whole vector, which can still have unassigned entries.
+  RKPPL used the cell's own entry, so `sum(x)` gave
+  `x[c]` and `length(x)` gave 1. Write `x[c]` for the cell's entry, or use the
+  whole `x` below the plate.
+- A `@plate` that only defines values may branch on its data using a ternary
+  expression such as `w[j] = k[j] > 1 ? a : b`, or `if`, `&&` and `||`.
+  Only the branch taken runs. These expressions used to throw a `TypeError`.
+- A vector computed from a plate's own index has the length of the plate's
+  range. With `@plate for j in 1:3; w[j] = s * j; end` and four observations,
+  `c[1:3] .~ Normal.(0, w)` was refused with "its prior arg2 has 4", and a later
+  plate over `eachindex(w)` with "no extent established by bound data". The
+  latter also held for `w = s .* (1:3)`.
+- **Breaking:** A top-level `@scan` can use a drawn array's declared size
+  to determine the number of steps.
+  With `z[1:3] .~ Normal.(0, 1)` and `for t in 2:length(z)`, or `T = length(z)`
+  above `for t in 2:T`, the scan took one step per observation, four with four
+  observations, instead of three. The same held for the `length` of a vector
+  computed from a drawn number (`w = s .* (1:3)`) or of a plate's values, and
+  for `size(Z, 2)`. RKPPL rejects a bound that depends on a draw's value,
+  such as `round(Int, s + 2)`, because it gives the scan no fixed number of
+  steps. For a one-based drawn vector, use `length(z)` in place of the
+  unsupported `lastindex(z)`.
+- Lowering used less memory in two benchmarks with 320 definitions each.
+  For a single sum over all definitions, allocations fell from 1,150 MiB
+  to 33 MiB. For a chain where each definition reads the previous one, they
+  fell from 2,550 MiB to 55 MiB. The lowered plans are the same.
+- `prepare_cell_factors` finds a sum computed in an earlier `@plate` again,
+  when the observation loop runs over every cell of that plate, as in
+  `loc[i] = 0.01 * sum(...)` read by `y[i] .~ Normal.(loc[i], sigma)`. It
+  reported no sum, so a cell's curvature coupled all entries the sum reads.
+  Densities and gradients were right.
+- ReactiveKernels 0.2.62 is required. Its 0.2.59 runs the bound data of a cell
+  factor graph again, which `prepare_cell_factors` needs. Since 0.2.60, loading
+  a package that adds `similar` or `zip` methods, such as CategoricalArrays,
+  no longer discards the compiled code that builds models. Its 0.2.62 repairs
+  reverse gradients that allocated, or that Enzyme refused, for a plate no
+  parameter reaches.
+
+## 0.2.82
+
+A module binding (`Tools.offset`) or a binding of a captured model is
+accepted as a bare additive term of a predictor, as it already was inside a
+call or through a definition. `w = a .* x .+ Tools.offset` lowers with
+`Tools.offset`'s value, and so do `.- Tools.offset`, a leading
+`Tools.offset .+ …`, an array constant read whole, and `offset` bound with
+`RKPPLModel(main; mod, bindings = (; offset))`. Such a term was refused with
+"not affine in data", although it reads no data. A binding whose value is
+neither a real number nor an array of real numbers is refused with "a law
+argument cannot use … as a real value".
+
+## 0.2.81
+
+`jax_source(q)` emits a JAX module of the keyed generated query `q`.
+`prepare_data(**raw)` prepares the data, and `generated(u, given..., **prepared)`
+returns a dict of the draws, equal to `q`'s to rounding, nested by submodel.
+`given` holds what the C++ entry takes after its data: the keys in
+`keyed_sites` order, each retaining site's values, row map and columns, and
+the position. The constant `KEYED_SITES` lists the sites and their kinds. A
+plate member site of ragged lengths returns its members as the rows of a
+padded matrix, with their lengths under `<site>_lengths`. JAX draws only at a
+static length (an input's length, a literal or what `prepare_data` computes
+from the data): a draw whose length the program computes at run time is
+refused with a `JAXEmissionError` naming its site.
+
+`jax_source(built, plan; have)` cuts the module as `cpp_source(built, plan; have)`
+does. Every function takes the given values after `unconstrained` (and the
+integer state and `chart`), in the order `have` names them, under the Python
+names `INPUTS` lists; `prepare_data` is unchanged. `have` refuses what
+`cpp_source`'s refuses, each by name, with a `[jax]` prefix. Without `have`
+the module is unchanged.
+
+## 0.2.80
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's dotted cell
+latents, `v[i] .~ Normal.(mu[i], 1)`: at each index an array of the shape its
+arguments have there, a vector or a matrix, and a sized declaration
+`v[i][1:n[i]] .~ …`. The data entry computes each index's dimensions, the
+offsets of its block, the packed length and each argument's entries at every
+index, and the sampler takes them. One source serves every number of indices
+and every shape, an index with an empty array and a plate of no indices
+included. Before, `want = :data` stopped at `call to _ppl_cell_latent_dims …
+has no C++ translation` and `want = :sampler` at `unsupported aggregate ABI type
+Any of _rkppl_latent_v_arg1`.
+
+A response observed inside a plate over its own indices
+(`@plate for i in eachindex(y); y[i] ~ …`, or `axes(y, 1)`) translates too: the
+data entry computes the indices binding holds from the response. Before, every
+entry was refused with `the program cannot compute _rkppl_range_y_resp from the
+data in the graph`.
+
+The data entry of a model with a conditioned scalar declaration (`near ~
+Normal(mu, 1)` with `near` given) translates. Before, it stopped at
+`_conditioned_scalar_value` having no C++ translation. A data entry, and so
+`entry_data`, no longer includes a value binding computed that the C ABI does
+not carry, such as a dotted latent's vector of ranges; the sampler computes it.
+
+Still refused with the pinned ReactiveKernels 0.2.52: multivariate slices,
+whose sampler needs ReactiveKernels 0.2.94; a cell `LKJCholesky`, whose `Char`
+ReactiveKernels translates from 0.2.122 (snag `cpp-source-char-39c56240`); a
+cell latent's Julia-callback endpoints; and the data entry of a dotted latent
+whose arguments broadcast together at an index (snag
+`cpp-source-axes-26eb8124`). The guide `cpp-rkppl-cells` shows the new forms.
+
+## 0.2.79
+
+A law family passed in runtime-capture `bindings` keeps its built-in lowering.
+`RKPPLModel(src; mod, bindings=(; Normal=Distributions.Normal))` read
+`y ~ Normal(mu, 1)` as an external law and failed with `sampling RHS Normal
+needs sampling_geometry for parameter use`, and in a captured submodel with
+`unknown distribution ##rkppl_capture_N_LogNormal`. A built-in spelling on the
+right side of `~` or `.~` (the law, a wrapper's or a mixture's components, and
+both arms of `c ? A : B`) now ignores a binding of its name, exactly as it
+ignores the model module's own binding. Everywhere else, including every value
+inside the law and every caller-owned law, `bindings` resolve names as before.
+
+## 0.2.78
+
+`cpp_source`, `cpp_entry` and `cpp_header` translate a plate's joint cell
+latents: one simplex per index, `theta[i] ~ Dirichlet(n, a)`,
+`Dirichlet(alpha)` or `Dirichlet(alpha[i])`, and a caller-owned
+`ParameterGeometry` whose `constrain` and `logjac` endpoints are `@kernel`
+graphs. The data entry computes each index's shape, the offsets of its block
+of the packed vector and the packed total, with the checks binding makes (a
+negative extent is status 1), and the sampler takes them. One source serves
+every number of indices and every shape, a plate of no indices and a simplex
+of length 1 included. A cell Dirichlet's sampler calls `loggamma`, so it
+needs the Boost headers. Before, `want = :sampler` stopped at
+`unsupported aggregate ABI type Any of _rkppl_latent_theta_shapes[]` and
+`want = :data` at `call to _ppl_cell_joint_shapes … has no C++ translation`
+(snag `cpp-entry-of-a-p-20574160`). A geometry with a Julia callback as an
+endpoint the entry calls is refused, naming the latent; `jax_source`
+translates callbacks. Dotted cell latents (`v[i] .~ …`), multivariate slices
+per index and a cell `LKJCholesky` have no C++ entry yet.
+
+## 0.2.77
+
+The keyed generated query draws `eachrow` blocks of `MvNormalCholesky` rows,
+`eachrow(b[1:n, 1:k]) .~ MvNormalCholesky(location, F)` or a broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))`. Such a site takes a vector of
+`Int64` keys, one per row, and `keyed_sites(q)` lists it as `:rows`. Row `i`
+is `location + F * random_normals(random_fold(keys[i], position), 0, k)`.
+`prepare_generated(bound[, names]; keyed = true, retained = (:b,))` keeps part
+of such rows per call: `q(u, keys, position; retained = (; b = RetainedRows(values, rows, columns)))`
+returns `values[rows[i], columns]` exactly and draws the other columns from
+their Gaussian law given those. The batched call takes one `RetainedRows` for
+every draw or a vector of them, one per column of `U`. The C++ entry takes
+each retained site's values, row map (0 for a new row) and columns after the
+keys, and needs Eigen. `MvTDistCholesky` rows, `eachcol` blocks, RetainedRows
+weights and `retained` without `keyed = true` are refused by name. The keyed
+draws moved to their own guide page, Keyed draws.
+
+Fixed: the C++ entry of a keyed dotted site without declared axes, such as
+`fresh .~ Normal.(mu .+ x, sigma)` or `Normal.(mu, sigma .* x)`, compiles. In
+0.2.72 it took `length` of the number among the law's arguments, which the
+C++ entry has no translation of.
+
+## 0.2.76
+
+The `:observations` record of a dotted `@plate` cell holds each cell's own
+scale when its location-scale law reads the scale through an inverse link, as
+in `sigma = exp.(log_sigma)` with `y[i] .~ Normal.(mu[i], sigma[i])`. A
+per-index scale gives one value per cell, a per-entry scale (`exp.(s .+ x[i])`)
+one per entry and a scale every cell shares one number. Before, every cell held
+the whole `sigma` vector, whether the model named it or wrote the link inline,
+and a per-entry scale threw `MethodError: no method matching exp(::Vector{Float64})`.
+The density and `:pointwise` were already right.
+
+## 0.2.75
+
+- The ordered and simplex transforms are now each written once, as a
+  `ReactiveKernels.@kernel` (`_ordered_constrain_kernel` and
+  `_simplex_log_kernel`). The host functions `ordered_constrain`,
+  `simplex_constrain` and `simplex_logjac`, whole-vector parameters, ragged
+  `@plate` Dirichlet cells, and the native, JAX and C++ outputs all use them.
+  The separate Julia loops, `MutatingFunctions.apply!!` methods, JAX Python
+  strings and C++ strings are removed.
+- A whole-vector `Dirichlet` prior on a simplex now stays finite far in the
+  tail, as a `@plate` Dirichlet cell already did. At `[-800, 2, 0.1]` it
+  returned `NaN`, because `exp` underflowed to 0 and the density computed
+  `0 * log(0)`; it now reads the log weights directly.
+- `cpp_source` and `jax_source` now decide which inputs are data in one shared
+  place. A frozen definition whose value is held as a column now stays a data
+  input in both exporters, instead of being recomputed from fit inputs the
+  export does not have.
+- Ordered parameters are slower: native densities and gradients take about
+  1.2 to 1.5 times as long, and C++ gradients 1.7 times at 5 elements and
+  1.1 to 1.2 times from 20 elements on. C++ gradients with a simplex take
+  about 1.3 times as long. C++ densities take at most 1.25 times as long,
+  and native simplexes are as fast as before or faster. ReactiveKernels' C++
+  writes one array and loop for each vector operation of the transform,
+  where the removed C++ text used one.
+
+## 0.2.74
+
+`authored_values(built, source)` lists only values that are a real number or
+an array of real numbers (an `AbstractArray{<:Real}`) at `u0`. A tuple, a
+`NamedTuple`, a vector of vectors, a struct or a function that a statement
+defines is no longer listed: it was listed with `shape = ()`, the shape of a
+number, so a consumer that picks values by shape, such as PreWarmupHMC's
+automatic centre candidates, took it for a scalar. BRM's HSGP `<term>_basis`
+is such a tuple. Every record's `shape` is now `()` for a real number or the
+`size` of an array of real numbers; numbers and arrays of numbers keep their
+records unchanged. Query a value that is not listed directly with
+`prepare_query`.
+
+## 0.2.73
+
+- Capture a runtime model block with `RKPPLModel(main; mod, bindings)` and
+  a complete submodel definition with `RKPPLSubmodel(def; mod, bindings)`.
+  Each definition can supply its own helpers, kernels, constants and nested
+  submodels without installing names in a module. The captured models
+  support `merge`, and literal docstrings on a submodel and its declarations
+  keep their source locations.
+- A keyed generated query (`prepare_generated(bound[, names]; keyed = true)`)
+  of a captured model lowers it again with the same bindings.
+
+## 0.2.72
+
+`prepare_generated(bound[, names]; keyed = true)` is the keyed form of the
+generated query. It draws the generated `Normal` sites the selection reads
+inside the RK program, with ReactiveKernels' counter-based random numbers.
+`q(u, keys, position)` takes one `Int64` key per site, a vector of keys for a
+site directly inside one `@plate` (one per member), and the draw's `Int64`
+position. Entry `j` of a site is `location + scale * random_normal(k, j - 1)`
+with `k = random_fold(key, position)`. `q(U, keys, positions)` draws one
+column of coordinates per position. `keyed_sites(q)` lists the sites in key
+order. `cpp_source(q)`, `cpp_entry(q)` and `entry_data(q)` give its C++
+entry, which takes the keys and the position after the data. Any other law
+is refused when the query is prepared, naming the site and its law. So are
+sites of nested plates and recurrences. The RNG form is unchanged.
+
+## 0.2.71
+
+`KernelBuildCache` documents and tests how to reuse one construction across
+values of a number that a Julia function's call receives: bind the number as
+data. With `c = f(loc)`, builds over any `loc` of one type share the stored
+construction, including one kept in a package image, and their samplers share
+one preparation. A number written in the model, as in `c = f(45.9)`, stays part
+of the program, so a build over another number constructs its own. Behaviour is
+unchanged.
+
+## 0.2.70
+
+An operator broadcast written in function form reads as its dotted operator
+everywhere: `(-).(x)` is `.-x` and `(+).(a, b)` is `a .+ b`, as in Julia.
+Before, a law refused the function form of an operator over a model value, as
+in `t .~ Exponential.(w .* exp.((-).(eta)))`, unless a definition named the
+result first. BayesianRegressionModels 0.3.17 and later write a model value's
+negation this way.
+
+## 0.2.69
+
+`entry_data(plan; derived = false)` gives the data of any binding, each value
+under the name the caller passed it by, without building the model. The
+documentation now says so. Use it to list or describe a model's data instead
+of reading `plan.columns`, which also holds computed values and holds a number
+`s` as `_rkppl_value_s`.
+
+`entry_data(plan; derived = :binding)` is new. It gives the data, then what
+binding computed from them, and does not build the model either. The default
+also prepares values such as normalizer sums, which can take seconds.
+
+Two results of `derived = false` change:
+
+- A model with integer parameters lists its data. The call used to refuse it
+  with an error about C++ entries.
+- A `missing` observation is `missing` in the record. It used to be the number
+  1, which reads as observed.
+
+With `derived = true`, the default, both kinds of model are still refused.
+
+## 0.2.68
+
+A `plate(...) do` written in a model or submodel body is refused when the
+model is lowered (when it is bound, before `build_kernel`), in every spelling
+that names ReactiveKernels' `plate`: the bare name, a qualified or aliased
+path (`ReactiveKernels.plate`, `RK.plate`), a `GlobalRef` and the function
+itself spliced into the source. The
+`SurfaceLoweringError` names the body (`the model` or ``submodel `name` ``)
+and the replacements for this retired form: indexed `@plate for` statements
+with explicit arrays, or a caller-owned `ReactiveKernels.@kernel` function,
+which keeps its own `plate(...) do`. Before, a qualified spelling built and
+failed only when evaluated, with a `MethodError` from a generated closure (a
+`CppEmissionError` from `cpp_source`); the bare name failed binding with
+`unsupported expression head do in an array expression`; and a `GlobalRef`
+lowered as a generated plate column. A function of another module that is
+also named `plate` (`Helpers.plate(xs) do x … end`) stays an ordinary
+do-block call. `test/test_retired_constructs.jl` checks each spelling in both
+bodies, inside a `@plate for` cell and as a panel draw.
+
+## 0.2.67
+
+`factor_support` documents and tests a tighter bound that holds since 0.2.57,
+the first release on ReactiveKernels 0.2.50 or later. A ragged cell's block is
+left out when the cell passes a view of it to a Julia function that provably
+never uses that argument, such as a caller's `logjac` that returns a constant.
+This also holds through a forwarding wrapper whose target the binding fixes.
+Values and gradients are unchanged. The support stays an upper bound: eager
+reads of other arguments, copies, reads inside branches, ambiguous or run-time
+dispatch, and Base, Core or generated callees still count every coordinate the
+view could reach.
+
+## 0.2.66
+
+`prepare_sampler(plan, initial; backend = nothing)`, and the form that takes
+a build, prepare the log density without a gradient. The result is a
+`SamplerQuery` that LogDensityProblems sees as a `LogDensityOrder{0}` target:
+`dimension` and `logdensity` work, no AD package has to be loaded and no
+gradient is compiled. Use it for a gradient-free sampler, a check at a fixed
+point or a density benchmark. Before, the call threw an internal
+`MethodError`. `backend` stays a required keyword. Asking such a query for a
+gradient throws an `ArgumentError`, as do `retain`, `warm = true` and
+`native_forward_batch = true` without a backend. `prepare_smc` and
+`prepare_joined_windows`, which use the gradient, refuse `backend = nothing`
+with an `ArgumentError` that says so.
+
+## 0.2.65
+
+A law can add a single data entry to a sampled scalar `m`, either inline or
+through a named definition.
+
+- In `y .~ Normal.(M[1, end] .+ m, 0.8)`, every observation uses the last
+  entry of the first row. The data matrix can have any size that admits
+  that read. Binding used to require its axes to broadcast with `y`.
+- With `k ~ Categorical(w)`, `y .~ Normal.(centers[k + 1] .+ m, 0.8)` reads
+  the entry after `k` whether `k` is sampled or observed. Lowering used
+  to refuse this expression even after the suggested `r = centers[k + 1]`.
+
+## 0.2.64
+
+An authored comprehension reaches ReactiveKernels as written. Before, every
+untyped `[value for x in itr]` outside a `@scan` was compiled as
+`map(x -> value, itr)`, and every other untyped comprehension as
+`Base.collect(generator)`. A typed comprehension assigned to a name
+(`q = Float64[1 - h[c] for c in 1:n]`) or computed from data alone was
+refused. Now `[…]` and `T[…]` compile as written, with Julia's values and
+gradients. ReactiveKernels' `prepare_nonallocating`
+fills one reused buffer for a comprehension of numbers over ranges or dense
+vectors (ReactiveKernels 0.2.18 and later), so with ReactiveKernels 0.2.54 the
+gradient of a model reading `q = [1 - h[c] for c in 1:n]` allocates nothing,
+where the `map` it became allocated its result on every gradient. A
+comprehension of data alone (`[Float64(i)^2 / n for i in 1:n]`, `T[…]` too)
+evaluates at binding, as a generator of data does. A comprehension written
+inside a law argument (`y .~ Normal.([v[i] - d[i] / 2 for i in 1:n], 1.0)`,
+`T[…]` too) is read as its named definition is, as a module call there is.
+
+## 0.2.63
+
+A scalar `@plate` assignment such as `v[i] = mu[i] + c` accepts a number
+computed by a data-only call, even when `c` also appears in a broadcast
+such as `x .- c`. Binding checks the computed or frozen result and still
+asks for `c[i]` if the call returns a vector.
+
+## 0.2.62
+
+- Weighted `prepare_query` now keeps a frozen alias independent of its live
+  source when reusing a graph built before freezing. For example, with
+  `m = prior_x` and `m` frozen, the prior can use the saved `m` while the
+  likelihood uses current `prior_x`. Changing aliases still raises an error
+  if switching graphs would discard caller edits.
+
+## 0.2.61
+
+- C++ export uses `ReactiveKernels.cpp_data_split` to find work that depends
+  only on data, including work inside submodels and called kernels. The data
+  entry prepares basis matrices, frequency and index arrays, group counts such
+  as `length(levels(g))`, Dirichlet terms and likelihood normalizer sums once
+  per data set. The sampler, its gradient and other entries take the prepared
+  values as constant inputs.
+- **Breaking:** Regenerate C headers and bindings together. Models with
+  these values can now have a `want = :data` entry and additional fields in
+  `entry_data` and C signatures. After the values computed at binding,
+  prepared fields follow the graph order from `cpp_data_split`. Call the data
+  entry once per data set and pass its results to the other entries.
+- `entry_data(plan)` now builds the program, reusing the private build on
+  retained `@rkppl` models. Pass `entry_data(built, plan)` to use an existing
+  build or `derived = false` to get the raw data without building.
+
+## 0.2.60
+
+Preparing a gradient now refuses an AD backend that calls the model with
+numbers of its own, such as dual or tracked numbers, with an `ArgumentError`
+that names the backend and one that works. Before, `prepare_sampler` returned
+a query and its first gradient call threw a `MethodError` of an internal
+check. This holds for every function that prepares a gradient from a backend:
+the sampler, query, cell, partition, cell-factor, Gibbs and SMC window
+preparations, and both parts of a `SecondOrder`. `AutoEnzyme` and
+finite-difference backends work as before. To check a reverse-mode gradient
+independently, prepare a second one with `AutoEnzyme(; mode = Enzyme.Forward)`.
+
+## 0.2.59
+
+`prepare_generated(bound, names)` now checks for sampling declarations only
+at sites the requested quantities need. You can draw a coefficient without
+simulating a joint response that depends on it. Requesting the response or
+a quantity that reads it still requires a generation law.
+
+## 0.2.58
+
+`marginalize(plan, :z)` sums finite integer parameters out of a bound plan,
+the result of `model(; inputs...) | (; y)` or of `from_wren`, as
+`marginalize(model(; inputs...), :z) | (; y)` does: the same density,
+gradient, layout, `:pointwise` terms and recovered assignments, and observing
+other data keeps the marginal. Before, every bound plan was refused, so a
+translated Wren mixture needed a round trip through `rkppl_source` and
+`@rkppl` before its assignments could be summed out. A linear-Gaussian
+recurrence is still rewritten before lowering and needs the model or binding,
+as do the `predictive` and `filtered` keywords; on a bound plan they are
+refused with that instruction, as is a name that is not a free integer
+parameter of the plan.
+
+`initialize_gibbs` starts its warm-up kernel at the supplied `u0` with a unit
+diagonal scale, as the SMC pilot does. Before, it ran Pathfinder from `u0` on
+the continuous conditional of the initial integer state, which the first
+sweep replaces, and started from a Pathfinder draw.
+
+The new example page "Dirichlet process mixture" fits a truncated
+stick-breaking mixture with its labels summed out (`@scan` weights,
+`marginalize(model, :z)`, WarmupHMC's quorum completion sampler) and recovers
+the number of occupied clusters, co-clustering probabilities and the mass in
+the last stick; `test/test_dirichlet_process_mixture.jl` checks its density
+against plain Julia and against every assignment of a short series, its
+Enzyme gradient against central differences, and that `K` and the number of
+observations change no generated code.
+
+## 0.2.57
+
+When a sampled parameter falls outside its law’s domain, a truncated
+density now returns `-Inf` and contributes zero to the gradient. For
+example, `truncated(Chi(nu), lo, hi)` at `nu <= 0` and a truncated
+`Weibull` with nonpositive shape or scale could throw a `DomainError`
+or return `NaN`. Scalar and array priors, scan steps and observations
+now skip the interval probability when the base density rejects the point.
+Exporting guarded truncations with `jax_source(...; float_type = Float32)`
+requires ReactiveKernels 0.2.52 or later.
+
+## 0.2.56
+
+**Breaking:** When a requested value is a generated quantity of the current
+binding, `prepare_query` now raises `ContractValidationError` and shows how to
+draw it with `prepare_generated`. Code that catches `KeyError` for that case
+should catch `ContractValidationError` instead. Unknown names in a tuple still
+raise `KeyError`.
+
+## 0.2.55
+
+- A statement that reads a name before the model assigns it is refused again
+  when `conditioned` names it, as Julia's `UndefVarError` would be (decision
+  `1c6l3c5`): `ys ~ LogDensity(f, m)` above `ys = log.(raw)` with
+  `conditioned = (:ys,)` fails with "reads `ys` before line … defines it".
+  From 0.2.10 to 0.2.54 that model lowered and observed `log.(raw)`, as if the
+  assignment came first. A conditioned name that the model only declares with
+  `~` or `.~` is still an input before it has a value, as in
+  `@plate for i in eachindex(y)` with `y[i] .~ …` (0.2.10).
+
+## 0.2.54
+
+For `v[i] ~ law(n[i])` inside a plate, `merge(model, (; var"v.tau" = taus))`
+and `model(; n, var"v.tau" = taus)` now pin the local `tau` in every cell.
+Supply the column as it appears in a draw, with one entry per cell. A ragged
+local takes one array per cell. Nested paths such as `var"v.s.t"` work too.
+Each entry replaces the declaration in that cell, removing its density,
+coordinates and Jacobian. This gives the same model as
+`merge(model, :(v[i].tau = taus[i]))` with `taus` supplied as data.
+
+A pin on a variant, including `merge(outer, (; var"s.t" = 0.7))`, supplies
+the same value to every call of the variant. A model pin of the same path
+takes precedence. Model pins require a vector. Binding checks its length
+against the cell count.
+
+`to_wren` and `wren_source` now name and reject a model's own pin, condition
+or replacement of a submodel local. Export reconstructs each call from its
+definition and could silently lose the model's changes, leaving a pinned
+local such as `k.b` free. A variant's own pin remains part of its definition.
+
+## 0.2.53
+
+`restore_draws(f, names)` documents its result for a definition that returns
+a custom Julia struct: a vector of objects, alone or alongside numeric draws.
+Each retained draw owns its object, including any arrays it contains. This
+is guaranteed since 0.2.43, which requires ReactiveKernels 0.2.44 or later.
+It relies on the struct batching added in ReactiveKernels 0.2.41; older
+ReactiveKernels releases raise an `ArgumentError` for such a definition.
+
+## 0.2.52
+
+`generated_sampled_sites(source)` lists the generated draws in author order,
+including omitted responses and dotted submodel sites. It excludes definitions
+so callers can reuse the draws and recompute only the outputs they need.
+
+## 0.2.51
+
+`authored_roles` now lists every observed column of a joint response in
+authoring order. For example, `eachrow(hcat(y1, y2))` contributes both
+`:y1` and `:y2` to `observed` before and after binding data.
+
+## 0.2.50
+
+`generated_dependents(source, sites)` lists which generated quantities
+read one or more specified draws. It follows both definitions and later
+draws without running the generator. Names follow the author order and
+submodel paths of `authored_roles`.
+
+## 0.2.49
+
+When a model defines `rate = exp.(eta)` and observes
+`count .~ Poisson.(rate[group])`, the likelihood now reads `eta[group]`
+on the log scale. A log rate of −800 keeps its finite contribution for a
+positive count. Overflow of the rate or a positive infinite log rate gives
+a log density of `-Inf`. Queries for `rate` still return the exponentiated
+values. The same indexing rule applies to other supported elementwise
+inverse links, including `logistic.(eta)` for Bernoulli probabilities.
+
 ## 0.2.48
 
 - `ReactiveKernelsPPL.point_estimate(plan, Optim.LBFGS(); initial, objective=:map)`

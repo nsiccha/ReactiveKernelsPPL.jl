@@ -166,6 +166,10 @@ module OwnExp
 exp(x::Real) = 7.0 + x
 end
 
+module OwnMinus
+-(a, b) = a + 100.0b
+end
+
 @testset "a module's own function under a standard name is that function" begin
     data = (; a = 0.3, y = [0.1, 0.4], mu = 0.2)
     for (ex, julia) in (
@@ -341,10 +345,93 @@ end
         (:(exp(M)), :definition), (:(logistic(a)), :array_prior),
         (:(dot(v, w)), :definition), (:(dot(z, w)), :definition),
         (:(map(x -> x ^ 2, v)), :array_prior), (:([x ^ 2 for x in v]), :array_prior),
-        (:(sum(x ^ 2 for x in v)), :array_prior), (:(begin a; b end), :array_prior),
+        (:(sum(x ^ 2 for x in v)), :array_prior),
+        # A typed or many-range comprehension, assigned as written, also one of
+        # data alone (snag `rkppl-surface-pa-2c5cf441`).
+        (:(Float64[x ^ 2 for x in z]), :definition), (:([x * y for x in z, y in w]), :definition),
+        (:(Float64[x ^ 2 for x in v]), :array_prior), (:([x * y for x in v, y in w]), :definition),
+        (:(begin a; b end), :array_prior),
         (:(begin t; b end), :array_prior), (:(z' * w), :scalar_prior),
         (:(v' * w), :scalar_prior))
     @test julia_class(ex, position) === :same
+end
+
+@testset "an operator broadcast in function form is its dotted operator" begin
+    # Julia lowers `(-).(x)` and `.-x` to the same code, and `(+).(a, b)` and
+    # `a .+ b` (0qvzfus; snag `write-an-operato-04f862b3`). A law over a
+    # predictor refused the first spelling unless a definition named it.
+    @test ReactiveKernelsPPL._julia_surface_forms(:((-).(x))) == :(.-x)
+    @test ReactiveKernelsPPL._julia_surface_forms(:(@. -x)) == :(.-x)
+    for (form, dotted) in (
+            (:(w .* exp.((-).(eta))), :(w .* exp.(.-eta))),
+            (:((-).(expm1.((-).(exp.(eta))))), :(.-expm1.(.-exp.(eta)))),
+            (:((+).(exp.(eta), v, z)), :(exp.(eta) .+ v .+ z)),
+            (:((/).(eta, (+).(1.0, exp.(eta)))), :(eta ./ (1.0 .+ exp.(eta)))),
+            (:((^).(eta, 2)), :(eta .^ 2)),
+            (:(ifelse.((<).(eta, 0.1), v, eta)), :(ifelse.(eta .< 0.1, v, eta))))
+        # The log density and its gradient, the form written in the law or named.
+        function outcome(ex, named)
+            ast = Expr(:block, SAMPLED.t, SAMPLED.z, :(eta = t .+ v .* z),
+                (named ? (:(loc = $ex), :(y .~ Normal.(loc, s))) :
+                    (:(y .~ Normal.($ex, s)),))...)
+            bound = bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+            built = build_kernel(bound)
+            u = coordinates(built.layout.total)
+            sampler = prepare_sampler(built, bound, u;
+                backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+            value, gradient = sampler_value_and_gradient!(sampler, zeros(length(u)), u)
+            return (; value, gradient = copy(gradient))
+        end
+        function reference(u)
+            eta = u[1] .+ DATA.v .* u[2:4]
+            location = julia_value(form, merge(DATA, (; eta, z = u[2:4]))).value
+            return sum(nl.(u, 0, 1)) + sum(nl.(DATA.y, location, DATA.s))
+        end
+        u = coordinates(4)
+        h = cbrt(eps(Float64))
+        differences = [(reference(u .+ h .* (1:4 .== i)) - reference(u .- h .* (1:4 .== i))) / 2h
+            for i in 1:4]
+        expected = outcome(dotted, false)
+        @test expected.value ≈ reference(u)
+        @test expected.gradient ≈ differences rtol = 1e-6
+        for named in (false, true)
+            got = outcome(form, named)
+            @test got.value ≈ expected.value
+            @test got.gradient ≈ expected.gradient
+        end
+    end
+    # A module's own operator is still that function (item 1 above).
+    data = (; y = [0.1, 0.4])
+    bound = bind_data(lower_rkppl(quote
+        x ~ Normal(0, 1)
+        out = (-).(x, 1.0)
+        y .~ Normal.(out, 1)
+    end, data; conditioned = (:y,), mod = OwnMinus), data)
+    @test prepare_query(build_kernel(bound), bound, (:out,))([0.25]) ≈ 0.25 + 100.0
+    # No operands, keywords and a splat have no dotted operator to read.
+    for ex in (:((-).()), :((-).(x; k = 1)), :((+).(xs...)))
+        @test ReactiveKernelsPPL._julia_surface_forms(ex) == ex
+    end
+end
+
+@testset "a negation written `(-).(x)` fuses with the calls around it" begin
+    # `exp(-exp(x))` is one entry's value, whose derivative is finite where
+    # `exp(x)` overflows. Computed as an array of its own, the negation left
+    # Inf * 0 = NaN there (BRM snag `saturated-expone-1cd0597f`).
+    data = (; n = 2, idx = [1, 2], baseline = [-10.0, 0.0], y = [0.0, 0.4], noise = [0.05, 0.2])
+    for negated in (:((-).(exp.(shift .+ baseline .+ field[idx]))),
+                    :(.-exp.(shift .+ baseline .+ field[idx]))), named in (false, true)
+        ast = Expr(:block, :(shift ~ Normal(0, 1)), :(field[1:n] .~ Normal.(0, 1)),
+            (named ? (:(prediction = exp.($negated)), :(y .~ Normal.(prediction, noise))) :
+                (:(y .~ Normal.(exp.($negated), noise)),))...)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        u = [1000.0, 0.3, -0.2]
+        sampler = prepare_sampler(build_kernel(bound), bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, zeros(3), u)
+        @test value ≈ sum(nl.(u, 0, 1)) + sum(nl.(data.y, 0.0, data.noise))
+        @test gradient == [-1000.0, -0.3, 0.2]
+    end
 end
 
 @testset "anonymous calls and let preserve caller scope and evaluate once" begin
@@ -623,6 +710,91 @@ end
         push!(bodies, Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
     end
     @test bodies[1] == bodies[2]
+end
+
+@testset "an authored comprehension reaches ReactiveKernels as written" begin
+    # Snag `rkppl-surface-pa-2c5cf441`: the kernel holds `[…]` as written, as it
+    # holds `T[…]`, never `map(x -> …, itr)` or `Base.collect(generator)`.
+    # Then ReactiveKernels' `prepare_nonallocating` fills one reused buffer
+    # for it, so its gradient allocates no more than the typed spelling's.
+    for ex in (:([1 - h[c] for c in 1:n]), :([h[c] * j for c in 1:n, j in 1:k]),
+               :([h[c] for c in 1:n if c > k]), :([h[c] * h[j] for c in 1:n for j in 1:c]))
+        @test ReactiveKernelsPPL._julia_surface_forms(:(m = $ex)) == :(m = $ex)
+    end
+    function gradient_bytes(definition, n)
+        ast = quote
+            h[1:n] .~ Beta.(2.0, 5.0)
+            $definition
+            y ~ Normal(sum(U), 1.0)
+        end
+        data = (; n, D = 4, y = 3.0)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(bound)
+        source = string(kernel_expr(bound, built.layout))
+        u = collect(range(-0.4, 0.3; length = n))
+        sampler = prepare_sampler(built, bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        g = zeros(n)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        bytes = minimum(@allocated(sampler_value_and_gradient!(sampler, g, u)) for _ in 1:3)
+        return (; source, value, g, bytes)
+    end
+    grid = :([1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:(D - 1)])
+    column = :([1 - h[c] for c in 1:n])
+    for (comprehension, definition) in ((grid, v -> :(U = cumprod($v; dims = 2))),
+                                        (grid, v -> :(U = $v)),
+                                        (column, v -> :(U = cumsum($v))),
+                                        (column, v -> :(U = $v)))
+        typed = Expr(:typed_comprehension, :Float64, comprehension.args...)
+        n = 12
+        as_written = gradient_bytes(definition(comprehension), n)
+        reference = gradient_bytes(definition(typed), n)
+        @test !occursin("map(", as_written.source) && !occursin("collect", as_written.source)
+        @test as_written.value ≈ reference.value
+        @test as_written.g ≈ reference.g
+        @test as_written.bytes <= reference.bytes
+    end
+end
+
+@testset "a comprehension in a law argument is the value its definition names" begin
+    # Co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441` (a statement
+    # BRM emits as authored): written inline in a law, a comprehension is
+    # read as its named definition is, as a module call's result is.
+    data = (; n3 = 3, w = [0.5, -1.0, 2.0], y = [0.1, 0.2, -0.3])
+    density(d) = (v = data.w .* d .+ sum(exp, d);
+        sum(logpdf.(Normal(), d)) + sum(logpdf.(Normal.(v .- d ./ 2, 1.0), data.y)))
+    u = [0.3, -0.2, 0.5]
+    function lowered(statements...)
+        ast = Expr(:block, :(dg[1:n3] .~ Normal.(0.0, 1.0)),
+            :(s = sum(exp(dg[k]) for k in 1:n3)), statements...)
+        bound = bind_data(lower_rkppl(ast, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(bound)
+        sampler = prepare_sampler(built, bound, u;
+            backend = DI.AutoEnzyme(; mode = Enzyme.Reverse))
+        g = zeros(3)
+        value, _ = sampler_value_and_gradient!(sampler, g, u)
+        return (; source = string(kernel_expr(bound, built.layout)), value, g)
+    end
+    named = lowered(:(v = Float64[w[k] * dg[k] + s for k in 1:n3]),
+        :(mu = [v[i] - dg[i] / 2 for i in 1:n3]), :(y .~ Normal.(mu, 1.0)))
+    h = 1e-6
+    @test named.value ≈ density(u)
+    @test named.g ≈ [(density(u .+ h .* (1:3 .== i)) - density(u .- h .* (1:3 .== i))) / 2h
+        for i in 1:3] rtol = 1e-6
+    for statements in (
+            (:(v = Float64[w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.(Float64[v[i] - dg[i] / 2 for i in 1:n3], 1.0))),
+            (:(v = [w[k] * dg[k] + s for k in 1:n3]),
+                :(y .~ Normal.([v[i] for i in 1:n3] .- dg ./ 2, 1.0))))
+        inline = lowered(statements...)
+        @test inline.value ≈ named.value
+        @test inline.g ≈ named.g
+        @test !occursin("map(", inline.source) && !occursin("collect", inline.source)
+    end
 end
 
 # Valid Julia that RKPPL does not compute: a refusal that is true of Julia

@@ -37,6 +37,7 @@ concurrent chain: its continuous query owns mutable derivative buffers.
 """
 function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         discrete, backend=nothing, blocks=nothing, on_error=nothing)
+    _check_gradient_backend(:prepare_gibbs, backend)
     built = _binding_build(built, plan)
     _check_built_program(built, plan)
     haskey(plan.frozen.values, :_ppl_discrete) && throw(ArgumentError(
@@ -601,9 +602,9 @@ and `Random`.
 
 Without `stepsize`, the continuous NUTS kernel is adapted during `warmup`
 sweeps. Each sweep draws the integers exactly and then takes one transition of
-WarmupHMC's continuously adapting kernel (`ContinuousNUTSState`, started by
-Pathfinder from `u0`), which follows the continuous conditional as the
-integers change. The chain starts at the last warm-up state, and its kernel
+WarmupHMC's continuously adapting kernel (`ContinuousNUTSState`, started at
+`u0` with a unit diagonal scale), which follows the continuous conditional as
+the integers change. The chain starts at the last warm-up state, and its kernel
 is then fixed: the adapted diagonal scale and step size. `state.warmup`
 reports the warm-up sweeps, their divergences and gradient evaluations.
 

@@ -169,7 +169,10 @@ function _array_dims(plan::StructuralPlan, p::ArrayParameter)
     p.family === :external && return Int[_sampling_extent(plan, d, p.name) for d in p.dims]
     isbound(plan) || throw(ContractValidationError(
         "[arrays] array $(p.name) sizes resolve on a bound plan only"))
-    return Int[_array_dim_size(plan, p, d) for d in p.dims]
+    dims = _data_fact(plan, (:declared_dims, p.name, p.dims)) do plan
+        Int[_array_dim_size(plan, p, d) for d in p.dims]
+    end
+    return copy(dims::Vector{Int})
 end
 
 # ── structure validation ─────────────────────────────────────────────
@@ -432,7 +435,14 @@ function _array_arg_size(plan::StructuralPlan, a)
     a isa Symbol || return nothing
     _is_array_param(plan, a) &&
         return Tuple(_array_dims(plan, _array_param(plan, a)))
-    _is_derived(plan, a) && return (_value_rows(plan, a),)
+    if _is_derived(plan, a)
+        # What the definition establishes: a plate's own range sizes its
+        # output, not the observations (todo `0aks8d5`).
+        axes = _value_axes(plan, a; data_axes = true)
+        axes === nothing || isempty(axes) || !all(d -> d isa Int, axes) ||
+            return Tuple{Vararg{Int}}(axes)
+        return nothing
+    end
     if haskey(plan.columns, a)
         col = plan.columns[a]
         col isa Real && return nothing
@@ -657,27 +667,30 @@ end
 # directly or through assignments.
 # For indexed assignments, `opaque` also includes module results: a Julia
 # call may produce an array without reading a declared one.
-function _mentions_array(ex, plan::StructuralPlan,
-        seen::Set{Symbol} = Set{Symbol}(); opaque::Bool = false)
-    return Base.inferencebarrier(_mentions_array)(ex, plan, seen, opaque)::Bool
+function _mentions_array(ex, plan::StructuralPlan; opaque::Bool = false)
+    known = _settled_assignments(plan, (:mentions_array, opaque); columns = :none) do name, known
+        _mentions_array(name, plan, known, opaque)
+    end
+    return Base.inferencebarrier(_mentions_array)(ex, plan, known, opaque)::Bool
 end
 
-function _mentions_array(ex, plan::StructuralPlan, seen::Set{Symbol}, opaque::Bool)
+function _mentions_array(ex, plan::StructuralPlan, known::Dict{Symbol,Bool}, opaque::Bool)
     _is_bound_array_value_call(ex) && return true
     opaque && _contains_module_call(ex) && !_is_bound_value_call(ex) && return true
     if ex isa Symbol
         _is_array_param(plan, ex) && return true
-        ex in seen && return false
-        push!(seen, ex)
+        haskey(known, ex) && return known[ex]
         i = findfirst(a -> a.name === ex, plan.assignments)
-        return i !== nothing &&
-            _mentions_array(plan.assignments[i].expr, plan, seen; opaque)
+        i === nothing && return false
+        return _definition_answer!(known, ex) do
+            _mentions_array(plan.assignments[i].expr, plan, known, opaque)
+        end
     end
     ex isa Expr || return false
     ex.head === :vect && return true
     _level_plate_axis(ex) === nothing || return true
     return any(a -> _mentions_array(ex.head === :tuple ?
-        _tuple_field_value(a) : a, plan, seen; opaque), ex.args)
+        _tuple_field_value(a) : a, plan, known, opaque), ex.args)
 end
 
 # An assignment computed from array parameters or module calls is a
@@ -765,6 +778,42 @@ _bound_iterator_length(plan::StructuralPlan, iterator, within::Set{Symbol}) =
     _data_fact(plan, (:iterator_length, iterator, within)) do plan
         _value_iterator_length(plan, :plate, iterator, within; required = false)
     end
+
+# How many indices a plate runs over: `eachindex(v)`, `axes(v, d)`, or a range
+# whose endpoints are literal or read bound data.
+function _bound_plate_indices_length(plan::StructuralPlan, indices, seen::Set{Symbol})
+    Meta.isexpr(indices, :call) || return nothing
+    f, args = indices.args[1], indices.args[2:end]
+    (f === :eachindex && length(args) == 1 ||
+        f === :axes && length(args) == 2 && args[2] isa Int) &&
+        return _bound_iterator_length(plan, indices, copy(seen))
+    range = _bound_range(plan, indices)
+    return range === nothing ? nothing : length(range)
+end
+
+# A range whose endpoints are literal or read bound data, or `nothing`. An
+# endpoint that reads no data, such as an integer parameter, is known only when
+# the density runs.
+function _bound_range(plan::StructuralPlan, ex)
+    Meta.isexpr(ex, :call) && length(ex.args) in (3, 4) &&
+        _base_callee(ex.args[1]) === :(:) || return nothing
+    ends = ex.args[2:end]
+    all(a -> a isa Int, ends) && return (:)(ends...)
+    return _data_fact(plan, (:range, ex)) do plan
+        all(n -> _holds_bound_value(plan, plan.columns, n) ||
+            _is_data_only_assignment(plan, n), _value_symbols(ex)) || return nothing
+        value = _bound_data_value(plan, ex, :plan, "range `$ex`")
+        return value isa AbstractRange{<:Integer} ? value : nothing
+    end
+end
+
+# `plate(indices) do i; i end`: the plate's indices, as its cells read them.
+function _plate_index_column(ex)
+    cell = ex.args[2]
+    names = Meta.isexpr(cell.args[1], :tuple) ? cell.args[1].args : Any[cell.args[1]]
+    body = Any[a for a in cell.args[2].args if !(a isa LineNumberNode)]
+    return length(names) == 1 && length(body) == 1 && only(body) === only(names)
+end
 
 _metadata_axis(d::Int) = d >= 0 ? d : _OS.SymbolicAxis(d)
 _metadata_axis(::Nothing) = nothing
@@ -1018,9 +1067,9 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
             walked.stops += 1
             return _OS.ValueInfo()
         end
-        symbolic_data && haskey(plan.columns, ex) &&
+        symbolic_data && _has_column(plan, ex) &&
             return _symbolic_data_metadata(plan.columns[ex], ex)
-        data_axes && haskey(plan.columns, ex) &&
+        data_axes && _has_column(plan, ex) &&
             return _column_metadata(plan, ex)
         if _is_array_param(plan, ex)
             p = _array_param(plan, ex)
@@ -1082,16 +1131,18 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
     # neither the cell nor a sampled value is evaluated for shape discovery.
     if data_axes && !symbolic_data
         indices = _selected_plate_indices(ex)
-        if Meta.isexpr(indices, :call) &&
-                ((length(indices.args) == 2 &&
-                    indices.args[1] === GlobalRef(Base, :eachindex)) ||
-                 (length(indices.args) == 3 &&
-                    indices.args[1] === GlobalRef(Base, :axes) &&
-                    indices.args[3] isa Int))
-            n = _bound_iterator_length(plan, _authored_spelling(indices), copy(seen))
-            n === nothing || return _OS.ValueInfo(; type_bound = AbstractVector,
-                axes = (Base.OneTo(n),))
-        end
+        n = indices === nothing ? nothing :
+            _bound_plate_indices_length(plan, _authored_spelling(indices), seen)
+        # The column of the indices themselves holds integers: what a cell
+        # computes from its index broadcasts over numbers.
+        n === nothing || return _plate_index_column(ex) ? _integer_metadata(Any[n]) :
+            _OS.ValueInfo(; type_bound = AbstractVector, axes = (Base.OneTo(n),))
+    end
+    # Metadata of a broadcast is unknown for an operand of a range type, and
+    # known for an integer vector of the range's length.
+    if data_axes && !symbolic_data
+        range = _bound_range(plan, ex)
+        range === nothing || return _integer_metadata(Any[length(range)])
     end
     meta(a) = _value_metadata(plan, a, seen; data_axes, symbolic_data, throw_conflicts, walked)
     # A row declaration keeps the plate's authored label axis. Its assembly
@@ -1179,7 +1230,7 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
         length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
             return _OS.ValueInfo()
         axs = _OS.value_axes(base)
-        position(k, i) = _is_integer_position(plan, i) ? meta(i) :
+        position(k, i) = i isa Symbol && _is_integer_position(plan, i) ? meta(i) :
             _is_range_position(i) ? _range_metadata(i, axs === nothing ? nothing :
                 length(idx) == 1 ? _linear_extent(axs) : axs[k]) :
             _position_metadata(i)
@@ -1383,9 +1434,17 @@ _is_row_index(plan::StructuralPlan, i) =
 # only that the indexed axis is positional.
 _integer_index_parameter(plan::StructuralPlan, i) = i isa Symbol &&
     any(p -> p.name === i, _integer_parameters(plan))
-_is_integer_position(plan::StructuralPlan, i) =
-    _integer_index_parameter(plan, i) && !_is_array_param(plan, i) ||
-    _is_observed_scalar(plan, i)
+function _is_integer_position(plan::StructuralPlan, i)
+    # A shift of a runtime position (`k + 1`) still reads one entry.
+    # Keep it separate from positions evaluated by `_position_value` at bind.
+    if Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-))
+        # A shift can be zero or negative even on a one-based axis.
+        return all(a -> a isa Int || _is_one_position(plan, a) ||
+            _is_integer_position(plan, a), i.args[2:end])
+    end
+    return _integer_index_parameter(plan, i) && !_is_array_param(plan, i) ||
+        _is_observed_scalar(plan, i)
+end
 # A scalar declaration the caller observes (`k ~ Categorical(w)` conditioned
 # on `k = 2`) binds one number, which reads one position as a bound number
 # does; binding checks that it is an integer (`_observed_integer_index`).
@@ -1806,7 +1865,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         bound::Bool)
     ex isa Number && return nothing
     ex isa LineNumberNode && return nothing
-    ex isa GlobalRef && return nothing  # a module constant
+    ex isa _SourceRef && return nothing  # a module constant
     if ex isa Symbol
         (_is_array_param(plan, ex) || ex in _union_name_set(plan)) &&
             return push!(refs, ex)
@@ -1825,6 +1884,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
     end
     ex isa Expr || _fail(label, "unsupported literal $(repr(ex))")
     _is_lazy_value(ex) && return _collect_lazy_refs!(refs, ex, plan, label, bound)
+    _is_comprehension(ex) && return _collect_opaque_refs!(refs, ex, plan, label, bound)
     _is_plate_column_expr(ex) &&
         return _collect_plate_column_refs!(refs, ex, plan, label, bound)
     head = ex.head
@@ -1848,7 +1908,7 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         fn = ex.args[1]
         # A module call takes and returns whole values, just as it does
         # inside scalar and observation expressions (functions as values).
-        (fn isa GlobalRef || _constructed_endpoint_head(fn)) &&
+        (fn isa _SourceRef || _constructed_endpoint_head(fn)) &&
             return _collect_opaque_refs!(refs, ex, plan, label, bound)
         # A reduction over a data column inside an array expression is a
         # scalar subterm (`mean(x) .* z`).
@@ -1865,10 +1925,10 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
         return nothing
     end
     if head === :.
-        length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
+        length(ex.args) == 2 && ex.args[1] isa Union{Symbol,_SourceRef} &&
             ex.args[2] isa Expr && ex.args[2].head === :tuple || _fail(label,
             "field access does not lower in array expressions")
-        (ex.args[1] isa GlobalRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS) ||
+        (ex.args[1] isa _SourceRef || _symbol_in(ex.args[1], ELEMENTWISE_FNS) ||
             ex.args[1] === :ifelse) ||
             _fail(label, "`$(ex.args[1]).` " *
             "is not in the elementwise vocabulary")
@@ -1974,7 +2034,7 @@ function _may_hold_matrix(ex, plan::StructuralPlan,
     end
     ex isa Expr || return true
     if _is_dotted_call(ex)
-        ex.args[1] isa GlobalRef && return true
+        ex.args[1] isa _SourceRef && return true
         return any(a -> _may_hold_matrix(a, plan, known), ex.args[2].args)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             (_symbol_in(ex.args[1], ELEMENTWISE_OPS) || _symbol_in(ex.args[1], (:+, :-)))

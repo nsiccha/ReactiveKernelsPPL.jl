@@ -63,6 +63,72 @@ end
     @test_throws ContractValidationError bind_data(scalar, arrays)
     @test_throws "invalid partition mode" lower(merge(d, (; mode=-1)), cache)
     @test length(cache.entries) == 2
+
+    # A translated binding has a second lookup, before the value-dependent
+    # classification. Even a hit there must compute the partition anew.
+    owner = ReactiveKernelsPPL._shared_owner(ast, :rows)
+    m = ReactiveKernelsPPL._model_with_owner(ast, LoweringCacheRows, owner)
+    prepare(inputs) = ReactiveKernelsPPL._lower_model(m, inputs;
+        conditioned = (:y,), cache = owner.bindings)
+    prepare(d)
+    source = owner.bindings.source
+    @test source !== nothing
+    before = LoweringCacheRows.calls[]
+    prepare(arrays)
+    @test owner.bindings.source === source
+    @test LoweringCacheRows.calls[] == before + 1
+    @test_throws "invalid partition mode" prepare(merge(d, (; mode=-1)))
+end
+
+module BindingSourceCaller
+summarize = minimum
+end
+
+@testset "shared bindings track caller, method world and the actual source" begin
+    ast = quote
+        center = summarize(x)
+        a ~ Normal(0, 1)
+        mu = a .+ (x .- center)
+        y .~ Normal.(mu, 1)
+    end
+    owner = ReactiveKernelsPPL._shared_owner(ast, :caller)
+    m = ReactiveKernelsPPL._model_with_owner(ast, BindingSourceCaller, owner)
+    center() = frozen_values(m(; x=[2., 3., 8.]) | (; y=zeros(3)), :center).values.center
+    @test center() == 2
+    source = owner.bindings.source
+    @test source !== nothing
+    Core.eval(BindingSourceCaller, :(summarize = maximum))
+    @test center() == 8
+    @test owner.bindings.source !== source
+    source = owner.bindings.source
+    Core.eval(BindingSourceCaller, :(another_method() = nothing))
+    @test center() == 8
+    @test owner.bindings.source !== source
+    i = findfirst(st -> Meta.isexpr(st, :(=)) && st.args[1] === :center, m.ast.args)
+    m.ast.args[i] = :(center = summarize(x) + 1)
+    @test center() == 9
+end
+
+module BindingFragmentCaller
+import ReactiveKernelsPPL: sampling_fragment
+function Normal end
+const calls = Ref(0)
+sampling_fragment(::typeof(Normal)) = (calls[] += 1; nothing)
+end
+
+@testset "a caller's sampling hook still runs after returning nothing" begin
+    ast = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+    end
+    owner = ReactiveKernelsPPL._shared_owner(ast, :fragment)
+    m = ReactiveKernelsPPL._model_with_owner(ast, BindingFragmentCaller, owner)
+    m() | (; y = [0.1])
+    before = BindingFragmentCaller.calls[]
+    @test before > 0
+    m() | (; y = [0.3])
+    @test BindingFragmentCaller.calls[] > before
+    @test owner.bindings.source === nothing
 end
 
 @testset "current source and visible callables choose a lowering" begin

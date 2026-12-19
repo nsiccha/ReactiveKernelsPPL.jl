@@ -61,13 +61,15 @@ end
             return out
         end)
         def = R._declare_alternative_producers(raw)
-        spec, replay = R._cached_build_spec(cache, def)
+        # Match build_kernel's latest world after Core.eval. Preparation
+        # also inspects this iteration's helper bindings.
+        spec, replay = Base.invokelatest(R._cached_build_spec, cache, def)
         @test replay !== nothing
         @test (cache.entry === entry) == reuse
         @test spec.graph !== graph
         entry, graph = cache.entry, spec.graph
-        computed = RK.prepare(spec; have=(:x,), want=:out)
-        supplied = RK.prepare(spec; have=(:x, :y), want=:out)
+        computed = Base.invokelatest(RK.prepare, spec; have=(:x,), want=:out)
+        supplied = Base.invokelatest(RK.prepare, spec; have=(:x, :y), want=:out)
         @test Base.invokelatest(computed, 3.0) == (3.0 + delta) * delta + literal + delta
         @test Base.invokelatest(supplied, 3.0, 7.0) == 7.0 * delta + literal + delta
     end

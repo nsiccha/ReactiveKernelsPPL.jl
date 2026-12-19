@@ -49,6 +49,13 @@ reusable submodel variants use the same rule.
 The two models give the same distribution of `c` in different coordinates;
 their sampler densities at corresponding points need not be equal.
 
+A pin of a local of a submodel called in each plate cell, `v[i] ~ law(n[i])`,
+supplies the local's column as a draw holds it:
+`merge(model, (; var"v.tau" = [0.3, 0.5]))` gives cell `k` the `k`th entry,
+and a ragged local takes one array per cell. For one value in every cell,
+write the definition `merge(model, :(v[i].tau = 0.3))` or pin the variant
+`merge(law, (; tau = 0.3))` that the cell calls.
+
 Moving arithmetic from each observation to a shared group value can change
 floating-point gradient accumulation. An overlay intended to continue an
 earlier non-centred program exactly can also replace its observation rows
@@ -84,7 +91,11 @@ For a prior or log-Jacobian event selected from `density_factors(built, bound)`,
 may read, including shared parameters. Compact derivatives with
 `coordinates = :support` use that bound.
 
-For example, a caller-defined Julia `logjac` can receive a view of one
-ragged cell's block and return `0.0` without indexing it. The compiler sees
-the view passed to the function, so the block can appear in the support
-even though changing its entries leaves the Jacobian unchanged.
+A caller-defined Julia `logjac` that receives a view of one ragged cell's
+block and returns `0.0` without using it adds none of the block's
+coordinates. The bound stays conservative where the compiler cannot rule a
+read out. For example, `(u, shape, mean, scale) -> scale > 0 ? 0.0 : sum(u)`
+reads the block only in a branch that a positive scale never takes. The
+support follows both arms, so it contains the whole block even though
+changing its entries leaves the Jacobian unchanged. A copy of the view and a
+function chosen by dispatch at run time count the same way.

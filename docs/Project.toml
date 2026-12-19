@@ -10,6 +10,7 @@ DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+MCMCDiagnosticTools = "be115224-59cd-429b-ad48-344e309966f0"
 Markdown = "d6f4376e-aef5-505a-96c1-9c027394607a"
 NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
@@ -33,6 +34,7 @@ DocumenterVitepress = "0.3.14"
 NodeJS = "2.0.2"
 Optim = "2"
 LogDensityProblems = "2"
+MCMCDiagnosticTools = "0.3"
 WarmupHMC = "0.2.21, 0.3"
 WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
@@ -48,8 +50,8 @@ WrenDists = "0.1"
 [sources]
 ReactiveKernelsPPL = {path = ".."}
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e8ab7ad6c67a6014c47245e75bc0bf391e5dfb70", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6a0209288099b4f18b26b8e7aa4535682e3ec4ad", subdir = "packages/ReactiveKernelsDistributionKernels"}
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}

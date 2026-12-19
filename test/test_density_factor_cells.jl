@@ -2,19 +2,29 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
 
 module DensityCellLaw
 using ReactiveKernelsPPL
+# `Joint`'s logjac ignores the cell view. `BranchJoint`'s reads it only in a
+# branch that a positive scale never takes, so its Jacobian is zero as well.
 struct Joint{M,S}
     mean::M
     scale::S
 end
-@inline ReactiveKernelsPPL.sampling_logdensity(d::Joint, x) =
+struct BranchJoint{M,S}
+    mean::M
+    scale::S
+end
+@inline ReactiveKernelsPPL.sampling_logdensity(d::Union{Joint,BranchJoint}, x) =
     sum(-0.5log(2pi) - log(d.scale) - 0.5*((x[i] - d.mean[i])/d.scale)^2
         for i in eachindex(x); init = 0.0)
-ReactiveKernelsPPL.sampling_geometry(::Type{Joint}, args, shape) =
+geometry(args, logjac) =
     ParameterGeometry((:(length($(args[1]))),), :(length($(args[1])));
         support = :real,
         constrain = (u, shape, args...) -> collect(u),
         unconstrain = (x, shape, args...) -> collect(x),
-        logjac = (u, shape, args...) -> 0.0)
+        logjac)
+ReactiveKernelsPPL.sampling_geometry(::Type{Joint}, args, shape) =
+    geometry(args, (u, shape, args...) -> 0.0)
+ReactiveKernelsPPL.sampling_geometry(::Type{BranchJoint}, args, shape) =
+    geometry(args, (u, shape, mean, scale) -> scale > 0 ? 0.0 : sum(u))
 end
 
 @testset "one authored joint factor per ragged cell" begin
@@ -51,21 +61,17 @@ end
         with_jacobian = select_factors(catalogue; site = :z, entries = 2)
         _check_density_structure(built, plan, with_jacobian, u, support, reference)
 
-        # The Julia logjac receives a view of cell 3 and ignores it. Its
-        # footprint may cover the view and scale, but no unrelated cell.
+        # The Julia logjac receives a view of cell 3 and provably ignores it,
+        # so its support is the scale passed beside the view (ReactiveKernels 0.2.50).
         other_jacobian = select_factors(catalogue; kind = :log_jacobian, site = :z, entries = 3)
         block = findall(n -> n in (Symbol("z.3.1"), Symbol("z.3.2"), Symbol("z.3.3")), names)
         @test factor_coordinates(other_jacobian) == block
-        jac = _check_density_query(built, plan, other_jacobian, u, _ -> 0.0)
-        @test jac.support == factor_support(catalogue, only(other_jacobian); u0 = u)
         scale = only(findall(==(:scale), names))
-        @test jac.support ⊆ [scale; block]
-        @test isdisjoint(jac.reads, block)
+        jac = _check_density_structure(built, plan, other_jacobian, u, [scale], _ -> 0.0)
+        @test jac.support == factor_support(catalogue, only(other_jacobian); u0 = u)
 
         different_cells = select_factors(catalogue, vcat(collect(selected), collect(other_jacobian)))
-        mixed = _check_density_query(built, plan, different_cells, u, reference)
-        @test mixed.support == sort!(union(support, jac.support))
-        @test mixed.reads == support
+        _check_density_structure(built, plan, different_cells, u, support, reference)
         push!(emitted, nodes(code_expr(prior.query)))
         recording = DensityStructureReads(u, Int[])
         prior.query(recording)
@@ -80,6 +86,30 @@ end
     end
     @test emitted[1] == emitted[2]
     @test reads[1] == reads[2]
+end
+
+@testset "a view read in an untaken branch stays in the factor support" begin
+    model = @rkppl begin
+        scale ~ Exponential(1.4)
+        @plate for i in eachindex(means)
+            z[i] ~ DensityCellLaw.BranchJoint(means[i], scale)
+            seen[i] .~ Normal.(z[i], 1.0)
+        end
+    end
+    means = [[0.2sin(i+j) for j in 1:mod1(i, 3)] for i in 1:3]
+    plan = model(; means) | (; seen = [fill(0.5, length(m)) for m in means])
+    built = build_kernel(plan)
+    u = [0.2sin(i) for i in 1:built.layout.total]
+    catalogue = density_factors(built, plan)
+    names = coordinate_names(built.layout)
+    scale = only(findall(==(:scale), names))
+    block = findall(n -> n in (Symbol("z.3.1"), Symbol("z.3.2"), Symbol("z.3.3")), names)
+    jacobian = select_factors(catalogue; kind = :log_jacobian, site = :z, entries = 3)
+    # The support follows both arms, so it is an upper bound here: the block
+    # is included although the taken arm reads only the scale.
+    jac = _check_density_query(built, plan, jacobian, u, _ -> 0.0)
+    @test jac.support == sort!([scale; block])
+    @test jac.reads == [scale]
 end
 
 @testset "factor selections are checked against the bound program" begin

@@ -68,7 +68,8 @@ export PopulationPrior, SampledParameter, PlateParameter, VectorParameter, Assig
 export LevelMap
 export DesignMatrix
 export StructuralPlan, SubmodelScope
-export prepare_prior, prepare_generated, authored_roles, sampling_draw
+export prepare_prior, prepare_generated, keyed_sites, authored_roles, generated_sampled_sites,
+    generated_dependents, sampling_draw
 @compat public RetainedRows
 export ContractValidationError, validate_plan, validate_structure, validate_data
 export topological_order, isbound, bind_data, COLUMN_ROLES
@@ -159,6 +160,7 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 
 include("documentation.jl")
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
+include("capture.jl")
 include("contract.jl")
 include("structural_cache.jl")
 include("frozen.jl")
@@ -174,6 +176,7 @@ include("parameter_metadata.jl")
 include("preprocessing.jl")
 include("generator.jl")
 include("arrays.jl")
+include("ad_backends.jl")
 include("query.jl")
 include("numerical_failure.jl")
 include("query_inputs.jl")
@@ -202,6 +205,7 @@ include("surface.jl")
 include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
+include("keyed_generation.jl")
 include("julia_shapes.jl")
 include("scan.jl")
 include("cell_scan.jl")

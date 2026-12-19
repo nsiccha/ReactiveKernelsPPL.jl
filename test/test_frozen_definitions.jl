@@ -61,12 +61,21 @@ end
     own = build_kernel(design; cache)
     @test own.program == built.program
     prior = sum(logpdf.(Normal.(x, 0.8), u))
+    weights = (prior = 1, likelihood = 2)
+    revision = ReactiveKernels.kernel_revision(built.spec)
     for current in (x, -x, x)
         b = bind_data(design, (; x_fit = current, y))
-        score = prior + sum(logpdf.(Normal.(u .+ current, 0.7), y))
+        likelihood = sum(logpdf.(Normal.(u .+ current, 0.7), y))
+        score = prior + likelihood
         for graph in (built, own)
             @test _fz_eval(prepare_query(graph, b, (:prior_x, :m)), u) == (current, x)
             @test _fz_eval(prepare_query(graph, b, :sampler), u) ≈ score atol = 1e-12
+            weighted = _fz_eval(prepare_query(graph, b, weights), u)
+            @test weighted ≈ prior + 2likelihood atol = 1e-12
+            derivative = prepare_query_ad(prepare_ad, graph, b, weights, _FZ_BACKEND, u)
+            value, gradient = ad_value_and_gradient(derivative, u)
+            @test value ≈ weighted atol = 1e-12
+            @test gradient ≈ (x .- u) ./ 0.8^2 .+ 2 .* (y .- u .- current) ./ 0.7^2 atol = 1e-12
         end
         @test _fz_direct(own, b, u, :posterior) ≈ score atol = 1e-12
         @test frozen_values(b, :m).values.m == x
@@ -79,10 +88,14 @@ end
         entry = prepare(entry_kernel(built, b))
         @test Base.invokelatest(entry, u, entry_data(built, b)) ≈ score atol = 1e-12
     end
+    @test ReactiveKernels.kernel_revision(built.spec) == revision
     changed = (; x_fit = -x, y)
     b = bind_data(design, changed)
     runtime = prepare_query(built, b, (:prior_x, :m); inputs = (:x_fit,))
     @test Base.invokelatest(runtime, u, 2x) == (2x, x)
+    weighted_runtime = prepare_query(built, b, weights; inputs = (:x_fit,))
+    @test Base.invokelatest(weighted_runtime, u, 2x) ≈
+        prior + 2sum(logpdf.(Normal.(u .+ 2x, 0.7), y)) atol = 1e-12
     selected = select_factors(density_factors(built, b); kind = :prior)
     @test _fz_eval(prepare_query(built, b, selected; u0 = u), u) ≈ prior atol = 1e-12
     @test "m" in first.(jax_source(built, b).functions[1].inputs)
@@ -94,6 +107,7 @@ end
     ReactiveKernels.input_check!(built.spec, :unconstrained, _fz_check_three, :unconstrained)
     @test _fz_eval(prepare_query(built, fit, (:m,)), u) == x
     @test _fz_refused(() -> prepare_query(built, design, :sampler), "discard edits")
+    @test _fz_refused(() -> prepare_query(built, design, weights), "discard edits")
 end
 
 @testset "frozen definitions: aliases downstream of the saved name" begin
@@ -486,4 +500,56 @@ const _FZ_SIZED = [
             @test unconstrain(own.layout, constrain(own.layout, u)) ≈ u
         end
     end
+end
+
+@testset "frozen definitions: column-bound frozen values stay inputs in C++ and JAX" begin
+    fit = _fz_fit(_FZ_STANDARDIZED)
+    state = frozen_values(fit, (:x_mean, :x_sd))
+    design = bind_data(fit, (; x = _FZ_XNEW, y = _FZ_YNEW); frozen = state)
+    built = build_kernel(design)
+    # Raw and full entry_data keep frozen columns as inputs and never ask for absent x_fit.
+    raw = entry_data(built, design; derived = false)
+    @test keys(raw) == (:x, :x_mean, :x_sd, :y)
+    @test raw.x_mean == mean(_FZ_X) && raw.x_sd == std(_FZ_X)
+    # The full record adds what the data entry prepares, here the standardized `x`.
+    full = entry_data(built, design; derived = true)
+    @test keys(full) == (keys(raw)..., :z)
+    @test NamedTuple{keys(raw)}(full) == raw
+    @test full.z ≈ (_FZ_XNEW .- mean(_FZ_X)) ./ std(_FZ_X)
+    # C++ sampler entry emits cleanly with frozen columns as inputs and without absent x_fit.
+    cpp_lp = ReactiveKernels.cpp_source(built, design; want = :sampler, name = :fz_lp)
+    @test occursin("rk_x_mean", cpp_lp) && occursin("rk_x_sd", cpp_lp)
+    @test !occursin("rk_x_fit", cpp_lp)
+    @test !occursin("x_fit", ReactiveKernels.cpp_header(cpp_lp))
+    # JAX prepare_data takes the frozen columns as inputs and never asks for absent x_fit.
+    src = jax_source(built, design)
+    prepare = only(f for f in src.functions if f.name == "prepare_data")
+    prepare_inputs = first.(prepare.inputs)
+    @test "x_mean" in prepare_inputs && "x_sd" in prepare_inputs
+    @test !("x_fit" in prepare_inputs)
+    @test occursin("UNTRANSLATED = {}", string(src))
+    # Freezing only x_mean while keeping an unfrozen bind-time definition (x_sd2 from x)
+    # keeps x_mean as a raw input and leaves the unfrozen definition derived.
+    partial_src = quote
+        x_mean = _fz_fit_mean(x_fit)
+        x_scale = _fz_fit_sd(x)
+        a ~ Normal(0, 5)
+        sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ (x .- x_mean) ./ x_scale, sigma)
+    end
+    pfit = _fz_fit(partial_src)
+    pstate = frozen_values(pfit, :x_mean)
+    pdesign = bind_data(pfit, (; x = _FZ_XNEW, y = _FZ_YNEW); frozen = pstate)
+    pbuilt = build_kernel(pdesign)
+    praw = entry_data(pbuilt, pdesign; derived = false)
+    pfull = entry_data(pbuilt, pdesign; derived = true)
+    @test keys(praw) == (:x, :x_mean, :y)
+    # Last, the unnamed standardized `x` the split prepares for the likelihood.
+    @test keys(pfull)[1:(end - 1)] == (:x, :x_mean, :y, :x_scale)
+    @test last(pfull) ≈ (_FZ_XNEW .- mean(_FZ_X)) ./ std(_FZ_XNEW)
+    @test pfull.x_scale ≈ std(_FZ_XNEW)
+    psrc = jax_source(pbuilt, pdesign)
+    pprep = only(f for f in psrc.functions if f.name == "prepare_data")
+    @test "x_mean" in first.(pprep.inputs) && !("x_fit" in first.(pprep.inputs))
+    @test !("x_scale" in first.(pprep.inputs))
 end

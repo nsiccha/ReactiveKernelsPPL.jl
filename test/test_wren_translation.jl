@@ -239,6 +239,146 @@ end
     reference = wren_logjoint(model, point)
     @test agrees(rkppl_logjoint(from_wren(model), point), reference)
     @test agrees(wren_logjoint(to_wren(from_wren(model)), point), reference)
+
+    # Internal builds can use the private lowering's analyses, but a caller
+    # can still change its own translation before building it.
+    ppl = ReactiveKernelsPPL
+    @test !ppl._same_binding_field(:(x + 1), :(x + 1.0))
+    function translated_copy()
+        from_wren(model)
+        p = from_wren(model)
+        @test Base.invokelatest(ppl._build_analysis_plan, p) !== p
+        return p
+    end
+    detached = translated_copy()
+    analysis = Base.invokelatest(ppl._build_analysis_plan, detached)
+    @test analysis.assignments !== detached.assignments
+    @test analysis.columns === detached.columns
+    @test analysis.data_values === detached.data_values
+
+    # Change the method world immediately after establishing a hit. Building
+    # a kernel or reporting an invalid program can already change the world.
+    @eval _translation_world_marker() = nothing
+    @test Base.invokelatest(ppl._build_analysis_plan, detached) === detached
+
+    original = translated_copy()
+    built = ppl._build_kernel_private(original)
+    @test ppl._same_program(built.program, ppl._program_identity(kernel_expr(original, built.layout)))
+
+    edited = translated_copy()
+    mu = only(d for d in ppl._definitions(edited) if d.name === :mu)
+    mu.expr.args[end] = :(-beta)
+    @test Base.invokelatest(ppl._build_analysis_plan, edited) === edited
+    changed = ppl._build_kernel_private(edited)
+    @test !ppl._same_program(changed.program, built.program)
+    @test ppl._same_program(changed.program, ppl._program_identity(kernel_expr(edited, changed.layout)))
+    @test ppl._same_program(ppl._build_kernel_private(from_wren(model)).program, built.program)
+
+    invalid = translated_copy()
+    only(d for d in ppl._definitions(invalid) if d.name === :mu).expr.args[end] = :undeclared
+    @test_throws ContractValidationError ppl._build_kernel_private(invalid)
+end
+
+# One-call `prepare_sampler` builds each translation internally. A binding that
+# would generate the program of an earlier one takes it without generating it
+# again (snag each-wren-bindin-0e25ff15): the very same object, while a
+# definition generated afresh is always another.
+@wren function sized(X, y, C)
+    @iid W ~ WD.Normal() size=(size(X, 2), C)
+    eta = X * W
+    for i in eachindex(y)
+        @observe y[i] ~ WD.Normal(eta[i, C], 1.0)
+    end
+end
+
+@wren function partly_observed(x, y)
+    a ~ WD.Normal()
+    s ~ WD.Exponential(1.0)
+    for i in eachindex(y)
+        if !ismissing(y[i])
+            @observe y[i] ~ WD.Normal(a * x[i], s)
+        end
+    end
+end
+
+@testset "an equal program is generated once" begin
+    ppl = ReactiveKernelsPPL
+    private(plan) = ppl._build_kernel_private(plan)
+    # Each binding starts in the newest method world, as a call at the prompt
+    # does: a translation made in an older one than its build is not shared.
+    agrees_with_a_fresh_build(model) = Base.invokelatest(compare_builds, model)
+    function compare_builds(model)
+        plan = from_wren(model)
+        built = private(plan)
+        # `kernel_expr` generates the program of this binding by itself.
+        @test ppl._same_program(built.program,
+            ppl._program_identity(kernel_expr(plan, built.layout)))
+        return built
+    end
+    rows(n, shift = 0.0) = (X = [sin(i * j + shift) for i in 1:n, j in 1:2],
+        y = [cos(i + shift) for i in 1:n])
+    regression(n, shift = 0.0) = (d = rows(n, shift); design(d.X, d.y))
+
+    # Evaluating the owner's first build adds methods, so the definition is
+    # generated once more in the new method world and kept from there on.
+    evaluated = agrees_with_a_fresh_build(regression(8))
+    @test agrees_with_a_fresh_build(regression(8, 0.4)).spec === evaluated.spec
+    first_build = agrees_with_a_fresh_build(regression(8, 0.2))
+    again = agrees_with_a_fresh_build(regression(8, 0.5))
+    @test again.program === first_build.program
+    @test again.spec === first_build.spec
+    # The build is the binding's own where it matters: its data and layout.
+    point = (; beta = [0.3, -0.6], sigma = 1.2)
+    for shift in (0.0, 0.5, 0.9)
+        model = regression(8, shift)
+        @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+        plan = from_wren(model)
+        u = unconstrain(assign_layout(plan), point)
+        shared = prepare_query(private(plan), plan, :sampler)
+        own = prepare_query(build_kernel(plan), plan, :sampler)
+        @test shared(u) ≈ own(u) rtol = 1e-12
+    end
+    # More rows keep the program's size: nothing is unrolled or spliced.
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    @test allequal(nodes(agrees_with_a_fresh_build(regression(n)).program) for n in (8, 64, 512))
+    # A new method or global can change what is generated.
+    @eval _definition_world_marker() = nothing
+    @test agrees_with_a_fresh_build(regression(8)).program !== first_build.program
+
+    # Data that decide the program: a size passed by value, the columns' types
+    # and which entries are missing. The check recomputes each reused result.
+    ppl._STRUCTURAL_CACHE_CHECK[] = true
+    try
+        # Positive control: definitions are reused, and so compared, here too.
+        kept = [agrees_with_a_fresh_build(regression(8, shift)).program for shift in (0.1, 0.2, 0.3)]
+        @test kept[3] === kept[2]
+        for (n, C) in ((6, 2), (6, 3), (6, 2), (9, 2), (6, 3)), T in (Float64, Float32)
+            d = rows(n)
+            agrees_with_a_fresh_build(sized(T.(d.X), T.(d.y), C))
+        end
+        x = [0.2, -0.4, 1.3, 0.8]
+        for y in ([0.1, missing, 1.5, missing], [missing, -0.2, missing, 0.4],
+                [0.1, -0.2, 1.5, 0.4], Union{Missing,Float64}[0.1, -0.2, 1.5, 0.4],
+                Union{Missing,Float64}[missing, missing, missing, missing])
+            model = partly_observed(x, y)
+            agrees_with_a_fresh_build(model)
+            point = (; a = 0.7, s = 0.9)
+            @test agrees(rkppl_logjoint(from_wren(model), point), wren_logjoint(model, point))
+        end
+    finally
+        ppl._STRUCTURAL_CACHE_CHECK[] = false
+    end
+
+    # Only the model's own lowering keeps a definition. A caller may edit its
+    # translation between two builds, however often.
+    edited = from_wren(regression(8))
+    mu = only(d for d in ppl._definitions(edited) if d.name === :mu)
+    for coefficients in (:(-beta), :beta, :(-beta))
+        mu.expr.args[end] = coefficients
+        built = Base.invokelatest(private, edited)
+        @test ppl._same_program(built.program,
+            ppl._program_identity(kernel_expr(edited, built.layout)))
+    end
 end
 
 # A loop counted by an argument is not written as a dotted statement, even
@@ -333,6 +473,36 @@ end
         y .~ Normal(x, 2.0)
     end)
     @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
+end
+
+@testset "repeated bindings own their draw programs and roles" begin
+    binding = from_wren(draws(3))
+    cache = binding.model.builds.bindings
+    first_plan = bind_data(binding)
+    entry = cache.source
+    @test entry !== nothing
+    expected = deepcopy(first_plan.draw_source.model)
+    empty!(first_plan.draw_source.generated)
+    empty!(first_plan.draw_source.generated_readers)
+    empty!(first_plan.draw_source.model.args)
+    again = bind_data(from_wren(draws(5)))
+    @test cache.source === entry
+    @test again.draw_source.model == expected
+    @test authored_roles(again).generated == [:x, :y]
+    @test generated_dependents(again, :x) == [:y]
+    empty!(again.draw_source.generated)
+    empty!(again.draw_source.draws.args)
+    rebound = bind_data(binding)
+    @test rebound.draw_source.draws == expected
+    @test authored_roles(rebound).generated == [:x, :y]
+
+    # Condition the translated binding itself, keeping the very same owner.
+    observed = binding | (; y = [0.3, -0.2, 1.1])
+    @test cache.source !== entry
+    @test authored_roles(observed).observed == [:y]
+    @test authored_roles(observed).fitted == [:x]
+    @test isempty(authored_roles(observed).generated)
+    @test authored_roles(binding).generated == [:x, :y]
 end
 
 # Translating a model again builds on the preparation an earlier translation of
@@ -468,6 +638,9 @@ end
     # Reuse of the lowering must leave each translation's mutable syntax,
     # binding, and sizes independent, including after a caller edits a copy.
     other = from_wren(model)
+    cache = ReactiveKernelsPPL._structural_cache(other).model_builds.bindings
+    source = cache.source
+    @test source !== nothing
     @test other.columns !== original.columns
     @test other.columns[:X] === original.columns[:X] === model.args.X
     @test other.data_values !== original.data_values
@@ -479,6 +652,7 @@ end
     larger = multinomial(X, classes, 4) | (; y = classes)
     larger_point = (; W = [point.W; 0.1 -0.5], b = [point.b; 0.4])
     changed = from_wren(larger)
+    @test cache.source === source
     @test assign_layout(changed).total == 9
     @test agrees(rkppl_logjoint(changed, larger_point), wren_logjoint(larger, larger_point))
     @test assign_layout(original).total == 6

@@ -125,6 +125,7 @@ function PPL.prepare_smc(built, binding::StructuralPlan, u0::AbstractVector;
     isempty(model_id) && throw(ArgumentError("model_id must name the model and coordinate frame"))
     isempty(binding_id) && throw(ArgumentError("binding_id must name the exact bound data"))
     hasproperty(built, :program) || throw(ArgumentError("prepare_smc needs a build_kernel result"))
+    PPL._require_backend(backend, "prepare_smc")
     binding = PPL._fixed_integer_query(binding, PPL.assign_layout(binding), discrete)
     query = prepare_sampler(built, binding, u0; backend, kwargs...)
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
@@ -170,6 +171,7 @@ end
 function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVector;
         previous::SMCCarriedReference, backend, model_id::AbstractString,
         binding_id::AbstractString, warm::Bool=false, coordinates=:all, discrete=nothing)
+    PPL._check_gradient_backend(:prepare_smc_window, backend)
     binding = PPL._fixed_integer_query(binding, PPL.assign_layout(binding), discrete)
     coordinates === :auto && return _prepare_smc_selective(built, binding, u0;
         previous, backend, model_id, binding_id, warm)

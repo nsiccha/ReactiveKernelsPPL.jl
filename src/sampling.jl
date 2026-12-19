@@ -266,7 +266,7 @@ function _external_rhs(rhs)
         inner = rhs.args[2]
         (inner.args[1] === :Categorical || _mv_head(inner) !== nothing) && return false
     end
-    rhs isa Union{Symbol,GlobalRef} && return true
+    rhs isa Union{Symbol,_SourceRef} && return true
     rhs isa Expr || return false
     rhs.head === :. && length(rhs.args) == 2 && rhs.args[2] isa QuoteNode && return true
     head = rhs.head === :call ? first(rhs.args) :
@@ -297,7 +297,7 @@ _builtin_rhs_head(head) = false
 
 function _external_parameter(name, rhs, shape, mod, names; observed=false,
         broadcast=false)
-    bare = rhs isa Union{Symbol,GlobalRef} ||
+    bare = rhs isa Union{Symbol,_SourceRef} ||
         (Meta.isexpr(rhs, :., 2) && rhs.args[2] isa QuoteNode)
     resolved = bare ? (rhs isa Symbol && rhs in names ? rhs :
         _resolve_call_head(rhs, mod, names, "sampling RHS $name")) :
@@ -332,7 +332,7 @@ function _validate_external_parameter(plan, p; observation=false)
     g = p.args.geometry
     (observation || p.name in plan.conditioned || g isa ParameterGeometry) ||
         _fail(p.label, "external parameter needs ParameterGeometry")
-    known = union(_all_names(plan), Set(keys(plan.columns)))
+    known = union(_all_names(plan), Set(_column_names(plan)))
     values = (p.args.rhs, get(p.args, :observation, p.name))
     for ref in union((_value_symbols(value) for value in values)...)
         (ref in known || !isbound(plan)) || _fail(p.label, "external RHS references unknown name $ref")
@@ -587,7 +587,7 @@ function _external_cells_expr(e, edge)
     inputs = Any[_external_u(e)]
     arguments = Any[]
     for a in _external_arguments(e.sampling)
-        if a isa Number || a isa QuoteNode || a isa GlobalRef
+        if a isa Number || a isa QuoteNode || a isa _SourceRef
             push!(arguments, a)
         else
             push!(inputs, a)
@@ -673,7 +673,7 @@ function _external_graph_density(args)
             endpoint.args[1] == GlobalRef(Base, :Ref)
         endpoint = endpoint.args[2]
     end
-    endpoint isa GlobalRef && getglobal(endpoint.mod, endpoint.name) isa KernelSpec ||
+    endpoint isa _SourceRef && _binding_value(endpoint) isa KernelSpec ||
         return nothing
     return (endpoint=endpoint, constructor=nothing, first_argument=2, graph=nothing)
 end
@@ -743,7 +743,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
     for (i, arg) in enumerate(ext_args)
         # Function values and literal scalars are invariant; array/value
         # operands participate in Julia broadcasting through the RK plate.
-        if arg isa Number || arg isa QuoteNode || arg isa GlobalRef
+        if arg isa Number || arg isa QuoteNode || arg isa _SourceRef
             push!(args, arg)
         else
             input = p.args.constructor_broadcast ? arg :
@@ -874,7 +874,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
         rhs = if _external_call(p.args)
             _external_endpoint_call(_external_constructor(p.args), args,
                 keywords)
-        elseif p.args.rhs isa GlobalRef
+        elseif p.args.rhs isa _SourceRef
             p.args.rhs
         else
             push!(inputs, Expr(:call, GlobalRef(@__MODULE__, :_sampling_rhs_broadcast), p.args.rhs))

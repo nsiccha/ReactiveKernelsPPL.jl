@@ -54,7 +54,13 @@ struct _MarginalValues
 end
 
 """
-    RKPPLModel
+    RKPPLModel(main; mod, bindings = (;))
+
+Capture a model block supplied as an `Expr`. The caller supplies the fallback
+module and, optionally, named values visible only to this definition. Model
+declarations and data shadow bindings. Names absent from both keep the usual
+module and model vocabulary lookup. Capture copies the name table and keeps
+the values themselves, including functions, kernels and submodels.
 
 A captured `@rkppl` block. `model(; x, g)` binds inputs and pins any named
 declaration. Observe values explicitly: `model(; x, g) | (; y)`, or
@@ -77,10 +83,11 @@ struct RKPPLModel
     chains::Vector{Symbol}
     marginal_values::Vector{_MarginalValues}
     builds::_ModelBuilds
+    bindings::Dict{Symbol,Any}
 end
 RKPPLModel(ast, mod, fixed, rewrites, conditioned, documentation, marginalized, chains,
-        marginal_values) = RKPPLModel(ast, mod, fixed, rewrites, conditioned, documentation,
-    marginalized, chains, marginal_values, _ModelBuilds())
+        marginal_values, builds = _ModelBuilds()) = RKPPLModel(ast, mod, fixed, rewrites,
+    conditioned, documentation, marginalized, chains, marginal_values, builds, Dict{Symbol,Any}())
 RKPPLModel(ast, mod, fixed, rewrites, conditioned, documentation) =
     RKPPLModel(ast, mod, fixed, rewrites, conditioned, documentation, Symbol[], Symbol[],
         _MarginalValues[])
@@ -107,7 +114,12 @@ struct RKPPLBoundModel
 end
 
 """
+    RKPPLSubmodel(def; mod, bindings = (;))
     RKPPLSubmodel(name, argnames, body, mod)
+
+Capture a quoted `name(args...) = begin ... end` definition as a value,
+including an optional literal docstring on the definition. Its own bindings
+resolve inside its body and defaults, even when another model imports it.
 
 A captured reusable submodel definition (`@rkppl sm(a, b) = begin … end`),
 mirroring StanBlocks `@slic f(args…)=body`. `argnames` are the positional
@@ -199,7 +211,10 @@ struct RKPPLSubmodel
     rewrites::Vector{Expr}
     fixed::Dict{Symbol,ColumnData}
     documentation::Vector{RKPPLDocumentation}
+    bindings::Dict{Symbol,Any}
 end
+RKPPLSubmodel(name, args, body, mod, kwdefaults, rewrites, fixed, docs) =
+    RKPPLSubmodel(name, args, body, mod, kwdefaults, rewrites, fixed, docs, Dict{Symbol,Any}())
 RKPPLSubmodel(name, args, body, mod, kwdefaults, rewrites, fixed) =
     RKPPLSubmodel(name, args, body, mod, kwdefaults, rewrites, fixed,
         last(_documentation_source(body; definition=name)))
@@ -223,7 +238,7 @@ function _capture_definition_documentation(sm::RKPPLSubmodel, previous)
         record = RKPPLDocumentation((), :definition, first(doc.text), sm.name, (),
             file === nothing ? nothing : Symbol(file), get(doc.data, :linenumber, 0))
         return RKPPLSubmodel(sm.name, sm.argnames, sm.body, sm.mod, sm.kwdefaults,
-            sm.rewrites, sm.fixed, [record; sm.documentation])
+            sm.rewrites, sm.fixed, [record; sm.documentation], sm.bindings)
     end
     return sm
 end
@@ -291,13 +306,15 @@ function _model_dependency_expr(body, declaration; locals = Set{Symbol}())
     Expr(:block, Expr(:if, false, Expr(:tuple, dependencies...)), declaration)
 end
 
-"""Build the `sm = RKPPLSubmodel(...)` binding from a submodel definition."""
-function _submodel_def_expr(def::Expr, mod::Module)
+"""Parse a submodel definition for both literal and runtime capture."""
+function _submodel_parts(def)
+    _is_submodel_def(def) && !isempty(def.args[1].args) ||
+        _sfail("expected a submodel definition `name(args...) = begin ... end`")
     call, body = def.args[1], def.args[2]
     name = call.args[1]
     name isa Symbol || _sfail("submodel name must be a bare Symbol, got " *
                               "$(repr(name))")
-    argnames = Any[]
+    argnames = Symbol[]
     kwdefaults = Pair{Symbol,Any}[]
     for a in call.args[2:end]
         if Meta.isexpr(a, :parameters)
@@ -307,18 +324,44 @@ function _submodel_def_expr(def::Expr, mod::Module)
                 push!(kwdefaults, kw.args[1] => kw.args[2])
             end
         else
+            a isa Symbol || _sfail("submodel `$name` positional arguments must " *
+                                   "be bare Symbols, got $(repr(a))")
             push!(argnames, a)
         end
-    end
-    for a in argnames
-        a isa Symbol || _sfail("submodel `$name` positional arguments must " *
-                               "be bare Symbols, got $(repr(a))")
     end
     allnames = [argnames; first.(kwdefaults)]
     length(unique(allnames)) == length(allnames) ||
         _sfail("submodel `$name` has duplicate argument names")
     body isa Expr && body.head === :block ||
         _sfail("submodel `$name` body must be a `begin ... end` block")
+    return name, argnames, body, kwdefaults, allnames
+end
+
+function RKPPLModel(main::Expr; mod::Module, bindings = (;))
+    _check_body_shape(main)
+    model = RKPPLModel(main, mod)
+    return _with(model; bindings = _binding_table(bindings))
+end
+
+function RKPPLSubmodel(def::Expr; mod::Module, bindings = (;))
+    # A literal at the definition site belongs to the definition, whereas
+    # the declarations in its body have paths relative to that definition.
+    header = Meta.isexpr(def, :macrocall) && !isempty(def.args) &&
+        _is_doc_macro(def.args[1])
+    name, args, body, defaults, _ = _submodel_parts(header ? _unwrap_trivia(def) : def)
+    sm = RKPPLSubmodel(name, args, body, mod, defaults)
+    if header
+        loc = def.args[2]
+        file = loc isa LineNumberNode ? loc.file : nothing
+        line = loc isa LineNumberNode ? loc.line : 0
+        pushfirst!(sm.documentation, RKPPLDocumentation((), :definition,
+            def.args[3], name, (), file, line))
+    end
+    return _with(sm; bindings = _binding_table(bindings))
+end
+
+function _submodel_def_expr(def::Expr, mod::Module)
+    name, argnames, body, kwdefaults, allnames = _submodel_parts(def)
     argvec = Expr(:vect, [QuoteNode(a) for a in argnames]...)
     kwvec = Expr(:vect, [:( $(QuoteNode(k)) => $(Meta.quot(v)) )
         for (k, v) in kwdefaults]...)
@@ -402,7 +445,7 @@ function condition(m::RKPPLModel; kwargs...)
     observations = merge(copy(m.conditioned),
         Dict{Symbol,ColumnData}(k => _check_col(k, v) for (k, v) in kwargs))
     return RKPPLModel(m.ast, m.mod, copy(m.fixed), copy(m.rewrites), observations,
-        copy(m.documentation), copy(m.marginalized), copy(m.chains), copy(m.marginal_values), m.builds)
+        copy(m.documentation), copy(m.marginalized), copy(m.chains), copy(m.marginal_values), m.builds, m.bindings)
 end
 condition(m::RKPPLBoundModel; kwargs...) =
     bind_data(RKPPLBoundModel(condition(m.model; kwargs...), copy(m.data)))
@@ -523,12 +566,10 @@ _check_col(k, v) = v isa _SuppliedColumn ? v :
     _sfail("data value $k must be a number or an array, got $(typeof(v))")
 
 function _bind_model(m::RKPPLModel, cols::Dict{Symbol,ColumnData})
-    plan, values, shared = _lower_model(m, cols; cache = m.builds.bindings)
+    plan, values, world = _lower_model(m, cols; cache = m.builds.bindings)
     bound = bind_data(plan, values)
-    shared || return bound
-    result = _public_binding(bound)
-    _structural_cache(result).model_builds = m.builds
-    return result
+    world === nothing && return bound
+    return _public_binding(bound, world, m.builds)
 end
 
 # ── Model merge (StanBlocks-style program composition) ─────────────────────
@@ -594,13 +635,16 @@ plate cell, `v[i] ~ sm(n[i])`, is named as the cell reads it: its locals as
 `v[i].z`, its arguments as the cell passes them, so
 `v[i].z[1:n[i]] .~ Normal.(0, 1)` and `v[i].b = v[i].z .* v[i].tau` edit that
 call in every cell. The index name binds the cell index. The calls on the
-path must exist, and a pin must name a statement of a call at model scope.
+path must exist. A pin of such a local, `var"v.tau" = taus`, supplies its
+column as a draw holds it: a vector with one entry per cell, each entry
+replacing that cell's declaration whole (one array per cell for a ragged
+local). For one value in every cell, write the definition `v[i].tau = 0.3`.
 A scoped `@plate` whose outputs belong to one call is merged into that
 call with its loop and lexical temporaries intact. Write the loop explicitly
 for a row replacement: `@plate for j in levels(g); z.c[j,1:K] = z.raw[j,:]; end`.
 `merge(submodel, …)` derives a reusable variant, including replacements and
-pins in nested calls; its replacements also apply in every cell of a plate
-that calls it.
+pins in nested calls; they also apply in every cell of a plate that calls
+it, a pin as the value of each call.
 Partial array writes, duplicate matches, and unknown pins fail explicitly;
 an indexed assignment (`c[1] = 2`) writes an element and never declares one.
 Joint responses match their complete rows of outcome columns; pins must
@@ -721,7 +765,7 @@ function _merge_model(m::RKPPLModel, override::Expr, scope)
     _place_merge_inputs!(out, added, edits, scope, keys(m.conditioned))
     docs = _merge_documentation(m.documentation, last(_documentation_source(override)))
     return RKPPLModel(Expr(:block, out...), m.mod, fixed, rewrites, copy(m.conditioned), docs,
-        copy(m.marginalized), copy(m.chains), copy(m.marginal_values))
+        copy(m.marginalized), copy(m.chains), copy(m.marginal_values), _ModelBuilds(), m.bindings)
 end
 
 function _merge_assigned_names(stmts)
@@ -760,18 +804,18 @@ end
 
 function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
     raw isa Expr || return Symbol[]
+    unclaimed(nm::Symbol) = !(nm in assigned || nm in conditioned)
     if _plate_loop(raw) !== nothing
         out = Symbol[]
         for d in _complete_plate_declarations(Any[raw])
             nm = _merge_stem(d.lhs)
             nm isa Symbol || continue
-            (d.definition || !(nm in assigned || nm in conditioned)) || continue
+            (d.definition || unclaimed(nm)) || continue
             nm in out || push!(out, nm)
         end
         return out
     elseif _is_cell_scan_block(raw)
-        return Symbol[nm for nm in _scan_carried_arrays(raw)
-            if !(nm in assigned || nm in conditioned)]
+        return Symbol[nm for nm in _scan_carried_arrays(raw) if unclaimed(nm)]
     elseif _is_block_macro(raw)
         return Symbol[]
     elseif raw.head === :block
@@ -790,7 +834,7 @@ function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
     end
     members = _joint_statement_members(st)
     if members !== nothing
-        return Symbol[nm for nm in members if !(nm in assigned || nm in conditioned)]
+        return Symbol[nm for nm in members if unclaimed(nm)]
     elseif Meta.isexpr(st, :(=), 2)
         lhs = st.args[1]
         if Meta.isexpr(lhs, :tuple)
@@ -800,8 +844,7 @@ function _merge_statement_defs(raw, assigned::Set{Symbol}, conditioned)
         return nm isa Symbol ? Symbol[nm] : Symbol[]
     elseif _is_sample(st) || _is_broadcast_sample(st)
         nm = _merge_stem(_stmt_lhs(st))
-        return nm isa Symbol && !(nm in assigned || nm in conditioned) ?
-            Symbol[nm] : Symbol[]
+        return nm isa Symbol && unclaimed(nm) ? Symbol[nm] : Symbol[]
     end
     return Symbol[]
 end
@@ -1158,7 +1201,7 @@ function _merge_fixes(m::RKPPLModel, fix::NamedTuple; scoped_keys::Bool = true,
     kept = Any[a for (i, a) in enumerate(out) if i ∉ drop]
     isempty(plate_drop) || (kept = _merge_remove_declarations(kept, plate_drop))
     return RKPPLModel(Expr(:block, kept...), m.mod, new_fixed, copy(m.rewrites), observations,
-        copy(m.documentation), copy(m.marginalized), copy(m.chains), copy(m.marginal_values), builds)
+        copy(m.documentation), copy(m.marginalized), copy(m.chains), copy(m.marginal_values), builds, m.bindings)
 end
 
 function Base.merge(m::RKPPLModel, first, rest...)
@@ -1390,52 +1433,45 @@ function Base.merge(sm::RKPPLSubmodel, part::Union{Expr,NamedTuple}, rest...)
     # Pins become pure data-only definitions in the variant's own scope.
     for (nm, value) in model.fixed
         occursin('.', String(nm)) && continue
-        helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-        pushfirst!(model.ast.args, Expr(:(=), nm,
-            Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
+        pushfirst!(model.ast.args, Expr(:(=), nm, _pinned_value_call(value)))
     end
     return RKPPLSubmodel(sm.name, copy(sm.argnames),
         Expr(:block, model.ast.args..., ret), sm.mod, copy(sm.kwdefaults), copy(model.rewrites),
         Dict(k => v for (k, v) in model.fixed if occursin('.', String(k))),
-        [_doc_record(d; definition=sm.name) for d in model.documentation])
+        [_doc_record(d; definition=sm.name) for d in model.documentation], sm.bindings)
 end
 
-# Julia 1.12 also versions global bindings. A builder may eval a named
-# KernelSpec or import a submodel immediately before lowering; resolve the
-# complete program in one latest-world scope, without a caller-side barrier.
-#
-# A model call names what it lowers by its source, as `_lower_rkppl` does, not by
-# a process counter: a declaration rebound at other sizes spells the same
-# `kernel_expr`, and two builds of one binding share their types (snags
-# `gensym-in-kernel-54164b85`, `kernel-expr-of-a-26ed1e5c`).
-_lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
-        frozen = nothing, cache = nothing) =
-    ReactiveKernels._within_kernel_names(m.ast) do
-        Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache)
-    end
-
-function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
-        frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
-    values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
-    # Each input the frozen record describes and no value supplies is data of
-    # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
-    frozen === nothing ||
-        (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
-    observing = _observing_names(conditioned)
+# Through activity analysis, flat programs use only the names and scalar/array
+# distinction of the supplied columns. Scoped edits can introduce actual values.
+function _prepare_model_source(m, values, observing, scoped_values, documentation, used, cache)
     scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
         if _untyped(occursin)('.', String(k)) && !_symbol_in(k, observing))
     scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
         if _untyped(occursin)('.', String(k)) && _symbol_in(k, observing))
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
-    documentation = copy(m.documentation)
-    ast = _authored_statements(source, union(data, observing), m.mod)
+    scalars = Set{Symbol}(k for (k, v) in values if v isa Number)
+    # The saved source compares syntax and module globals, never captured values.
+    reusable = cache isa _BindingCache && isempty(scoped) && isempty(scoped_observed) &&
+        isempty(m.rewrites) && isempty(m.marginalized) && isempty(m.marginal_values) &&
+        isempty(m.bindings) && _lowering_named_module(m.mod)
+    if reusable
+        names = task_local_storage(ReactiveKernels._KERNEL_EXPANSION_NAMES)
+        key = (m.mod, _caller_world(), copy(data), copy(observing), scalars,
+            names.fingerprint, names.count)
+        entry = lock(() -> cache.source, cache.lock)
+        if entry !== nothing && _matches_source(entry, key, source, m.mod)
+            names.count = entry.next_name
+            fitted, draws = deepcopy((entry.fitted, entry.draws))
+            return fitted, draws, draws.scopes, nothing, copy(draws.inputs), copy(draws.observed)
+        end
+    end
+    locals = union(data, observing)
+    bindings = _capture_bindings(m.bindings, source, locals)
+    ast = _authored_statements(_capture_names(source, bindings), data, observing, m.mod)
     ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
-        observed = union(data, observing),
-        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number))
-    ast = _normalize_scalar_sampling(ast, data, m.mod; observing,
-        scalars = Set{Symbol}(k for (k, v) in values if v isa Number),
+        observed = union(data, observing), scalar_data = scalars)
+    ast = _normalize_scalar_sampling(ast, data, m.mod; observing, scalars,
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     # Observations the call leaves without a value bind absent.
     primitive = _conditioned_parameters(ast, observing, m.mod)
@@ -1444,13 +1480,13 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     union!(data, unsupplied)
     union!(observing, unsupplied)
     ast = _module_observation_laws(ast, setdiff(union(data, observing), primitive), m.mod)
-    scoped_values = Dict{Symbol,ColumnData}()
     response_args = _ResponseArguments()
     ast, scopes = _expand_submodels(ast, data, m.mod; with_scopes = true, response_args,
-        rewrites = m.rewrites, fixes = scoped, bound_values = scoped_values, documentation,
-        scalar_data = Set{Symbol}(k for (k, v) in values if v isa Number), broadcasts)
+        rewrites = _capture_edits(m.rewrites, bindings), fixes = scoped,
+        bound_values = scoped_values, documentation, scalar_data = scalars, broadcasts)
     merge!(values, scoped_values)
-    used = Set{Symbol}()
+    captured = !isempty(bindings) || _has_submodel_bindings(scopes)
+    ast, captures = captured ? _capture_inputs(ast, values, data) : (ast, Dict{Symbol,Any}())
     _all_symbols!(used, ast)
     ctx = _ScopeExpansion(scopes, Dict(s.binding => s for s in scopes),
         _scope_name_paths(scopes), used)
@@ -1467,7 +1503,51 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
-        omitted = unsupplied, response_args)
+        omitted = unsupplied, response_args, scoped_edits = Union{Symbol,Expr}[
+            sort!(collect(keys(scoped)))...; m.rewrites...; sort!(collect(keys(scoped_observed)))...],
+        bindings = captures)
+    if reusable && isempty(draw_source.scopes) && isempty(scoped_values)
+        _remember_source!(cache, key, source, ast, draw_source, names.count)
+    end
+    return ast, draw_source, scopes, ctx, data, observing
+end
+
+# Julia 1.12 also versions global bindings. A builder may eval a named
+# KernelSpec or import a submodel immediately before lowering; resolve the
+# complete program in one latest-world scope, without a caller-side barrier.
+#
+# A model call names what it lowers by its source, as `_lower_rkppl` does, not by
+# a process counter: a declaration rebound at other sizes spells the same
+# `kernel_expr`, and two builds of one binding share their types (snags
+# `gensym-in-kernel-54164b85`, `kernel-expr-of-a-26ed1e5c`).
+function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
+        frozen = nothing, cache = nothing)
+    plan, values, world = ReactiveKernels._within_kernel_names(m.ast) do
+        Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache)
+    end
+    # A keyed generated query lowers the same call again (`_prepare_keyed`).
+    _keyed_request() === nothing || return plan, values, world
+    model, columns = _keyed_model(m), Dict{Symbol,Any}(pairs(supplied))
+    plan = _with_keyed_lowering(plan,
+        _KeyedRelower(model, columns, model.mod, conditioned, frozen))
+    return plan, values, world
+end
+
+function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
+        frozen::Union{FrozenValues,Nothing} = nothing,
+        cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
+    values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
+    # Each input the frozen record describes and no value supplies is data of
+    # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
+    frozen === nothing ||
+        (values = Dict{Symbol,ColumnData}(_with_frozen_inputs(values, frozen)))
+    observing = _observing_names(conditioned)
+    documentation = copy(m.documentation)
+    scoped_values = Dict{Symbol,ColumnData}()
+    used = Set{Symbol}()
+    ast, draw_source, scopes, ctx, data, observing = _prepare_model_source(
+        m, values, observing, scoped_values, documentation, used, cache)
+    captures = draw_source.bindings
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
     observed_parameters = _conditioned_declarations(expanded.ast, observing)
@@ -1506,10 +1586,11 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     opts = (; submodel_scopes = scopes, conditioned = observed_parameters,
         array_entries, observing)
     shared = false
-    if cache isa _BindingCache && isempty(integer_marginals)
+    # A shared private plan is returned as saved, so it must hold no captured value.
+    if cache isa _BindingCache && isempty(integer_marginals) && isempty(captures)
         plan, shared = _binding_lowering(cache, ast, data, m.mod; opts...)
     elseif cache isa LoweringCache
-        plan = _cached_lowering(cache, ast, data, m.mod; opts...)
+        plan = _cached_lowering(cache, ast, data, m.mod; captures, opts...)
     else
         plan = _lower_rkppl_once(ast, data, m.mod; opts...)
     end
@@ -1521,10 +1602,11 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # own weak cache key through the owner. Preserve its empty marginal list
     # by identity, like the other fields used in structural analysis keys.
     if shared
-        return _with(plan; draw_source, documentation), values, true
+        # Record the world of the lowering inside the latest-world barrier.
+        return _with(plan; draw_source, documentation), values, _caller_world()
     end
     _structural_cache(plan).model_builds = m.builds
-    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values, false
+    return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values, nothing
 end
 
 for D in (:NamedTuple, :AbstractDict)
@@ -1711,7 +1793,7 @@ function _statement_lhs_names!(out::Set{Symbol}, ex)
     return out
 end
 
-function _lhs_base_names!(out::Set{Symbol}, lhs)
+function _lhs_base_names!(out, lhs)
     if lhs isa Symbol
         push!(out, lhs)
     elseif lhs isa Expr && lhs.head === :ref && !isempty(lhs.args)
@@ -1770,9 +1852,9 @@ takes no lock, so independent lowerings run concurrently. Neither `ast` nor
 the submodel bodies reachable through `mod` is mutated, so one AST may be
 lowered repeatedly and shared across tasks. Submodel and function resolution
 only READ `mod` bindings (`isdefined` / `getfield` — no eval, no
-registration), so definitions in distinct private modules never collide: one
-fresh `Module` per lowering, each holding its own `@rkppl name(args...) = ...`
-defs, is sufficient for concurrent independent lowerings.
+registration). For definitions and helpers supplied at runtime use
+[`RKPPLModel`](@ref) and [`RKPPLSubmodel`](@ref) with explicit `bindings`.
+Each captured definition can use the same names for different values.
 
 Lowering resolves these bindings in a package-owned latest-world scope,
 including kernels and imports just created by `Core.eval` in a builder.
@@ -1838,7 +1920,9 @@ Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
     end
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, scalars, mod,
         conditioned, data, cache)::StructuralPlan
-    return _with_frozen(plan, frozen)
+    columns = Dict{Symbol,Any}(data)
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, columns, mod, conditioned, frozen))
 end
 
 Base.@nospecializeinfer function lower_rkppl(ast, data_names;
@@ -1850,7 +1934,9 @@ Base.@nospecializeinfer function lower_rkppl(ast, data_names;
     frozen === nothing || union!(names, keys(_with_frozen_inputs(Dict{Symbol,Any}(), frozen)))
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, Set{Symbol}(), mod,
         conditioned, nothing, cache)::StructuralPlan
-    return _with_frozen(plan, frozen)
+    given = collect(data_names)
+    return _with_keyed_lowering(_with_frozen(plan, frozen),
+        _KeyedRelower(ast, given, mod, conditioned, frozen))
 end
 
 # The data a lowering with `frozen` reads: `data`, plus each input the record
@@ -1885,12 +1971,20 @@ Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::S
 end
 
 # Apply the same Julia semantics to an expression and to a model call,
-# before either lowering expands scopes or synthesizes definitions.
-function _authored_statements(source, data, mod)
+# before either lowering expands scopes or synthesizes definitions. `data`
+# names the inputs the call binds, `observing` the names it conditions on.
+#
+# A conditioned name is an input, also when binding has no value for it yet,
+# as before a first prediction: `eachindex(y)` reads the input `y`. A name the
+# model assigns is not an input, conditioned or not: observing it observes
+# that assignment's value, so as in Julia it is read only after the
+# assignment (decision `1c6l3c5`).
+function _authored_statements(source, data, observing, mod)
+    _refuse_authored_plate_do(source, mod, "the model")
     ast = Expr(:block, _desugar_destructuring(source.args)...)
-    ast = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(ast)), mod)
-    _check_definition_order(ast, data)
-    return _separate_plate_locals(ast, data)
+    ast = _module_own_heads(_julia_surface_forms(ast), mod)
+    _check_definition_order(ast, union(data, setdiff(observing, _model_assignments(ast.args))))
+    return _separate_plate_locals(ast, union(data, observing))
 end
 
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
@@ -1903,9 +1997,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast isa Expr && ast.head === :block ||
         _sfail("lower_rkppl takes a `begin ... end` block AST")
     ast, documentation = _documentation_source(ast)
-    # A name in `conditioned` is an input, also when binding has no value for it
-    # yet, as before a first prediction: `eachindex(y)` reads the input `y`.
-    ast = _authored_statements(ast, union(data, observing), mod)
+    ast = _authored_statements(ast, data, observing, mod)
     ast, broadcasts = _broadcast_submodel_calls(ast, mod; data,
         observed = union(data, observing),
         scalar_data = values === nothing ? scalars : union(scalars,
@@ -1922,12 +2014,22 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
     ast, scopes = _expand_submodels(ast, data, mod; with_scopes = true, documentation, response_args,
         scalar_data = values === nothing ? scalars : union(scalars,
             Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)), broadcasts)
+    # A module-visible submodel can itself be a runtime capture. As for a
+    # captured main block, its private inputs belong only to this lowering.
+    captures = Dict{Symbol,Any}()
+    if _has_submodel_bindings(scopes)
+        columns = values === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(values)
+        ast, captures = _capture_inputs(ast, columns, data)
+        scalars = union!(copy(scalars), (n for (n,v) in captures if v isa Number))
+        values === nothing || (values = columns)
+    end
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
-    ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes; response_args)
+    ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes;
+        response_args, bindings = captures)
     ast = _named_scan_bounds(ast, union(data, observing))
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
@@ -1942,7 +2044,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         _lower_rkppl_once(ast, data, mod; submodel_scopes = scopes,
             conditioned = observed_parameters, array_entries, observing)
     else
-        _cached_lowering(cache, ast, data, mod; submodel_scopes = scopes,
+        _cached_lowering(cache, ast, data, mod; captures, submodel_scopes = scopes,
             conditioned = observed_parameters, array_entries, observing)
     end
     return _with(plan; documentation, draw_source)
@@ -2146,16 +2248,36 @@ function _statement_definitions(st, assigned::Set{Symbol})
     return out
 end
 
-function _macro_definitions!(out::Vector{Symbol}, ex)
+# `samples = false` leaves out what the body declares with `~` or `.~`.
+function _macro_definitions!(out::Vector{Symbol}, ex; samples::Bool = true)
     ex isa Expr || return out
-    if Meta.isexpr(ex, :(=), 2) || ex isa Expr && (_is_sample(ex) || _is_broadcast_sample(ex))
+    sample = _is_sample(ex) || _is_broadcast_sample(ex)
+    if Meta.isexpr(ex, :(=), 2) || sample
         b = _definition_base(ex.head === :(=) ? ex.args[1] : ex.args[2])
-        b isa Symbol && !(b in out) && push!(out, b)
+        (samples || !sample) && b isa Symbol && !(b in out) && push!(out, b)
         return out
     end
-    Meta.isexpr(ex, :for) && return _macro_definitions!(out, ex.args[2])
+    Meta.isexpr(ex, :for) && return _macro_definitions!(out, ex.args[2]; samples)
     for a in ex.args
-        _macro_definitions!(out, a)
+        _macro_definitions!(out, a; samples)
+    end
+    return out
+end
+
+# The names a model assigns with `=` for its own scope: a statement's
+# assignment (`mu = …`), and what a `@plate` or `@scan` body assigns for the
+# enclosing scope (`mu[i] = …`). A cell's own names (`t = …`) and names only
+# declared with `~` or `.~` are not among them.
+function _model_assignments(stmts)
+    out = Set{Symbol}()
+    for st in _statement_sequence!(Any[], stmts)
+        if Meta.isexpr(st, :(=), 2)
+            b = _definition_base(st.args[1])
+            b isa Symbol && push!(out, b)
+        elseif _order_macro(st)
+            own = _macro_definitions!(Symbol[], last(st.args); samples = false)
+            union!(out, setdiff(own, first.(_plate_cell_assignments(st))))
+        end
     end
     return out
 end
@@ -2220,7 +2342,11 @@ function _plate_order_reads!(reads, forx, assigned, defined)
     vars = Set{Symbol}(_for_variables(forx.args[1]))
     body = forx.args[2]
     stmts = Meta.isexpr(body, :block) ? Any[a for a in body.args] : Any[body]
-    inner_assigned = copy(assigned)
+    # Only the model's names that this plate spells matter to it: a copy of all
+    # of them for each plate would grow with the square of the model's length.
+    spelled = _symbols_in(forx)
+    defined = filter(in(defined), spelled)
+    inner_assigned = filter(in(assigned), spelled)
     for a in stmts
         Meta.isexpr(a, :(=), 2) && _definition_base(a.args[1]) isa Symbol &&
             push!(inner_assigned, _definition_base(a.args[1]))
@@ -2352,8 +2478,9 @@ function _scan_bounds_supplied(stmts::Vector{Any}, outer::Set{Symbol}, data)
         for a in block.args[1:forx-1]
             Meta.isexpr(a, (:(=), :call)) || continue
             lhs = a.head === :(=) ? a.args[1] : length(a.args) == 3 ? a.args[2] : nothing
-            Meta.isexpr(lhs, :ref) && lhs.args[1] isa Symbol &&
-                !(lhs.args[1] in carried) && push!(carried, lhs.args[1])
+            Meta.isexpr(lhs, :ref) || continue
+            name = lhs.args[1]
+            name isa Symbol && !(name in carried) && push!(carried, name)
         end
         observed = filter(in(data), carried)
         example = isempty(observed) ? "`$hi = length(y)` with the observed series `y` " *
@@ -2514,6 +2641,7 @@ function _sampling_number(ex, scalars, arrays, definitions, data, mod,
         ex in data && return false
         return _module_number(mod, ex)
     end
+    ex isa _CapturedRef && return ex.value isa Number
     ex isa GlobalRef && return _module_number(ex.mod, ex.name)
     ex isa Expr || return false
     _is_bound_value_call(ex) &&
@@ -2775,9 +2903,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # The rows of a declared array or a definition gathered per observation
     # (`z[g, :] * v`) are the matrix of their product too.
     arithmetic_rows = _RowGatherOperands(arithmetic_arrays, data, arithmetic_defs)
-    det = Pair{Symbol,Any}[nm => (_data_only(rhs, arithmetic_values, arithmetic_defs) &&
+    arithmetic_data = _data_only_over(arithmetic_values, arithmetic_defs)
+    known_numbers = Dict{Symbol,Bool}()
+    det = Pair{Symbol,Any}[nm => (arithmetic_data(rhs) &&
         !_sampling_number(rhs, arithmetic_numbers, arithmetic_arrays,
-            arithmetic_defs, data, mod) ?
+            arithmetic_defs, data, mod, known_numbers) ?
             _whole_arithmetic_calls(rhs; matrices = arithmetic_matrices,
                 rows = arithmetic_rows) : rhs)
         for (nm, rhs) in det]
@@ -2959,8 +3089,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     union!(declaration_dependencies, (s.lhs for s in factors))
     union!(declaration_dependencies, cell_priors)
     union!(declaration_dependencies, (g.logjac for g in values(cell_geometries)))
+    canonical_data = _data_only_over(data, canonmap)
     declaration_data = Set{Symbol}(nm for nm in declaration_dependencies
-        if haskey(canonmap, nm) && _data_only(canonmap[nm], data, canonmap))
+        if haskey(canonmap, nm) && canonical_data(canonmap[nm]))
     # Design matrices leave `det` for the plan-level table (validated
     # here; `detshape` keeps their `:matrix` shape for downstream
     # honesty, but nothing inlines or assigns them).
@@ -2987,7 +3118,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # definition already interned as a predictor reads its LP node).
     pred_idx = Dict{Symbol,Int}()
     ctx = (; data, mod, conditioned, value_defs, shared_defs,
-        detmap = canonmap,
+        detmap = canonmap, data_alone = Dict{Symbol,Bool}(),
         prior_names, coef_priors,
         ordinary_parameters,
         detshape, shape_env, declaration_data,
@@ -3175,6 +3306,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         leaves = Symbol[]
         canonmap[s.lhs] = _number_checked(canonmap[s.lhs], ctx, leaves,
             QuoteNode(Symbol(refusal)))
+        empty!(ctx.data_alone)
         for name in leaves
             any(p -> first(p) === name, ctx.number_arguments) ||
                 push!(ctx.number_arguments, name => refusal)
@@ -3324,7 +3456,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # per-observation definition replans as a retained value (every reader
     # reads the named column), a model-level one as a shared computation.
     # Both sets only grow too.
-    shared = union!(_inlined_computed_defs(ctx, canonmap, data), ctx.repeated)
+    shared = union!(_inlined_computed_defs(ctx), ctx.repeated)
     if !isempty(shared)
         columns = Set{Symbol}(nm for nm in shared
             if get(ctx.detshape, nm, :scalar) === :vector)
@@ -3353,8 +3485,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         axis === nothing || (pc_dims[nm] = Any[:(levels($axis))])
     end
     # A data-only definition holds labels as data does (`g = glab[pos]`).
-    labels = union(data, Set{Symbol}(nm for (nm, rhs) in det
-        if _data_only(rhs, data, canonmap)))
+    labelled = _data_only_over(data, canonmap)
+    labels = union(data, Set{Symbol}(nm for (nm, rhs) in det if labelled(rhs)))
     # A cell reads a definition's array by the axes its value has
     # (`c = tau[sg, 1] .* z` keeps z's `levels(g)`), which only the
     # structural plan infers (`_plate_column_expr`). Axes come from
@@ -3399,7 +3531,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         plate_parameters, assigns, derived, responses)
     _check_plate_bares(plate_ctx, data, Set{Symbol}(p.name for p in predictors),
         Set{Symbol}(d.name for d in derived), _factor_coefs(coefuse, predictors),
-        plate_names)
+        plate_names, aligned, ctx.number_arguments)
     for m in matrices
         used_axis = any(p -> any(d -> _is_axis_dim(d) && d.args[2] === m.name,
             p.dims), arrays)
@@ -3445,23 +3577,27 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # expression Julia evaluates. The set only grows. A leaf another
     # predictor asks for as well is refused on that pass too, by the
     # validation below.
+    # Nothing changes the plan's tables from here on, so these checks compute
+    # each analysis of its structure once, as binding does.
     refused = Set{Symbol}()
-    for a in plan.assignments
-        slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
-        slot === nothing && continue
-        try
-            _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
-        catch err
-            err isa ContractValidationError || rethrow()
-            push!(refused, slot)
+    _with_structural_cache() do
+        for a in plan.assignments
+            slot = _symbol_get(ctx.linked_leaves, a.name, nothing)
+            slot === nothing && continue
+            try
+                _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
+            catch err
+                err isa ContractValidationError || rethrow()
+                push!(refused, slot)
+            end
         end
     end
     if !isempty(refused)
-        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names,
+        return _plan_rkppl(ast, nested_broadcasts, input_data, mod; observation_names, gathered_owners,
             submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
             observing, value_slots = union(value_slots, refused))
     end
-    validate_structure(plan)
+    _with_structural_cache(() -> validate_structure(plan))
     return plan
 end
 
@@ -3615,7 +3751,7 @@ end
 
 _is_module_value_call(ex) =
     ex isa Expr && ex.head === :call && !isempty(ex.args) &&
-    (ex.args[1] isa GlobalRef || _constructed_endpoint_head(ex.args[1]))
+    (ex.args[1] isa _SourceRef || _constructed_endpoint_head(ex.args[1]))
 
 const _WHOLE_READ_FNS = (:size, :axes, :levels, :eachindex, :Ref)
 const _ADDITIVE_OPS = (:+, :-, :.+, :.-)
@@ -3722,7 +3858,7 @@ function _column_reads!(aligned, ex, cands, detmap, visited, data,
     dotted = _is_dotted_call(ex)
     ex.head === :call || dotted || (foreach(walk, ex.args); return nothing)
     fn = ex.args[1]
-    fn isa GlobalRef && !dotted && return nothing
+    fn isa _SourceRef && !dotted && return nothing
     fn isa Symbol && (fn in REDUCTION_FNS || fn in _WHOLE_READ_FNS) &&
         return nothing
     # Typed (`_is_dotted_call` checked `ex.args[2] isa Expr`), so the
@@ -3762,7 +3898,7 @@ function _reads_obs(ex, data, detmap, known::Dict{Symbol,Bool})
     dotted = _is_dotted_call(ex)
     if ex.head === :call || dotted
         fn = ex.args[1]
-        fn isa GlobalRef && !dotted && return false
+        fn isa _SourceRef && !dotted && return false
         fn isa Symbol && (fn in REDUCTION_FNS || fn in _WHOLE_READ_FNS) &&
             return false
         args = dotted ? (ex.args[2]::Expr).args : ex.args[2:end]
@@ -3815,20 +3951,39 @@ end
 _ShapeEnv(aligned, values) = _ShapeEnv(aligned, values, Set{Symbol}())
 const _NO_SHAPE_ENV = _ShapeEnv(Set{Symbol}(), Set{Symbol}())
 
+# One walk over shapes: the definitions it is resolving, and the shape and the
+# observation axis of every subexpression it has settled. Both rules ask about
+# the same subexpressions, and the axis rule at every level of a broadcast, so
+# without these answers a sum of `n` terms, which nests `n` deep, costs `n^2`
+# steps and a walk over its parts `n^3`. The answers hold for one set of
+# definitions and shapes, so a walk lives no longer than the question it answers.
+struct _ShapeWalk
+    active::Set{Symbol}
+    shapes::IdDict{Expr,Symbol}
+    axes::IdDict{Expr,Bool}
+end
+_ShapeWalk(active::Set{Symbol} = Set{Symbol}()) =
+    _ShapeWalk(active, IdDict{Expr,Symbol}(), IdDict{Expr,Bool}())
+
 function _def_shapes(det, data::Set{Symbol}, detmap;
         arrays::Set{Symbol} = Set{Symbol}(), env::_ShapeEnv = _NO_SHAPE_ENV)
     memo = Dict{Symbol,Symbol}(a => :array for a in arrays)
+    walk = _ShapeWalk()
     for (nm, _) in det
-        memo[nm] = _shape_of(detmap[nm], data, detmap, memo, Set{Symbol}(),
-            env)
+        memo[nm] = _shape_of(detmap[nm], data, detmap, memo, walk, env)
     end
     return memo
 end
 
-function _shape_of(ex, data, detmap, memo, active::Set{Symbol},
+_shape_of(ex, data, detmap, memo, active::Set{Symbol}, env::_ShapeEnv = _NO_SHAPE_ENV) =
+    _shape_of(ex, data, detmap, memo, _ShapeWalk(active), env)
+function _shape_of(ex, data, detmap, memo, walk::_ShapeWalk,
         env::_ShapeEnv = _NO_SHAPE_ENV)
-    ex isa Symbol ||
-        return _shape_of_expr(ex, data, detmap, memo, active, env)
+    if ex isa Expr
+        haskey(walk.shapes, ex) && return walk.shapes[ex]
+        return walk.shapes[ex] = _shape_of_expr(ex, data, detmap, memo, walk, env)
+    end
+    ex isa Symbol || return :scalar
     # A matrix value still in the definition table takes its definition's
     # shape (`Wm = hcat(w1, w2)` is model-level); one that left it as data
     # keeps its rows.
@@ -3836,19 +3991,16 @@ function _shape_of(ex, data, detmap, memo, active::Set{Symbol},
     ex in data && return ex in env.values ? :scalar : :vector
     haskey(detmap, ex) || return get(memo, ex, :scalar)
     haskey(memo, ex) && return memo[ex]
-    ex in active && return :scalar  # cyclic: errors downstream
-    push!(active, ex)
-    sh = _shape_of(detmap[ex], data, detmap, memo, active, env)
-    delete!(active, ex)
+    ex in walk.active && return :scalar  # cyclic: errors downstream
+    push!(walk.active, ex)
+    sh = _shape_of(detmap[ex], data, detmap, memo, walk, env)
+    delete!(walk.active, ex)
     memo[ex] = sh
     return sh
 end
 
-function _shape_of_expr(ex, data, detmap, memo, active,
-        env::_ShapeEnv = _NO_SHAPE_ENV)
-    ex isa LineNumberNode && return :scalar
-    ex isa Expr || return :scalar
-    shape(a) = _shape_of(a, data, detmap, memo, active, env)
+function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_ShapeEnv)
+    shape(a) = _shape_of(a, data, detmap, memo, walk, env)
     head = ex.head
     head === :vect && return :array
     if head === :.
@@ -3859,24 +4011,24 @@ function _shape_of_expr(ex, data, detmap, memo, active,
             (:array in argsh || :invalid in argsh) &&
                 return _elementwise_shape(argsh)
         end
-        if _is_dotted_call(ex) && ex.args[1] isa GlobalRef
+        if _is_dotted_call(ex) && ex.args[1] isa _SourceRef
             # A module function broadcast is elementwise over its
             # arguments: observation-aligned exactly when one of them is.
-            return _obs_axis(ex, data, detmap, memo, active, env) ?
+            return _obs_axis(ex, data, detmap, memo, walk, env) ?
                 :vector : :scalar
         end
-        return _broadcast_shape(ex, data, detmap, memo, active, env)
+        return _broadcast_shape(ex, data, detmap, memo, walk, env)
     end
     if head === :ref
         base = ex.args[1]
         _symbol_in(base, data) && length(ex.args) == 2 &&
             _literal_row_range(ex.args[2]) && return :vector
-        slice = _observation_slice_shape(ex, data, detmap, memo, active, env)
+        slice = _observation_slice_shape(ex, data, detmap, memo, walk, env)
         slice === nothing || return slice
-        _is_array_value_ref(ex, data, detmap, memo, active, env) &&
-            return _array_ref_shape(ex, data, detmap, memo, active, env)
+        _is_array_value_ref(ex, data, detmap, memo, walk, env) &&
+            return _array_ref_shape(ex, data, detmap, memo, walk, env)
         _is_gather(ex, data, detmap, env) || return :scalar
-        return _obs_axis(ex, data, detmap, memo, active, env) ?
+        return _obs_axis(ex, data, detmap, memo, walk, env) ?
             :vector : :scalar
     end
     head === Symbol("'") && return _symbol_in(shape(ex.args[1]), (:array, :matrix)) ?
@@ -3928,7 +4080,7 @@ function _shape_of_expr(ex, data, detmap, memo, active,
     if fn in ELEMENTWISE_OPS
         (:array in argshapes || :invalid in argshapes) &&
             return _elementwise_shape(argshapes)
-        return _broadcast_shape(ex, data, detmap, memo, active, env)
+        return _broadcast_shape(ex, data, detmap, memo, walk, env)
     end
     return _shape_of_call(fn, argshapes)
 end
@@ -3951,23 +4103,23 @@ end
 # coefficient matrix) keeps that axis, as in Julia: the leading `:`
 # selects every row. The other indices are literal positions or `:`, so
 # `P[:, 1]` is one value per observation and `P[:, :]` stays a matrix.
-function _observation_slice_shape(ex::Expr, data, detmap, memo, active, env)
+function _observation_slice_shape(ex::Expr, data, detmap, memo, walk, env)
     base = ex.args[1]
     base isa Union{Symbol,Expr} && length(ex.args) >= 3 &&
         ex.args[2] === :(:) || return nothing
     rest = ex.args[3:end]
     all(_is_position, rest) || return nothing
-    _shape_of(base, data, detmap, memo, active, env) === :vector ||
+    _shape_of(base, data, detmap, memo, walk, env) === :vector ||
         return nothing
-    _obs_axis(base, data, detmap, memo, active, env) || return nothing
+    _obs_axis(base, data, detmap, memo, walk, env) || return nothing
     return any(i -> i === :(:), rest) ? :matrix : :vector
 end
 
 # A read `A[...]` of an array value: a declared array, an array-valued
 # definition (`b = z * M`) or a module call's result.
-_is_array_value_ref(ex::Expr, data, detmap, memo, active, env) =
+_is_array_value_ref(ex::Expr, data, detmap, memo, walk, env) =
     ex.args[1] isa Symbol && length(ex.args) >= 2 &&
-    (_shape_of(ex.args[1], data, detmap, memo, active, env) === :array ||
+    (_shape_of(ex.args[1], data, detmap, memo, walk, env) === :array ||
         _model_valued(ex.args[1], detmap, env, Set{Symbol}()))
 
 # The shape of a read of an array value. A data index gathers per
@@ -3978,11 +4130,11 @@ _is_array_value_ref(ex::Expr, data, detmap, memo, active, env) =
 # `(b[g, 1] .+ b[h, 1]) ./ 2` are per observation alike.
 # An index that is itself a model-level array (an integer array parameter,
 # `mu[z]`) gives the read that index's shape, as Julia indexing does.
-function _array_ref_shape(ex::Expr, data, detmap, memo, active, env)
+function _array_ref_shape(ex::Expr, data, detmap, memo, walk, env)
     shape = _ref_shape(ex, i -> (i isa Symbol && i in data) ||
-        _obs_axis(i, data, detmap, memo, active, env))
+        _obs_axis(i, data, detmap, memo, walk, env))
     shape === :scalar && any(i -> i isa Symbol &&
-        _shape_of(i, data, detmap, memo, active, env) === :array, ex.args[2:end]) &&
+        _shape_of(i, data, detmap, memo, walk, env) === :array, ex.args[2:end]) &&
         return :array
     return shape
 end
@@ -4004,8 +4156,8 @@ end
 
 # A broadcast has an observation axis exactly when an operand has one.
 # Broadcasting scalar values remains scalar, as in Julia.
-function _broadcast_shape(ex, data, detmap, memo, active, env)
-    _obs_axis(ex, data, detmap, memo, active, env) && return :vector
+function _broadcast_shape(ex, data, detmap, memo, walk, env)
+    _obs_axis(ex, data, detmap, memo, walk, env) && return :vector
     return :scalar
 end
 
@@ -4022,30 +4174,38 @@ _is_gather(ex::Expr, data, detmap, env::_ShapeEnv) =
 # Does `ex` carry the observation axis? Undotted module calls and
 # reductions take whole values and return model-level ones; a gather
 # follows its index.
-function _obs_axis(ex, data, detmap, memo, active, env)
+_obs_axis(ex, data, detmap, memo, active::Set{Symbol}, env) =
+    _obs_axis(ex, data, detmap, memo, _ShapeWalk(active), env)
+function _obs_axis(ex, data, detmap, memo, walk::_ShapeWalk, env)
+    if ex isa Expr
+        haskey(walk.axes, ex) && return walk.axes[ex]
+        return walk.axes[ex] = _expr_obs_axis(ex, data, detmap, memo, walk, env)
+    end
     if ex isa Symbol
         ex in data && return !(ex in env.values)
         ex in env.aligned && return true
         haskey(detmap, ex) || return false
-        return _symbol_in(_shape_of(ex, data, detmap, memo, active, env), (:vector, :matrix))
+        return _symbol_in(_shape_of(ex, data, detmap, memo, walk, env), (:vector, :matrix))
     end
-    ex isa Expr || return false
+    return false
+end
+function _expr_obs_axis(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env)
     if ex.head === :call && !isempty(ex.args)
         fn = ex.args[1]
         fn isa Symbol || return false
         fn in REDUCTION_FNS && return false
         fn === :_ppl_plate_column && return _plate_column_axis(ex) === nothing
-        return any(a -> _obs_axis(a, data, detmap, memo, active, env),
+        return any(a -> _obs_axis(a, data, detmap, memo, walk, env),
             ex.args[2:end])
     elseif _is_dotted_call(ex)
-        return any(a -> _obs_axis(a, data, detmap, memo, active, env),
+        return any(a -> _obs_axis(a, data, detmap, memo, walk, env),
             ex.args[2].args)
     elseif ex.head === :ref
-        _observation_slice_shape(ex, data, detmap, memo, active, env) ===
+        _observation_slice_shape(ex, data, detmap, memo, walk, env) ===
             nothing || return true
         # A gather from an array value follows its observation index on
         # either axis, including definitions such as `b = z * M`.
-        array_base = _is_array_value_ref(ex, data, detmap, memo, active, env)
+        array_base = _is_array_value_ref(ex, data, detmap, memo, walk, env)
         array_base || _is_gather(ex, data, detmap, env) || return false
         # Literal rows of data or of an observation-aligned value keep its
         # observation axis (`y[1:2]`). Of a model-level array (a declared
@@ -4053,14 +4213,14 @@ function _obs_axis(ex, data, detmap, memo, active, env)
         # literal range is a model-level slice (`v[2:3]`), as in Julia.
         any(_literal_row_range, ex.args[2:end]) &&
             (_symbol_in(ex.args[1], data) ||
-                _obs_axis(ex.args[1], data, detmap, memo, active, env)) &&
+                _obs_axis(ex.args[1], data, detmap, memo, walk, env)) &&
             return true
         array_base && return _array_ref_shape(ex, data, detmap, memo,
-            active, env) in (:vector, :matrix)
-        return any(i -> _obs_axis(i, data, detmap, memo, active, env),
+            walk, env) in (:vector, :matrix)
+        return any(i -> _obs_axis(i, data, detmap, memo, walk, env),
             ex.args[2:end])
     elseif ex.head === Symbol("'")
-        return _obs_axis(ex.args[1], data, detmap, memo, active, env)
+        return _obs_axis(ex.args[1], data, detmap, memo, walk, env)
     end
     return false
 end
@@ -4069,7 +4229,7 @@ end
 # call result or an array parameter, directly or through definitions?
 function _model_valued(ex, detmap, env, active::Set{Symbol},
         known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
-    ex isa GlobalRef && return true
+    ex isa _SourceRef && return true
     if ex isa Symbol
         ex in env.values && return true
         haskey(detmap, ex) || return false
@@ -4195,10 +4355,15 @@ function _canonical_expr(ex, data, detmap, detshape, env, where;
     ex isa Expr || return ex
     # Inferring this recursive walker through a caller can leave only its
     # return type in the image. Give the walk its own inference root.
-    return Base.inferencebarrier(_canonical_expr)(ex, data, detmap, detshape, env, where, strict)
+    return Base.inferencebarrier(_canonical_expr)(ex, data, detmap, detshape, env, where,
+        strict, _ShapeWalk())
 end
 
-function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::Bool)
+# Each level asks for the shapes of the arguments it has rewritten, which the
+# level above asks for again as parts of its own: `walk` settles each once.
+_canonical_expr(ex, data, detmap, detshape, env, where, strict::Bool, walk::_ShapeWalk) = ex
+function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::Bool,
+        walk::_ShapeWalk)
     if ex.head === :parameters
         strict || return ex
         _sfail("$where takes positional arguments only (no keywords)")
@@ -4209,8 +4374,7 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
         # definition `nc = -cl` does: its arguments take the same dotted
         # rewrites. Keywords pass through untouched.
         args = Any[Meta.isexpr(a, (:parameters, :kw)) ? a :
-            _canonical_expr(a, data, detmap, detshape, env, where;
-                strict = false)
+            _canonical_expr(a, data, detmap, detshape, env, where, false, walk)
             for a in ex.args[2].args]
         return Expr(:., ex.args[1], Expr(:tuple, args...))
     end
@@ -4220,9 +4384,9 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
     fn isa Symbol || return ex
     fn in REDUCTION_FNS && return ex  # args validated downstream
     fn === :_ppl_plate_column && return ex  # an RK plate (array cells)
-    args = Any[_canonical_expr(a, data, detmap, detshape, env, where; strict)
+    args = Any[_canonical_expr(a, data, detmap, detshape, env, where, strict, walk)
         for a in ex.args[2:end]]
-    argshapes = [_canon_shape(a, data, detmap, detshape, env) for a in args]
+    argshapes = [_canon_shape(a, data, detmap, detshape, env, walk) for a in args]
     if :invalid in argshapes
         return Expr(ex.head, ex.args[1], args...)  # broken ref: raises at its own def
     end
@@ -4236,7 +4400,7 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
         # the scalar-vector multiplication to its broadcast equivalent.
         return _canonical_expr(Expr(:call, :*,
             Expr(:call, :*, args[1:end-1]...), args[end]), data, detmap,
-            detshape, env, where; strict)
+            detshape, env, where, strict, walk)
     end
     if fn in (:+, :-) && length(args) >= 2 && all(==(:vector), argshapes)
         return Expr(:call, fn === :+ ? :.+ : :.-, args...)
@@ -4277,9 +4441,9 @@ end
 function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
         known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     ex isa Number && return false
-    if ex isa GlobalRef
-        isdefined(ex.mod, ex.name) || return true
-        return !(getfield(ex.mod, ex.name) isa Number)
+    if ex isa _SourceRef
+        ex isa GlobalRef && !isdefined(ex.mod, ex.name) && return true
+        return !(_binding_value(ex) isa Number)
     end
     if ex isa Symbol
         (ex in env.values || ex in env.matrices) && return true
@@ -4292,7 +4456,7 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
     any_arg(args) = any(a -> _maybe_array_operand(a, detmap, env, known), args)
     if ex.head === :call && !isempty(ex.args)
         fn = ex.args[1]
-        fn isa GlobalRef && return true
+        fn isa _SourceRef && return true
         # `sum(v)` is a number; `sum(v; dims = 2)` keeps an axis.
         _symbol_in(fn, REDUCTION_FNS) && return any(a -> Meta.isexpr(a, (:parameters, :kw)),
             ex.args[2:end])
@@ -4301,7 +4465,7 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
         return !all(_is_scalar_position, ex.args[2:end]) ||
             !(ex.args[1] isa Symbol)
     elseif _is_dotted_call(ex)
-        ex.args[1] isa GlobalRef && return true
+        ex.args[1] isa _SourceRef && return true
         return any_arg(ex.args[2].args)
     elseif ex.head === Symbol("'")
         return _maybe_array_operand(ex.args[1], detmap, env, known)
@@ -4314,10 +4478,10 @@ end
 # scalar from a module call's model-level value: both are `:scalar`, but
 # only the latter keeps a built-in broadcast model-level. Re-running a
 # separate dotted => vector classifier here used to lose that provenance.
-_canon_shape(ex, data, detmap, detshape, env) =
-    _shape_of(ex, data, detmap, detshape, Set{Symbol}(), env)
-_canon_shape(ex, ctx) =
-    _canon_shape(ex, ctx.data, ctx.detmap, ctx.detshape, ctx.shape_env)
+_canon_shape(ex, data, detmap, detshape, env, walk::_ShapeWalk = _ShapeWalk()) =
+    _shape_of(ex, data, detmap, detshape, walk, env)
+_canon_shape(ex, ctx, walk::_ShapeWalk = _ShapeWalk()) =
+    _canon_shape(ex, ctx.data, ctx.detmap, ctx.detshape, ctx.shape_env, walk)
 
 # Julia's unary functions with a method for a square matrix (`exp`, `log`,
 # `sqrt`, `tanh`, …): of a matrix they are matrix functions, never
@@ -4515,7 +4679,7 @@ function _reject_unknown_calls(where, rhs; composed_maps::Bool = false)
                    "lowering")
         end
     elseif rhs.head === :.
-        if _is_dotted_call(rhs) && rhs.args[1] isa GlobalRef
+        if _is_dotted_call(rhs) && rhs.args[1] isa _SourceRef
             # A module function broadcast: its arguments still screen.
             for a in rhs.args[2].args
                 _reject_unknown_calls(where, a; composed_maps)
@@ -4633,7 +4797,7 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
                 "which writes into an existing `$(body.args[1])`; define it with the " *
                 "macro on the right side, `$(body.args[1]) = @. $(repr(body.args[2]))`")
         end
-        return _julia_surface_forms(_undot_operators(Base.Broadcast.__dot__(body)); in_scan)
+        return _julia_surface_forms(Base.Broadcast.__dot__(body); in_scan)
     end
     # The left side of a definition or a sample names what it writes; its
     # index expressions are values.
@@ -4646,8 +4810,8 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
             _julia_surface_forms(ex.args[3]; in_scan))
     end
     # A scan proves bounds on history reads such as y[k] from the generator's
-    # k in 1:(t - 1). Turning it into map would separate k from its range.
-    if !(in_scan && ex.head in (:generator, :comprehension))
+    # k in 1:(t - 1), so a scan's generators keep every binding as written.
+    if !(in_scan && ex.head === :generator)
         lifted = _julia_scope_form(ex)
         lifted === nothing || return _julia_surface_forms(lifted; in_scan)
     end
@@ -4661,11 +4825,23 @@ function _julia_surface_forms(ex; in_scan::Bool = false)
         return Expr(:call, :vec, args[1])
     end
     if ex.head === :call && !isempty(args) && args[1] isa Symbol
-        op = _undotted_operator(args[1])
-        if op !== nothing && !(args[1] in ELEMENTWISE_OPS) && op !== :~
+        fn = args[1]::Symbol
+        op = _undotted_operator(fn)
+        if op !== nothing && !(fn in ELEMENTWISE_OPS) && op !== :~
             # A dotted operator outside the elementwise vocabulary (`.÷`,
             # `.!`, `.&`) is Julia's broadcast of the operator's function.
             return Expr(:., op, Expr(:tuple, args[2:end]...))
+        end
+    end
+    if _is_dotted_call(ex) && args[1] isa Symbol
+        # `(-).(x)` and `(+).(a, b)` are `.-x` and `a .+ b`: Julia lowers both
+        # spellings to the same code, and every later pass reads the second.
+        # `@.` writes the first.
+        dotted = Symbol(".", args[1]::Symbol)
+        passed = (args[2]::Expr).args
+        if dotted in ELEMENTWISE_OPS && !isempty(passed) &&
+                !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), passed)
+            return Expr(:call, dotted, passed...)
         end
     end
     if _is_dotted_call(ex) && Meta.isexpr(args[1], :->)
@@ -4702,62 +4878,15 @@ end
 # (decisions `0qvzfus`, `05g605p`).
 @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
-# A comprehension is always an array, while `map` over a tuple is a tuple:
-# `[f(x) for x in (a, b)]` is `collect(map(x -> f(x), (a, b)))`. `names` are the
-# tuples the model defines, so `t = (a, b); [f(x) for x in t]` reads the same.
-# Other single, unfiltered ranges keep the `map` of `_julia_scope_form`.
-# A scan keeps its comprehensions (`_julia_surface_forms`).
-_tuple_comprehensions(ast) = _tuple_comprehensions(ast, _tuple_definitions(ast))
-function _tuple_comprehensions(ex, names::Set{Symbol})
-    ex isa Expr || return ex
-    (_symbol_in(ex.head, (:quote, :inert, :meta, :line)) || _is_cell_scan_block(ex)) && return ex
-    out = Expr(ex.head, Any[_tuple_comprehensions(a, names) for a in ex.args]...)
-    Meta.isexpr(out, :comprehension, 1) && Meta.isexpr(only(out.args), :generator, 2) || return out
-    body, range = only(out.args).args
-    Meta.isexpr(range, :(=), 2) && range.args[1] isa Symbol || return out
-    x, itr = range.args
-    Meta.isexpr(itr, :tuple) || itr isa Symbol && itr in names || return out
-    return Expr(:call, GlobalRef(Base, :collect), Expr(:call, :map, Expr(:->, x, body), itr))
-end
-
-# The names a model defines as a tuple: by a tuple literal, or as another name
-# of one. A name that is also defined as anything else is not among them.
-function _tuple_definitions(ast)
-    definitions = Dict{Symbol,Vector{Any}}()
-    _collect_definitions!(definitions, ast)
-    names = Set{Symbol}()
-    while true
-        found = Symbol[n for (n, values) in definitions if n ∉ names &&
-            all(v -> Meta.isexpr(v, :tuple) || v isa Symbol && v in names, values)]
-        isempty(found) && return names
-        union!(names, found)
-    end
-end
-_collect_definitions!(out, ex) = out
-function _collect_definitions!(out, ex::Expr)
-    _symbol_in(ex.head, (:quote, :inert, :meta, :line)) && return out
-    if Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
-        push!(get!(() -> Any[], out, ex.args[1]), _value_block(ex.args[2]))
-    end
-    foreach(a -> _collect_definitions!(out, a), ex.args)
-    return out
-end
-
-# Only a simple one-range comprehension uses map. Keep generator arguments
-# lazy, including both generators inside Julia's `:flatten` for nested `for`.
-# Julia's collect keeps rectangular axes and flattens filtered or nested ranges.
+# A comprehension stays as written, `[value for …]` as `T[value for …]` does:
+# Julia's array over any iterator (a tuple's too), and ReactiveKernels compiles
+# that form (one reused buffer from `prepare_nonallocating`). Its generator,
+# like one passed to a function, stays lazy, including both generators inside
+# Julia's `:flatten` for nested `for` (snag `rkppl-surface-pa-2c5cf441`).
 # Lower each sequential let binding to a call around the remaining body.
 # Return nothing for other expressions.
 function _julia_scope_form(ex::Expr)
-    if ex.head === :comprehension
-        gen = only(ex.args)
-        if Meta.isexpr(gen, :generator, 2) && Meta.isexpr(gen.args[2], :(=), 2) &&
-                gen.args[2].args[1] isa Symbol
-            x, itr = gen.args[2].args
-            return Expr(:call, :map, Expr(:->, x, gen.args[1]), itr)
-        end
-        return Expr(:call, GlobalRef(Base, :collect), gen)
-    elseif ex.head === :generator
+    if ex.head === :generator
         for it in ex.args[2:end], clause in _generator_clauses(it)
             Meta.isexpr(clause, :(=), 2) && clause.args[1] isa Symbol ||
                 _sfail("`$(repr(ex))` is a generator with a compound binding. " *
@@ -4813,20 +4942,6 @@ function _single_expression(body)
     Meta.isexpr(body, :block) || return body
     items = Any[a for a in body.args if !(a isa LineNumberNode)]
     return length(items) == 1 && !Meta.isexpr(only(items), (:(=), :block)) ? only(items) : nothing
-end
-
-# `Base.Broadcast.__dot__` spells a dotted operator `(+).(a, b)`; the parser
-# spells it `a .+ b`, which every pass reads. An operator outside the
-# elementwise vocabulary keeps the broadcast of its function.
-function _undot_operators(ex)
-    ex isa Expr || return ex
-    args = Any[_undot_operators(a) for a in ex.args]
-    if ex.head === :. && length(args) == 2 && args[1] isa Symbol &&
-            Base.isoperator(args[1]) && Meta.isexpr(args[2], :tuple) &&
-            Symbol(".", args[1]) in ELEMENTWISE_OPS
-        return Expr(:call, Symbol(".", args[1]), args[2].args...)
-    end
-    return Expr(ex.head, args...)
 end
 
 # A `begin … end` block used as a value is its last expression, as in
@@ -4918,7 +5033,9 @@ function _julia_reduction_ref(fn::Symbol)
 end
 
 function _resolve_module_path(ex, mod::Module, where)
-    m = if ex isa Symbol
+    m = if ex isa _SourceRef
+        _callee_binding(ex, mod)
+    elseif ex isa Symbol
         isdefined(mod, ex) ? getfield(mod, ex) : nothing
     elseif ex isa Expr && ex.head === :. && length(ex.args) == 2 &&
             ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
@@ -5027,7 +5144,7 @@ end
 # Resolve a call head; built-in heads come back unchanged.
 function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
         dotted::Bool = false, bind_reductions::Bool = false)
-    fn isa GlobalRef && return fn
+    fn isa _SourceRef && return fn
     if _constructed_endpoint_head(fn)
         constructor = _resolve_module_calls(fn.args[1], mod, names, where; bind_reductions)
         binding = constructor.args[1]
@@ -5061,7 +5178,7 @@ function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
     # Julia's `C{P...}` of its module-visible parts.
     if Meta.isexpr(fn, :curly) && length(fn.args) >= 2
         base = _resolve_call_head(fn.args[1], mod, names, where)
-        base isa GlobalRef || _sfail("$where calls `$(repr(fn))`, whose " *
+        base isa _SourceRef || _sfail("$where calls `$(repr(fn))`, whose " *
             "`$(repr(fn.args[1]))` is not a module-visible constructor")
         return Expr(:curly, base,
             Any[_resolve_type_parameter(p, mod, names, where, fn) for p in fn.args[2:end]]...)
@@ -5073,7 +5190,7 @@ end
 # parametric type of such parts, or a literal. A model value is a run-time
 # value, which a constructor's type parameters are not.
 function _resolve_type_parameter(p, mod::Module, names::Set{Symbol}, where, fn)
-    p isa GlobalRef && return p
+    p isa _SourceRef && return p
     if p isa Symbol
         p in names && _sfail("$where calls `$(repr(fn))`, whose type parameter " *
             "`$p` is a model value")
@@ -5091,11 +5208,11 @@ end
 
 # A call head resolved to a binding or to a parametric constructor of
 # bindings and literals (`_resolve_call_head`).
-_is_constructor_head(h) = h isa GlobalRef ||
-    (Meta.isexpr(h, :curly) && h.args[1] isa GlobalRef)
+_is_constructor_head(h) = h isa _SourceRef ||
+    (Meta.isexpr(h, :curly) && h.args[1] isa _SourceRef)
 
 # The value such a head denotes, as a data definition evaluates it.
-_call_head_value(h::GlobalRef) = getglobal(h.mod, h.name)
+_call_head_value(h::_SourceRef) = _binding_value(h)
 _call_head_value(h::QuoteNode) = h.value
 _call_head_value(h::Expr) = _eval_type_application(h, _call_head_value)
 _call_head_value(h) = h
@@ -5324,7 +5441,9 @@ end
 # The module a value path names (`LinearAlgebra` in `LinearAlgebra.I`), or
 # `nothing` when the path starts at a model name or names no module.
 function _value_path_module(ex, mod::Module, names::Set{Symbol})
-    m = if ex isa Symbol
+    m = if ex isa _SourceRef
+        _callee_binding(ex, mod)
+    elseif ex isa Symbol
         ex ∉ names && isdefined(mod, ex) ? getfield(mod, ex) : nothing
     elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode &&
             ex.args[2].value isa Symbol
@@ -5399,7 +5518,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         body = spec.args[2].value
         locals = Set{Symbol}(st.args[1] for st in body.args
             if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol)
-        cell_names = union(names, locals, Set([spec.args[1].value]))
+        cell_names = union(names, locals, Set{Symbol}((spec.args[1].value,)))
         resolved = copy(spec.args)
         for i in (2, 3)
             resolved[i] = QuoteNode(_resolve_module_calls(spec.args[i].value,
@@ -5444,7 +5563,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         head = _resolve_call_head(ex.args[1], mod, names, where;
             dotted = true, bind_reductions)
         args = Any[recur(a) for a in ex.args[2].args]
-        if head isa GlobalRef
+        if head isa _SourceRef
             args = Any[_resolve_function_arg(a, mod, names, where)
                 for a in args]
         end
@@ -5456,8 +5575,12 @@ end
 # `arithmetic = false` does not count Base's arithmetic operators as
 # `_whole_arithmetic_calls` resolves them (`sigma * k` holds `Base.:*`):
 # that is the authored operator, not a call into a module function.
+# A comprehension, typed or not, computes a whole value as a module call
+# does (`y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)`), and is read as one
+# (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 _contains_module_call(ex; arithmetic::Bool = true) =
-    ex isa GlobalRef && (arithmetic || !_is_whole_arithmetic_ref(ex)) ||
+    ex isa _SourceRef && (arithmetic || !_is_whole_arithmetic_ref(ex)) ||
+    _is_comprehension(ex) ||
     (ex isa Expr && any(a -> _contains_module_call(a; arithmetic), ex.args))
 _is_whole_arithmetic_ref(f) = f isa GlobalRef && f.mod === Base &&
     _symbol_in(f.name, _WHOLE_ARITHMETIC_OPERATORS)
@@ -5545,14 +5668,19 @@ _rhs_head_symbol(fn) = nothing
 
 # A call `_resolve_call_head` resolves in the model module rather than
 # keeping as a built-in: resolution names an undefined function or a
-# model value used as one exactly as for the named definition.
+# model value used as one exactly as for the named definition. A
+# comprehension, typed or not, computes a whole value as such a call does:
+# `y .~ Normal.([v[i] - d[i] for i in 1:n], 1.0)` reads it as its named
+# definition does (co-report `6090bf76` on snag `rkppl-surface-pa-2c5cf441`).
 function _module_call(ex)
+    _is_comprehension(ex) && return true
     dotted = _is_dotted_call(ex)
     dotted || Meta.isexpr(ex, :call) && !isempty(ex.args) || return false
     !dotted && _julia_reduction_call(ex.args[1], ex.args[2:end]) &&
         return true
     return _module_call_head(ex.args[1], dotted)
 end
+_module_call_head(::_CapturedRef, dotted) = true
 _module_call_head(fn::GlobalRef, dotted) = fn.mod !== PPLGeneratedModels
 # A range keeps its literal shape in place (`_literal_row_range`).
 _module_call_head(fn::Symbol, dotted) =
@@ -5582,8 +5710,9 @@ function _bind_module_calls(bind, ex)
 end
 
 # The names a statement's left-hand side observes or declares, including
-# the count columns of `eachrow(hcat(c1, c2))`.
-function _sampled_lhs_names!(out::Set{Symbol}, lhs)
+# the columns of `eachrow(hcat(c1, c2))`. Activity collects a set, while
+# authored queries collect a vector to retain the order of the columns.
+function _sampled_lhs_names!(out, lhs)
     Meta.isexpr(lhs, :call) && !isempty(lhs.args) &&
         _symbol_in(lhs.args[1], (:eachrow, :eachcol, :hcat)) ||
         return _lhs_base_names!(out, lhs)
@@ -5990,6 +6119,17 @@ function _data_only(ex, data, detmap::Dict{Symbol,Any}, active::Set{Symbol} = Se
     return true
 end
 
+# `_data_only` for many expressions over one definition table, which must not
+# change meanwhile: each definition is settled once for all of them.
+_data_only_over(data, detmap::Dict{Symbol,Any}) = let checked = Dict{Symbol,Bool}()
+    ex -> _data_only(ex, data, detmap, Set{Symbol}(), checked)
+end
+
+# The same over the lowering's own table, one answer per definition for all of
+# its predictors (`ctx.data_alone`, emptied where a definition is rewritten).
+_reads_data_alone(ex, ctx) =
+    _data_only(ex, ctx.data, ctx.detmap, Set{Symbol}(), ctx.data_alone)
+
 # Declarations keep named dimensions, prior arguments and support bounds.
 # Follow their definitions before predictor inlining, so shared data values
 # still bind once and are consumed by name everywhere else. `observed` holds
@@ -6139,26 +6279,42 @@ end
 function _absorbed_skip(det, canonmap, responses, paramsyms, absorbed,
         used_locs)
     skip = Set{Symbol}(used_locs)
-    while true
-        refs = Set{Symbol}(paramsyms)
-        for r in responses
-            r.scale isa Symbol && push!(refs, r.scale)
-            r.nu isa Symbol && push!(refs, r.nu)
-            r.threshold_effects isa Symbol && push!(refs, r.threshold_effects)
-            for s in r.mixture_scales
-                s isa Symbol && push!(refs, s)
-            end
+    named = Set{Symbol}(paramsyms)
+    for r in responses
+        r.scale isa Symbol && push!(named, r.scale)
+        r.nu isa Symbol && push!(named, r.nu)
+        r.threshold_effects isa Symbol && push!(named, r.threshold_effects)
+        for s in r.mixture_scales
+            s isa Symbol && push!(named, s)
         end
-        for (nm, _) in det
-            _symbol_in(nm, skip) && continue
-            union!(refs, _value_symbols(canonmap[nm]))
-        end
-        newskip = union(skip, Set{Symbol}(nm for (nm, _) in det
-            if _symbol_in(nm, absorbed) && !_symbol_in(nm, refs)))
-        newskip == skip && return skip
-        skip = newskip
     end
+    # How many emitted definitions still name each name. Skipping one lets go
+    # of the names it reads, so a chain vanishes in one pass over its steps.
+    reads = Dict{Symbol,Set{Symbol}}(nm => _value_symbols(canonmap[nm])
+        for (nm, _) in det if !_symbol_in(nm, skip))
+    readers = Dict{Symbol,Int}()
+    for names in values(reads), nm in names
+        readers[nm] = get(readers, nm, 0) + 1
+    end
+    unread(nm) = nm in absorbed && nm ∉ named && get(readers, nm, 0) == 0
+    pending = Symbol[nm for nm in keys(reads) if unread(nm)]
+    union!(skip, pending)
+    while !isempty(pending)
+        for nm in reads[pop!(pending)]
+            readers[nm] -= 1
+            haskey(reads, nm) && nm ∉ skip && unread(nm) || continue
+            push!(skip, nm)
+            push!(pending, nm)
+        end
+    end
+    return skip
 end
+
+# What replaces an authored `plate(...) do` (rkppl-use §13).
+const _RETIRED_PLATE_DO_REPLACEMENT = "write the loop as indexed " *
+    "`@plate for i in R … end` statements with explicit arrays, or move a " *
+    "whole-array helper (nested plates and scans included) into a caller-owned " *
+    "`ReactiveKernels.@kernel` function and call it"
 
 # Legacy panel sampling syntax has an ordinary indexed-plate replacement.
 function _is_retired_panel_sample(st::Expr)
@@ -6171,7 +6327,54 @@ end
 
 # Refused whatever the statement's role: a retired form is not a draw either.
 _refuse_retired_panel_sample(st) = st isa Expr && _is_retired_panel_sample(st) &&
-    _sfail("the panel `plate(...) do` sampling form is retired; use ordinary `@plate for i in eachindex(y)` statements and explicit arrays")
+    _sfail("the panel `plate(...) do` sampling form is retired; " *
+        _RETIRED_PLATE_DO_REPLACEMENT)
+
+# The value a call head names in `mod` (a name, a qualified or aliased
+# path, a `GlobalRef`) or in the definition's own bindings, or `nothing`
+# when it names none.
+function _callee_binding(f, mod::Module)
+    if f isa _CapturedRef
+        return f.value
+    elseif f isa Symbol
+        return isdefined(mod, f) ? getfield(mod, f) : nothing
+    elseif f isa GlobalRef
+        return isdefined(f.mod, f.name) ? getfield(f.mod, f.name) : nothing
+    elseif Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol
+        m = _callee_binding(f.args[1], mod)
+        s = f.args[2].value
+        return m isa Module && isdefined(m, s) ? getfield(m, s) : nothing
+    end
+    return nothing
+end
+
+# `plate(...) do` written in a model or submodel body is retired
+# (rkppl-use §13). Lowering generates its own plate columns only after the
+# authored source is read here, so every spelling of ReactiveKernels' `plate`
+# an author can write is refused alike: the bare name RKPPL reserves, a
+# qualified or aliased path (`ReactiveKernels.plate`, `RK.plate`), a
+# `GlobalRef` and the function itself spliced into the source. A qualified one
+# used to read as an ordinary call that failed only when evaluated, and a
+# `GlobalRef` as a generated plate column (snag rkppl-retired-pl-1e933427). A
+# caller-owned `@kernel` function keeps its own `plate(...) do`: it is not
+# model source.
+_is_authored_plate_head(f, mod::Module) = f === :plate ||
+    f === ReactiveKernels.plate || _callee_binding(f, mod) === ReactiveKernels.plate
+
+function _refuse_authored_plate_do(ex, mod::Module, where)
+    ex isa Expr || return nothing
+    _symbol_in(ex.head, (:quote, :inert)) && return nothing
+    if ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :call) &&
+            !isempty(ex.args[1].args) && _is_authored_plate_head(ex.args[1].args[1], mod)
+        shown = sprint(Base.show_unquoted, _authored_names(ex.args[1].args[1]))
+        _sfail("$where writes `$shown(...) do`, which is retired; " *
+            _RETIRED_PLATE_DO_REPLACEMENT)
+    end
+    for a in ex.args
+        _refuse_authored_plate_do(a, mod, where)
+    end
+    return nothing
+end
 
 function _partition_statements(ast::Expr, data::Set{Symbol};
         plate_data_locals = _PlateDataLocals(),
@@ -6221,8 +6424,9 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     end
     # Definitions a response may observe: those reading only data (a
     # literal-only definition is not built yet as a response).
+    reads_data_alone = _data_only_over(data, definitions)
     response_defs = Set{Symbol}(name for (name, rhs) in definitions
-        if !isempty(_value_symbols(rhs)) && _data_only(rhs, data, definitions))
+        if !isempty(_value_symbols(rhs)) && reads_data_alone(rhs))
     for arg in args
         if arg isa LineNumberNode
             line = arg.line
@@ -6676,7 +6880,7 @@ function _ordinary_hcat_values(sample, det, data)
             return nothing
         end
         fn = ex.head === :call && !isempty(a) ? a[1] : nothing
-        valuecall = fn isa GlobalRef ||
+        valuecall = fn isa _SourceRef ||
             (fn isa Symbol && fn ∉ _MATRIX_OPERAND_HEADS)
         wh = whole || valuecall || ex.head in (:ref, Symbol("'"))
         for x in a
@@ -6835,7 +7039,7 @@ function _matrix_value_reads!(out::Set{Symbol}, ex, mats, valued, indef::Bool;
     # array operand to take the ordinary matrix-value route.
     fn = (ex.head === :call || _is_dotted_call(ex)) && !isempty(a) ? a[1] : nothing
     composed = _symbol_in(fn, _MATRIX_OPERAND_HEADS) || _symbol_in(fn, ELEMENTWISE_FNS) ||
-        _symbol_in(fn, ASSIGNMENT_FNS) || fn isa GlobalRef ||
+        _symbol_in(fn, ASSIGNMENT_FNS) || fn isa _SourceRef ||
         (fn isa Expr && fn.head === :.)
     child_affine = affine && !(composed && !_symbol_in(fn, (:+, :.+, :-, :.-)))
     for x in a
@@ -7579,8 +7783,9 @@ function _expand_plates(args, data::Set{Symbol};
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
             arg.args[1] isa Symbol)
+    reads_data_alone = _data_only_over(data, definitions)
     plate_data = union(data, Set{Symbol}(name for (name, rhs) in definitions
-        if _data_only(rhs, data, definitions)))
+        if reads_data_alone(rhs)))
     arrays = _array_entry_values!(copy(array_entries), definitions)
     expanded = Any[]
     ctx = Tuple{Symbol,Int,Set{Symbol}}[]
@@ -7595,13 +7800,20 @@ function _expand_plates(args, data::Set{Symbol};
     plate_locals = Set{Symbol}()
     prior_defs = Set{Symbol}()
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
+    scalar_names = _scalar_parameter_names(args)
+    number_names = _number_value_names(args, data)
+    # Values a `@plate` over a range defines: `offsets` where the range does not
+    # start at 1, `extents` every value that has exactly its range's entries.
+    offsets, extents = _RangeOutputs(), _RangeOutputs()
+    whole_reads = _last_whole_reads(args)
     line = 0
-    for arg in args
+    for (position, arg) in enumerate(args)
         if arg isa LineNumberNode
             line = arg.line
             push!(expanded, arg)
             continue
         end
+        arg = _read_range_outputs(arg, offsets, scalar_names, line)
         if arg isa Expr && arg.head === :macrocall && !isempty(arg.args) &&
                 arg.args[1] === Symbol("@plate") && length(arg.args) == 3
             # Ordinary indexed plates lower over their authored range.
@@ -7618,7 +7830,7 @@ function _expand_plates(args, data::Set{Symbol};
             arg = _base_number_literals(arg, mod, value_names)
             arg = _hoist_cell_composed_reads(arg, taken, value_names, data; prior_defs)
             _check_cell_reads(arg, value_names, data, mod, pl)
-            arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
+            arg = _check_cell_plate(arg, scalar_names, plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
             slices, arg, slicesites, slicepriors, slicesums =
                 _expand_cell_slice_latents(arg, taken, plate_data)
@@ -7630,8 +7842,7 @@ function _expand_plates(args, data::Set{Symbol};
             append!(jointsums, slicesums)
             merge!(cell_geometries, geometries)
             latents, arg, sites = _expand_cell_array_latents(arg, taken,
-                _CellLatentScope(plate_data, definitions, _scalar_parameter_names(args),
-                    _number_value_names(args, data)))
+                _CellLatentScope(plate_data, definitions, scalar_names, number_names))
             merge!(cell_latents, sites)
             prelude, arg, priors = _expand_stochastic_cell_scans(arg, taken)
             prelude = vcat(joint, latents, prelude)
@@ -7646,15 +7857,25 @@ function _expand_plates(args, data::Set{Symbol};
             end
             arg = _expand_cell_scans(arg)
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
+            range = _plate_colon_range(arg.args[3])
+            outputs = range === nothing ? Symbol[] : _plate_columns(arg.args[3])
+            own_entries = !isempty(outputs) && (!_range_from_one(range) ||
+                any(name -> get(whole_reads, name, 0) > position, outputs))
             data_locals = Dict{Symbol,Symbol}()
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
-                names = value_names, scalars = _scalar_parameter_names(args),
-                prior_defs, data_locals)
+                names = value_names, scalars = scalar_names,
+                range = own_entries ? range : nothing, extents, prior_defs, data_locals)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
             end
             _array_entry_values!(arrays, definitions)
+            if range !== nothing
+                _range_from_one(range) || foreach(name -> offsets[name] = range, outputs)
+                for name in _plate_columns(arg.args[3]; draws = true)
+                    (own_entries || name ∉ outputs) && name ∉ data && (extents[name] = range)
+                end
+            end
             for st in stmts
                 pl > 0 && push!(expanded, LineNumberNode(pl))
                 push!(expanded, st)
@@ -7693,6 +7914,273 @@ function _expand_plates(args, data::Set{Symbol};
         end
     end
     return expanded, ctx, params
+end
+
+# ── Values of a plate over a range ────────────────────────────────────
+# `@plate for j in 2:4; w[j] = s * j; end` defines `w[2]`, `w[3]` and `w[4]`.
+# Its column holds these three values in the range's order, so a later
+# statement's `w[e]` reads position `e - 1` of the column: `_range_reads` writes
+# each such read that way, before the statement is lowered. A range starting
+# at 1 needs no change. Any plate stores its own cells alone, except one
+# evaluated over whole columns (`w[j] = s * k[j]` as `s .* k`): there
+# `_range_columns` first takes the range's entries of `k`.
+#
+# Read whole, `w` has the indices of its range, as an `OffsetArray` has. A
+# reduction, `length(w)` and `collect(w)` don't depend on them. An elementwise
+# expression of such values alone (`exp.(w)`) has the same indices again.
+struct _RangeOutputs
+    ranges::Dict{Symbol,Any}
+    names::Set{Symbol}
+end
+_RangeOutputs() = _RangeOutputs(Dict{Symbol,Any}(), Set{Symbol}())
+Base.isempty(o::_RangeOutputs) = isempty(o.names)
+Base.haskey(o::_RangeOutputs, name) = name isa Symbol && name in o.names
+Base.getindex(o::_RangeOutputs, name::Symbol) = o.ranges[name]
+Base.get(o::_RangeOutputs, name::Symbol, default) = get(o.ranges, name, default)
+Base.setindex!(o::_RangeOutputs, range, name::Symbol) = (push!(o.names, name); o.ranges[name] = range; o)
+# The outputs a scope still sees that binds `names` itself.
+function _outside(o::_RangeOutputs, names)
+    any(in(o.names), names) || return o
+    kept = setdiff(o.names, names)
+    return _RangeOutputs(Dict{Symbol,Any}(name => o.ranges[name] for name in kept), kept)
+end
+
+# The range of `@plate for j in a:b` or `a:s:b`, else `nothing`.
+function _plate_colon_range(loop)
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) || return nothing
+    range = loop.args[1].args[2]
+    return Meta.isexpr(range, :call) && range.args[1] === :(:) &&
+        length(range.args) in (3, 4) ? range : nothing
+end
+_range_from_one(range) = length(range.args) == 3 && _static_count(range.args[2]) == 1
+
+# The names a plate's cells define (`w[j] = …`) or draw (`z[j] ~ …`) per index.
+function _plate_columns(loop; draws::Bool = false)
+    index = loop.args[1].args[1]
+    names = Symbol[]
+    for c in loop.args[2].args
+        lhs = Meta.isexpr(c, :(=), 2) ? c.args[1] :
+            draws && c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) ? c.args[2] : nothing
+        Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol && lhs.args[2] === index &&
+            push!(names, lhs.args[1])
+    end
+    return names
+end
+
+# The position of index `e` in a range's column. `cell` marks a plate cell,
+# where an index is one number; at model level it may be a vector of them.
+function _range_position(range, e, name, at; cell::Bool)
+    lo, hi = range.args[2], range.args[end]
+    n, m = _static_count(e), _static_count(lo)
+    last_one = _static_count(hi)
+    # An index into the cell's own plate is checked against the cell's index too.
+    guarded = Meta.isexpr(e, :call, 5) && _is_earlier_index_head(e.args[1])
+    read = guarded ? _static_count(e.args[2]) : n
+    if read !== nothing && m !== nothing && (read < m || last_one !== nothing &&
+            !(read in (length(range.args) == 4 ? (m:something(_static_count(range.args[3]), 1):last_one) : (m:last_one))))
+        _sfail("the statement$at reads `$name[$read]`, but the `@plate` that defines " *
+            "`$name` has the indices `$range`, so there is no such entry")
+    end
+    length(range.args) == 4 &&
+        return Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_position), range, e)
+    m === nothing && return _shifted_index(e, Expr(:call, :-, lo, 1), cell)
+    return n === nothing ? _shifted_index(e, m - 1, cell) : n - m + 1
+end
+function _shifted_index(e, by, cell)
+    Meta.isexpr(e, :call, 3) && e.args[1] === :(:) &&
+        return Expr(:call, :(:), _shifted_index(e.args[2], by, true), _shifted_index(e.args[3], by, true))
+    n = _static_count(e)
+    n !== nothing && by isa Int && return n - by
+    op, amount = by isa Int && by < 0 ? (:+, -by) : (:-, by)
+    return Expr(:call, cell || e isa Number ? op : Symbol(:., op), e, amount)
+end
+
+"""Position of index `e` in the stepped range `r`, whose entries a `@plate` defines."""
+function _ppl_range_position(r::AbstractRange{<:Integer}, e::Integer)
+    e in r || throw(BoundsError(r, e))
+    return div(e - first(r), step(r)) + 1
+end
+_ppl_range_position(r::AbstractRange{<:Integer}, e::AbstractArray) =
+    map(i -> _ppl_range_position(r, i), e)
+
+# The last index of a range: `5` for `1:2:6`.
+function _range_last(range)
+    parts = map(_static_count, range.args[2:end])
+    any(isnothing, parts) && return Expr(:call, GlobalRef(Base, :last), range)
+    return last(length(parts) == 3 ? (parts[1]:parts[2]:parts[3]) : (parts[1]:parts[2]))
+end
+
+const _RANGE_FREE_READS = (:sum, :prod, :maximum, :minimum, :extrema, :any, :all, :count,
+    :mean, :var, :std, :median, :length, :size, :first, :last, :collect)
+const _RANGE_INDEX_READS = (:eachindex, :axes, :firstindex, :lastindex)
+
+# What a call that asks for the indices of a column over `range` gives.
+function _range_index_read(call, range)
+    f = _base_callee(call.args[1])
+    length(call.args) == 3 && return f === :axes && call.args[3] === 1 ? range : nothing
+    return f === :eachindex ? range : f === :axes ? Expr(:tuple, range) :
+        f === :firstindex ? range.args[2] : f === :lastindex ? _range_last(range) : nothing
+end
+
+# `ex` with every read of an offset column written as a position in it.
+_range_reads(ex, outputs::_RangeOutputs, at; cell::Bool = false) = ex
+function _range_reads(ex::Expr, outputs::_RangeOutputs, at; cell::Bool = false)
+    isempty(outputs) && return ex
+    walk(a; own = outputs, cell = cell) = _range_reads(a, own, at; cell)
+    h = ex.head
+    if h in (:quote, :inert, :meta, :line)
+        return ex
+    elseif h === :ref && haskey(outputs, ex.args[1]) && length(ex.args) == 2 && ex.args[2] !== :(:)
+        name = ex.args[1]
+        range = outputs[name]
+        last_one = length(range.args) == 3 ? range.args[end] : _range_last(range)
+        ends = Dict{Symbol,Any}(:end => last_one, :begin => range.args[2])
+        index = walk(_own_ends(ex.args[2], ends))
+        return Expr(:ref, name, _range_position(range, index, name, at; cell))
+    elseif h === :call && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2])
+        indices = _range_index_read(ex, outputs[ex.args[2]])
+        indices === nothing || return indices
+        _base_callee(ex.args[1]) === :collect && return ex.args[2]
+    elseif h === :generator
+        # A range reads the enclosing scope; the body and a filter don't see
+        # an outer value whose name an iteration variable takes.
+        own = _outside(outputs, Set{Symbol}(_generator_binders(ex)))
+        clause(a) = Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], walk(a.args[2])) :
+            Meta.isexpr(a, :filter) ?
+                Expr(:filter, walk(a.args[1]; own), map(clause, a.args[2:end])...) : walk(a)
+        return Expr(h, walk(ex.args[1]; own), map(clause, ex.args[2:end])...)
+    elseif h in (:->, :function, :let, :do, :for)
+        bound = Set{Symbol}()
+        _scope_bound!(bound, ex)
+        h === :for && union!(bound, _macro_definitions!(Symbol[], ex.args[2]))
+        own = _outside(outputs, bound)
+        return Expr(h, (walk(a; own, cell = cell || h === :for) for a in ex.args)...)
+    elseif h === :macrocall
+        return Expr(h, ex.args[1:2]..., (walk(a) for a in ex.args[3:end])...)
+    end
+    return Expr(h, map(a -> walk(a), ex.args)...)
+end
+
+# `w[end - 1]` counts from the last index of the range.
+_own_ends(ex, ends) = ex isa Symbol ? get(ends, ex, ex) :
+    ex isa Expr && ex.head !== :ref ? Expr(ex.head, (_own_ends(a, ends) for a in ex.args)...) : ex
+
+# Elementwise in columns of one range and known scalars: that range, else `nothing`.
+function _elementwise_range(ex, outputs, scalars)
+    ex isa Symbol && haskey(outputs, ex) && return outputs[ex]
+    operands = if Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+        ex.args[2].args
+    elseif Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && Base.isoperator(ex.args[1]) &&
+            startswith(string(ex.args[1]), ".")
+        ex.args[2:end]
+    else
+        return nothing
+    end
+    found = nothing
+    for a in operands
+        (a isa Number || a isa Symbol && a in scalars) && continue
+        range = _elementwise_range(a, outputs, scalars)
+        range === nothing && return nothing
+        found === nothing || found == range || return nothing
+        found = range
+    end
+    return found
+end
+
+# Refuse a read that would need the indices of the whole value. `sum(w)`,
+# `sum(abs2, w)` and `sum(exp.(w))` don't.
+function _check_whole_range_reads(st, outputs, scalars, at)
+    whole = _whole_range_reads!(Set{Symbol}(), st, outputs, scalars)
+    isempty(whole) && return nothing
+    # A function, comprehension or `let` in the statement may bind the name itself.
+    read = _statement_reads!(Set{Symbol}(), st, whole, whole)
+    for name in sort!(filter!(in(read), collect(whole)))
+        _sfail("the statement$at reads `$name` whole, beside values with other indices. " *
+            "The `@plate` that defines `$name` has the indices `$(outputs[name])`, so `$name` " *
+            "has no entry at 1. Write `collect($name)` for its values as an ordinary " *
+            "vector, or read `$name[j]` in a `@plate`")
+    end
+    return nothing
+end
+_whole_range_reads!(out, ex, outputs, scalars) = haskey(outputs, ex) ? push!(out, ex) : out
+function _whole_range_reads!(out, ex::Expr, outputs, scalars)
+    ex.head in (:quote, :inert, :line) && return out
+    args = if Meta.isexpr(ex, :ref, 2) && haskey(outputs, ex.args[1]) && ex.args[2] !== :(:)
+        ex.args[2:2]
+    elseif Meta.isexpr(ex, :call) && _base_callee(ex.args[1]) in _RANGE_FREE_READS
+        filter(a -> _elementwise_range(a, outputs, scalars) === nothing, ex.args[2:end])
+    elseif Meta.isexpr(ex, :call) && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2]) &&
+            _base_callee(ex.args[1]) in _RANGE_INDEX_READS &&
+            _range_index_read(ex, outputs[ex.args[2]]) !== nothing
+        ex.args[3:end]
+    else
+        ex.args
+    end
+    foreach(a -> _whole_range_reads!(out, a, outputs, scalars), args)
+    return out
+end
+
+# A whole program's statements, for native draws, which run each plate as a
+# loop that keeps its own cells. `outputs` carries on to a following program.
+function _range_output_reads(program::Expr, outputs::_RangeOutputs, scalars)
+    out, line = Expr(program.head), 0
+    for st in program.args
+        st isa LineNumberNode && (line = st.line)
+        st isa Expr && (st = _read_range_outputs(st, outputs, scalars, line))
+        push!(out.args, st)
+        loop = _plate_loop(st)
+        range = loop === nothing ? nothing : _plate_colon_range(loop)
+        range === nothing || _range_from_one(range) ||
+            foreach(name -> outputs[name] = range, _plate_columns(loop))
+    end
+    return out
+end
+
+# Before whole-column evaluation over `range`: each value the cells read at
+# their index supplies the entries of that range. `extents` holds the values
+# that have exactly these entries already.
+function _range_columns(cells, ivar, range, extents, own)
+    out, columns = Expr[], Dict{Symbol,Symbol}()
+    function walk(ex)
+        ex isa Expr || return ex
+        if Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar && ex.args[1] isa Symbol &&
+                ex.args[1] ∉ own && get(extents, ex.args[1], nothing) != range
+            name = ex.args[1]
+            column = get!(columns, name) do
+                part = ReactiveKernels._kernel_gensym(Symbol(:_rkppl_range_, name))
+                push!(out, Expr(:(=), part, Expr(:ref, name, range)))
+                part
+            end
+            return Expr(:ref, column, ivar)
+        end
+        return Expr(ex.head, map(walk, ex.args)...)
+    end
+    rewritten = Any[Meta.isexpr(c, :(=), 2) ? Expr(:(=), c.args[1], walk(c.args[2])) :
+        c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) ?
+            Expr(c.head, c.args[1], c.args[2], walk(c.args[3])) : c for c in cells]
+    return out, rewritten, collect(values(columns))
+end
+
+# The last statement reading each name other than as `name[…]`, in one pass.
+function _last_whole_reads(args)
+    last_read = Dict{Symbol,Int}()
+    walk(ex, position) = ex isa Symbol && (last_read[ex] = position; nothing)
+    walk(ex::Expr, position) = foreach(a -> walk(a, position),
+        Meta.isexpr(ex, :ref) && ex.args[1] isa Symbol ? ex.args[2:end] : ex.args)
+    foreach(((position, st),) -> walk(st, position), enumerate(args))
+    return last_read
+end
+
+# One statement's reads of the columns in `outputs`, which the statement may add to.
+function _read_range_outputs(st, outputs::_RangeOutputs, scalars, line)
+    isempty(outputs) && return st
+    at = line > 0 ? " at line $line" : ""
+    range = Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol ?
+        _elementwise_range(st.args[2], outputs, scalars) : nothing
+    range === nothing && _check_whole_range_reads(st, outputs, scalars, at)
+    st = _range_reads(st, outputs, at)
+    range === nothing || (outputs[st.args[1]] = range)
+    return st
 end
 
 # A `@scan` block in a plate cell is one recurrence per index: a scan inside
@@ -7761,7 +8249,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         data_locals = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
-        scalars::Set{Symbol} = Set{Symbol}(), prior_defs::Set{Symbol} = Set{Symbol}())
+        scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
+        extents::_RangeOutputs = _RangeOutputs(), prior_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -7799,6 +8288,7 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
             push!(plate_defs, lc.args[1])
         end
     end
+    _check_whole_output_reads(cells, ivar)
     slice_locals = Dict{Symbol,Any}(c.args[1] => c.args[2] for c in cells
         if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol)
     cells = Any[_mvnormal_plate_cell(_categorical_plate_cell(
@@ -7831,6 +8321,14 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
+    if range !== nothing
+        parts, cells, columns = _range_columns(cells, ivar, range, extents,
+            union(plate_defs, _cell_indexed_names(cells, ivar, data)))
+        append!(out, parts)
+        data = union(data, Set{Symbol}(p.args[1] for p in parts if _symbol_in(p.args[2].args[1], data)))
+        union!(plate_defs, setdiff(columns, data))
+        union!(pidx, setdiff(columns, data))
+    end
     if any(c -> _cell_uses_index_value(c, ivar), cells)
         indexname = ReactiveKernels._kernel_gensym(:_rkppl_index)
         push!(out, Expr(:(=), indexname,
@@ -8295,8 +8793,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1],)) : data
-        latent = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] ∉ observation_data &&
-            lhs.args[1] ∉ prior_defs
+        latent = Meta.isexpr(lhs, :ref, 2) && !_symbol_in(lhs.args[1], observation_data) &&
+            !_symbol_in(lhs.args[1], prior_defs)
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         broadcast = _is_broadcast_sample(c)
@@ -8420,6 +8918,7 @@ end
 # (`_resolve_value_name`, `_resolve_function_arg`): a model name shadows the
 # binding, and a constant number or array stays an input name.
 function _cell_module_binding(ex, mod::Module, names::Set{Symbol})
+    ex isa _CapturedRef && return !(ex.value isa Union{Number,AbstractArray,Module})
     if ex isa Symbol
         return _resolve_value_name(ex, mod, names) isa GlobalRef ||
             _resolve_function_arg(ex, mod, names, "cell argument") isa GlobalRef
@@ -8653,6 +9152,11 @@ function _retained_cell_expr(ex::Expr, ivar, perlocals)
         # over whole columns, `[b * a1[i], b * a2[i]]` would build
         # `[b .* a1, b .* a2]`, one array per literal entry instead.
         any(per, ex.args) && return true
+    elseif ex.head in (:if, :elseif) && per(ex.args[1]) ||
+            ex.head in (:&&, :||) && any(per, ex.args)
+        # A branch taken per index: over whole columns its condition is a
+        # vector, which Julia refuses, and each index runs its own branch only.
+        return true
     elseif ex.head === :call && !isempty(ex.args)
         f = ex.args[1]
         args = ex.args[2:end]
@@ -9498,6 +10002,7 @@ function _name_held_lanes!(stmts::Vector{Any}, out, lanes::Vector{Symbol},
     filter!(stmts) do st
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || return true
         name, lane = st.args[1]::Symbol, st.args[2]
+        lane isa Symbol || return true
         k = findfirst(x -> x === lane, lanes)
         k !== nothing && inputs[k] === name && lane === Symbol(:_ppl_pv_, name) &&
             !(name in kept) && !(name in lanes) && !haskey(held, lane) || return true
@@ -9742,16 +10247,60 @@ function _other_entry_read(ex, ivar, names)
     function walk(out, e)
         e isa Expr && !(e.head in (:quote, :inert)) || return out
         _is_scope_expr(e) && return _scope_reads!(walk, out, e)
-        if Meta.isexpr(e, :ref) && e.args[1] isa Symbol && e.args[1] in names &&
-                !(length(e.args) == 2 && e.args[2] === ivar)
-            push!(out, e.args[1])
-            get!(reads, e.args[1], e)
+        if Meta.isexpr(e, :ref) && !(length(e.args) == 2 && e.args[2] === ivar)
+            name = e.args[1]
+            if name isa Symbol && name in names
+                push!(out, name)
+                get!(reads, name, e)
+            end
         end
         foreach(a -> walk(out, a), e.args)
         return out
     end
-    found = walk(Set{Symbol}(), ex)
+    found = Set{Symbol}()
+    walk(found, ex)
     return isempty(found) ? nothing : reads[minimum(found)]
+end
+
+# A cell's read of `x` without an index, where the plate defines `x[i] = …`. In
+# Julia that is the whole vector, whose later entries the loop has not filled
+# yet. Lowering holds the cell's own entry under that name, so `sum(x)` gave
+# `x[i]` and `length(x)` gave 1 (todo `0dppwq5`).
+function _check_whole_output_reads(cells, ivar)
+    outputs = Set{Symbol}(c.args[1].args[1] for c in cells
+        if Meta.isexpr(c, :(=), 2) && Meta.isexpr(c.args[1], :ref, 2) &&
+            c.args[1].args[1] isa Symbol && c.args[1].args[2] === ivar)
+    isempty(outputs) && return nothing
+    for c in cells
+        c isa Expr || continue
+        read = _unindexed_reads!(Set{Symbol}(), c, outputs)
+        isempty(read) && continue
+        name = minimum(read)
+        target = Meta.isexpr(c, :(=), 2) ? " for `$(c.args[1])`" :
+            _is_sample(c) || _is_broadcast_sample(c) ? " for `$(c.args[2])`" : ""
+        _sfail("a cell statement$target reads `$name` without an index: this " *
+            "`@plate` defines `$name` one entry per cell, so the whole vector exists only " *
+            "after the loop. Read this cell's own entry as `$name[$ivar]`, or use " *
+            "the whole `$name` below the `@plate`")
+    end
+    return nothing
+end
+
+# The names among `names` that an expression reads other than as the base of an
+# index. Names a function, `let` or generator rebinds, called functions and
+# keywords are no reads of them.
+_unindexed_reads!(out::Set{Symbol}, ex, names) = out
+_unindexed_reads!(out::Set{Symbol}, ex::Symbol, names) =
+    ex in names ? push!(out, ex) : out
+function _unindexed_reads!(out::Set{Symbol}, ex::Expr, names)
+    ex.head in (:quote, :inert) && return out
+    walk = (set, e) -> _unindexed_reads!(set, e, names)
+    _is_scope_expr(ex) && return _scope_reads!(walk, out, ex)
+    positional = ex.head in (:ref, :call, :kw, :(=)) ||
+        (ex.head === :. && Meta.isexpr(ex.args[end], :tuple))
+    first = positional && ex.args[1] isa Symbol ? 2 : 1
+    foreach(a -> walk(out, a), @view ex.args[first:end])
+    return out
 end
 
 # The names a plate's cells define per index, other than bound data: indexed
@@ -10168,7 +10717,7 @@ _cell_object_call(f) = false
 
 _cell_whole_call(f::Symbol) = f === :Ref || f in REDUCTION_FNS || f in _WHOLE_READ_FNS ||
     (!_builtin_value_head(f) && !_cell_object_call(f))
-_cell_whole_call(f::GlobalRef) = !_cell_object_call(f.name)
+_cell_whole_call(f::_SourceRef) = !_cell_object_call(f.name)
 _cell_whole_call(f::Expr) = f.head === :. && length(f.args) == 2 &&
     f.args[2] isa QuoteNode && !_cell_object_call(f.args[2].value)
 _cell_whole_call(f) = false
@@ -10239,7 +10788,7 @@ end
 # (data, predictors, derived, factor coefs) needed `[i]`. Runs after the
 # main loop, when predictors and derived are known.
 function _check_plate_bares(ctx, data, prednames, derivedkeys, factorcoefs,
-        plate_names = Set{Symbol}())
+        plate_names, aligned, number_arguments)
     isempty(ctx) && return nothing
     # A per-cell latent VECTOR read bare in an observation cell also needs
     # `[i]` (it is a vector like data/predictors/derived).
@@ -10247,8 +10796,15 @@ function _check_plate_bares(ctx, data, prednames, derivedkeys, factorcoefs,
     for (lhs, line, bares) in ctx
         at = line > 0 ? " (line $line)" : ""
         for b in sort!(collect(bares))
-            b in vecs && _sfail("`@plate`$at: bare `$b` reads a whole " *
-                                "vector in a cell — index it (`$b[i]`)")
+            b in vecs || continue
+            refusal = "`@plate`$at: bare `$b` reads a whole vector in a cell " *
+                "— index it (`$b[i]`)"
+            # A data-only call in a broadcast (`x .- c`) can supply a
+            # number. Check its result at each binding before the dotted
+            # form of `v[i] = mu[i] + c` could silently zip a vector.
+            b in aligned || _sfail(refusal)
+            any(p -> first(p) === b, number_arguments) ||
+                push!(number_arguments, b => refusal)
         end
     end
     return nothing
@@ -10952,10 +11508,11 @@ function _joint_rows_parts(st, data::Set{Symbol},
         cols = lhs.args[2].args[2:end]
         all(o -> o isa Symbol && o in data, cols) || return nothing
         Vector{Symbol}(cols), false
-    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow &&
-            lhs.args[2] isa Symbol && lhs.args[2] in data &&
-            !haskey(declared.definitions, lhs.args[2])
-        Symbol[lhs.args[2]], true
+    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow
+        outcome = lhs.args[2]
+        outcome isa Symbol && outcome in data && !haskey(declared.definitions, outcome) ||
+            return nothing
+        Symbol[outcome], true
     else
         return nothing
     end
@@ -11426,7 +11983,9 @@ end
 function _resolve_submodel(rhs, mod::Module)
     rhs isa Expr && rhs.head === :call && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    if head isa GlobalRef
+    if head isa _CapturedRef
+        return _sampling_fragment(head.value, head.name)
+    elseif head isa GlobalRef
         mod, head = head.mod, head.name
     elseif head isa Expr && head.head === :. && length(head.args) == 2 &&
             head.args[2] isa QuoteNode && head.args[2].value isa Symbol
@@ -11446,7 +12005,9 @@ function _resolve_submodel(rhs, mod::Module)
             "into the model module")
         return nothing
     end
-    val = getfield(mod, head)
+    return _sampling_fragment(getfield(mod, head), head)
+end
+function _sampling_fragment(val, head)
     fragment = sampling_fragment(val)
     (fragment === nothing || fragment isa RKPPLSubmodel) ||
         _sfail("sampling_fragment for $head must return RKPPLSubmodel or nothing")
@@ -11469,8 +12030,9 @@ function _reserve_submodel_names!(used::Set{Symbol}, ex, mod::Module,
                 _all_symbols!(used, default)
             end
             _all_symbols!(used, sm.body)
-            _reserve_submodel_names!(used, sm.body, sm.mod, seen)
-            for edit in sm.rewrites
+            bindings = _submodel_bindings(sm)
+            _reserve_submodel_names!(used, _capture_names(sm.body, bindings), sm.mod, seen)
+            for edit in _capture_edits(sm.rewrites, bindings)
                 _all_symbols!(used, edit)
                 _reserve_submodel_names!(used, edit, sm.mod, seen)
             end
@@ -11749,6 +12311,14 @@ mutable struct _ScopeExpansion
     used::Set{Symbol}
     rewrites::Vector{Tuple{Expr,Module}}
     fixes::Dict{Symbol,ColumnData}
+    # The path length of the call whose variant wrote each pin in `fixes`;
+    # absent for a pin of the model. A pin written outside a plate cell
+    # supplies one entry per cell, one written by a variant called in the
+    # cell one value for that call (`_cell_pins`).
+    fix_depths::Dict{Symbol,Int}
+    # Per-cell pinned columns (`_cell_pins`) waiting for their plate's range:
+    # the local's identifier, the column's value or data name, and its key.
+    cell_pin_columns::Vector{Tuple{Symbol,Any,Symbol}}
     bound_values::Union{Nothing,Dict{Symbol,ColumnData}}
     declared::Set{Symbol}
     documentation::Vector{RKPPLDocumentation}
@@ -11759,8 +12329,9 @@ mutable struct _ScopeExpansion
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,
-        Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), nothing, Set{Symbol}(),
-        RKPPLDocumentation[], Set{Symbol}(), Dict{Symbol,Any}(), nothing)
+        Tuple{Expr,Module}[], Dict{Symbol,ColumnData}(), Dict{Symbol,Int}(),
+        Tuple{Symbol,Any,Symbol}[], nothing, Set{Symbol}(), RKPPLDocumentation[],
+        Set{Symbol}(), Dict{Symbol,Any}(), nothing)
 
 function _instantiate_documentation!(ctx::_ScopeExpansion, scope, sm)
     for (i, d) in pairs(ctx.documentation)
@@ -11931,7 +12502,7 @@ function _expand_submodel_stmt!(out, arg, mod::Module, data::Set{Symbol},
                 enclosing = visible)
         end
     elseif _plate_has_submodel_cell(arg, mod)
-        push!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain;
+        append!(out, _expand_plate_cell_submodels(arg, mod, data, used, chain;
             enclosing))
     else
         push!(out, arg)
@@ -11976,7 +12547,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
     reads = _caller_reads(enclosing, substitutions)
     variant_edits = Tuple{Expr,Module}[]
-    for raw in sm.rewrites
+    for raw in _capture_edits(sm.rewrites, _submodel_bindings(sm))
         # A relative edit may name a local of a call made in a plate cell of
         # the body (`u[k].z`); its index keeps its position under the call.
         edit = _map_scoped_merge(raw; transform=st -> _hsubst(st, substitutions)) do st
@@ -11996,10 +12567,7 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         push!(variant_edits, (edit, sm.mod))
     end
     prepend!(ctx.rewrites, variant_edits)
-    for (relative, value) in sm.fixed
-        path = Symbol(join((scope.path..., Symbol.(split(String(relative), '.'))...), "."))
-        haskey(ctx.fixes, path) || (ctx.fixes[path] = value)
-    end
+    _variant_pins!(ctx, sm, scope)
     direct(path) = path !== nothing && length(path) == length(scope.path) + 1 &&
         Base.front(path) === scope.path
     # Apply the edits together so a replacement can read a new local.
@@ -12044,11 +12612,10 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         direct(path) || continue
         haskey(scope.locals, last(path)) || _sfail("merge pin $key matches no scoped statement")
         name, value = scope.locals[last(path)], pop!(ctx.fixes, key)
+        delete!(ctx.fix_depths, key)
         program = _merge_fixes(program, NamedTuple{(name,)}((value,)); scoped_keys = false)
         if ctx.bound_values === nothing
-            helper = value isa AbstractArray ? :_bound_array_value : :_bound_value
-            pushfirst!(program.ast.args, Expr(:(=), name,
-                Expr(:call, GlobalRef(@__MODULE__, helper), QuoteNode(value))))
+            pushfirst!(program.ast.args, Expr(:(=), name, _pinned_value_call(value)))
         else
             ctx.bound_values[name] = value
             push!(data, name)
@@ -12056,6 +12623,90 @@ function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
     end
     returns && push!(program.ast.args, last(gen))
     return program.ast.args
+end
+
+# A variant's pins of its nested calls' locals (`merge(sm, (; var"s.t" = 0.7))`)
+# name paths below each call of the variant. A pin the caller wrote for the
+# same path wins.
+function _variant_pins!(ctx::_ScopeExpansion, sm, scope)
+    for (relative, value) in sm.fixed
+        key = Symbol(join((scope.path..., Symbol.(split(String(relative), '.'))...), "."))
+        haskey(ctx.fixes, key) && continue
+        ctx.fixes[key] = value
+        ctx.fix_depths[key] = length(scope.path)
+    end
+    return ctx
+end
+
+# The pinned value as a data-only definition's right-hand side, as a
+# variant's own pin is written (`merge(::RKPPLSubmodel, …)`).
+_pinned_value_call(value) = Expr(:call, GlobalRef(@__MODULE__,
+    value isa AbstractArray ? :_bound_array_value : :_bound_value), QuoteNode(value))
+
+# Pins of the locals of a call made in a plate cell, applied to its cell
+# statements `program` (`_cell_program_edits`). A pin written outside the
+# plate, by the model or by a variant whose call contains the plate, gives
+# the local's column `v.tau`, as draws and queries name it: one entry per
+# cell, each entry replacing that cell's declaration whole (decision
+# `1dmzw88`). The column binds as data under a private name, and the plate
+# defines the local's identifier from it before its loop
+# (`_cell_pin_definitions`), which the cell reads at its index. A pin a
+# variant called in the cell wrote is that call's value, the same in every
+# cell.
+function _cell_pins(program, pins, scope, position::Int, ctx::_ScopeExpansion,
+        data::Set{Symbol})
+    for key in pins
+        path = Tuple(Symbol.(split(String(key), '.')))
+        _symbol_haskey(scope.locals, last(path)) ||
+            _sfail("merge pin `$key` matches no scoped statement")
+        name, value = scope.locals[last(path)], pop!(ctx.fixes, key)
+        depth = pop!(ctx.fix_depths, key, 0)
+        program = _merge_fixes(program, NamedTuple{(name,)}((value,)); scoped_keys = false)
+        if depth >= position
+            pushfirst!(program.ast.args, Expr(:(=), name, _pinned_value_call(value)))
+            continue
+        end
+        value isa AbstractVector || _sfail(_cell_pin_shape_message(key, value, path, position))
+        column = if ctx.bound_values === nothing
+            _pinned_value_call(value)
+        else
+            raw = Symbol(name, "#column")
+            ctx.bound_values[raw] = value
+            push!(data, raw)
+            raw
+        end
+        push!(ctx.cell_pin_columns, (name, column, key))
+    end
+    return program
+end
+
+# The definitions of a plate's pinned columns, placed before its loop: each
+# local's identifier is its checked column, `cells` the plate's range.
+function _cell_pin_definitions(ctx::_ScopeExpansion, start::Int, cells)
+    pending = splice!(ctx.cell_pin_columns, start+1:length(ctx.cell_pin_columns))
+    return Any[Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_cell_pin_column),
+        column, cells, QuoteNode(key))) for (name, column, key) in pending]
+end
+
+# A per-cell pin's column at binding: one entry per cell of its plate.
+function _cell_pin_column(column::AbstractVector, cells, key::Symbol)
+    n, k = length(column), length(cells)
+    n == k || throw(ArgumentError("merge pin `$key` has $n $(n == 1 ? "entry" : "entries") " *
+        "for the $k $(k == 1 ? "cell" : "cells") of its plate: a pin of a local of a " *
+        "call made in each cell gives one entry per cell"))
+    return column
+end
+
+function _cell_pin_shape_message(key, value, path, position)
+    column = join((path[j] for j in 1:position), '.')
+    cell = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
+    got = value isa Number ? "the number $(repr(value))" :
+        "a $(join(size(value), '×')) $(nameof(typeof(value)))"
+    return "merge pin `$key` names a local of `$column`, a call made in each cell " *
+        "of a plate, so its value is the column `$key`: a vector with one entry " *
+        "per cell, as draws hold it (got $got). For one value in every cell, " *
+        "pass `fill(value, number_of_cells)` or write the definition " *
+        "`merge(model, :($cell = value))`"
 end
 
 # A submodel that (transitively) calls itself never terminates: fail naming
@@ -12075,7 +12726,9 @@ end
 # for the hand-inlined program; `@plate` / `@scan` blocks stay raw.
 function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
-    source = _module_own_heads(_julia_surface_forms(_tuple_comprehensions(source)), sm.mod)
+    source = _capture_names(source, _submodel_bindings(sm, source))
+    _refuse_authored_plate_do(source, sm.mod, "submodel `$(sm.name)`")
+    source = _module_own_heads(_julia_surface_forms(source), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.
     if check_order
@@ -12203,7 +12856,7 @@ end
 # ── Hygienic substitution ────────────────────────────────────────────────
 # Rename value-position Symbols per `map`.
 # Call heads, dotted function names (`f.(…)`), keyword names and macro names
-# are never renamed; a bare keyword shorthand (`f(; k)`, meaning `k = k`)
+# are never renamed (a head can become a binding: `_hsubst_head`); a bare keyword shorthand (`f(; k)`, meaning `k = k`)
 # expands to `k = <renamed>` when `k` is renamed. QuoteNodes remain opaque.
 # A `->`/`do` parameter is renamed with its uses by default: submodel scoping
 # puts the body's own binders in `map`. With `shadow = true` the map names
@@ -12223,7 +12876,16 @@ _hsubst_getindex(map::AbstractDict, a::Symbol) = map[_untyped(a)]
 function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
     h = ex.head
     sub(a) = _hsubst(a, map; shadow)
-    if shadow && h === :-> && length(ex.args) == 2
+    if shadow && h in (:quote, :inert)
+        return ex
+    elseif shadow && h === :for && length(ex.args) == 2
+        head, body = ex.args
+        bound = _collect_iter_binders!(Set{Symbol}(), head)
+        _collect_binders!(bound, body)
+        inner = _shadowed_map(map, bound, Any[body], ex)
+        range = Meta.isexpr(head, :(=), 2) ? Expr(:(=), head.args[1], sub(head.args[2])) : head
+        return Expr(:for, range, _hsubst(body, inner; shadow))
+    elseif shadow && h === :-> && length(ex.args) == 2
         inner = _shadowed_map(map, ex)
         return Expr(:->, ex.args[1], _hsubst(ex.args[2], inner; shadow))
     elseif shadow && h === :generator && length(ex.args) >= 2
@@ -12255,12 +12917,11 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
         head = Meta.isexpr(head, :block) ? Expr(:block, bindings...) : only(bindings)
         return Expr(:let, head, _hsubst(ex.args[2],
             _shadowed_map(map, bound, Any[ex.args[2]], ex); shadow))
+    elseif h === :call && length(ex.args) == 3 && _symbol_in(ex.args[1], (:~, :.~))
+        return Expr(:call, _hsubst_head(ex.args[1], map; shadow), sub(ex.args[2]),
+            _hsubst_law(ex.args[3], map; shadow))
     elseif h === :call && !isempty(ex.args)
-        f = ex.args[1]
-        if f isa Symbol && _hsubst(f, map) isa GlobalRef
-            f = _hsubst(f, map)
-        end
-        args = Any[f]
+        args = Any[_hsubst_head(ex.args[1], map; shadow)]
         for (k, a) in enumerate(ex.args)
             k == 1 && continue
             push!(args, sub(a))
@@ -12268,9 +12929,7 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
         return Expr(:call, args...)
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
-        f = ex.args[1]
-        f isa Symbol && (g = _hsubst(f, map)) isa GlobalRef && (f = g)
-        return Expr(:., f, sub(ex.args[2]))
+        return Expr(:., _hsubst_head(ex.args[1], map; shadow), sub(ex.args[2]))
     elseif h === :kw && length(ex.args) == 2
         return Expr(:kw, ex.args[1], sub(ex.args[2]))
     elseif h === :tuple
@@ -12289,9 +12948,50 @@ function _hsubst(ex::Expr, map::AbstractDict; shadow::Bool = false)
     return Expr(h, Any[sub(a) for a in ex.args]...)
 end
 
+# The right side of a sampling statement. A built-in law spelling is syntax,
+# not a call: the bare name keeps its lowering whatever the model module binds
+# it to (rkppl-use §2), and a runtime-captured binding is such a module binding
+# (§1). So no binding replaces a spelling head here: the law's own head, a
+# wrapper's or mixture's component heads, a link spelling, and the heads in
+# either arm of `c ? A : B`. Every value position substitutes as usual.
+function _hsubst_law(ex, map::AbstractDict; shadow::Bool = false)
+    ex isa Expr || return _hsubst(ex, map; shadow)
+    law(a) = _hsubst_law(a, map; shadow)
+    h = ex.head
+    if h in (:if, :elseif) && length(ex.args) >= 2
+        return Expr(h, _hsubst(ex.args[1], map; shadow), Any[law(a) for a in ex.args[2:end]]...)
+    elseif h === :block
+        return Expr(:block, Any[law(a) for a in ex.args]...)
+    elseif h === :call && !isempty(ex.args) && _rhs_spelling_head(ex.args[1], false)
+        return Expr(:call, ex.args[1], Any[law(a) for a in ex.args[2:end]]...)
+    elseif _is_dotted_call(ex) && _rhs_spelling_head(ex.args[1], true)
+        return Expr(:., ex.args[1], Expr(:tuple, Any[law(a) for a in ex.args[2].args]...))
+    elseif h === :parameters
+        return Expr(:parameters, Any[(a isa Symbol && _hsubst_haskey(map, a)) ?
+            Expr(:kw, a, _hsubst_getindex(map, a)) : law(a) for a in ex.args]...)
+    elseif h === :kw && length(ex.args) == 2
+        return Expr(:kw, ex.args[1], law(ex.args[2]))
+    end
+    return _hsubst(ex, map; shadow)
+end
+
+# A call head names a function, so only a binding replaces a name in it: the
+# name itself, the root of a qualified path (`M.f`), or a name a constructor
+# head holds (`C{T}`, `Object(a).endpoint`). Left alone, such a name would be
+# looked up in the definition's module, which can bind it to something else.
+_hsubst_head(f, ::AbstractDict; shadow::Bool = false) = f
+function _hsubst_head(f::Symbol, map::AbstractDict; shadow::Bool = false)
+    g = _hsubst(f, map)
+    return g isa _SourceRef ? g : f
+end
+function _hsubst_head(f::Expr, map::AbstractDict; shadow::Bool = false)
+    refs = filter(kv -> last(kv) isa _SourceRef, map)
+    return isempty(refs) ? f : _hsubst(f, refs; shadow)
+end
+
 # The map inside the body of `lambda` under `shadow = true`.
 _shadowed_map(map::AbstractDict, lambda::Expr) = _shadowed_map(map,
-    _param_names!(Set{Symbol}(), lambda.args[1]), Any[lambda.args[2]], lambda)
+    _lambda_locals(lambda), Any[lambda.args[2]], lambda)
 # The map where `params` (the names `scope` binds) hide their entries: a
 # value that the code in `parts` reads and that mentions one fails closed.
 function _shadowed_map(map::AbstractDict, params::Set{Symbol}, parts, scope)
@@ -12360,7 +13060,7 @@ function _check_call_heads(sm::RKPPLSubmodel, ex, names::Set{Symbol}, substituti
         f = ex.args[1]
     end
     value = get(substitutions, f, nothing)
-    callable = value isa GlobalRef && getglobal(value.mod, value.name) isa Function
+    callable = value isa _SourceRef && _binding_value(value) isa Union{Function,KernelSpec}
     f isa Symbol && f in names && !callable && _sfail(
         "submodel `$(sm.name)`: `$f` is an argument or local name but is " *
         "called as a function — a submodel's names are values; rename it")
@@ -12465,7 +13165,9 @@ function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel)
         "submodel `$(sm.name)` expects $(length(sm.argnames)) positional arguments")
     for (k, default) in sm.kwdefaults
         value = get(keywords, k) do
-            resolved = _resolve_module_calls(default, sm.mod,
+            default_expr = _capture_names(default, _capture_bindings(sm.bindings, nothing,
+                Set{Symbol}(keys(substitutions))))
+            resolved = _resolve_module_calls(default_expr, sm.mod,
                 Set{Symbol}(_submodel_args(sm)),
                 "submodel `$(sm.name)` keyword default `$k`")
             _hsubst(resolved, substitutions)
@@ -12587,8 +13289,10 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     # heads and function values pass `_hsubst` intact).
     bodynames = Set{Symbol}(k for k in keys(submap) if k isa Symbol)
     union!(bodynames, _submodel_args(sm))
-    functions = Dict(k => v for (k, v) in submap if v isa GlobalRef &&
-        getglobal(v.mod, v.name) isa Function)
+    # Typed: `Dict` of a generator over two reference types compares its keys
+    # untyped, which a package's `==` with a Symbol invalidates.
+    functions = Dict{Symbol,_SourceRef}(k => v for (k, v) in submap if v isa _SourceRef &&
+        _binding_value(v) isa Union{Function,KernelSpec})
     # Resolve response laws in the defining module even for omitted columns.
     observes = Set{Symbol}(_submodel_args(sm))
     observed && ret isa Symbol && push!(observes, ret)
@@ -12709,6 +13413,8 @@ end
 
 # Rewrite a `@plate` block, replacing each per-cell submodel-call cell with the
 # submodel's inlined `i`-indexed cell statements; other cells pass through.
+# Returns the statements that replace the block: the definitions of the
+# columns its cells' pins supply (`_cell_pin_definitions`), then the block.
 function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
         used::_ScopeExpansion, chain;
         enclosing::AbstractDict = Dict{Symbol,Any}())
@@ -12717,11 +13423,13 @@ function _expand_plate_cell_submodels(pl::Expr, mod::Module, data::Set{Symbol},
     ivar = asg.args[1]::Symbol
     body = loop.args[2]::Expr
     cells = Any[]
+    start = length(used.cell_pin_columns)
     for c in body.args
         _expand_cell_stmt!(cells, c, ivar, mod, data, used, chain; enclosing)
     end
     newloop = Expr(:for, asg, Expr(:block, cells...))
-    return Expr(:macrocall, pl.args[1:end-1]..., newloop)
+    return Any[_cell_pin_definitions(used, start, asg.args[2])...,
+        Expr(:macrocall, pl.args[1:end-1]..., newloop)]
 end
 
 # Expand one plate cell into `cells`, recursively (a per-cell body may call a
@@ -12901,7 +13609,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
         end
         push!(out, _hsubst_scoped(st, submap, reads))
     end
-    out = _cell_program_edits(sm, out, scope, ivar, used, callargs; enclosing)
+    out = _cell_program_edits(sm, out, scope, ivar, used, callargs, data; enclosing)
     # Compound-return latent: bind `col[i]` to the substituted return value.
     if (slot === nothing || latent_stream) && !scan_return
         push!(out, Expr(:(=), colref, _hsubst_scoped(ret, submap, reads)))
@@ -12963,26 +13671,20 @@ end
 # `_scope_program_edits` applies them to a call at model scope: a statement
 # naming a local replaces its declaration, a new local is placed before
 # its first use, and a variant's relative edits and those to
-# nested calls apply at every cell. `stmts` are the call's cell statements,
+# nested calls apply at every cell. Pins of its locals apply as
+# `_cell_pins` describes. `stmts` are the call's cell statements,
 # already written in the calling program's names.
-function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs;
-        enclosing::AbstractDict = Dict{Symbol,Any}())
+function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansion, callargs,
+        data::Set{Symbol}; enclosing::AbstractDict = Dict{Symbol,Any}())
     position = _scope_cell_position(ctx, scope)
-    if !isempty(sm.fixed)
-        key = minimum(keys(sm.fixed))
-        _sfail("submodel `$(sm.name)` pins $(join(sort!(collect(keys(sm.fixed))), ", ")) " *
-            "and is called in a plate cell (`$(scope.binding)[$ivar] ~ " *
-            "$(sm.name)(...)`); pins of a per-cell call's locals are not " *
-            "supported. Replace the declaration with a definition instead: " *
-            "`merge($(sm.name), :($key = $(repr(sm.fixed[key]))))`")
-    end
+    _variant_pins!(ctx, sm, scope)
     substitutions = Dict{Symbol,Any}(zip(_submodel_args(sm), callargs))
     for (local_name, identifier) in scope.locals
         substitutions[local_name] = Expr(:ref, identifier, ivar)
     end
     reads = _caller_reads(enclosing, substitutions)
     variant_edits = Tuple{Expr,Module}[]
-    for raw in sm.rewrites
+    for raw in _capture_edits(sm.rewrites, _submodel_bindings(sm))
         edit = _map_scoped_merge(raw; transform=st -> _hsubst(st, substitutions)) do st
             target = _merge_scope_target(_merge_edit_lhs(st))
             target.cell === nothing || _sfail("merge scoped target " *
@@ -13001,8 +13703,12 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
     prepend!(ctx.rewrites, variant_edits)
     direct(target) = target !== nothing && target.cell !== nothing &&
         first(target.cell) == position && length(target.path) == length(scope.path) + 1 &&
-        target.path[1:end-1] === scope.path
-    any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) ||
+        Base.front(target.path) === scope.path
+    pins = sort!(Symbol[key for key in keys(ctx.fixes)
+        if (path = Tuple(Symbol.(split(String(key), '.')));
+            length(path) == length(scope.path) + 1 && Base.front(path) === scope.path)])
+    isempty(pins) &&
+        !any(edit -> direct(_merge_scope_target(_merge_edit_lhs(first(edit)))), ctx.rewrites) &&
         return stmts
     identifiers = Set{Symbol}(values(scope.locals))
     program = RKPPLModel(Expr(:block, (_cell_statement_form(st, ivar, identifiers;
@@ -13045,8 +13751,10 @@ function _cell_program_edits(sm, stmts, scope, ivar::Symbol, ctx::_ScopeExpansio
         end
         push!(replacements, replacement)
     end
-    program = _merge_model(program, Expr(:block, replacements...), ctx)
+    isempty(replacements) ||
+        (program = _merge_model(program, Expr(:block, replacements...), ctx))
     ctx.rewrites = remaining
+    program = _cell_pins(program, pins, scope, position, ctx, data)
     return Any[_cell_statement_form(st, ivar, identifiers; indexed = true)
         for st in program.ast.args]
 end
@@ -13075,17 +13783,6 @@ function _unmatched_scoped_edit(ctx::_ScopeExpansion)
                 "; this call is made at model scope, so write " *
                 "`$(repr(_replace_scope_path(lhs, target.path)))`" : "")
         end
-    end
-    for (key, value) in ctx.fixes
-        path = Tuple(Symbol.(split(String(key), '.')))
-        k = scope_of(Base.front(path))
-        (k !== nothing && ctx.scopes[k].per_cell) || continue
-        position = _scope_cell_position(ctx, ctx.scopes[k])
-        cell_path = join((j == position ? "$s[i]" : "$s" for (j, s) in enumerate(path)), ".")
-        return "merge pin `$key` names a local of a call made in a plate cell; " *
-            "pins of a per-cell call's locals are not supported. Replace the " *
-            "declaration with a definition instead: " *
-            "`merge(model, :($cell_path = $(repr(value))))`"
     end
     return "merge scoped target matches no statement (or names an unsupported " *
         "plate/scan cell)"
@@ -13559,7 +14256,7 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
             _sfail("response $lhs: mixture component $k needs a sampling_distribution_graph mapping")
         values = Any[]
         for (j, value) in enumerate(_external_arguments(args))
-            push!(values, value isa Number || value isa GlobalRef || value isa QuoteNode ? value :
+            push!(values, value isa Number || value isa _SourceRef || value isa QuoteNode ? value :
                 _lower_argument_predictor!(lhs, value, ctx, predictors, pred_idx,
                     coefuse, Symbol(lhs, :_mix_, k, :_arg_, j)))
         end
@@ -13572,7 +14269,7 @@ function _lower_graph_mixture_response(lhs, components, wraw, range, weights,
                 value = value.args[2]
                 push!(keyword_rows, index)
             end
-            lowered_value = value isa Number || value isa GlobalRef || value isa QuoteNode ? value :
+            lowered_value = value isa Number || value isa _SourceRef || value isa QuoteNode ? value :
                 _lower_argument_predictor!(lhs, value, ctx, predictors, pred_idx,
                     coefuse, Symbol(lhs, :_mix_, k, :_kw_, length(keywords) + 1))
             push!(keywords, Expr(keyword.head, keyword.args[1:end-1]..., lowered_value))
@@ -13975,7 +14672,7 @@ end
 function _explicit_thresholds!(ctx, lhs::Symbol, arg, ordered::Bool,
         shown::String)
     if !_is_ref_call(arg)
-        if _data_only(arg, ctx.data, ctx.detmap)
+        if _reads_data_alone(arg, ctx)
             name = _lower_argument_value(lhs, :thresholds, arg, ctx)
             name isa Symbol || _sfail("response $lhs: thresholds must be a vector")
             return ThresholdRows(name)
@@ -13995,7 +14692,7 @@ function _explicit_thresholds!(ctx, lhs::Symbol, arg, ordered::Bool,
         return ThresholdRows(name)
     end
     value = arg.args[2]
-    if _data_only(value, ctx.data, ctx.detmap)
+    if _reads_data_alone(value, ctx)
         name = _lower_argument_value(lhs, :thresholds, value, ctx)
         name isa Symbol || _sfail("response $lhs: thresholds must be a vector")
         return name
@@ -14608,9 +15305,9 @@ _bare_slot_name(arg, ctx) = arg isa Symbol && !haskey(ctx.detmap, arg) &&
 # StatsFuns is optional. Look up its actual normcdf binding only when the
 # package has already been loaded by the model, including through a re-export.
 const _STATSFUNS_ID = Base.PkgId(Base.UUID("4c63d2b9-4356-54db-8cca-17b64c39e42c"), "StatsFuns")
-function _inverse_link_head(ref::GlobalRef)
-    isconst(ref.mod, ref.name) || return nothing
-    fn = getglobal(ref.mod, ref.name)
+function _inverse_link_head(ref::_SourceRef)
+    ref isa GlobalRef && !isconst(ref.mod, ref.name) && return nothing
+    fn = _binding_value(ref)
     fn === exp && return :exp
     fn === LogExpFunctions.logistic && return :logistic
     fn === LogExpFunctions.cexpexp && return :cexpexp
@@ -14632,7 +15329,7 @@ function _inverse_link_call(ex, mod)
         qualifier = _resolve_module_path(head.args[1], mod, "inverse link")
         head = _module_binding(qualifier, head.args[2].value, "inverse link", head)
     end
-    head isa GlobalRef && (head = _inverse_link_head(head))
+    head isa _SourceRef && (head = _inverse_link_head(head))
     _symbol_haskey(_AUXILIARY_LINKS, head) || return nothing
     return (; head, arg = only(args), dotted)
 end
@@ -14640,11 +15337,24 @@ end
 # Only peel the outer call: its argument is still the original value, and
 # other readers keep the definition itself.
 function _definition_link(value, family, ctx)
-    value isa Symbol || return value
-    target = _alias_target(value, ctx)
+    indexed = Meta.isexpr(value, :ref) && length(value.args) >= 2
+    name = indexed ? value.args[1] : value
+    name isa Symbol || return value
+    target = _alias_target(name, ctx)
     link = _inverse_link_call(get(ctx.detmap, target, nothing), ctx.mod)
     link === nothing && return value
     haskey(_link_names(family), link.head) || return value
+    if indexed
+        # A gather commutes with an elementwise link, never a whole-array
+        # call such as exp(matrix). Split a computed operand once, so the
+        # gather and any other readers can share its original definition.
+        link.dotted || return value
+        if !(link.arg isa Symbol)
+            push!(ctx.linked_defs, target)
+            return value
+        end
+        return Expr(:call, link.head, Expr(:ref, link.arg, value.args[2:end]...))
+    end
     if !link.dotted
         # A module call can return a whole array even when shape analysis
         # classifies it as a model-level scalar. exp(matrix) reads it whole.
@@ -15223,10 +15933,19 @@ end
 # Both a named argument and a leaf of a composed location become an
 # AssignmentSpec. Diagnose a non-real literal before constructing one.
 function _law_argument_assignment(name, rhs)
-    rhs isa Union{Expr,Symbol,Real} || _sfail(
+    rhs isa Union{Expr,Symbol,Real} || _real_binding(rhs) || _sfail(
         "a law argument cannot use $(repr(rhs)) as a real value. " *
         "Supply a real number or a real-valued expression (decision `0qvzfus`)")
     return AssignmentSpec(name, rhs, name)
+end
+
+# A module or captured binding (`Tools.offset`) already holds its value, so
+# it is a real value when that value is a real number or an array of them.
+function _real_binding(rhs)
+    rhs isa _SourceRef || return false
+    rhs isa GlobalRef && !isdefined(rhs.mod, rhs.name) && return false
+    value = _binding_value(rhs)
+    return value isa Real || value isa AbstractArray{<:Real}
 end
 
 function _named_argument_value(rhs, ctx)
@@ -15260,7 +15979,7 @@ function _lower_linked_argument!(lhs, slot, call, ctx, predictors, pred_idx,
     cell_operand = inner isa Symbol && haskey(ctx.cell_broadcasts, lhs) &&
         _symbol_in(inner, ctx.cell_broadcasts[lhs])
     if _canon_shape(inner, ctx) in (:scalar, :vector, :array) &&
-            (!_data_only(inner, ctx.data, ctx.detmap) || cell_operand)
+            (!_reads_data_alone(inner, ctx) || cell_operand)
         pname = _lower_argument_predictor!(lhs, inner, ctx, predictors,
             pred_idx, coefuse, _linked_slot(lhs, slot))
         # Scan states are direct values rather than PredictorSpec entries.
@@ -15726,22 +16445,23 @@ end
 # only whole (`sum(th)`, `th[1]`) and stay composition scalar leaves, as do
 # the leaves `_extract_composed_tree` already reads as columns (retained
 # values, array-cell plate columns and declared-array gathers).
-function _reads_latent_elementwise(ex, ctx)
+function _reads_latent_elementwise(ex, ctx, walk::_ShapeWalk = _ShapeWalk(),
+        latents::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     if ex isa Symbol
         ex in ctx.plate_names && return true
         ex in ctx.value_defs && return false
         _is_plate_column_call(get(ctx.detmap, ex, nothing)) && return false
         return haskey(ctx.detmap, ex) &&
             get(ctx.detshape, ex, :scalar) !== :scalar &&
-            _derived_reads_latent(ex, ctx)
+            _derived_reads_latent(ex, ctx, latents)
     end
     ex isa Expr || return false
-    _canon_shape(ex, ctx) === :scalar && return false
+    _canon_shape(ex, ctx, walk) === :scalar && return false
     ex.head === :ref && _reads_array_value(ex, ctx; follow = false) &&
         return false
     args = ex.head === :call ? ex.args[2:end] :
         _is_dotted_call(ex) ? ex.args[2].args : ex.args
-    return any(a -> _reads_latent_elementwise(a, ctx), args)
+    return any(a -> _reads_latent_elementwise(a, ctx, walk, latents), args)
 end
 
 # An inline value reading a per-cell latent lowers as its named twin
@@ -15826,7 +16546,7 @@ function _scalar_location_reads(loc, ctx,
     # Reductions and module functions take whole column arguments. A
     # function's actual scalar/vector result is checked when evaluated.
     whole = allow_data || (loc.head === :call && !isempty(loc.args) &&
-        (loc.args[1] isa GlobalRef || _symbol_in(loc.args[1], REDUCTION_FNS)))
+        (loc.args[1] isa _SourceRef || _symbol_in(loc.args[1], REDUCTION_FNS)))
     return all(a -> _scalar_location_reads(a, ctx, known; allow_data = whole), args)
 end
 
@@ -15980,25 +16700,20 @@ end
 # Does a derived column transitively read a per-cell latent (plate parameter)?
 # If so, its value is a latent transform (e.g. non-centered `mu .+ tau .* z`),
 # not a design predictor — it stays a derived column used directly as the LP.
-_derived_reads_latent(name::Symbol, ctx) =
-    _derived_reads_any(name, ctx, ctx.plate_names)
+_derived_reads_latent(name::Symbol, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}()) =
+    _derived_reads_any(name, ctx, ctx.plate_names, known)
 
 # Likewise for a scan state (`sv = lev .+ x`): a value of the trajectory.
-_derived_reads_scan(name::Symbol, ctx) =
-    _derived_reads_any(name, ctx, ctx.scan_states)
+_derived_reads_scan(name::Symbol, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}()) =
+    _derived_reads_any(name, ctx, ctx.scan_states, known)
 
-function _derived_reads_any(name::Symbol, ctx, names)
+# `known` holds what a caller asking about many names has settled.
+function _derived_reads_any(name::Symbol, ctx, names, known::Dict{Symbol,Bool})
     haskey(ctx.detmap, name) || return name in names
-    seen = Set{Symbol}((name,))
-    stack = collect(_value_symbols(ctx.detmap[name]))
-    while !isempty(stack)
-        s = pop!(stack)
-        s in seen && continue
-        push!(seen, s)
-        s in names && return true
-        haskey(ctx.detmap, s) && append!(stack, _value_symbols(ctx.detmap[s]))
+    return _definition_answer!(known, name) do
+        any(s -> s in names || _derived_reads_any(s, ctx, names, known),
+            _value_symbols(ctx.detmap[name]))
     end
-    return false
 end
 
 function _lower_location_symbol_error(lhs, loc, ctx; bare::Bool = false,
@@ -16099,7 +16814,11 @@ end
 # What one reading of a composition has settled about each definition it
 # reaches: whether it composes, whether it reaches an interned predictor
 # (`_definition_answer!`), whether it is a sub-predictor, whether it reads data
-# alone, and its extracted tree. The lowering state these answers depend on
+# alone, a latent, a scan state or a declared array, whether it is a parameter
+# offset, and its extracted tree; and about each subexpression, which every
+# level above it asks about again: its shape (`shapes`), whether it composes,
+# how many sub-predictors its sum combines, and whether it reads one
+# (`reads_sub`, by `allow_factor`). The lowering state these answers depend on
 # (`pred_idx`, `detshape`) does not change during the reading, and changes
 # between readings, so each starts with none.
 struct _ComposedReading
@@ -16107,10 +16826,22 @@ struct _ComposedReading
     lp_subs::Dict{Symbol,Bool}
     subs::Dict{Tuple{Symbol,Bool},Bool}
     data_only::Dict{Symbol,Bool}
+    latents::Dict{Symbol,Bool}
+    scans::Dict{Symbol,Bool}
+    array_values::Dict{Symbol,Bool}
+    value_arrays::Dict{Symbol,Bool}
+    offsets::Dict{Symbol,Tuple{Bool,Bool}}
     trees::Dict{Symbol,Any}
+    shapes::_ShapeWalk
+    composing::IdDict{Expr,Bool}
+    counts::IdDict{Expr,Int}
+    reads_sub::NTuple{2,IdDict{Expr,Bool}}
 end
 _ComposedReading() = _ComposedReading(Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
-    Dict{Tuple{Symbol,Bool},Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Any}())
+    Dict{Tuple{Symbol,Bool},Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
+    Dict{Symbol,Bool}(), Dict{Symbol,Bool}(), Dict{Symbol,Bool}(),
+    Dict{Symbol,Tuple{Bool,Bool}}(), Dict{Symbol,Any}(), _ShapeWalk(),
+    IdDict{Expr,Bool}(), IdDict{Expr,Int}(), (IdDict{Expr,Bool}(), IdDict{Expr,Bool}()))
 
 """Names a definition may not hide behind in a composition (data-only
 leaves keep today's affine/synth paths; anything else routes composed)."""
@@ -16133,8 +16864,11 @@ qualifies too — vector-shaped as a value but an affine FactorTerm under
 analysis. Under `.+` it never qualifies, so `mu = a .+ th` keeps the
 affine merge (its coefficients declared like any other — strict
 declarations)."""
-function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
-        data_only::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+_is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
+        reading::_ComposedReading = _ComposedReading()) =
+    get!(() -> _settle_composed_sub(s, ctx, allow_factor, reading),
+        reading.subs, (s, allow_factor))
+function _settle_composed_sub(s::Symbol, ctx, allow_factor::Bool, reading::_ComposedReading)
     haskey(ctx.detmap, s) || return false
     s in ctx.value_defs && return false
     factor_alias = _is_factor_coefficient_alias(s, ctx)
@@ -16148,11 +16882,11 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
     s in ctx.data && return false
     s in ctx.plate_names && return false
     s in ctx.scan_states && return false
-    _derived_reads_latent(s, ctx) && return false
+    _derived_reads_latent(s, ctx, reading.latents) && return false
     # A definition reading a scan state is a value of the trajectory
     # (`sv = lev .+ x`), read by name like the state itself.
-    _derived_reads_scan(s, ctx) && return false
-    _composed_data_only(s, ctx, data_only) && return false
+    _derived_reads_scan(s, ctx, reading.scans) && return false
+    _composed_data_only(s, ctx, reading.data_only) && return false
     # An interned location already has an LP node, including an offset
     # whose definition reads array values. Consumers must use that node
     # rather than reclassifying and emitting the definition a second time.
@@ -16162,19 +16896,15 @@ function _is_composed_sub(s::Symbol, ctx, allow_factor::Bool = false,
     # `th = c[g]` over a coefficient-capable `c[levels(g)]`, which keeps
     # its composed factor-sub meaning.
     rhs = ctx.detmap[s]
-    _reads_declared_array(rhs, ctx) && !factor_alias && return false
+    _reads_declared_array(rhs, ctx, reading) && !factor_alias && return false
     # Likewise a parameter offset: data and non-coefficient scalar
     # parameters combined by sums only (`w = s .+ x`, `s ~ Exponential(1)`).
     # It has no coefficient to compose, so it stays an offset local. Under
     # strict declarations the intercept beside it (`mu = a .+ w`) is a
     # declared scalar, which must not turn the sum into a composition.
-    _composed_param_value(s, ctx, data_only) && return false
+    _composed_param_value(s, ctx, reading) && return false
     return true
 end
-_is_composed_sub(s::Symbol, ctx, allow_factor::Bool, reading::_ComposedReading) =
-    get!(reading.subs, (s, allow_factor)) do
-        _is_composed_sub(s, ctx, allow_factor, reading.data_only)
-    end
 
 # A plain scalar parameter: sampled, not coefficient-priored, and none of
 # the array / varying / latent / scan objects that carry their own arms.
@@ -16188,35 +16918,39 @@ of any shape) plus plain scalar parameters (`_composed_scalar_param`),
 combined by sums and differences only, reading at least one parameter
 (`w = s .+ x`). A product or call over a parameter (`x .* b`,
 `f.(x, c)`) is not one: the composed path owns those."""
-function _composed_param_value(s::Symbol, ctx, data_only::Dict{Symbol,Bool})
-    ok, reads = _param_offset_expr(ctx.detmap[s], ctx, Set{Symbol}([s]), data_only)
+function _composed_param_value(s::Symbol, ctx, reading::_ComposedReading)
+    ok, reads = _param_offset_definition(s, ctx, reading)
     return ok && reads
+end
+# A read inside the definition's own answer (a cycle) is not admissible.
+function _param_offset_definition(s::Symbol, ctx, reading::_ComposedReading)
+    haskey(reading.offsets, s) && return reading.offsets[s]
+    reading.offsets[s] = (false, false)
+    return reading.offsets[s] = _param_offset_expr(ctx.detmap[s], ctx, reading)
 end
 
 const _PARAM_OFFSET_OPS = (:+, :-, :.+, :.-)
 
 # `(admissible, reads_param)` for one node of a parameter offset.
-function _param_offset_expr(ex, ctx, seen::Set{Symbol}, data_only::Dict{Symbol,Bool})
+function _param_offset_expr(ex, ctx, reading::_ComposedReading)
     if ex isa Symbol
         ex in ctx.data && return (true, false)
         if haskey(ctx.detmap, ex)
-            _composed_data_only(ex, ctx, data_only) && return (true, false)
-            ex in seen && return (false, false)
-            push!(seen, ex)
-            return _param_offset_expr(ctx.detmap[ex], ctx, seen, data_only)
+            _composed_data_only(ex, ctx, reading.data_only) && return (true, false)
+            return _param_offset_definition(ex, ctx, reading)
         end
         return _composed_scalar_param(ex, ctx) ? (true, true) : (false, false)
     end
     ex isa Expr || return (true, false)
     # A subexpression that reads no parameter is one data part.
     all(l -> l in ctx.data || (haskey(ctx.detmap, l) &&
-        _composed_data_only(l, ctx, data_only)), _value_symbols(ex)) &&
+        _composed_data_only(l, ctx, reading.data_only)), _value_symbols(ex)) &&
         return (true, false)
     ex.head === :call && !isempty(ex.args) &&
         _symbol_in(ex.args[1], _PARAM_OFFSET_OPS) || return (false, false)
     reads = false
     for a in ex.args[2:end]
-        ok, r = _param_offset_expr(a, ctx, seen, data_only)
+        ok, r = _param_offset_expr(a, ctx, reading)
         ok || return (false, false)
         reads |= r
     end
@@ -16244,48 +16978,49 @@ _is_model_value_def(name, ctx) = name isa Symbol &&
 # through definitions. Unlike `_reads_array_value`, an indexed read of a
 # coefficient-capable `c[levels(g)]` (`r = c[g]`, an aliased factor
 # coefficient) does not count.
-function _reads_value_array(ex, ctx, seen::Set{Symbol} = Set{Symbol}())
+function _reads_value_array(ex, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
     _is_bound_array_value_call(ex) && return true
     isval(nm) = nm isa Symbol && (nm in ctx.value_arrays ||
         nm in ctx.dirichlet_names || nm in ctx.ordered_names ||
         nm in ctx.array_decls || _is_array_def(nm, ctx))
     if ex isa Symbol
         isval(ex) && return true
-        haskey(ctx.detmap, ex) && ex ∉ seen || return false
-        push!(seen, ex)
-        return _reads_value_array(ctx.detmap[ex], ctx, seen)
+        haskey(ctx.detmap, ex) || return false
+        return _definition_answer!(() -> _reads_value_array(ctx.detmap[ex], ctx, known),
+            known, ex)
     end
     ex isa Expr || return false
     ex.head === :ref && isval(ex.args[1]) && return true
-    return any(a -> _reads_value_array(a, ctx, seen), ex.args)
+    return any(a -> _reads_value_array(a, ctx, known), ex.args)
 end
 
 # Whether a definition reads a declared array, gathered (`a0 .+ z[g]`)
 # or whole (`sd .* z`). Such a definition is one named value: never an
 # affine sub-predictor of a composition (`_is_composed_sub`), always one
 # of its value leaves (`_extract_composed_tree`).
-_reads_declared_array(ex, ctx) =
-    _reads_array_value(ex, ctx) || _reads_value_array(ex, ctx)
+_reads_declared_array(ex, ctx, reading::_ComposedReading) =
+    _reads_array_value(ex, ctx, reading.array_values) ||
+    _reads_value_array(ex, ctx, reading.value_arrays)
 
 # Whether `ex` reads a declared array value — a bare array name
 # (`B * w`), or an indexed read of any array-capable declaration
 # (`phi[1]`, `z[g]`, `L[2, 1]`) — directly, or (`follow`) through
 # definitions.
-function _reads_array_value(ex, ctx, seen::Set{Symbol} = Set{Symbol}();
+function _reads_array_value(ex, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}();
         follow::Bool = true)
     _is_bound_array_value_call(ex) && return true
     if ex isa Symbol
         (ex in ctx.value_defs || ex in ctx.array_decls || ex in ctx.dirichlet_names ||
             ex in ctx.ordered_names || _is_array_def(ex, ctx)) && return true
-        follow && haskey(ctx.detmap, ex) && ex ∉ seen || return false
-        push!(seen, ex)
-        return _reads_array_value(ctx.detmap[ex], ctx, seen)
+        follow && haskey(ctx.detmap, ex) || return false
+        return _definition_answer!(() -> _reads_array_value(ctx.detmap[ex], ctx, known),
+            known, ex)
     end
     ex isa Expr || return false
     ex.head === :ref && ex.args[1] isa Symbol &&
         (_symbol_in(ex.args[1], ctx.sized_decls) || _is_array_def(ex.args[1], ctx)) &&
         return true
-    return any(a -> _reads_array_value(a, ctx, seen; follow), ex.args)
+    return any(a -> _reads_array_value(a, ctx, known; follow), ex.args)
 end
 
 """A scalar leaf: sampled name (any prior — coefficient collisions fail
@@ -16301,10 +17036,10 @@ function _composed_has_sub(node, ctx, allow_factor::Bool = false,
         reading::_ComposedReading = _ComposedReading())
     node isa Symbol && return _is_composed_sub(node, ctx, allow_factor, reading)
     node isa Expr || return false
-    node.head === :call || return any(
-        a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args)
-    isempty(node.args) && return false
-    return any(a -> _composed_has_sub(a, ctx, allow_factor, reading), node.args[2:end])
+    known = reading.reads_sub[allow_factor ? 2 : 1]
+    haskey(known, node) && return known[node]
+    return known[node] = any(a -> _composed_has_sub(a, ctx, allow_factor, reading),
+        node.head === :call ? node.args[2:end] : node.args)
 end
 
 # A sub-predictor whose value exists only as an LP node: one already
@@ -16354,7 +17089,8 @@ function _composed_count_subs(node, ctx, reading::_ComposedReading)
     # Recurse through the additive spine only — a sub under `.*`
     # triggers the product rule, not the operand count.
     op !== :.+ && op !== :.- && return _composed_has_sub(node, ctx, false, reading) ? 1 : 0
-    return sum(a -> _composed_count_subs(a, ctx, reading), node.args[2:end])
+    return get!(() -> sum(a -> _composed_count_subs(a, ctx, reading), node.args[2:end]),
+        reading.counts, node)
 end
 
 """Whether a raw predictor body routes to composed analysis: a `.*`
@@ -16377,6 +17113,9 @@ function _composed_trigger(rhs, ctx, reading::_ComposedReading = _ComposedReadin
         end
     end
     rhs isa Expr || return false
+    return get!(() -> _settle_composed_trigger(rhs, ctx, reading), reading.composing, rhs)
+end
+function _settle_composed_trigger(rhs::Expr, ctx, reading::_ComposedReading)
     # An array-cell plate column is one per-observation value its retained
     # cell computes, whatever the cell reads (`c[i] = sum(exp.(f[rows[i]]))`
     # with a composed `f`); its arguments are the cell's inputs, not
@@ -16492,7 +17231,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             return node
         elseif node in ctx.scan_states ||
                 (get(ctx.detshape, node, :scalar) === :vector &&
-                    _derived_reads_scan(node, ctx))
+                    _derived_reads_scan(node, ctx, reading.scans))
             # A scan trajectory is an ordinary vector of the scan's length,
             # read like a data column, and so is a vector definition reading
             # one (`sv = lev .+ x`), which emits once under its own name.
@@ -16504,7 +17243,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             node in datas || push!(datas, node)
             return node
         elseif get(ctx.detshape, node, :scalar) === :vector &&
-                _reads_declared_array(ctx.detmap[node], ctx)
+                _reads_declared_array(ctx.detmap[node], ctx, reading)
             # Array-derived values remain graph values, including a
             # gather (`mu_base = a0 .+ z[g]`), which its inline spelling
             # reads as a column too. Interning one as an LP would consume
@@ -16576,7 +17315,7 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
     # no column are. A sub-predictor it reads is then read by an ordinary
     # value, so lowering replans it as a retained value, as for the named
     # spelling.
-    op isa GlobalRef && return _composed_scalar_leaf!(pname, node, ctx, scalars)
+    op isa _SourceRef && return _composed_scalar_leaf!(pname, node, ctx, scalars)
     op isa Symbol || return _sfail("$where has an anonymous call node")
     args = Any[a for a in node.args[2:end] if !(a isa LineNumberNode)]
     if op === :.* || op === :.+ || op ===:.-
@@ -16651,7 +17390,7 @@ function _is_composed_scalar_expr(node, ctx, reading::_ComposedReading)
     Meta.isexpr(node, :call) && !isempty(node.args) &&
         _symbol_in(node.args[1], REDUCTION_FNS) && return true
     _composed_has_sub(node, ctx, true, reading) && return false
-    _reads_column(node, ctx) && _canon_shape(node, ctx) !== :scalar &&
+    _canon_shape(node, ctx, reading.shapes) !== :scalar && _reads_column(node, ctx) &&
         return false
     _is_composed_map(node) && return false
     node.head === :call && !isempty(node.args) &&
@@ -16817,7 +17556,7 @@ function _inline_structure(ex, ctx, visited::Set{Symbol}, where,
             # again with the definition as a named value
             # (`_inlined_computed_defs`). Its further reads take the name that
             # plan reads.
-            _computed_value_def(ex, ctx, ctx.detmap, ctx.data) && return ex
+            _computed_value_def(ex, ctx) && return ex
             # A number computed from data folds wherever it is read, unless
             # that writes out again what its own definition already repeats:
             # in a chain whose every step reads the one before twice, the
@@ -16889,9 +17628,9 @@ end
 
 # Computed definitions an inlining reader folded into itself. Each stays
 # one named value (`_computed_value_def` says which qualify).
-_inlined_computed_defs(ctx, canonmap, data) = Set{Symbol}(nm for nm in ctx.inlined
-    if haskey(canonmap, nm) && nm ∉ ctx.shared_defs && nm ∉ ctx.value_defs &&
-        _computed_value_def(nm, ctx, canonmap, data))
+_inlined_computed_defs(ctx) = Set{Symbol}(nm for nm in ctx.inlined
+    if haskey(ctx.detmap, nm) && nm ∉ ctx.shared_defs && nm ∉ ctx.value_defs &&
+        _computed_value_def(nm, ctx))
 
 # A module call's model-level result, written inline or read through a
 # definition that stays named for its readers: a shared or retained
@@ -16942,13 +17681,13 @@ end
 # well: a binding can then freeze it by name (`bind_data(…; frozen)`), and
 # the graph holds it under its authored name. Per-observation data-only
 # definitions keep their own route (bind-time columns or inlined terms).
-function _computed_value_def(nm, ctx, canonmap, data)
-    rhs = canonmap[nm]
+function _computed_value_def(nm, ctx)
+    rhs = ctx.detmap[nm]
     rhs isa Expr || return false
     _is_signed_alias(rhs) && return false
     shape = get(ctx.detshape, nm, :scalar)
     shape in (:array, :matrix) && return false
-    _data_only(rhs, data, canonmap) || return true
+    _reads_data_alone(rhs, ctx) || return true
     return shape !== :vector && _contains_module_call(rhs)
 end
 
@@ -16983,6 +17722,12 @@ end
 function _classify_summand(pname, core, sign::Int, ctx)
     core isa Number && return _extract_summand(pname, core, sign, ctx)
     core isa Symbol && return _classify_symbol(pname, core, sign, ctx)
+    # A binding read through a module path (`Tools.offset`, resolved to a
+    # `GlobalRef`) or captured with the model (`bindings = (; offset)`) is
+    # that binding's whole Julia value, as it is named by a definition
+    # (`off = Tools.offset`) or read inside a call: neither a data column nor
+    # a coefficient.
+    core isa _SourceRef && return _extract_summand(pname, core, sign, ctx)
     core isa Expr || _sfail("predictor $pname: $(repr(core)) is not affine " *
                             "in data (terms are bare coefficients, " *
                             "`coefficient .* column`, " *
@@ -17406,27 +18151,23 @@ function _classify_product(pname, core::Expr, sign::Int, ctx)
         Symbol(col, "_term")), (coef, col, inner)
 end
 
-# A fixed position: `2`, `end`, `end - 1`, a bound number `n`, `n - 1`.
-_literal_position(i) = i isa Integer || i === :end || i === :begin ||
-    _is_bound_value_call(i) ||
-    (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
-        all(_literal_position, i.args[2:end]))
-# The same position through a number that stayed named because folding would
-# repeat it (`_fold_repeats`), or through a bound number's name (`n`), whose
-# value binding checks as a position (`_value_position_check`). Another
-# computed value is no fixed position.
-function _fixed_position(i, ctx, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+# One data position can use literals, endpoints and bound numbers, even
+# when folding keeps a definition named. A linear index can also read a
+# scalar parameter (`centers[k + 1]`). `_check_gather_index` checks that
+# parameter's integer type, and Julia checks bounds when the program runs.
+function _data_position(i, ctx, linear, known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+    (i isa Integer || _is_endpoint(i) || _is_bound_value_call(i)) && return true
+    linear && _bare_slot_name(i, ctx) && return true
     if i isa Symbol && haskey(ctx.detmap, i)
         d = ctx.detmap[i]
         _is_bound_value_call(d) && return !_is_bound_array_value_call(d)
-        i ∉ ctx.declaration_data && !_computed_value_def(i, ctx, ctx.detmap, ctx.data) &&
+        i ∉ ctx.declaration_data && !_computed_value_def(i, ctx) &&
             return _definition_answer!(known, i) do
-                _fixed_position(d, ctx, known)
+                _data_position(d, ctx, linear, known)
             end
     end
-    return _literal_position(i) ||
-        (Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
-            all(a -> _fixed_position(a, ctx, known), i.args[2:end]))
+    return Meta.isexpr(i, :call) && _symbol_in(i.args[1], (:+, :-)) &&
+        all(a -> _data_position(a, ctx, linear, known), i.args[2:end])
 end
 
 # A read of data that the predictor analysis has no column for: a slice
@@ -17495,19 +18236,17 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
-    # One entry of data at fixed positions (`M[2, 3]`, `M[end, end]`,
-    # `v[n - 1]` for a bound number `n`) is a value, as in Julia.
-    _symbol_in(core.args[1], ctx.data) &&
-        all(i -> _fixed_position(i, ctx), core.args[2:end]) &&
-        return _extract_summand(pname, core, sign, ctx)
-    # Data read at a parameter's positions (`centers[z]`, `z` an integer
-    # parameter) is a value too: the index decides the read when the program
-    # runs.
-    _symbol_in(core.args[1], ctx.data) && length(core.args) == 2 &&
-        (_symbol_in(core.args[2], ctx.value_arrays) ||
-            _symbol_in(core.args[2], ctx.prior_names)) &&
-        return _extract_summand(pname, core, sign, ctx)
-    _symbol_in(core.args[1], ctx.data) && _data_read_in_definition(pname, core)
+    # A single data entry (`M[1, end]`, `v[n - 1]`, `centers[k + 1]`)
+    # and a gather at a parameter's positions (`centers[z]`) are values.
+    if _symbol_in(core.args[1], ctx.data)
+        linear = length(core.args) == 2
+        parameter = linear && (_symbol_in(core.args[2], ctx.value_arrays) ||
+            _symbol_in(core.args[2], ctx.prior_names))
+        if parameter || all(i -> _data_position(i, ctx, linear), core.args[2:end])
+            return _extract_summand(pname, core, sign, ctx)
+        end
+        _data_read_in_definition(pname, core)
+    end
     length(core.args) == 2 || _gather_grammar_error(pname, core, ctx,
         "factor indexing takes `coefficients[group]` exactly, got $(repr(core))")
     base, idx = core.args

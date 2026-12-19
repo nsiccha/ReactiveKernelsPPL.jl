@@ -1384,4 +1384,48 @@ end
     @test occursin("missing entries", refusal(() -> OBSERVED_ROWS(; S) | (; y1, y2)))
 end
 
+# A call whose local the program reads, for the model's own pins of it, and
+# the same call to a variant that pins that local.
+const PINNED_CALL = @rkppl begin
+    k ~ half_scale(1.0)
+    y .~ Normal.(k .+ k.b, 1.0)
+end
+const PINNED_VARIANT_CALL = @rkppl begin
+    k ~ pinned_scale(1.0)
+    y .~ Normal.(k .+ k.b, 1.0)
+end
+
+@testset "a model's pins and edits of a call's locals are refused" begin
+    # A translation writes each call from its definition, so a model's own
+    # pin, condition or replacement of a call's local was lost: `k.b` stayed
+    # a parameter, and a bound plan's per-cell pin moved the call out of its
+    # plate. A variant's pins are part of its definition and translate
+    # (`VARIANTS`, `SCOPED_VARIANT`).
+    refusal(build) = sprint(showerror, try wren_source(build()) catch e; e end)
+    x, y = [0.1, 0.2, 0.3], [0.3, -0.1, 0.4]
+    message = "a model's pin, condition or replacement of a local of a submodel call " *
+        "is not translated yet"
+    pinned = merge(PINNED_CALL, (; var"k.b" = 0.25))
+    # refused: a model pin of a call's local, captured, bound and as a call keyword (here and below: the call is written from its definition, `_refuse_scoped_edit`).
+    @test occursin("`var\"k.b\"`: " * message, refusal(() -> pinned | (; y)))
+    @test occursin("`var\"k.b\"`: " * message, refusal(() -> pinned(;) | (; y)))
+    @test occursin("`var\"k.b\"`: " * message,
+        refusal(() -> PINNED_CALL(; var"k.b" = 0.25) | (; y)))
+    # refused: a condition on a call's local, captured and bound.
+    @test occursin("`var\"k.b\"`: " * message, refusal(() -> PINNED_CALL | (; y, var"k.b" = 0.25)))
+    @test occursin("`var\"k.b\"`: " * message,
+        refusal(() -> PINNED_CALL(;) | (; y, var"k.b" = 0.25)))
+    # A model replacement would be lost in both forms of the call.
+    edited = merge(PINNED_CALL, :(k.b = 0.25))
+    @test occursin("`k.b = 0.25`: " * message, refusal(() -> edited | (; y)))
+    @test occursin("`k.b = 0.25`: " * message, refusal(() -> edited(;) | (; y)))
+    # refused: a pin of a per-cell call's local, its column (decision 1dmzw88), captured and bound.
+    cells = merge(CELL_CALLS, (; var"col.b" = [0.1, 0.2, 0.3]))
+    @test occursin("`var\"col.b\"`: " * message, refusal(() -> cells | (; x, y)))
+    @test occursin("`var\"col.b\"`: " * message, refusal(() -> cells(; x) | (; y)))
+    # The same call pinned by a variant translates (`wren_source` returns an `Expr`).
+    @test occursin("b = 0.25", string(wren_source(PINNED_VARIANT_CALL | (; y))))
+    @test occursin("b = 0.25", string(wren_source(PINNED_VARIANT_CALL(;) | (; y))))
+end
+
 end # module WrenExportCoverageTests

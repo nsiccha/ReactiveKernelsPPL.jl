@@ -91,7 +91,7 @@ end
 # of its own, all reported as the response's `:pointwise` entry, so a second
 # statement on the same data would observe it twice. Names both statements.
 function _claim_observed_entries!(observed, cells, outer, data)
-    claim!(name, at) = if haskey(observed, name)
+    claim!(name::Symbol, at) = if haskey(observed, name)
         _sfail("single assignment: `$name` is observed by " *
             "`$(string(observed[name]))` and again by `$(string(at))`; observe " *
             "its entries in one statement, an inner loop `@plate for t in ks; " *
@@ -147,7 +147,7 @@ function _entry_index(k, group)
     k isa Symbol && return _entry_bounds(k, group)
     k isa Expr || return nothing
     (k.head in (:vect, :tuple, :vcat, :hcat, :ncat, :comprehension, :generator, :...) ||
-        Meta.isexpr(k, :call) && k.args[1] in (:(:), :.., :UnitRange, :range)) &&
+        Meta.isexpr(k, :call) && _symbol_in(k.args[1], (:(:), :.., :UnitRange, :range))) &&
         return nothing
     return _entry_bounds(k, group)
 end
@@ -204,7 +204,7 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
             end
             response = group.args[1]
             arg(value) = begin
-                value isa Union{Number,QuoteNode,GlobalRef} && return value
+                value isa Union{Number,QuoteNode,_SourceRef} && return value
                 if Meta.isexpr(value, :ref, 2) && value.args[2] === index &&
                         Meta.isexpr(value.args[1], :ref, 2) && value.args[1].args[2] === outer &&
                         value.args[1].args[1] in outputs

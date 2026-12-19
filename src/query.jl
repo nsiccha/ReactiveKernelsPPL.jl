@@ -113,9 +113,12 @@ function _query_columns(plan::StructuralPlan)
     return sort!([k for (k, v) in plan.columns if _supplied(v) && k ∉ aliases])
 end
 
+_query_bound_names(plan) =
+    (_query_columns(plan)..., keys(_capture_arguments(plan))..., _frozen_graph_names(plan)...)
+
 _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
-        _query_columns(plan)..., _frozen_graph_names(plan)...)))
+        _query_bound_names(plan)...)))
 
 # What the sampler boundary `base` takes, by every name a caller knows it by:
 # its ports, and the datum each bound copy (`_rkppl_value_s`) or conditioned
@@ -132,10 +135,78 @@ function _boundary_names(base)
     names
 end
 
+# Shared port classification for exporters (`_cpp_boundary` in `cpp.jl` and
+# `_jax_data_definitions` in `jax.jl`): classifies each port in `names` once
+# into parameters (`:unconstrained`, `:_ppl_discrete`), frozen values (both
+# graph-held and column-bound, which stay inputs by their own names),
+# caller-aliased inputs (`_rkppl_value_s => :s`, `_rkppl_conditioned_y => :y`),
+# data-only definitions, binder-derived internal columns (plate extents,
+# response ranges, presence masks), and ordinary raw inputs.
+function _data_boundary(plan::StructuralPlan, names)
+    exprs, derived_exprs = _definition_exprs(plan)
+    available = Set{Symbol}(names)
+    frozen = Set{Symbol}(keys(plan.frozen.values))
+    conditioned = _conditioned_inputs(plan)
+    extents = Pair{Symbol,Any}[]
+    extent_set = Set{Symbol}()
+    for (_, iterator) in _value_plate_iterators(plan)
+        input = _value_extent_input(iterator)
+        if input in available
+            push!(extent_set, input)
+            push!(extents, input => iterator)
+        end
+    end
+    ranges = Pair{Symbol,Any}[]
+    range_set = Set{Symbol}()
+    for r in plan.responses
+        _response_indexed_range(r) || continue
+        input = _response_range_input(r.label)
+        if input in available
+            push!(range_set, input)
+            push!(ranges, input => r)
+        end
+    end
+    masks = Set{Symbol}(_observed_mask_name(nm) for nm in available)
+    internal_set = union(extent_set, range_set, masks)
+
+    parameters = Symbol[]
+    frozen_inputs = Symbol[]
+    aliases = Pair{Symbol,Symbol}[]
+    definitions = Symbol[]
+    internal = Symbol[]
+    raw = Symbol[]
+    for nm in names
+        str = String(nm)
+        if nm === :unconstrained || nm === :_ppl_discrete
+            push!(parameters, nm)
+        elseif nm in frozen
+            push!(frozen_inputs, nm)
+        elseif startswith(str, "_rkppl_value_") &&
+                _is_bound_value_call(get(exprs, Symbol(chopprefix(str, "_rkppl_value_")), nothing))
+            push!(aliases, nm => Symbol(chopprefix(str, "_rkppl_value_")))
+        elseif startswith(str, "_rkppl_conditioned_") &&
+                let authored = Symbol(chopprefix(str, "_rkppl_conditioned_"))
+                    authored in conditioned && _conditioned_input(authored) === nm &&
+                        !(authored in available)
+                end
+            push!(aliases, nm => Symbol(chopprefix(str, "_rkppl_conditioned_")))
+        elseif haskey(exprs, nm)
+            # A bound value's own definition reads its copy above.
+            _is_bound_value_call(exprs[nm]) || push!(definitions, nm)
+        elseif nm in internal_set
+            push!(internal, nm)
+        else
+            push!(raw, nm)
+        end
+    end
+    return (; exprs, derived_exprs, available, frozen, parameters, frozen_inputs,
+        aliases, definitions, internal, raw, extents, ranges)
+end
+
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
     return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),
-        _frozen_graph_values(plan))
+        _capture_arguments(plan), _frozen_graph_values(plan))
 end
 
 # One binding owns the interpreter's named values. Each graph owns its prefix
@@ -373,16 +444,15 @@ to differentiate the score with respect to the packed coordinates.
 """
 function prepare_query(built, plan::StructuralPlan, weights::NamedTuple;
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
-    extra = _score_weights(weights)
-    a, b = extra
+    score_weights = _score_weights(weights)
+    a, b = score_weights
     want = if iszero(a)
         iszero(b) ? :_ppl_prior_weight : :_ppl_weighted_likelihood
     else
         iszero(b) ? :_ppl_weighted_prior : :_ppl_model_score
     end
-    spec = _score_spec(built.spec)
-    return _prepare_wants(merge(built, (; spec)), plan, want;
-        on_error, exemplars, inputs, given = have, extra)
+    return _prepare_wants(built, plan, want;
+        on_error, exemplars, inputs, given = have, score_weights)
 end
 
 """
@@ -400,6 +470,15 @@ name is refused (query it with the `Symbol` method). The same tuple is a
 `inputs` leaves data values as call arguments, `q(u, xx)`, and `have` takes
 values of the program as given, `q(u, k)`, exactly as for a preset (see
 "Runtime inputs" and "Given values" there).
+
+Querying a name in `authored_roles(plan).generated` raises
+`ContractValidationError`. Use [`prepare_generated`](@ref) to draw it.
+For a model with `a ~ Normal(0, 1)`, `mu = 2 * a` and `y ~ Normal(mu, 1)`,
+`mu` is generated on the unobserved `design`:
+`prepare_generated(design, (:mu,))((;), rng).mu` draws it. Observing `y`
+makes `mu` a function of the fitted parameter `a`: with
+`fit = design | (; y = 1.0)`,
+`prepare_query(build_kernel(fit), fit, (:mu,))([0.5])` returns `1.0`.
 """
 function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}};
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
@@ -419,26 +498,48 @@ end
 # are the values each call gives (`have`), after `u` and the integer state.
 function _prepare_wants(built, plan::StructuralPlan, want;
         on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing,
-        given = (), extra = (;))
+        given = (), score_weights = (;))
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    built = _query_build(_alias_build(built, plan), plan, inputs)
+    # Composition creates a new graph. Resolve frozen aliases and check for
+    # edits while the original graph still identifies the caller's build.
+    built = _alias_build(built, plan)
+    built = isempty(score_weights) ? _query_build(built, plan, inputs) :
+        merge(built, (; spec = _score_spec(built.spec)))
     _refuse_integer_conditional_values(plan, built.spec, want)
-    boundary = (_query_have(plan)..., keys(extra)...)
+    want isa Tuple && _refuse_generated_values(plan, built.spec, want)
+    boundary = (_query_have(plan)..., keys(score_weights)...)
     given = _given_values("[query]", built.spec, _boundary_names(boundary), given)
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
-        on_error, exemplars, given, extra)
+        on_error, exemplars, given, extra = score_weights)
     # World-age barrier: `built.spec` holds closures eval'd at build time
     # (newer than any already-compiled caller), so partial evaluation must
     # run at the latest world. Same barrier guards every call below.
     have = (boundary..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
-            want, bound = merge(_query_bound(plan), extra), on_error, exemplars,
+            want, bound = merge(_query_bound(plan), score_weights), on_error, exemplars,
             _nonallocating = nonallocating)
     end
+end
+
+# Consult the binding's public names (including submodel paths) only on a
+# missing port. Leave the first unknown name to the kernel's usual diagnostic.
+function _refuse_generated_values(plan, spec, names)
+    src = plan.draw_source
+    (src === nothing || isempty(src.generated)) && return nothing
+    for name in names
+        haskey(spec.ports, name) && continue
+        name in authored_roles(plan).generated || return nothing
+        throw(ContractValidationError(
+            "[query] `$name` is a generated quantity for this binding. " *
+            "Sampler coordinates alone do not determine it. " *
+            "Use `prepare_generated(plan, $(repr((name,))))(draw, rng)` " *
+            "with a parameter draw and a random number generator."))
+    end
+    return nothing
 end
 
 # Elimination moves dependent definitions into the state loop. These no
@@ -492,7 +593,10 @@ function _check_built_program(built, plan::StructuralPlan)
     # Base's `hasproperty` spelled out, so a package adding a `hasproperty`
     # method does not invalidate this untyped call (snag downstream-workl-75f8cba4).
     :program in propertynames(built) || return nothing
-    _checked_program(plan, built.program) && return nothing
+    # A locally supplied child can be edited without changing the plan.
+    children = plan.draw_source !== nothing &&
+        any(x -> x isa KernelSpec, values(plan.draw_source.bindings))
+    !children && _checked_program(plan, built.program) && return nothing
     # Generating reads the model's own bindings (its helper functions and
     # laws), which can be newer than the caller: a caller that evaluates a
     # model and prepares it in one function. `build_kernel` generates behind
@@ -656,6 +760,11 @@ or an optimizer: it implements `dimension`, `capabilities`
 which returns a fresh gradient vector on every call. Give each concurrent
 chain its own query; a `deepcopy` is an independent query.
 
+A query prepared with `backend = nothing` holds the density alone (`q.ad` is
+`nothing`): its capabilities are `LogDensityOrder{0}`, with `dimension` and
+`logdensity` as above, and a call that asks it for a gradient throws an
+`ArgumentError`.
+
 A point where a numerical method cannot evaluate the model is outside the
 target's support (`ReactiveKernels.NumericalFailure`): an ODE its solver cannot
 integrate there (`ReactiveKernels.ODESolveFailure`), or an `MvNormal` or
@@ -779,13 +888,27 @@ operations that evaluation does not reach, including those after a throw (an
 ODE that does not integrate at `u0`, say), allocate on every gradient call,
 with unchanged values and gradients. A density that throws at `u0` is prepared
 anyway, with a warning naming the error; prepare at a point where the model
-evaluates, such as a start point, for every buffer to be reused. `backend` is any
-`DifferentiationInterface.AbstractADType` (e.g. `AutoEnzyme` reverse mode).
+evaluates, such as a start point, for every buffer to be reused. `backend` is a
+`DifferentiationInterface.AbstractADType` that calls the program with `Float64`
+points: `AutoEnzyme(; mode = Enzyme.Reverse)` for sampling. To check its gradient
+independently, prepare a second query with `AutoEnzyme(; mode = Enzyme.Forward)`
+or a finite-difference backend such as `AutoFiniteDifferences`. A backend that
+calls the program with numbers of its own, such as dual or tracked numbers,
+cannot run it, because a generated program computes in `Float64`: preparation
+refuses it with an `ArgumentError`.
 `on_error` is forwarded to [`prepare_query`](@ref). The backend's package
 must be loaded in the calling session (`using Enzyme` for `AutoEnzyme`);
 the backend value alone does not load
 DifferentiationInterface's backend extension, and preparation without it
 fails loudly naming the missing `using`.
+
+`backend = nothing` prepares the density alone, for a gradient-free sampler, a
+check at a fixed point or a density benchmark: no AD package is needed and no
+gradient is prepared or compiled. The keyword stays required, so a gradient is
+never left out by omission. `retain`, `warm = true` and
+`native_forward_batch = true` describe the gradient and are refused without
+one. `nonallocating = :auto` then depends on the program alone (the last two
+cases of the list below).
 
 `progress` takes a Treebars node, on which the preparation shows two phases,
 "prepare the density program" and "prepare its gradient"; ReactiveKernels'
@@ -823,8 +946,8 @@ unless the request needs the ordinary sampler:
 - `retain`: ReactiveKernels does not build retained outputs over a
   non-allocating kernel yet;
 - `native_forward_batch = true`: forward batching does not apply;
-- a backend other than reverse-mode `AutoEnzyme`: a dual-number backend cannot
-  run the non-allocating gradient;
+- a backend other than reverse-mode `AutoEnzyme`, such as forward mode or
+  finite differences;
 - a program with a multi-output recipe (a destructuring assignment), which a
   non-allocating kernel does not take;
 - a program whose plates run as matrix products (ReactiveKernels' batched
@@ -886,10 +1009,12 @@ end
 function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real},
         choice, nonallocating::Bool; backend, on_error, retain::Tuple, warm::Bool,
         native_forward_batch::Bool, discrete, progress)
+    _check_gradient_backend(:prepare_sampler, backend)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
     u = Vector{Float64}(u0)
+    backend === nothing && _check_density_only(retain, warm, native_forward_batch)
     discrete = _query_integer_state(plan, layout, discrete)
     exemplar = (u, _discrete_args(discrete)...)
     # `:auto` takes the non-allocating program wherever the checks below would
@@ -897,6 +1022,15 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     # more of the ordinary program than that decision needs: nothing runs it.
     selection = choice === :auto && nonallocating ?
         ReactiveKernels._NonallocatingSelection(_sampler_selects_nonallocating) : nothing
+    if backend === nothing
+        return Treebars.@progress_scope progress begin
+            Treebars.@progress "prepare the density program"
+            kern, _, may_fail, _ = _sampler_programs(built, plan, exemplar, discrete,
+                selection, choice, nonallocating, retain, native_forward_batch,
+                backend, on_error)
+            _sampler_query(kern, nothing, layout, discrete, may_fail)
+        end
+    end
     # `progress` (a Treebars node, or `nothing` to record nothing) shows the
     # two phases below; ReactiveKernels' `prepare_ad` shows its own phases,
     # the native compile among them, under the second.
@@ -910,6 +1044,21 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
             active = :unconstrained, warm, keywords..., _progress_keyword(__progress__)...)
         _sampler_query(kern, prep, layout, discrete, may_fail)
     end
+end
+
+# For the preparations that prepare a sampler and go on to use its gradient.
+_require_backend(backend, caller) = backend === nothing && throw(ArgumentError(
+    "$caller needs the gradient of the density; pass an AD backend such as " *
+    "`AutoEnzyme(; mode = Enzyme.Reverse)` instead of `backend = nothing`"))
+
+# The options of `prepare_sampler` that describe its gradient.
+function _check_density_only(retain::Tuple, warm::Bool, native_forward_batch::Bool)
+    option = !isempty(retain) ? "retain = $(repr(retain))" :
+        warm ? "warm = true" :
+        native_forward_batch ? "native_forward_batch = true" : return nothing
+    throw(ArgumentError("prepare_sampler: `$option` describes the gradient, and " *
+        "`backend = nothing` prepares none; pass an AD backend such as " *
+        "`AutoEnzyme(; mode = Enzyme.Reverse)`, or drop the option"))
 end
 
 # The sampler's density program, the program its gradient differentiates,
@@ -971,8 +1120,9 @@ function _sampler_nonallocating(choice::Symbol, backend, retain::Tuple,
                                 forward_batch::Bool)
     choice === :auto || throw(ArgumentError(
         "`nonallocating` must be `true`, `false` or `:auto`; got $(repr(choice))"))
+    # Without a backend there is no gradient to run: the program alone decides.
     isempty(retain) && !forward_batch &&
-        ReactiveKernels._nonallocating_ad_default(backend)
+        (backend === nothing || ReactiveKernels._nonallocating_ad_default(backend))
 end
 
 # Whether a program factors a covariance: a recipe, in any plate or scan body,
@@ -1063,6 +1213,11 @@ sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVecto
 @inline _sampler_value_and_gradient!(q::SamplerQuery, g, u) =
     _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
         _latest_value(_sampler_gradient!, getfield(q, :cell), g, u)
+_sampler_gradient!(::Union{SamplerQuery{<:Any,Nothing},_SamplerCell{<:Any,Nothing}}, g, u) =
+    _no_sampler_gradient()
+@noinline _no_sampler_gradient() = throw(ArgumentError(
+    "this sampler query was prepared with `backend = nothing` and has no gradient; " *
+    "prepare it with an AD backend such as `AutoEnzyme(; mode = Enzyme.Reverse)`"))
 # A declared return type avoids dynamically dispatching `convert` when an
 # uninferred AD value is already Float64, while preserving conversion of other
 # real values just as assignment to `query.value` does on the latest path.
@@ -1126,6 +1281,7 @@ function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector
     v = u isa Vector{Float64} ? u : Vector{Float64}(u)
     return Base.invokelatest(_sampler_retained!, getfield(q, :cell), g, v)
 end
+_sampler_retained!(::_SamplerCell{<:Any,Nothing}, g, u) = _no_sampler_gradient()
 _sampler_retained!(q::_SamplerCell, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
 
 """
@@ -1202,6 +1358,7 @@ function prepare_query(built, plan::StructuralPlan, target::_IndexedValue;
     plan = _fixed_integer_query(plan, built.layout, discrete)
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, target.name)
+    _refuse_generated_values(plan, built.spec, (target.name,))
     selected = collect(Int, coordinates)
     _check_compact_cell_indices(base, selected, selected, built.layout.total)
     slots = _fixed_cell_slots(length(base), selected)
@@ -1229,6 +1386,7 @@ current row. The result has one entry per selected coordinate, in order.
 """
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         target::_IndexedValue, backend, exemplars...; progress = nothing, kwargs...)
+    _check_gradient_backend(:prepare_query_ad, backend)
     length(exemplars) >= 2 || throw(ArgumentError(
         "indexed_value derivative preparation requires an active vector and row index"))
     Treebars.@progress_scope progress begin
@@ -1284,6 +1442,7 @@ factor selections shows one child per selection under a counter.
 function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         preset::Union{Symbol,Tuple{Vararg{Symbol}},NamedTuple}, backend, exemplars...;
         on_error = nothing, discrete = nothing, progress = nothing)
+    _check_gradient_backend(:prepare_query_ad, backend)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     isempty(exemplars) && throw(ContractValidationError(
@@ -1611,6 +1770,7 @@ as for [`prepare_sampler`](@ref). `locality` is passed to
 function prepare_cell_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; backend, on_error = nothing, locality = nothing,
         discrete = nothing)
+    _check_gradient_backend(:prepare_cell_sampler, backend)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
@@ -1837,6 +1997,7 @@ coordinate, mapping each to its position in the selection.
 function prepare_compact_cell_sampler(built, plan::StructuralPlan, observations,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int};
         backend, on_error = nothing, locality = nothing, discrete = nothing)
+    _check_gradient_backend(:prepare_compact_cell_sampler, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     c = _prepare_compact_cell(:prepare_compact_cell_sampler, built, plan, observations,
@@ -1978,6 +2139,7 @@ reuse the fixed point without checking all shared coordinates per cell.
 function prepare_compact_cell_ad(prepare_operator, built, plan::StructuralPlan, observations,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int}, backend, exemplars...;
         on_error = nothing, locality = nothing, partitioned = (), discrete = nothing)
+    _check_gradient_backend(:prepare_compact_cell_ad, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     isempty(_query_partition_rule(plan, built.layout, partitioned, nothing)) ||
@@ -2765,6 +2927,7 @@ time costs one whole pullback per unit;
 function prepare_partition_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; by, backend, compact::Bool = true, partitioned = (),
         locality = :error, on_error = nothing, discrete = nothing)
+    _check_gradient_backend(:prepare_partition_sampler, backend)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     layout = built.layout::LayoutTable

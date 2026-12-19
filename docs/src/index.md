@@ -66,6 +66,17 @@ Pass `target` to a sampler that supports the first-order LogDensityProblems
 interface. Choose a packed point `u` where the model evaluates so that
 preparation can allocate reusable buffers.
 
+A gradient-free sampler or a density benchmark needs no differentiation
+backend. Pass `backend = nothing` to get a target with `dimension` and
+`logdensity` only. Preparation then compiles no gradient.
+
+```@example start
+value_only = prepare_sampler(built, bound, u; backend = nothing)
+@assert LogDensityProblems.capabilities(value_only) == LogDensityProblems.LogDensityOrder{0}() # hide
+@assert LogDensityProblems.logdensity(value_only, u) ≈ value # hide
+LogDensityProblems.logdensity(value_only, u)
+```
+
 The [probabilistic-graph guide](rkppl.md) explains declarations, binding,
 coordinates and queries. ReactiveKernelsPPL prepares densities; it does not
 choose an inference method for you.

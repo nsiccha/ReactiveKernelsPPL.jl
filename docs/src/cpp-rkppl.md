@@ -81,8 +81,9 @@ law `exp(u)`, and a simplex, `w ~ Dirichlet(alpha)` (ReactiveKernelsPPL
 (`simplex_constrain`, ReactiveKernelsPPL 0.1.377 and later). Each comes with
 its log Jacobian in `:sampler` and `:log_jacobian`. A point a Stan program
 samples therefore maps onto `unconstrained` by its coordinate names. A
-simplex's density calls `loggamma`, whose rules need the Boost headers
+simplex's data entry calls `loggamma` and needs the Boost headers
 ([C++ source](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp)).
+The density takes the prepared terms.
 
 An ordered vector, `c ~ Ordered(Normal(0, 2), n)` (ReactiveKernelsPPL 0.1.371
 and later), is Stan's ordered transform too: `c[1] = u[1]` and
@@ -106,18 +107,25 @@ other lengths are status 1. A location is filled from a number or a vector.
 An undotted constructor's argument that a kernel computes must be a number,
 as in Julia.
 
+## A joint latent per index
+
+From ReactiveKernelsPPL 0.2.78, a plate can draw
+[one simplex per index](cpp-rkppl-cells.md) with `theta[i] ~ Dirichlet(n, a)`,
+and from 0.2.80 [an array per index](cpp-rkppl-cells.md#An-array-per-index)
+and an observation inside its plate.
+
 ## The data entry
 
-What binding computes from the data alone, the model's data-only definitions
-such as `lnrm`, and each likelihood's data-only normalizer, such as
-`_ppl_lnorm_y_resp` (ReactiveKernelsPPL 0.1.385 and later), every other entry
-takes as input. The entry `want = :data` computes them in C++: call it once
-per data set, and pass its results to the entries that read the parameters.
-A model with neither has no data entry, and `want = :data` is refused.
-Positions the model computes from the data, such as `1:n` in `z[1:n]`, are
-among these values: the data entry returns each as the vector of its
-positions, as binding holds it, and the other entries take it so. A data
-entry that computes more than one value returns them in a record
+From RKPPL 0.2.61, [`ReactiveKernels.cpp_data_split`](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-data-split)
+finds the data-only work that feeds `:sampler`.
+Call `want = :data` once per data set and pass its outputs to the other
+entries as constant inputs. Along with binding-derived values such as
+`lnrm` and integer positions `1:n`, it prepares likelihood normalizers
+(`_ppl_lnorm_y_resp`), Dirichlet terms, group counts, and basis or index
+arrays computed inside submodels and called kernels. Regenerate headers and
+bindings together when upgrading, as these fields follow graph order.
+A model with nothing to prepare refuses `want = :data`.
+Multiple prepared values return in a record
 ([Aggregate C records](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-aggregate)).
 
 ## Gradients
@@ -131,28 +139,30 @@ with_gradient = cpp_source(built, bound; name = :log_density, gradient = :uncons
 print(cpp_header(with_gradient))
 ```
 
-`log_density_gradient` takes the inputs of `log_density`, writes the value,
-and writes the derivative of the value with respect to `unconstrained` into a
-buffer of its length. It returns the value entry's status; on a nonzero status,
-such as status 2 for a point of the wrong length, the value is unchanged and
-the derivative is zero. The data, and what the data entry computes from them,
-stay constant, so naming one of them in `gradient`, or asking the data entry
-for a gradient, is refused. The entry needs `runtime = :portable` and one
-scalar `want`, such as `:sampler` or `:prior`. A matrix the data entry
-computes, such as a basis that a parameter vector multiplies, makes the
-entries take their inputs as a record; the gradient entry then takes that
-record too (ReactiveKernels 0.1.564 and later).
+`log_density_gradient` takes the same inputs as `log_density` and returns
+the same status. It writes the value and one derivative per element of
+`unconstrained`. A nonzero status (such as 2 for a wrong length) leaves the
+value unchanged and zeros the gradient. Use `runtime = :portable` and one
+scalar `want` such as `:sampler` or `:prior`. Data and derived data stay
+constant. Neither can appear in `gradient`, and the data entry has no
+gradient. If the data entry computes a matrix, the value and gradient
+entries take the same input record (ReactiveKernels 0.1.564 and later).
 
-ReactiveKernels writes no derivative here: static Enzyme differentiates the
-entry's own code, so the source compiles only with the Enzyme plugin
-(`clang++ -S -emit-llvm`, then `opt` with the plugin and
-`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`), libEnzyme `d446e665` or later. An entry
-that allocates an array and fills it in a loop, as `eta` above, can need
-`cb5597b1` or later at `-O2`. Since ReactiveKernels 0.1.578, which emits
-each called body as a function, an entry needs three more Enzyme fixes;
-[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient) names them and says when.
-ReactiveKernelsPPL's `test_cpp_source.jl` compiles this model's entry, and a
-law chosen by a condition, and checks both against native Enzyme gradients.
+For `y .~ Normal.(0, s)` with a shared `s = exp.(a)` or `s = exp.((-).(a))`,
+use ReactiveKernels 0.2.29 or later with ReactiveKernelsDistributionKernels
+0.1.36 or later. The sampler uses the log scale directly. At a log scale of
+`-800`, for example, the reciprocal scale overflows but the log density at
+the mean stays finite. The range check needs no extra input.
+
+Static Enzyme differentiates the entry. Compile with `clang++ -S -emit-llvm`,
+then `opt` with the Enzyme plugin and
+`-passes=preserve-nvvm,enzyme,preserve-nvvm-end`. Use libEnzyme `105f4496`
+or later. Earlier builds can stop with `Mismatched activity` when an entry
+allocates an array and has a parameter with two finite bounds.
+[C++ gradient entries](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-gradient)
+gives the minimum for other entries.
+`test_cpp_source.jl` compares the compiled gradients for this model,
+conditional laws and both log scales with native Enzyme.
 
 ## R and WebAssembly bindings
 
@@ -193,11 +203,10 @@ native evaluation.
 ## The entries in Julia
 
 `entry_data(plan)` is a binding's data as the entries take them, one named
-tuple in the order `cpp_header` declares them after `unconstrained`, with what
-binding computed and the normalizers last; `derived = false` leaves those out
-(ReactiveKernelsPPL 0.1.380 and later). `entry_kernel(built, plan; want)` is
-the cut `cpp_entry` translates, as a kernel of `unconstrained` and that
-record:
+tuple in `cpp_header`'s order after `unconstrained`, with prepared values last.
+Use `entry_data(built, plan)` to reuse a build or `derived = false` to get
+only raw data without building. `entry_kernel(built, plan; want)` is the cut
+`cpp_entry` translates, as a kernel of `unconstrained` and that record.
 
 ```@example cppppl
 data = entry_data(bound)
@@ -218,8 +227,8 @@ kernel's inputs as the fields of one record.
 
 ## What is not translated yet
 
-Each of these refuses with a `ContractValidationError` or a `CppEmissionError`
-that names it: integer parameters, a response with missing entries, and a
-definition whose computation reads a function with no C++ translation. ReactiveKernelsPPL gives its own operations C++
-translations, as it gives them JAX ones, and adds a missing one when a model
-needs it.
+Integer parameters, responses with missing entries and functions without C++
+translations raise a `ContractValidationError` or `CppEmissionError` naming the
+unsupported operation. See [plate limitations](cpp-rkppl-cells.md#Limitations)
+for cell latents and observations. ReactiveKernelsPPL supplies the C++
+translations for its own operations, as it does for JAX.

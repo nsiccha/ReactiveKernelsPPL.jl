@@ -566,6 +566,55 @@ end
     @test specs[1] !== specs[2] && specs[2] !== specs[3]
 end
 
+# The package's own kernels are code. A model whose program calls one, such as
+# the simplex or the ordered transform, keeps its owner's build, which records
+# the kernel's binding and revision (`_build_library_kernel!`).
+@testset "a model whose program calls a package kernel keeps its build" begin
+    PPL = ReactiveKernelsPPL
+    vector = @rkppl begin
+        w ~ Dirichlet(alpha)
+        y .~ Normal.(sum(w .* x), 1.0)
+    end
+    cells = @rkppl begin
+        @plate for i in eachindex(y)
+            w[i] ~ Dirichlet(alpha[i])
+            y[i] ~ Normal(w[i][1], 1)
+        end
+    end
+    ordered = @rkppl begin
+        c ~ Ordered(Normal(0, 2), n)
+        y .~ Normal.(sum(c) + 0.5, 1.0)
+    end
+    cases = (
+        (vector, 2, k -> vector(; alpha = fill(1.5, 3), x = [1.0, 2.0, 3.0]) | (; y = [0.1k, 0.2])),
+        (cells, 4, k -> cells(; alpha = [fill(1.5, 2), fill(0.7, 4)]) | (; y = [0.1k, 0.2])),
+        (ordered, 3, k -> ordered(; n = 3) | (; y = [0.1k, 0.2])),
+    )
+    for (model, n, binding) in cases
+        first_build = PPL._build_kernel_private(binding(1))
+        entry = model.builds.entry
+        @test entry !== nothing
+        kernels = [p for p in entry.globals if last(p) isa PPL._StagedKernel]
+        @test !isempty(kernels)
+        plan = binding(2)
+        rebound = PPL._build_kernel_private(plan)
+        @test model.builds.entry === entry
+        @test rebound.spec === first_build.spec
+        # The kept build reads the new binding's data.
+        u = fill(0.2, n)
+        own = prepare_query(_rp_fresh_build(plan), plan, :sampler)
+        @test Base.invokelatest(prepare_query(rebound, plan, :sampler), u) ≈
+              Base.invokelatest(own, u)
+
+        # A build recorded at another revision of the kernel is made again.
+        (ref, recorded) = first(kernels)
+        entry.globals[ref] = PPL._StagedKernel(recorded.binding, nothing)
+        renewed = PPL._build_kernel_private(binding(3))
+        @test model.builds.entry !== entry
+        @test renewed.spec !== first_build.spec
+    end
+end
+
 # One-call `prepare_sampler(plan, initial; …)` and `entry_data(plan)` never
 # return the build, so they prepare on the model owner's spec directly without
 # `rename`/`deepcopy` or stamping `public_graphs`, while leaving public
@@ -682,9 +731,10 @@ end
     end
     p1 = poiss(; x = [0.1, -0.2, 0.3]) | (; y = [1, 3, 2])
     p2 = poiss(; x = [-0.4, 0.5, 0.0, 0.2]) | (; y = [0, 4, 1, 2])
-    @test PPL._emits_normalizer(p1)
     d1 = PPL.entry_data(p1)
     d2 = PPL.entry_data(p2)
+    @test haskey(d1, :_ppl_lnorm_y_resp)
+    @test haskey(d2, :_ppl_lnorm_y_resp)
     @test poiss.builds.entry !== nothing
     @test isempty(poiss.builds.entry.public_graphs)
     @test poiss.builds.entry.spec.graph.version == poiss.builds.entry.version

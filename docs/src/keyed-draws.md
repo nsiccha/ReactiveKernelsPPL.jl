@@ -1,0 +1,116 @@
+# Keyed draws
+
+`prepare_generated(bound, names; keyed = true)` draws the `Normal` sites
+that `names` read inside the RK program, with ReactiveKernels'
+counter-based random numbers, instead of from a Julia RNG. The query then
+batches over posterior draws, and its C++ entry draws the same values.
+
+Call `q(u, keys, position)`. `keyed_sites(q)` lists the keys `keys` must
+hold. A site takes one `Int64` key. A site directly inside one `@plate`
+takes a vector of keys, one per member, indexed by the plate's index.
+`position` is the `Int64` number of the posterior draw. Entry `j` of a
+site, in column-major order, is `location + scale * random_normal(k, j - 1)`
+with `k = random_fold(key, position)`. A draw is therefore a pure function
+of its key, its position and its entry. A member's draws depend on its own
+key alone, so another member's size does not move them, and positions can
+be split into chunks or reordered.
+
+```@example keyed
+using ReactiveKernelsPPL, ReactiveKernels, Distributions
+model = @rkppl begin
+    mu ~ Normal(0, 5)
+    sigma ~ Exponential(1)
+    y .~ Normal.(mu, sigma)
+    @plate for i in 1:n
+        yrep[i] ~ Normal(mu, sigma)
+    end
+    ahead ~ Normal(mu, sigma)
+end
+fit = model(; n = 2) | (; y = [0.3, 1.1, 0.8])
+q = prepare_generated(fit, (:yrep, :ahead); keyed = true)
+keyed_sites(q)
+```
+
+```@example keyed
+built = build_kernel(fit)
+u = unconstrain(built.layout, (; mu = 0.5, sigma = 0.4))
+keys = (; yrep = [101, 102], ahead = 7)
+draw = q(u, keys, 3)
+@assert draw.ahead == 0.5 + 0.4 * random_normal(random_fold(7, 3), 0)
+@assert q(hcat(u, u), keys, [3, 4]).ahead[1] == draw.ahead
+draw
+```
+
+`q(U, keys, positions)` takes one column of `U` and one entry of
+`positions` per draw and gives every value an extra trailing axis.
+
+## Rows of a correlated block
+
+An `eachrow` block of `MvNormalCholesky` rows takes one key per row, and
+`keyed_sites(q)` lists it as `:rows`. Row `i` is
+`location + F * random_normals(random_fold(key_i, position), 0, k)`, so it
+depends on its own key alone. A broadcast law
+`MvNormalCholesky.(eachrow(M), Ref(F))` takes row `i`'s location from row
+`i` of `M`.
+
+With `retained = (:b,)`, each call can keep part of the rows, as
+[`RetainedRows`](@ref ReactiveKernelsPPL.RetainedRows) does in the RNG form.
+Row `i` keeps `values[rows[i], columns]` exactly. Its other columns are drawn
+from their Gaussian law given those, with the standard normals at the first
+counters of its key. A `missing` row is drawn whole.
+
+```@example keyed
+rows = @rkppl begin
+    mu[1:2] .~ Normal.(0, 1)
+    y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
+    eachrow(b[1:n, 1:2]) .~ MvNormalCholesky(mu, F)
+end
+F = [1.0 0.0; 0.6 0.8]
+fitted = rows(; n = 3, x = [0.0, 1.0, 2.0], F) | (; y = [0.3, 1.1, 2.2])
+qb = prepare_generated(fitted, (:b,); keyed = true, retained = (:b,))
+bfit = [0.4 -0.5; -1.0 0.3; 1.2 0.8]
+kept = ReactiveKernelsPPL.RetainedRows(bfit, [1, 2, missing], [1])
+ub = unconstrain(build_kernel(fitted).layout, (; mu = [0.1, 0.5]))
+b = qb(ub, (; b = [31, 32, 33]), 1; retained = (; b = kept)).b
+@assert b[1:2, 1] == bfit[1:2, 1]
+@assert b[3, :] == [0.1, 0.5] .+ F * random_normals(random_fold(33, 1), 0, 2)
+b
+```
+
+The batched call takes one `RetainedRows` for every draw, or a vector of
+them with one per column of `U`. Student-t rows need a keyed Gamma draw,
+so they are refused for now.
+
+## JAX
+
+`jax_source(q)` emits the same draws as a JAX module. `prepare_data(**raw)`
+prepares the data, and `generated(u, given..., **prepared)` returns a dict
+of the draws. `given` holds what the C++ entry takes after its data: the
+keys in `keyed_sites` order, the retained values, rows and columns, and the
+position. `INPUTS` names them, and `KEYED_SITES` lists the sites. The draws
+equal the native query's to rounding:
+
+```@example keyed
+lines = split(string(jax_source(qb)), '\n')
+print(join(filter(startswith(r"INPUTS|KEYED_SITES"), lines), "\n"))
+```
+
+JAX draws only at static lengths: an input's length, a literal or what
+`prepare_data` computes from the data. A draw whose length the program
+computes at run time, such as from a parameter, has no JAX translation.
+`jax_source(q)` refuses it and names the site; the native query and
+`cpp_source(q)` still draw it.
+
+## C++ and limits
+
+`cpp_source(q; name)` and `cpp_entry(q; name)` give the C++ entry.
+It takes `unconstrained`, the data and the values the data entry prepares,
+as `cpp_source(built, bound)` does (see `entry_data(q)`). Then it takes the
+keys in `keyed_sites` order, a vector with its length for a plate or rows
+site. Each retained site follows with its values, its row map (0 for a new
+row) and its columns, and the position comes last. Compile with
+`-ffp-contract=off` for the same digits as native Julia (RK's random
+draws); the rows' conditional law needs Eigen. Any other law is refused
+when the query is prepared, naming the site and its law. So is a site in a
+nested plate or a recurrence. A selection that reads no such site still
+prepares.

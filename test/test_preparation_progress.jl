@@ -55,6 +55,10 @@ has(text, label) = any(l -> occursin(label, l), lines(text))
         @test traced_value == value
         @test g == gp
     end
+    # Without a backend there is one phase: no gradient is prepared.
+    _, text = traced(p -> prepare_sampler(built, plan, u; backend = nothing, progress = p))
+    @test has(text, "prepare the density program")
+    @test !has(text, "prepare its gradient")
     # The form that takes the bound plan and its initial values builds the
     # graph itself and passes `progress` to the same preparation.
     sampler, text = traced(p -> prepare_sampler(plan, (; mu = 0.2, sigma = 0.9);

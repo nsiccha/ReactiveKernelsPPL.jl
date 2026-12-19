@@ -106,6 +106,9 @@ end
     badframe = prepare_smc(f.built,f.plan,[0.0]; backend=BACKEND,
         model_id="another-frame",binding_id="six")
     @test_throws ArgumentError update_smc(batch,badframe)
+    # refused: SMC moves particles with the target's gradient.
+    @test_throws "prepare_smc needs the gradient" prepare_smc(f.built,f.plan,[0.0];
+        backend=nothing, model_id="gaussian-v1",binding_id="six")
     changed = target_for(quote
         mu ~ Normal(0, 2)
         y .~ Normal.(mu, 1)

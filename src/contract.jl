@@ -949,15 +949,17 @@ ArrayParameter(name::ParamName, family::Symbol, args::NamedTuple,
 One scalar temporary (slice 1): `expr` may reference scalar names and
 whole-column reductions only. Row-varying (elementwise) assignments fail
 closed emitter-side with "precompute the column". A bare `Symbol` aliases
-another scalar name; a bare `Real` is a folded literal.
+another scalar name; a bare `Real` is a folded literal. A bare module or
+captured binding (`Tools.offset` as a `GlobalRef`, or a `_CapturedRef`) is
+that binding's whole value, as the same reference is inside an `Expr`.
 """
 struct AssignmentSpec
     name::Symbol
-    expr::Union{Expr,Symbol,Real}
+    expr::Union{Expr,Symbol,Real,_SourceRef}
     label::Symbol
 end
 """Provenance defaults to the assignment's own name."""
-AssignmentSpec(name::Symbol, expr::Union{Expr,Symbol,Real}) =
+AssignmentSpec(name::Symbol, expr::Union{Expr,Symbol,Real,_SourceRef}) =
     AssignmentSpec(name, expr, name)
 
 """
@@ -1229,8 +1231,15 @@ end
 # can reuse both the iteration variable and every local name.
 const _PlateDataLocals = Vector{Pair{Expr,Dict{Symbol,Symbol}}}
 
-# The expanded author program is used by shape checks and native random queries. Density
-# planning, row counts and the numerical build cache do not read this field.
+# Model names are Symbols. A cell local also carries its plate's id.
+# Keep both key types visible so that adding a comparison between a Symbol
+# and an unrelated type cannot invalidate activity analysis.
+const _ActivityKey = Union{Symbol,Tuple{Int,Symbol}}
+const _GeneratedReaders = Dict{_ActivityKey,Vector{Vector{_ActivityKey}}}
+
+# Shape checks, native random queries and source export read the expanded
+# program. Density planning, row counts and the numerical build cache do not
+# read this field.
 struct _DrawSource
     model::Expr
     mod::Module
@@ -1241,6 +1250,9 @@ struct _DrawSource
     # in statement order, and those of them a `~` draws (`_draw_source`).
     generated::Vector{Symbol}
     generated_sites::Vector{Symbol}
+    # Each generated name (including plate locals) maps to the output lists
+    # of the statements that read it. All inputs share a statement's list.
+    generated_readers::_GeneratedReaders
     # The program a draw runs: `model`, with each restriction whose mass is a
     # constant as its normalized law.
     draws::Expr
@@ -1248,7 +1260,19 @@ struct _DrawSource
     # the definitions that none reaches and that read no draw.
     fitted::Vector{Symbol}
     unreached::Vector{Symbol}
+    # Model-level changes to call locals are in the expanded program, but
+    # not in the original call definitions used to reconstruct Wren code.
+    scoped_edits::Vector{Union{Symbol,Expr}}
+    bindings::Dict{Symbol,Any}
+    # Lowers the same model again as the call that made this plan did, or
+    # `nothing`: a keyed generated query lowers its draws into the graph
+    # (`_with_keyed_lowering`).
+    relower::Any
 end
+_DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings) =
+    _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings, nothing)
 
 """
     StructuralPlan(responses, predictors, population_priors, parameters,
@@ -1293,10 +1317,10 @@ index under that name.
 cell latent with a caller-owned joint geometry (`c[i] ~ F(…)`) to its
 `CellGeometry`; draws show it as one
 constrained value per index under the authored name.
-`number_arguments` names the data an undotted constructor under `.~` reads
-as an argument (`x[1:n] .~ Normal(m, s)` with data `m`): the constructor is
-one distribution, so each binding requires a number there and raises the
-paired message, which names the dotted constructor, for an array.
+`number_arguments` names data each binding must check for a number, paired
+with the diagnostic for an array. This includes arguments of an undotted
+constructor under `.~` (`x[1:n] .~ Normal(m, s)` with data `m`) and computed
+data read bare as a scalar in a vectorized plate cell.
 """
 struct StructuralPlan
     responses::Vector{LikelihoodSpec}
@@ -1724,9 +1748,29 @@ end
 # inside the definition's own answer (a cycle, which planning refuses
 # elsewhere) counts as `false`.
 function _definition_answer!(answer, known::Dict{K,Bool}, name::K) where {K}
+    # Recursive inference in _composed_trigger can widen the table to Dict
+    # even with a Symbol key. Each walk caches exactly its key type.
+    known = known::Dict{typeof(name),Bool}
     haskey(known, name) && return known[name]
     known[name] = false
     return known[name] = answer()::Bool
+end
+
+# The answers such a walk starts from. The checks of a finished plan ask about
+# each part of each definition, so while its analyses are cached every
+# definition is settled once for all of them (`settle(name, known)`, with the
+# column facet `columns` the rule reads). The table is complete and shared:
+# the walk must add nothing to it, so it answers a name that is no definition
+# without recording it. Elsewhere a walk starts from none.
+function _settled_assignments(settle, plan::StructuralPlan, tag::Tuple; columns::Symbol,
+        derived::Bool = false)
+    _structural_enabled() || return Dict{Symbol,Bool}()
+    return _structural(plan, tag; columns, fresh = false) do
+        known = Dict{Symbol,Bool}()
+        foreach(a -> settle(a.name, known), plan.assignments)
+        derived && foreach(d -> settle(d.name, known), plan.derived)
+        known
+    end::Dict{Symbol,Bool}
 end
 
 """Find a design matrix by name, or `nothing`."""
@@ -1757,7 +1801,7 @@ _matrix_element_addressees(m::DesignMatrix) =
 
 """Bound plans carry columns or a resolved observation-free execution size.
 [`bind_data`](@ref) also binds prior-only programs with no input columns."""
-isbound(plan::StructuralPlan) = !isempty(plan.columns) ||
+isbound(plan::StructuralPlan) = !isempty(_column_names(plan)) ||
     (plan.n_obs > 0 && !_has_observation_axis(plan))
 
 """Canonical likelihood links, retained for family vocabulary and stable routes.
@@ -2481,6 +2525,19 @@ function _indexed_operand_axes(plan::StructuralPlan, r::LikelihoodSpec, col, des
     return (Base.OneTo(length(indices)),)
 end
 
+# A one-based vector's own axis selects it unchanged, even after rebinding
+# at another length. Here _selected_cell_value keeps the latent predictor's
+# gather so the loop and declared array lower to the same reduction and
+# agree draw for draw in Gibbs. Fusing the cell read can change rounding.
+function _full_vector_axis(plan, r)
+    Meta.isexpr(r.range, :ref, 2) || return false
+    y = get(plan.columns, r.response, nothing)
+    y isa AbstractVector && axes(y, 1) isa Base.OneTo || return false
+    index = r.range.args[2]
+    return index === :(:) || index == Expr(:call, :eachindex, r.response) ||
+        index == Expr(:call, :axes, r.response, 1)
+end
+
 # A selected plate result already holds values in the authored index order.
 # Its positions must not be indexed a second time by the original indices.
 # A predictor over one such column keeps that order under any link: the link
@@ -2501,7 +2558,11 @@ function _selected_cell_value(plan::StructuralPlan, r::LikelihoodSpec, value::Sy
     p = plan.predictors[i]
     length(p.terms) == 1 || return false
     term = only(p.terms)
-    source = term.kind === OffsetTerm && length(term.columns) == 1 ? only(term.columns) :
+    term.kind === LatentTerm && _full_vector_axis(plan, r) && return false
+    # A latent selected over the plate's range (`z[i]` with `z` over `2:4`)
+    # reads its entries in the range's order, as an offset column does.
+    source = term.kind in (OffsetTerm, LatentTerm) && length(term.columns) == 1 ?
+        only(term.columns) :
         term.kind === ComposedTerm && term.options.tree isa Symbol ? term.options.tree :
         nothing
     return source !== nothing && _selected_cell_definition(plan, r, source)
@@ -2546,9 +2607,10 @@ function _response_observed_mask(plan, r)
     return mask[indices, r.range.args[3:end]...]
 end
 
-_has_observed_response(plan, r) =
+_has_observed_response(plan, r) = _data_fact(plan) do plan
     !haskey(plan.columns, _observed_mask_name(r.response)) ||
         any(plan.columns[_observed_mask_name(r.response)])
+end
 
 function _observed_selections(plan::StructuralPlan, columns::AbstractDict)
     gathers = _derived_exprs(plan)
@@ -3319,14 +3381,19 @@ _external_event_span(plan, p) =
 # only they read (`_emit_cell_values!`). Guard those producers at binding and
 # generation; public value definitions and latent prior arguments retain their
 # ordinary evaluation.
-function _observation_argument_presence(name, indices, plan, columns)
-    indices === nothing && return nothing
+# Whether lowering made the definition `name = ex` for an observation's
+# argument, so that the data may guard it: a question about the plan alone.
+function _is_observation_argument(name, ex, plan)
+    _selected_plate_indices(ex) === nothing && return false
     private(n) = Base.isgensym(n) && occursin("_rkppl_selected", String(n))
-    shared = _is_shared_observed_local(name)
     # Location extraction can retain the private argument as an OffsetTerm
     # reading a synthetic column, instead of keeping its plate in the term.
-    shared || private(name) || any(p -> private(p.name) &&
-        any(t -> name in t.columns, p.terms), plan.predictors) || return nothing
+    return _is_shared_observed_local(name) || private(name) ||
+        any(p -> private(p.name) && any(t -> name in t.columns, p.terms), plan.predictors)
+end
+
+function _observation_argument_presence(name, indices, plan, columns)
+    shared = _is_shared_observed_local(name)
     # A cell local that only observation arguments read is skipped where all
     # of their observations are: an argument's plate reads the local whole,
     # so the observations are those of the arguments it feeds.
@@ -3364,6 +3431,7 @@ function _observation_argument_presence(name, indices, plan, columns)
 end
 
 function _guard_missing_observation_argument(name, ex, plan, columns)
+    _is_observation_argument(name, ex, plan) || return ex
     indices = _selected_plate_indices(ex)
     present = _observation_argument_presence(name, indices, plan, columns)
     present === nothing && return ex
@@ -3664,13 +3732,14 @@ end
 
 """Observation count of a response's full domain. Ordinary elementwise
 responses use broadcast cells; structured responses retain their row contract."""
-function _response_rows(plan::StructuralPlan, r::LikelihoodSpec)::Int
-    if !_uses_structured_observation_axes(plan) && haskey(plan.columns, r.response)
-        obs = _observation_axes(plan)
-        obs === nothing || return prod(length, obs.domains[r.label]::Tuple; init = 1)
+_response_rows(plan::StructuralPlan, r::LikelihoodSpec)::Int =
+    _data_fact(plan) do plan
+        if !_uses_structured_observation_axes(plan) && haskey(plan.columns, r.response)
+            obs = _observation_axes(plan)
+            obs === nothing || return prod(length, obs.domains[r.label]::Tuple; init = 1)
+        end
+        _structured_response_rows(plan, r)
     end
-    return _structured_response_rows(plan, r)
-end
 
 """Rows of a response's full observation axis; mi() packs only its observed
 entries, so its location's data establishes the full axis."""
@@ -3955,6 +4024,7 @@ function _validate_name_tables(plan::StructuralPlan)
         (mats, plates, "design-matrix names and plate parameters"),
         (mats, scanstates, "design-matrix names and scan states"),
         (mats, vectors, "design-matrix names and vector parameters"))
+        (isempty(l) || isempty(r)) && continue
         overlap = intersect(l, r)
         isempty(overlap) ||
             _fail(:plan, "names in both $what: $(join(overlap, ", "))")
@@ -3995,11 +4065,82 @@ _is_noncentered_scan(s::ScanSpec) =
     !(length(s.states) == 1 && all(f -> f.kind === :sample, s.setup) &&
         length(s.step) == 1 && only(s.step).kind === :sample && only(s.step).indexed)
 
-# A scan's trajectory length: a literal, a supplied integer value, or the
-# consuming response's rows for the historical unsupplied length-name form.
+# A scan's trajectory length: a literal, a supplied integer value, a bound the
+# model defines from values that are not data, or the consuming response's
+# rows for the historical unsupplied length-name form (which lowering refuses
+# since 0.2.0, `_check_scan_bounds_supplied`; a hand-built plan keeps it).
 _scan_length(plan::StructuralPlan, s::ScanSpec) =
     s.hi isa Int ? s.hi : haskey(plan.columns, s.hi) ?
-        _scan_bound_length(plan, s) : _value_rows(plan, first(s.states))
+        _scan_bound_length(plan, s) : _find_definition(plan, s.hi) === nothing ?
+        _value_rows(plan, first(s.states)) : _scan_defined_length(plan, s)
+
+# A bound the model defines from values that are not data, as `T = length(z)`
+# for a drawn `z[1:3]` or `2:length(w)` for a plate's `w`: Julia evaluates it
+# before the loop, and the declarations decide it without evaluating a sampled
+# value. `length` and `size` read the declared axes (`_value_axes`), integer
+# arithmetic combines them. A bound they do not decide (a drawn number, an
+# opaque call, the index functions of a value) gives the scan no fixed number
+# of steps: it is refused, where the response's rows were read before (a wrong
+# density whenever the two differ).
+function _scan_defined_length(plan::StructuralPlan, s::ScanSpec)
+    bound = _slot_value_label(plan, s.hi)
+    value = _static_scan_bound(plan, s.hi, Set{Symbol}(s.states))
+    value === nothing && _fail(s.label, "scan bound $bound is not decided by the " *
+        "bound data and the declared sizes of the arrays it measures (it reads a " *
+        "drawn value, or calls a function other than `length`, `size` and integer " *
+        "arithmetic), so the scan has no fixed number of steps. Bound the loop by " *
+        "data, by a literal, or by the `length` or `size` of a declared array")
+    value >= s.lo - 1 || _fail(s.label, "scan bound $bound must be an integer at " *
+        "least $(s.lo - 1), got $value")
+    return value
+end
+
+const _SCAN_BOUND_ARITHMETIC = (:+, :-, :*, :div, :÷, :min, :max)
+
+# The integer a scan bound's expression has, from literals, bound data,
+# definitions and the declared sizes of the values it measures; `nothing`
+# when these do not decide it. `seen` holds the scan's carried arrays and the
+# definitions being expanded.
+function _static_scan_bound(plan::StructuralPlan, ex, seen::Set{Symbol})
+    ex isa Integer && !(ex isa Bool) && return Int(ex)
+    if ex isa Symbol
+        ex in seen && return nothing
+        if haskey(plan.columns, ex)
+            v = plan.columns[ex]
+            return v isa Integer && !(v isa Bool) ? Int(v) : nothing
+        end
+        d = _find_definition(plan, ex)
+        return d === nothing ? nothing :
+            _static_scan_bound(plan, d.expr, push!(copy(seen), ex))
+    end
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    f = _base_callee(ex.args[1])
+    if f === :length && length(ex.args) == 2 || f === :size && length(ex.args) == 3
+        sizes = _static_value_sizes(plan, ex.args[2], seen)
+        sizes === nothing && return nothing
+        f === :length && return prod(sizes; init = 1)
+        k = _static_scan_bound(plan, ex.args[3], seen)
+        (k === nothing || k < 1) && return nothing
+        # Julia's `size(v, k)` is 1 beyond an array's rank.
+        return k <= length(sizes) ? sizes[k] : 1
+    end
+    f in _SCAN_BOUND_ARITHMETIC || return nothing
+    args = Int[]
+    for a in ex.args[2:end]
+        v = _static_scan_bound(plan, a, seen)
+        v === nothing && return nothing
+        push!(args, v)
+    end
+    return getfield(Base, f)(args...)
+end
+
+# The sizes the declarations and bound data give a value, or `nothing`.
+function _static_value_sizes(plan::StructuralPlan, v, seen::Set{Symbol})
+    shape = _value_axes(plan, v, copy(seen); data_axes = true)
+    shape === nothing && return nothing
+    all(d -> d isa Integer, shape) || return nothing
+    return Int[d for d in shape]
+end
 
 # A bound written as an expression (`2:length(y)`) is a generated definition
 # (`_named_scan_bounds`); the refusal names the expression.
@@ -4302,8 +4443,9 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     ex isa LineNumberNode && return nothing
     # A module constant (`LinearAlgebra.I`, functions as values) is a value,
     # never a plan name.
-    ex isa GlobalRef && return nothing
+    ex isa _SourceRef && return nothing
     _is_lazy_value(ex) && return _collect_lazy_refs!(refs, ex, plan, label, bound)
+    _is_comprehension(ex) && return _collect_opaque_refs!(refs, ex, plan, label, bound)
     _is_plate_column_expr(ex) &&
         return _collect_plate_column_refs!(refs, ex, plan, label, bound)
     _is_matrix_math(ex, plan) &&
@@ -4322,9 +4464,9 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
         # (A bound model-level data value — an assignment evaluated at
         # bind — is a column entry but no observation column.)
         # A raw whole-value input is a bound operand, not a graph node.
-        bound && haskey(plan.columns, ex) &&
+        bound && _has_column(plan, ex) &&
             ex in _bound_model_level_input_set(plan) && return nothing
-        bound && haskey(plan.columns, ex) &&
+        bound && _has_column(plan, ex) &&
             !any(a -> a.name === ex, plan.assignments) && _fail(
             label,
             "row-varying column $ex outside a reduction (derive it " *
@@ -4337,7 +4479,7 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
     head = ex.head
     if head === :call
         fn = ex.args[1]
-        if fn isa GlobalRef || _constructed_endpoint_head(fn)
+        if fn isa _SourceRef || _constructed_endpoint_head(fn)
             # Module functions and constructed endpoints take whole values.
             _collect_opaque_refs!(refs, ex, plan, label, bound)
             return nothing
@@ -4441,7 +4583,7 @@ function _linear_extent_ref(ex, plan)
     else
         return ex
     end
-    _is_array_param(plan, base) || base in _vector_value_names(plan) || return ex
+    _is_array_param(plan, base) || _symbol_in(base, _vector_value_names(plan)) || return ex
     return Expr(:ref, base, position)
 end
 
@@ -4488,6 +4630,10 @@ end
 # the condition selects runs. Like a module call's, its result is a value
 # whose shape lowering does not guess.
 _is_lazy_value(ex) = Meta.isexpr(ex, (:if, :elseif, :&&, :||))
+# A comprehension, typed or not, is Julia's array of its generator's values:
+# a whole value, as a module call's result is, whose generator binds its own
+# names. ReactiveKernels compiles it as written (snag `rkppl-surface-pa-2c5cf441`).
+_is_comprehension(ex) = Meta.isexpr(ex, (:comprehension, :typed_comprehension))
 
 # An arm may bind locals (`if c; t = 2a; t - a; else; -a; end`), which its
 # later statements read. Julia's `if` opens no scope, so a local spelled
@@ -4538,13 +4684,13 @@ _assigned_symbols!(out::Set{Symbol}, lhs) = out
 # are not reads.
 function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     # An interpolated `nothing` or `missing` is Base's value, as its name is.
-    ex isa Union{Number,LineNumberNode,GlobalRef,QuoteNode,String,Char,Nothing,Missing} &&
+    ex isa Union{Number,LineNumberNode,_SourceRef,QuoteNode,String,Char,Nothing,Missing} &&
         return nothing
     if ex isa Symbol
         # `:` in a positional read (`Z[:, 1]`) is a whole axis, and `end`
         # / `begin` a position (`Z[end, 1]`), not a name.
         (ex === :(:) || _is_endpoint(ex)) && return nothing
-        bound && haskey(plan.columns, ex) && return nothing
+        bound && _has_column(plan, ex) && return nothing
         push!(refs, ex)
         return nothing
     end
@@ -4732,7 +4878,7 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
             bound && !haskey(plan.columns, inp) && !(inp in known) &&
                 _fail(label, "array plate column reads unknown name $inp")
             bound && haskey(plan.columns, inp) || push!(refs, inp)
-        elseif inp isa Expr && inp.head === :call && inp.args[1] isa GlobalRef
+        elseif inp isa Expr && inp.head === :call && inp.args[1] isa _SourceRef
             _collect_opaque_refs!(refs, inp, plan, label, bound)
         elseif inp isa Expr && inp.head === :call && length(inp.args) == 5 &&
                 inp.args[1] === :_ppl_axis_codes
@@ -4798,7 +4944,7 @@ function _collect_plate_column_refs!(refs, ex, plan, label, bound::Bool)
     # A captured model value is a dependency just like a lane input. A
     # bound column is already available in the kernel signature.
     for nm in _plate_column_captures(ex)
-        bound && haskey(plan.columns, nm) && continue
+        bound && _has_column(plan, nm) && continue
         bound && !(nm in known) &&
             _fail(label, "array plate column reads unknown name $nm")
         push!(refs, nm)
@@ -4809,7 +4955,7 @@ end
 function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
     ex isa Number && return nothing
     ex isa LineNumberNode && return nothing
-    ex isa GlobalRef && return nothing  # a module constant
+    ex isa _SourceRef && return nothing  # a module constant
     if ex isa Symbol
         # Per-cell latent (plate) parameters are vectors, so a derived column
         # may transform one (`theta = mu .+ tau .* z`) — the non-centered shape.
@@ -4821,7 +4967,7 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
             return nothing
         end
         bound || return nothing
-        haskey(plan.columns, ex) && return nothing
+        _has_column(plan, ex) && return nothing
         return _fail(label, "derived column references unknown name $ex")
     end
     ex isa Expr || _fail(label, "unsupported literal $(repr(ex)) (numeric literals only)")
@@ -4841,7 +4987,7 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
             _collect_opaque_refs!(refs, ex.args[3], plan, label, bound)
             return nothing
         end
-        if fn isa GlobalRef
+        if fn isa _SourceRef
             # An undotted module call inside a column expression is a
             # model-level subterm over whole values.
             _collect_opaque_refs!(refs, ex, plan, label, bound)
@@ -4903,8 +5049,10 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
                                           "index: `v[c]`)")
     # A tuple literal is one whole value, as a vector literal (`Base.vect`,
     # a module call) is: `sum((a, b))` reduces it, and its fields, named or
-    # not, hold whole values (`_collect_opaque_refs!`).
-    head === :tuple && return _collect_opaque_refs!(refs, ex, plan, label, bound)
+    # not, hold whole values (`_collect_opaque_refs!`). So is a comprehension
+    # (`sum([v[i] for i in 1:n if i > n])`).
+    (head === :tuple || _is_comprehension(ex)) &&
+        return _collect_opaque_refs!(refs, ex, plan, label, bound)
     head === :(=) && return _fail(label, "nested assignment does not lower")
     return _fail(label, "unsupported expression head $head in a vector expression")
 end
@@ -4940,13 +5088,13 @@ function _collect_vector_reduction!(refs, ex, plan, label, bound::Bool)
 end
 
 function _collect_vector_dot!(refs, ex, plan, label, bound::Bool)
-    length(ex.args) == 2 && ex.args[1] isa Union{Symbol,GlobalRef} &&
+    length(ex.args) == 2 && ex.args[1] isa Union{Symbol,_SourceRef} &&
         ex.args[2] isa Expr && ex.args[2].head === :tuple ||
         return _fail(label, "field access does not lower in vector " *
                             "expressions (dotted calls take `f.(...)`)")
     f = ex.args[1]
     args = ex.args[2].args
-    if f isa GlobalRef
+    if f isa _SourceRef
         # Module function broadcast (functions as values): elementwise over
         # its operands, any arity.
         for arg in args
@@ -5062,7 +5210,7 @@ function _is_vector_valued(ex, plan::StructuralPlan)
         _is_matrix_math(ex, plan) && return true
         fn = ex.args[1]
         fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
-        fn isa GlobalRef && return false  # undotted module call: model-level
+        fn isa _SourceRef && return false  # undotted module call: model-level
         if fn === :* && length(ex.args) == 3 &&
                 _observation_matrix_gather(ex.args[2], plan) &&
                 _model_vector_value(ex.args[3], plan)
@@ -5088,17 +5236,21 @@ end
 # Matrix values retain Julia's whole-value arithmetic even when a matrix
 # definition is stored in the observation-column table. This shape test
 # never evaluates live values or changes their dimensions.
-function _is_matrix_value(ex, plan::StructuralPlan,
-        known::Dict{Symbol,Bool} = Dict{Symbol,Bool}())
+_is_matrix_value(ex, plan::StructuralPlan) =
+    _is_matrix_value(ex, plan, _known_matrix_values(plan))
+_known_matrix_values(plan::StructuralPlan) =
+    _settled_assignments((name, known) -> _is_matrix_value(name, plan, known), plan,
+        (:matrix_values,); columns = :types, derived = true)
+function _is_matrix_value(ex, plan::StructuralPlan, known::Dict{Symbol,Bool})
     if ex isa Symbol
-        haskey(plan.columns, ex) && return plan.columns[ex] isa AbstractMatrix
-        return _definition_answer!(known, ex) do
-            i = findfirst(d -> d.name === ex, plan.derived)
-            j = findfirst(a -> a.name === ex, plan.assignments)
-            rhs = i !== nothing ? plan.derived[i].expr :
-                j !== nothing ? plan.assignments[j].expr : nothing
-            rhs !== nothing && _is_matrix_value(rhs, plan, known)
-        end
+        _has_column(plan, ex) && return _column_type(plan, ex) <: AbstractMatrix
+        haskey(known, ex) && return known[ex]
+        i = findfirst(d -> d.name === ex, plan.derived)
+        j = findfirst(a -> a.name === ex, plan.assignments)
+        rhs = i !== nothing ? plan.derived[i].expr :
+            j !== nothing ? plan.assignments[j].expr : nothing
+        rhs === nothing && return false
+        return _definition_answer!(() -> _is_matrix_value(rhs, plan, known), known, ex)
     end
     ex isa Expr || return false
     ex.head === :call && !isempty(ex.args) || return false
@@ -5118,7 +5270,7 @@ function _is_matrix_math(ex, plan)
     ex isa Expr && ex.head === :call && !isempty(ex.args) &&
         (_symbol_in(ex.args[1], (:+, :-, :*, :/)) ||
             _base_arithmetic_head(ex.args[1])) || return false
-    known = Dict{Symbol,Bool}()
+    known = _known_matrix_values(plan)
     return any(a -> _is_matrix_value(a, plan, known), ex.args[2:end])
 end
 
@@ -5305,6 +5457,11 @@ function _support_term(head::Symbol, args, t::_SupportTerms)
     end
 end
 
+# A call's function stays itself; one resolved to Base's binding (`max` in the
+# model's module) is that function's name.
+_base_callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
+    getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
+
 # A bound as the data it reads: definitions expanded, numbers as Float64,
 # `max` and `min` of numbers folded and their operands ordered.
 function _support_canonical(ex, t::_SupportTerms)
@@ -5322,11 +5479,7 @@ function _support_canonical(ex, t::_SupportTerms)
             _symbol_in(ex.args[1], (:-, :+))
         return ex.args[1] === :- ? -Inf : Inf
     end
-    # A call's function stays itself; one resolved to Base's binding (`max`
-    # in the model's module) is that function's name.
-    callee(f) = f isa GlobalRef && isdefined(Base, f.name) && isdefined(f.mod, f.name) &&
-        getglobal(f.mod, f.name) === getglobal(Base, f.name) ? f.name : f
-    args = Any[ex.head === :call && i == 1 ? callee(a) : _support_canonical(a, t)
+    args = Any[ex.head === :call && i == 1 ? _base_callee(a) : _support_canonical(a, t)
         for (i, a) in enumerate(ex.args) if !(a isa LineNumberNode)]
     if ex.head === :call && length(args) == 3 && _symbol_in(args[1], (:max, :min))
         a, b = args[2], args[3]
@@ -6092,7 +6245,7 @@ const _COMPOSED_MORE_OPS = Tuple(op for op in ELEMENTWISE_OPS
 # maps, the dotted built-in math functions, `ifelse.`, and any dotted
 # function visible in the model module (a `GlobalRef` head after
 # resolution — functions as values: `hypot.(s1, mu .* s2)`).
-_composed_map_fn(f) = f isa GlobalRef || f === :ifelse ||
+_composed_map_fn(f) = f isa _SourceRef || f === :ifelse ||
     _symbol_in(f, _COMPOSED_UNARY) || _symbol_in(f, ELEMENTWISE_FNS)
 # A data design-matrix product is affine in its coefficient vector, just
 # as its equivalent sum of intercept and continuous terms is.
@@ -9427,6 +9580,9 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
     function dataonly(nm, active)
         haskey(memo, nm) && return memo[nm]
         nm in active && return false
+        # A keyed query gives its keys and position, which read no data
+        # (`_keyed_given`): neither they nor what reads them bind.
+        _keyed_given(nodes[nm]) && return (memo[nm] = false)
         push!(active, nm)
         ok = all(s -> s in raw || (unbound && s ∉ known) ||
                 (haskey(nodes, s) && dataonly(s, active)),
@@ -9578,14 +9734,14 @@ function _preparation_data_names(plan, nodes, raw, onlydata, names;
     isempty(prepared) && return prepared
 
     # Any other structural slot can require a value during binding (prior
-    # arguments, array dimensions, responses, matrices, ...). Follow its
+    # arguments, array dimensions, number checks, ...). Follow its
     # dependencies as well as those of all remaining bind-time calls, so
     # a shared helper is never evaluated both at bind and at preparation.
     free = Set{Symbol}(keys(nodes))
     for f in fieldnames(StructuralPlan)
         f in (:assignments, :derived, :columns, :submodel_scopes,
             :cell_broadcasts, :factors, :conditioned, :frozen, :data_values, :draw_source, :documentation,
-            :number_arguments, :observation_names, :plate_data_locals) && continue
+            :observation_names, :plate_data_locals) && continue
         _drop_held_names!(free, getfield(plan, f))
     end
     # Whole-value classification exempts `axes(M, d)` from observation
@@ -10001,7 +10157,7 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             visit(ex.args[3], true)
         elseif ex.head === :call
             constructed = _constructed_endpoint_call(ex)
-            inner = inside || (!isempty(ex.args) && (ex.args[1] isa GlobalRef ||
+            inner = inside || (!isempty(ex.args) && (ex.args[1] isa _SourceRef ||
                 constructed || _symbol_in(ex.args[1], REDUCTION_FNS)))
             if constructed
                 for a in ex.args[1].args[1].args[2:end]
@@ -10015,11 +10171,14 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             for a in ex.args[2].args
                 visit(a, inside)
             end
-        elseif ex.head === :ref && length(ex.args) == 2
-            # A gather `v[c]` takes the gathered value whole; its index
-            # keeps the surrounding context.
+        elseif ex.head === :ref && (length(ex.args) == 2 ||
+                length(ex.args) > 2 && all(_is_scalar_position, ex.args[2:end]))
+            # A gather `v[c]` and a single entry `M[1, end]` read their
+            # source whole. Only the index can supply observation rows.
             visit(ex.args[1], true)
-            visit(ex.args[2], inside)
+            for i in ex.args[2:end]
+                visit(i, inside)
+            end
         else
             for a in ex.args
                 visit(a, inside)
@@ -10123,7 +10282,7 @@ _drop_held_names!(out::Set{Symbol}, x::Symbol) = (delete!(out, x); nothing)
 # never a model name; its binding is cyclic, so the struct walk below
 # must not enter it.
 _drop_held_names!(::Set{Symbol},
-    ::Union{Number,AbstractString,Function,Module,Type,GlobalRef,
+    ::Union{Number,AbstractString,Function,Module,Type,_SourceRef,
         AbstractArray{<:Number}}) =
     nothing
 function _drop_held_names!(out::Set{Symbol},
@@ -10246,12 +10405,12 @@ function _route_bound_values!(plan::StructuralPlan,
     return columns
 end
 
-# Data an undotted constructor reads as an argument is a number at every
-# binding (`plan.number_arguments`): the constructor is one distribution,
-# whatever values the plan was lowered beside. A value lowering routed
-# through `_bound_value` is read at its input.
-function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol})
+# Check supplied values first (at their input for `_bound_value`), then
+# computed values as they become available, including frozen definitions.
+function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Symbol},
+        computed = nothing)
     for (name, refusal) in plan.number_arguments
+        computed !== nothing && name ∉ computed && continue
         input = _bound_value_input(name)
         value = haskey(columns, input) ? columns[input] :
             haskey(columns, name) ? columns[name] : continue
@@ -10364,6 +10523,7 @@ function _materialize_module_data!(plan::StructuralPlan,
     end
     size_responses && _size_absent_responses!(plan, columns)
     foreach(materialize, deferred)
+    _check_number_arguments(plan, columns, names)
     return names
 end
 
@@ -10600,7 +10760,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     # in `length([1.0, 1.0])`); like any Julia constant it evaluates to itself.
     ex isa Union{Number,String,Char,AbstractArray} && return ex
     ex isa QuoteNode && return ex.value
-    ex isa GlobalRef && return getglobal(ex.mod, ex.name)
+    ex isa _SourceRef && return _binding_value(ex)
     # A bare `:` is Julia's whole-axis index (`X[:, 1]`), never a name.
     ex === :(:) && return Colon()
     ex isa Symbol && return lookup(ex)
@@ -10610,7 +10770,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     ev(a) = _eval_value_expr(a, lookup, label; calls, kernels)
     h = ex.head
     cached = h === :call && calls !== nothing &&
-        ex.args[1] isa Union{GlobalRef,ReactiveKernels.KernelSpec}
+        ex.args[1] isa Union{_SourceRef,ReactiveKernels.KernelSpec}
     cached && haskey(calls, ex) && return calls[ex]
     if h === :call && _literal_power(ex)
         # Julia lowers a literal integer exponent to `Base.literal_pow`:
@@ -10686,15 +10846,18 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === Symbol("'") && length(ex.args) == 1
         # Postfix `'` is Julia's `adjoint`.
         return adjoint(ev(ex.args[1]))
-    elseif h in (:generator, :flatten)
+    elseif h in (:generator, :flatten) || _is_comprehension(ex)
         # Build the same native Julia closure as a kernel recipe. Julia
         # scopes the iterators and infers the element type even for an
         # empty result. Pass the free values as inputs on every binding.
         names = _sorted_names(_expr_value_symbols(ex))
-        source = Expr(:->, Expr(:tuple, names...), _value_math_rewrite(ex))
+        inputs = Dict{Symbol,Any}()
+        body = _capture_reads(_value_math_rewrite(ex); inputs)
+        ports = _sorted_names(keys(inputs))
+        source = Expr(:->, Expr(:tuple, names..., ports...), body)
         scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
         make = ReactiveKernels._constructor_source(source, scope)
-        return Base.invokelatest(make, map(lookup, names)...)
+        return Base.invokelatest(make, map(lookup, names)..., map(n -> inputs[n], ports)...)
     elseif h === :-> && length(ex.args) == 2
         # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
         # arguments, and every other name as the definition does.
@@ -10721,7 +10884,7 @@ end
 
 # `x ^ 2`, `x .^ -1`: a power whose exponent is an integer literal.
 _literal_power(ex::Expr) = length(ex.args) == 3 && ex.args[3] isa Integer &&
-    (ex.args[1] in (:^, Symbol(".^")) || ex.args[1] == GlobalRef(Base, :^))
+    (_symbol_in(ex.args[1], (:^, Symbol(".^"))) || ex.args[1] == GlobalRef(Base, :^))
 
 # Index `i` at position `d` of `n` into the value `a`, with Julia's `end` and
 # `begin` as `a`'s last and first index there (along all of `a` for a single
@@ -10770,7 +10933,7 @@ function _eval_type_application(ex::Expr, ev)
 end
 
 function _eval_callee(fn, label)
-    fn isa GlobalRef && return getglobal(fn.mod, fn.name)
+    fn isa _SourceRef && return _binding_value(fn)
     # A kernel the expression holds itself: a boundary of a kernel function
     # that the structure read-out states a data value by (`_sr_kernel_data`).
     fn isa ReactiveKernels.KernelSpec && return fn
@@ -10870,7 +11033,7 @@ end
 function _eval_derived_node(ex, plan::StructuralPlan, det_exprs, columns,
         memo::Dict{Symbol,Any}, root::Symbol)
     ex isa Number && return ex
-    ex isa GlobalRef && return getglobal(ex.mod, ex.name)
+    ex isa _SourceRef && return _binding_value(ex)
     ex isa Symbol &&
         return _eval_derived_name(plan, ex, det_exprs, columns, memo, root)
     ex isa Expr || throw(ContractValidationError(
@@ -11027,6 +11190,11 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
     # A program that reads no input binds without columns: its observations
     # are then absent. An input the program reads is refused by name below.
     columns = _checked_columns(columns)
+    if plan.draw_source !== nothing
+        for (port, value) in plan.draw_source.bindings
+            value isa ColumnData && (columns[port] = value)
+        end
+    end
     # Rebinding a binding: what it left absent stays absent unless supplied.
     filter!(p -> _supplied(last(p)), columns)
     frozen_inputs = _bind_frozen!(plan, columns, frozen)

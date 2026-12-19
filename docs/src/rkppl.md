@@ -4,7 +4,7 @@ ReactiveKernelsPPL adds probabilistic models and coordinate transforms to the gr
 
 ## Declaration and binding
 
-From 0.2, declare or define each model variable before using it.
+Declare or define each model variable before using it.
 
 ```@example ppl
 using ReactiveKernelsPPL
@@ -57,9 +57,12 @@ reopened = build_kernel(bound; cache=builds)
 coordinate_names(reopened.layout)
 ```
 
-In a `merge` edit, declare new inputs before reading them. For example, to
-replace `b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
-The splice inserts `z` before the replacement for `b`. A declaration with no
+To share the cached construction, bind a number that changes between builds as
+data: `f(loc)`, not `f(45.9)`.
+
+In a `merge` edit, declare new inputs before reading them. To replace
+`b ~ Normal(0, s)`, write `merge(model, quote z ~ Normal(0, 1); b = s * z end)`.
+This inserts `z` before the replacement for `b`. A declaration with no
 earlier use goes at the end of its scope, also within submodels and plate
 cells.
 
@@ -90,8 +93,11 @@ end
 ```
 
 Each retained chain pairs positive `d.values.sigma[j]` and location
-`d.values.mu[:,j]` with simulated `p.values.y[:,j]`. Check `f.completion`
-for omitted slots when lowering `min_completed`. Keep bound data unchanged.
+`d.values.mu[:,j]` with simulated `p.values.y[:,j]`. A definition returning
+a custom struct `T` (such as `entry = Reading(mu)`) yields an independent
+`Vector{T}` under `d.values.entry`, alone or beside numeric draws, including
+nested arrays. Check `f.completion` for omitted slots when lowering
+`min_completed`; keep bound data unchanged.
 
 ## Editing density factors
 
@@ -166,6 +172,13 @@ using Main.Tutorials
 Tutorials.html(model_view(built; bound))
 ```
 
+[`entry_data`](@ref) lists the data by the caller's names. `bound.columns`
+is internal and also holds computed values.
+
+```@example ppl
+entry_data(bound; derived = false)
+```
+
 Compiled callers may need `Base.invokelatest` for `prepare_query` results.
 `prepare_sampler` handles world age. See the [PPL reference](ppl-api.md).
 
@@ -177,7 +190,7 @@ point and its packing inputs.
 
 ## Integrating out a linear-Gaussian recurrence
 
-A latent `@scan` linear in its previous state with Normal innovations, observed through a Normal law affine in it, integrates out exactly. `marginalize(model, :x)` keeps the source as written and lowers the recurrence and its observation into a Kalman filter. The sampler then has no coordinates for `x` or its innovations, and the likelihood is the exact marginal density of the observations given the other parameters.
+A linear-Gaussian latent `@scan` observed through an affine Normal law integrates out exactly. `marginalize(model, :x)` keeps the source and lowers the recurrence and observation into a Kalman filter, removing `x` and its innovations from the sampler while scoring the exact marginal density.
 
 ```@example marginal
 using ReactiveKernelsPPL, Random
@@ -214,7 +227,7 @@ latents = prepare_marginalized_latents(built, plan)
 marginalized_latent_draws(latents, u, Xoshiro(1)).x
 ```
 
-Named in the call, the filter's own values become program values: each observation's one-step-ahead predictive location, variance or scale given earlier observations, and the state's filtered mean and variance up to each step. They are queried by name and emitted by `jax_source(built, plan; values = …)` like any other value. The density is unchanged:
+Named in the call, the filter exposes one-step-ahead predictive location, variance or scale and filtered state mean and variance as program values, queryable by name and emitted by `jax_source(built, plan; values = …)` without changing the density:
 
 ```@example marginal
 named = marginalize(model(; gap, T = length(y)), :x;
@@ -437,7 +450,6 @@ keyword order. Identity
 maps skip endpoint evaluation. Ordinary AD differentiates the joint graph;
 arrays stay read-only, never concatenated into a new endpoint buffer.
 For Enzyme differentiation through cached matrix endpoints, use the
-`const_array_reshape` repair (dogfood `9c4df614` or later); the acceptance
-suite checks ordinary reverse differentiation and unchanged cached inputs.
+`const_array_reshape` repair (dogfood `9c4df614` or later).
 
 The [Eight-schools example](eight-schools.md) checks the complete density decomposition and its coordinate transformation.

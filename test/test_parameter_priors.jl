@@ -436,7 +436,7 @@ end
         source = sprint(show, built.program)
         prepared = sprint(show, MIME"text/plain"(),
             Base.remove_linenums!(deepcopy(ReactiveKernels.code_expr(sampler.kernel))))
-        @test occursin("_simplex_constrain_logjac_kernel", source)
+        @test occursin("_simplex_log_kernel", source)
         @test !occursin("_dirichlet_slices_logpdf", source)
         @test occursin("_ppl_dirichlet_normalizer_p", prepared)
         for j in unique((1, length(u)))

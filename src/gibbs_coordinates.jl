@@ -195,7 +195,7 @@ function _coordinate_operand(statements, x, roots, moving, named, positions,
         return _coordinate_operand(statements, x.args[2], roots, moving, named, positions, seen)
     end
     if Meta.isexpr(x, :call, 3) && _is_named_callee(x.args[1], :_ppl_range_values) &&
-            x.args[3] in positions
+            _symbol_in(x.args[3], positions)
         return _coordinate_operand(statements, x.args[2], roots, moving, named, positions, seen)
     end
     gather = Meta.isexpr(x, :ref, 2) ? (x.args[1], x.args[2]) :

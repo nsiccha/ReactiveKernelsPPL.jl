@@ -179,6 +179,54 @@ end
     end
 end
 
+# Values that are not a real number or an array of real numbers have no
+# `shape` a consumer can pick by, so they are not listed (snag
+# `ReactiveKernelsPPL/snags?sig=authored-values-275b5042`: a tuple such as
+# BRM's HSGP `<term>_basis` was listed with the number shape `()`).
+centre_pair(x) = (x, 2 .* x)
+centre_parts(x, a) = (; lo = x, hi = a .+ x)
+centre_lists(x, a) = [x, a .* x]
+
+@testset "authored_values lists only numbers and arrays of numbers" begin
+    model = @rkppl begin
+        alpha ~ Normal(0, 1)
+        z[axes(y, 1)] .~ Normal.(0, 1)
+        pair = centre_pair(x)
+        shift = pair[1]
+        tp = centre_pair(alpha)
+        parts = centre_parts(x, alpha)
+        lists = centre_lists(x, alpha)
+        bend = exp(alpha) + tp[2] + sum(parts.hi) + sum(lists[2])
+        y .~ Normal.(z .+ bend .+ shift, noise)
+    end
+    bound = model(; noise = 0.4, x = [0.1, 0.2, 0.3]) | (; y = [0.2, -0.5, 0.3])
+    built = build_kernel(bound)
+    records = authored_values(built, bound)
+    u0 = zeros(built.layout.total)
+    byname = Dict(r.name => r for r in records)
+    # The tuple, the NamedTuple and the vector of vectors are values the
+    # program computes, whether they read only data or a parameter, but none
+    # is a number or an array of numbers.
+    for n in (:pair, :tp, :parts, :lists)
+        q = prepare_query(built, bound, (n,))
+        @test !(q(u0) isa Union{Real,AbstractArray{<:Real}})
+        @test !haskey(byname, n)
+    end
+    @test byname[:alpha].shape == ()
+    @test byname[:z].shape == (3,)
+    @test byname[:bend].shape == ()
+    @test byname[:bend].positive == false
+    A = only(filter(e -> e.name === :alpha, built.layout.entries)).offset
+    @test byname[:bend].reads == [A]
+    @test all(r -> r.shape isa Tuple{Vararg{Int}}, records)
+    @test ReactiveKernelsPPL._authored_shape(1) == ()
+    @test ReactiveKernelsPPL._authored_shape(fill(0.5, 2, 3)) == (2, 3)
+    @test ReactiveKernelsPPL._authored_shape(Real[1, 2.5]) == (2,)
+    for v in ((1.0, 2.0), (; a = 1.0), [[1.0], [2.0]], sin, "a", 1.0 + 2.0im)
+        @test ReactiveKernelsPPL._authored_shape(v) === nothing
+    end
+end
+
 @testset "authored_values needs a bound plan" begin
     plan = lower_rkppl(AST, DATA; conditioned = (:y, :seen), mod = @__MODULE__)
     built = build_kernel(bind_data(plan, DATA))
