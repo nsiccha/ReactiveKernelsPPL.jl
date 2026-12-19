@@ -275,7 +275,7 @@ end
         @test wval ≈ 1.5 .* k[1:3]
     end
 
-    # Wider later plates, observations, latent priors, elementwise defs, @generate, @scan.
+    # Wider later plates, observations, latent priors, elementwise defs, generated quantities, @scan.
     @test_throws "1:3" bound(model(p13, plate(:(1:4), :(v[j] = w[j] + 1)), observe(:(sum(v)))); data = extra)
     @test_throws "1:3" bound(model(p13, plate(:(1:hi), :(v[j] = w[j] + 1)), observe(:(sum(v)))); data = extra)
     @test_throws "1:3" bound(model(p13, obs_on(:(w[i]), :(1:4))); data = extra)
@@ -289,9 +289,16 @@ end
     @test_throws "1:3" bound(model(p13, :(v = exp.(w)), observe(:(v[g_oob[i]]))); data = extra)
     @test_throws "1:3" bound(model(p13, :(v = w), observe(:(v[4]))); data = extra)
     @test_throws "1:3" bound(model(p13, :(v = w), observe(:(v[g_oob[i]]))); data = extra)
-    @test_throws "1:3" bound(model(p13, observe(:s),
-        Expr(:macrocall, Symbol("@generate"), LineNumberNode(3, :model),
-            Expr(:block, :(r = w[4])))); data = extra)
+    # Generated quantities: a definition of a drawn value, and a draw that reads a fitted one.
+    @test_throws "1:3" bound(model(p13, observe(:s), :(r ~ Normal(w[4], 1))); data = extra)
+    for r in (:(1:3), :(1:n))
+        generated(read) = prepare_generated(bound(model(observe(:s), :(a ~ Normal(s, 1)),
+            plate(r, :(q[j] = a * k[j])), :(r = $read)); data = extra))((; s = 0.5, a = 1.5), Xoshiro(1)).r
+        @test generated(:(q[end])) == 1.5 * k[3]
+        @test generated(:(sum(q[h]))) == 1.5 * sum(k[DATA.h])
+        @test_throws (r == :(1:3) ? "1:3" : "BoundsError") generated(:(q[4]))
+        @test_throws "BoundsError" generated(:(sum(q[g_oob])))
+    end
     for r in (:(1:3), :(1:n))
         @test_throws "1:3" bound(model(plate(r, :(w[j] = s * k[j])),
             Expr(:macrocall, Symbol("@scan"), LineNumberNode(2, :model), Expr(:block,

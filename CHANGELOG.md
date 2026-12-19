@@ -23,9 +23,10 @@ are recorded in the git history only.
   `1:n`), `w` always keeps only the entries of its range, even when later
   statements only index it rather than reading it whole. Out-of-range indexed
   reads — literal (`w[4]`, `w[end + 1]`, `w[2:4]`), data-indexed (`w[g[i]]`,
-  `w[g]`, `w[i + 1]`), or reads across a wider plate, `@generate`, or `@scan` —
-  now fail at lowering or `bind_data` naming the range (`1:3`), instead of
-  returning a value computed from `k[4]`. `w[end]` reads entry 3, unvisited
+  `w[g]`, `w[i + 1]`), or reads across a wider plate or `@scan` — now fail at
+  lowering or `bind_data` naming the range (`1:3`), instead of returning a
+  value computed from `k[4]`. A generated quantity that reads such an entry
+  through data fails when it is drawn. `w[end]` reads entry 3, unvisited
   entries of `k` are never evaluated, lazy branch arms keep runtime semantics,
   and in-range reads keep their speed (parameters already declared on the same
   range need no slice).
