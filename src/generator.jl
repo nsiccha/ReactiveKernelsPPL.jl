@@ -4450,9 +4450,15 @@ end
 # is written: every summand is a proven scalar (`_predictor_value_type`): a
 # sampled scalar, a scalar expression or definition, an intercept, a scalar
 # offset or covariate. A vector whose entries happen to be equal is not one.
-_one_value_predictor(plan::StructuralPlan, name::Symbol) =
-    any(p -> p.name === name, plan.predictors) &&
-        _predictor_value_type(plan, _predictor(plan, name)) === :Number
+# A composed summand names the arrays it reads in its expression, not in its
+# columns, so its value type alone does not prove it a scalar: `b .+ 0.3 .* z`
+# with an array parameter `z` has a value per row.
+function _one_value_predictor(plan::StructuralPlan, name::Symbol)
+    any(p -> p.name === name, plan.predictors) || return false
+    pred = _predictor(plan, name)
+    return _predictor_value_type(plan, pred) === :Number &&
+        all(t -> t.kind !== ComposedTerm || _proven_scalar(plan, t.options.tree), pred.terms)
+end
 
 # The converted values a law's own density takes without losing a value or a
 # derivative that the link-space input has: inside this window the cube of
