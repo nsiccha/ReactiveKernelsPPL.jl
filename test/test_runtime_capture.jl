@@ -189,6 +189,96 @@ end
     check(() -> model(child), (; y=0.7), 2.0; cache, builds)
 end
 
+# Kernels a model reads either from its module or as captured bindings.
+module Arrays
+using ReactiveKernels
+@kernel filled(values) = begin
+    out = Float64.(coalesce.(values, 0.0))
+    return out
+end
+@kernel scaled(X, a) = begin
+    out = X * a
+    return out
+end
+# Two kernels with the same value. The plate's cells share `X`, so there it
+# does not decide the output's axes.
+@kernel weighted(X, a) = begin
+    out = sum(X) .* a
+    return out
+end
+@kernel totals(X, a) = begin
+    out = plate(a) do ai
+        sum(X) * ai
+    end
+    return out
+end
+end
+
+# Snag `a-captured-kerne-4c937329`: a captured kernel's array operands stayed
+# unbound until preparation, and its output had no known axes.
+@testset "a captured kernel binds and shapes what a visible one does" begin
+    columns(plan) = Set(Symbol.(keys(plan.columns)))
+    axes_of(plan) = ReactiveKernels.OutputSignatures.value_axes(
+        ReactiveKernelsPPL._value_metadata(plan, :f, Set{Symbol}(); data_axes=true))
+    source(fill, scale, operand) = quote
+        x = $fill(x_raw)
+        a ~ Normal(0,1)
+        f = $scale($operand, a)
+        y .~ Normal.(f,1)
+    end
+    bare = (:filled, :scaled)
+    path = (:(Tools.filled), :(Tools.scaled))
+    kernels = (; Arrays.filled, Arrays.scaled)
+    # The `bindings` hide `Provider.Tools`, which defines neither kernel.
+    forms = ((bare, Arrays, (;)), (bare, Provider, kernels),
+        (path, Provider, (; Tools=Arrays)))
+    for operand in (:x, :(x .+ 0.0)), (heads, mod, bindings) in forms
+        model = RKPPLModel(source(heads..., operand); mod, bindings)
+        programs = Expr[]
+        for n in (0, 3, 40)
+            x_raw = Union{Missing,Float64}[isodd(i) ? 0.1i : missing for i in 1:n]
+            data = (; x_raw, y=fill(0.3, n))
+            saved = deepcopy(data)
+            c = check(() -> model, data, coalesce.(x_raw, 0.0))
+            @test columns(c.plan) == Set([:x, :x_raw, :y])
+            @test axes_of(c.plan) == (Base.OneTo(n),)
+            @test isequal(data, saved)
+            push!(programs, c.built.program)
+        end
+        @test allequal(programs)
+    end
+    # What binds follows the kernel bound to the name, also where models that
+    # differ only in it share a lowering cache: `totals` leaves `x` to
+    # preparation, whichever way the model gets it.
+    shared = quote
+        x = filled(x_raw)
+        a[1:2] .~ Normal.(0,1)
+        f = reduced(x, a)
+        y ~ Normal(sum(f),1)
+    end
+    data = (; x_raw=[1.0, 2.0], y=0.3)
+    cache = LoweringCache()
+    bound(kernel) = columns(bind_data(lower_rkppl(RKPPLModel(shared; mod=Provider,
+        bindings=(; Arrays.filled, reduced=kernel)), data; conditioned=(:y,), cache), data))
+    for _ in 1:2
+        @test :x in bound(Arrays.weighted)
+        @test :x ∉ bound(Arrays.totals)
+    end
+    # With the operands' shapes known, a call Julia does not define is refused
+    # at binding in both forms: here `X * a` of two vectors.
+    for (mod, bindings) in ((Arrays, (;)), (Provider, (; Arrays.filled, Arrays.scaled)))
+        model = RKPPLModel(:(begin
+            x = filled(x_raw)
+            a[1:2] .~ Normal.(0,1)
+            f = scaled(x, a)
+            y ~ Normal(sum(f),1)
+        end); mod, bindings)
+        err = @test_throws ContractValidationError bind_data(
+            lower_rkppl(model, data; conditioned=(:y,)), data)
+        @test occursin("which Julia does not define", sprint(showerror, err.value))
+    end
+end
+
 @testset "captured arrays, local declarations and lazy calls" begin
     # The helper is defined only for the selected branch. A speculative
     # evaluation at a negative parameter would throw.

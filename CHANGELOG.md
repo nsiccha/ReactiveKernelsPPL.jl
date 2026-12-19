@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.87
+
+A kernel passed through `bindings` of an `RKPPLModel` or `RKPPLSubmodel` is now
+read like the same kernel defined in the model's module when a model binds.
+`bind_data` binds a data definition the kernel reads as a whole array, such as
+`x = axis(x_raw)` in `f = whole(x, a)`, and knows the axes of the kernel's
+output. It used to leave `x` to preparation, so `plan.columns` lacked it. With
+the shapes known, `bind_data` also refuses such a call when Julia does not
+define it, for example `X * a` of two vectors inside the kernel.
+
 ## 0.2.86
 
 `prepare_predictive` works again for a model whose summed-out integer array
