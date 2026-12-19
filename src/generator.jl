@@ -3712,17 +3712,10 @@ function _row_operands(r, location)
     return rows
 end
 
-# A vector's own one-dimensional index set selects it unchanged. A loop
-# also indexes its operands: only omit that selection if each one is shared
-# or was already computed on this very iterator. This proof survives rebinding
-# at different lengths; matrix slices and foreign iterators keep their gather.
+# A loop also indexes its operands. Omit that selection only if each operand
+# is shared or can be used directly on this iterator.
 function _whole_response_range(plan, r)
-    Meta.isexpr(r.range, :ref, 2) || return false
-    y = get(plan.columns, r.response, nothing)
-    y isa AbstractVector && axes(y, 1) isa Base.OneTo || return false
-    index = r.range.args[2]
-    (index === :(:) || index == Expr(:call, :eachindex, r.response) ||
-        index == Expr(:call, :axes, r.response, 1)) || return false
+    _full_vector_axis(plan, r) || return false
     r.response in plan.indexed_observations || return true
     _categorical_logit_slices(r) && return false
     return all(_indexed_row_operands(r, plan)) do value

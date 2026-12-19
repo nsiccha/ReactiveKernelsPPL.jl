@@ -726,3 +726,47 @@ end
     end
     @test_throws "`@generate` was removed" lower_rkppl(source, (;); mod = @__MODULE__)
 end
+
+# A cell reads its own column as Julia's loop does: an earlier cell's entry is
+# there. The column read without an index is not complete yet, and is refused.
+@testset "a generated cell reads an earlier entry of its own column" begin
+    x = [1.0, 3.0]
+    earlier = @rkppl begin
+        theta ~ Normal(0, 1)
+        y ~ Normal(theta, 1)
+        shift ~ Normal(theta, 1)
+        @plate for i in eachindex(x)
+            v[i] = x[i] + shift
+            u[i] = v[1]
+        end
+    end
+    p = earlier(; x) | (; y = 0.7)
+    @test authored_roles(p).generated == [:shift, :v, :u]
+    draw = prepare_generated(p)((; theta = 1.25), Xoshiro(1))
+    @test draw.shift == rand(Xoshiro(1), Normal(1.25, 1))
+    @test draw.v == x .+ draw.shift
+    @test draw.u == fill(first(draw.v), length(x))
+    function refusal(cell)
+        source = quote
+            theta ~ Normal(0, 1)
+            y ~ Normal(theta, 1)
+            shift ~ Normal(theta, 1)
+            @plate for i in eachindex(groups)
+                $(cell.args...)
+            end
+        end
+        data = (; groups = [1.0, 3.0], y = 0.7)
+        try
+            plan = lower_rkppl(source, data; mod = @__MODULE__, conditioned = (:y,))
+            prepare_generated(bind_data(plan, data))
+        catch e
+            e isa ReactiveKernelsPPL.SurfaceLoweringError || rethrow()
+            return sprint(showerror, e)
+        end
+        return "prepared"
+    end
+    @test occursin("reads `x` without an index", refusal(quote
+        x[i] = groups[i] + shift
+        u[i] = sum(x)
+    end))
+end

@@ -323,6 +323,57 @@ end
     end
 end
 
+# Without an index `x` is the whole vector in Julia, and held the cell's entry
+# here: `sum(x)` was `x[c]` and `length(x)` was 1 (todo `0dppwq5`).
+@testset "a cell reading its own output without an index is refused" begin
+    adm, y = [1.0, 2.0, 3.0, 4.0], [0.6, 0.7, 0.8, 0.9]
+    d = Dict{Symbol,Any}(:adm => adm, :y => y)
+    define = :(x[c] = b * adm[c])
+    program(plates...) = Expr(:block, :(b ~ Normal(0, 1)),
+        (Expr(:macrocall, Symbol("@plate"), LineNumberNode(0),
+            Expr(:for, :(c = eachindex(adm)), Expr(:block, cells...))) for cells in plates)...,
+        :(y .~ Normal.(loc, 1)))
+    scan(read) = Expr(:macrocall, Symbol("@scan"), LineNumberNode(0), Expr(:block,
+        :(s[1] = x[c]), :(for j in 2:3; s[j] = s[j - 1] + $read; end)))
+    whole(name, target) = "a cell statement for `$target` reads `$name` without an index"
+    for cells in ((:(loc[c] = sum(x)),), (:(loc[c] = x),), (:(loc[c] = x[c] * length(x)),),
+            (:(t = maximum(x)), :(loc[c] = t + x[c])),
+            (:(loc[c] = sum(x[c] * k for k in eachindex(x))),),
+            (scan(:(sum(x))), :(loc[c] = s[3])))
+        msg = refusal(program((define, cells...)), d)
+        @test occursin("reads `x` without an index", msg)
+        @test occursin("Read this cell's own entry as `x[c]`", msg)
+    end
+    @test occursin(whole("x", "loc[c]"), refusal(program((define, :(loc[c] = sum(x)))), d))
+    nested = Dict{Symbol,Any}(:adm => adm, :y => [[0.6, 0.7], [0.8], [0.9], [1.0]])
+    for (define, law) in ((:(x[c] = b * adm[c]), :(y[c] ~ Normal(sum(x), 1))),
+            (:(x[c] = b * adm[c]), :(y[c] ~ Normal(x, 1))),
+            (:(x[c] = b * adm[c]), :(y[c] .~ Normal.(x, 1))),
+            (:(x[c] = b * adm[c]), :(y[c] .~ Normal.(sum(x), 1))),
+            (:(x[c] .~ Normal.(zeros(2), 1)), :(y[c] .~ Normal.(sum(x), 1))))
+        msg = refusal(quote
+            b ~ Normal(0, 1)
+            @plate for c in eachindex(y)
+                $define
+                $law
+            end
+        end, Meta.isexpr(law, :call) && law.args[1] === :~ ? d : nested)
+        @test occursin(whole("x", "y[c]"), msg)
+    end
+    # A name a function binds, and the whole `x` below the plate, are read as in Julia.
+    b, x = 0.7, 0.7 .* adm
+    for (p, loc) in (
+            program((define, :(loc[c] = x[c] + sum(x -> x, (1.0, 2.0)) + max(c, 2)))) =>
+                [x[c] + 3 + max(c, 2) for c in 1:4],
+            program((define,), (:(loc[c] = sum(x) / length(x) + adm[c]),)) =>
+                sum(x) / 4 .+ adm)
+        plan = bind_data(lower_rkppl(p, Tuple(keys(d)); mod = @__MODULE__,
+            conditioned = (:y,)), d)
+        @test Base.invokelatest(prepare_query(build_kernel(plan), plan, :sampler), [b]) ≈
+            logpdf(Normal(), b) + sum(logpdf.(Normal.(loc, 1), y))
+    end
+end
+
 # A `@plate` cell may read an earlier-computed entry of an output or per-cell
 # latent defined above it in the same plate (`x[1] + x[c]`, `x[min(c, 1)]`,
 # `x[max(c - 1, 1)]`, `x[g[c]]`, inside a `@scan`, generator, or observed law):

@@ -260,10 +260,11 @@ function _structural_key(cache::_StructuralCache, plan::StructuralPlan;
     return (_structure_fields(plan), cols, n_obs ? plan.n_obs : nothing)
 end
 
-# The cache serves `bind_data`, whose input is a finished lowering, and
+# The cache serves `bind_data`, whose input is a finished lowering,
 # `build_kernel`, whose input is a finished binding
-# (`_with_build_structural_cache`). Lowering itself fills its tables as it
-# goes, so everywhere else every analysis computes afresh.
+# (`_with_build_structural_cache`), and the checks lowering runs on the plan
+# it has finished. Before that, lowering fills its tables as it goes, so
+# everywhere else every analysis computes afresh.
 _structural_enabled() = get(task_local_storage(), :rkppl_structural_cache, false)::Bool
 _with_structural_cache(f) = _structural_enabled() ? f() :
     task_local_storage(f, :rkppl_structural_cache, true)

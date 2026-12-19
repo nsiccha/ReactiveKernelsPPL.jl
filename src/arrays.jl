@@ -435,7 +435,14 @@ function _array_arg_size(plan::StructuralPlan, a)
     a isa Symbol || return nothing
     _is_array_param(plan, a) &&
         return Tuple(_array_dims(plan, _array_param(plan, a)))
-    _is_derived(plan, a) && return (_value_rows(plan, a),)
+    if _is_derived(plan, a)
+        # What the definition establishes: a plate's own range sizes its
+        # output, not the observations (todo `0aks8d5`).
+        axes = _value_axes(plan, a; data_axes = true)
+        axes === nothing || isempty(axes) || !all(d -> d isa Int, axes) ||
+            return Tuple{Vararg{Int}}(axes)
+        return nothing
+    end
     if haskey(plan.columns, a)
         col = plan.columns[a]
         col isa Real && return nothing
@@ -660,27 +667,30 @@ end
 # directly or through assignments.
 # For indexed assignments, `opaque` also includes module results: a Julia
 # call may produce an array without reading a declared one.
-function _mentions_array(ex, plan::StructuralPlan,
-        seen::Set{Symbol} = Set{Symbol}(); opaque::Bool = false)
-    return Base.inferencebarrier(_mentions_array)(ex, plan, seen, opaque)::Bool
+function _mentions_array(ex, plan::StructuralPlan; opaque::Bool = false)
+    known = _settled_assignments(plan, (:mentions_array, opaque); columns = :none) do name, known
+        _mentions_array(name, plan, known, opaque)
+    end
+    return Base.inferencebarrier(_mentions_array)(ex, plan, known, opaque)::Bool
 end
 
-function _mentions_array(ex, plan::StructuralPlan, seen::Set{Symbol}, opaque::Bool)
+function _mentions_array(ex, plan::StructuralPlan, known::Dict{Symbol,Bool}, opaque::Bool)
     _is_bound_array_value_call(ex) && return true
     opaque && _contains_module_call(ex) && !_is_bound_value_call(ex) && return true
     if ex isa Symbol
         _is_array_param(plan, ex) && return true
-        ex in seen && return false
-        push!(seen, ex)
+        haskey(known, ex) && return known[ex]
         i = findfirst(a -> a.name === ex, plan.assignments)
-        return i !== nothing &&
-            _mentions_array(plan.assignments[i].expr, plan, seen; opaque)
+        i === nothing && return false
+        return _definition_answer!(known, ex) do
+            _mentions_array(plan.assignments[i].expr, plan, known, opaque)
+        end
     end
     ex isa Expr || return false
     ex.head === :vect && return true
     _level_plate_axis(ex) === nothing || return true
     return any(a -> _mentions_array(ex.head === :tuple ?
-        _tuple_field_value(a) : a, plan, seen; opaque), ex.args)
+        _tuple_field_value(a) : a, plan, known, opaque), ex.args)
 end
 
 # An assignment computed from array parameters or module calls is a
@@ -768,6 +778,42 @@ _bound_iterator_length(plan::StructuralPlan, iterator, within::Set{Symbol}) =
     _data_fact(plan, (:iterator_length, iterator, within)) do plan
         _value_iterator_length(plan, :plate, iterator, within; required = false)
     end
+
+# How many indices a plate runs over: `eachindex(v)`, `axes(v, d)`, or a range
+# whose endpoints are literal or read bound data.
+function _bound_plate_indices_length(plan::StructuralPlan, indices, seen::Set{Symbol})
+    Meta.isexpr(indices, :call) || return nothing
+    f, args = indices.args[1], indices.args[2:end]
+    (f === :eachindex && length(args) == 1 ||
+        f === :axes && length(args) == 2 && args[2] isa Int) &&
+        return _bound_iterator_length(plan, indices, copy(seen))
+    range = _bound_range(plan, indices)
+    return range === nothing ? nothing : length(range)
+end
+
+# A range whose endpoints are literal or read bound data, or `nothing`. An
+# endpoint that reads no data, such as an integer parameter, is known only when
+# the density runs.
+function _bound_range(plan::StructuralPlan, ex)
+    Meta.isexpr(ex, :call) && length(ex.args) in (3, 4) &&
+        _base_callee(ex.args[1]) === :(:) || return nothing
+    ends = ex.args[2:end]
+    all(a -> a isa Int, ends) && return (:)(ends...)
+    return _data_fact(plan, (:range, ex)) do plan
+        all(n -> _holds_bound_value(plan, plan.columns, n) ||
+            _is_data_only_assignment(plan, n), _value_symbols(ex)) || return nothing
+        value = _bound_data_value(plan, ex, :plan, "range `$ex`")
+        return value isa AbstractRange{<:Integer} ? value : nothing
+    end
+end
+
+# `plate(indices) do i; i end`: the plate's indices, as its cells read them.
+function _plate_index_column(ex)
+    cell = ex.args[2]
+    names = Meta.isexpr(cell.args[1], :tuple) ? cell.args[1].args : Any[cell.args[1]]
+    body = Any[a for a in cell.args[2].args if !(a isa LineNumberNode)]
+    return length(names) == 1 && length(body) == 1 && only(body) === only(names)
+end
 
 _metadata_axis(d::Int) = d >= 0 ? d : _OS.SymbolicAxis(d)
 _metadata_axis(::Nothing) = nothing
@@ -1085,16 +1131,18 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
     # neither the cell nor a sampled value is evaluated for shape discovery.
     if data_axes && !symbolic_data
         indices = _selected_plate_indices(ex)
-        if Meta.isexpr(indices, :call) &&
-                ((length(indices.args) == 2 &&
-                    indices.args[1] === GlobalRef(Base, :eachindex)) ||
-                 (length(indices.args) == 3 &&
-                    indices.args[1] === GlobalRef(Base, :axes) &&
-                    indices.args[3] isa Int))
-            n = _bound_iterator_length(plan, _authored_spelling(indices), copy(seen))
-            n === nothing || return _OS.ValueInfo(; type_bound = AbstractVector,
-                axes = (Base.OneTo(n),))
-        end
+        n = indices === nothing ? nothing :
+            _bound_plate_indices_length(plan, _authored_spelling(indices), seen)
+        # The column of the indices themselves holds integers: what a cell
+        # computes from its index broadcasts over numbers.
+        n === nothing || return _plate_index_column(ex) ? _integer_metadata(Any[n]) :
+            _OS.ValueInfo(; type_bound = AbstractVector, axes = (Base.OneTo(n),))
+    end
+    # Metadata of a broadcast is unknown for an operand of a range type, and
+    # known for an integer vector of the range's length.
+    if data_axes && !symbolic_data
+        range = _bound_range(plan, ex)
+        range === nothing || return _integer_metadata(Any[length(range)])
     end
     meta(a) = _value_metadata(plan, a, seen; data_axes, symbolic_data, throw_conflicts, walked)
     # A row declaration keeps the plate's authored label axis. Its assembly

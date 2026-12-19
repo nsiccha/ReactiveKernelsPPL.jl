@@ -575,15 +575,16 @@ end
     u = [0.1 * k - 0.3 for k in 0:8]
     @test logjac(built.layout, u) ≈ last(_cjl_shared_terms(u, d))
     _cjl_check(built, bound, u, v -> sum(_cjl_shared_terms(v, d)))
-    # An empty domain adds no cell. Not built yet: its native Reverse gradient
-    # (EnzymeRuntimeActivityError with any joint cell latent, not only a
-    # shared argument; todo 08q0pwy).
+    # An empty domain adds no cell. Its native Reverse gradient failed with
+    # EnzymeRuntimeActivityError for any joint cell latent (ReactiveKernels
+    # todo 08q0pwy) until ReactiveKernels 0.2.62, whose reverse gradient
+    # works for a plate that no active input reaches.
     d = _cjl_shared_data(0)
     bound = bind_data(lower_rkppl(_CJL_SHARED, d; conditioned = (:y,)), d)
     built = build_kernel(bound)
     @test built.layout.total == 1
     @test _cjl_q(built, bound, :sampler, [0.2]) ≈ sum(_cjl_shared_terms([0.2], d)) rtol = 1e-12
-    @test_broken begin
+    @test begin
         sampler = prepare_sampler(built, bound, [0.2];
             backend = AutoEnzyme(; mode = Enzyme.Reverse))
         last(sampler_value_and_gradient!(sampler, zeros(1), [0.2])) ≈
