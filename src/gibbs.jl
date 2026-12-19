@@ -289,23 +289,46 @@ function _gibbs_plate_parts(ex)
     return operands, captured
 end
 
-# The plate a density term sums when its cells read the array elementwise: the
-# term is `sum(P)`, `P` is a plate whose operands read the array only through
-# elementwise names, and whose cell body captures nothing that reads it.
-function _gibbs_elementwise_plate(statements, term, elementwise, dependent,
-        positions = _gibbs_position_names(statements))
+# The response whose likelihood `term` adds a kernel's sum to a normalizer's
+# (`_additive_plate_stmts!`), or `nothing`.
+function _split_likelihood(plan, statements, term)
+    i = findfirst(r -> _lik_name(r.label) === term, plan.responses)
+    i === nothing && return nothing
+    r = plan.responses[i]
+    return _named_statement(statements, _kernel_name(r.label)) === nothing ? nothing : r
+end
+
+# The plate whose cells hold everything the density term `term` takes from the
+# integer array, or `nothing`. A term `sum(P)` has the cells of `P`. A split
+# likelihood has its kernel's cells, unless the normalizer reads the array too
+# (latent Binomial trials): then it has the cells of the whole density.
+function _term_plate(plan, statements, term, dependent)
     term isa Symbol || return nothing
+    r = _split_likelihood(plan, statements, term)
+    if r !== nothing
+        return _normalizer_plate_name(r.label) in dependent ? _pw_name(r.label) :
+            _kernel_plate_name(r.label)
+    end
     st = _named_statement(statements, term)
     st === nothing && return nothing
     rhs = st.args[2]
-    Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ||
-        return nothing
-    pst = _named_statement(statements, rhs.args[2])
+    return Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ?
+        rhs.args[2] : nothing
+end
+
+# The plate of a density term (`_term_plate`) when its cells read the array
+# elementwise: its operands read the array only through elementwise names, and
+# its cell body captures nothing that reads it.
+function _gibbs_elementwise_plate(plan, statements, term, elementwise, dependent,
+        positions = _gibbs_position_names(statements))
+    name = _term_plate(plan, statements, term, dependent)
+    name === nothing && return nothing
+    pst = _named_statement(statements, name)
     pst === nothing && return nothing
     _gibbs_plate_parts(pst.args[2]) === nothing && return nothing
     _gibbs_elementwise_expr(pst.args[2], elementwise, dependent, positions) ||
         return nothing
-    return rhs.args[2]
+    return name
 end
 
 _declared_cells(plan, p::ArrayParameter) = prod(_array_dims(plan, p))
@@ -340,7 +363,7 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
     selected = filter(t -> _gibbs_reads(t, dependent), terms)
     positions = _gibbs_position_names(statements, plan)
     elementwise = _gibbs_elementwise(statements, p.name, dependent, positions)
-    plates = Any[_gibbs_elementwise_plate(statements, t, elementwise, dependent, positions)
+    plates = Any[_gibbs_elementwise_plate(plan, statements, t, elementwise, dependent, positions)
         for t in selected]
     separable = !isempty(plates) && all(!isnothing, plates) &&
         all(t -> _one_cell_per_element(plan, p, t), selected)

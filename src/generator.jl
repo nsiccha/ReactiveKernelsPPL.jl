@@ -4936,6 +4936,11 @@ end
 # field for exactly the inputs that previously used a whole-vector reduction.
 _normalizer_name(label) = Symbol(:_ppl_lnorm_, label)
 _lchoose_name(label) = Symbol(:_ppl_lchoose_, label)
+# The other values of a split likelihood: the plates of kernel and normalizer
+# cells, and the kernel's sum.
+_kernel_plate_name(label) = Symbol(:_ppl_pwk_, label)
+_normalizer_plate_name(label) = Symbol(:_ppl_pwn_, label)
+_kernel_name(label) = Symbol(:_ppl_kernel_, label)
 
 # Called only for split likelihoods. A scalar trial count or one per row,
 # with a matching vector of logits, used the lchoose field. A singleton
@@ -4999,8 +5004,8 @@ function _additive_plate_stmts!(pre::Vector{Expr}, r::LikelihoodSpec,
     split || return stmts
     # Each sum is its own statement: a plate whose only consumer is `sum`
     # reduces in place, and the data-only normalizer sum folds by itself.
-    pwk, kern = Symbol(:_ppl_pwk_, r.label), Symbol(:_ppl_kernel_, r.label)
-    pwn = Symbol(:_ppl_pwn_, r.label)
+    pwk, kern = _kernel_plate_name(r.label), _kernel_name(r.label)
+    pwn = _normalizer_plate_name(r.label)
     norm = _uses_lchoose(r, plan) ? _lchoose_name(r.label) : _normalizer_name(r.label)
     return Expr[stmts[1],
         :($pwk = $(_plate_closure(inputs, kernel isa Expr ? Expr[kernel] : kernel))),
