@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.90
+
+A response can now use a named value such as `eta` below inside a larger
+expression when `dose` is a number supplied with the data.
+
+```julia
+eta = log(dose) .+ b .* time
+y .~ Normal.(c .* eta, s)
+```
+
+This used to fail with “sub-predictor eta must be affine”. For a curve that
+also reads a declared parameter array, a response using `exp.(eta)` could
+fail if another response read `eta` first. Both response orders now give
+the same density as naming each step separately.
+
 ## 0.2.89
 
 A kernel passed through `bindings` of an `RKPPLModel` or `RKPPLSubmodel` is now
