@@ -6,7 +6,7 @@
 
 """
     jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
-               cells = nothing, structure = false, runtime_checks = :raise) -> JAXSource
+               cells = nothing, structure = false, runtime_checks = :raise, have = ()) -> JAXSource
 
 A Python module for the `build_kernel` output `built`, evaluating the program
 with `jax.numpy` over the sampler boundary: the packed unconstrained
@@ -95,6 +95,19 @@ Nested parameters use nested dictionaries. Integer arrays retain their
 declared shape; these values occupy no continuous coordinates. Differentiate
 with respect to `u`, keeping the integer state fixed.
 
+`have` cuts the program, as `cpp_source(built, plan; have)` does. It names
+values of the program, such as a parameter, a definition or a submodel's
+value by its path (`Symbol("lv.tau")`), that every function takes as given
+instead of computing them. They follow `unconstrained` (and the integer state
+and `chart`) in the order `have` names them, `log_density(u, k, **prepared)`,
+under the Python names `INPUTS` lists (`lv_tau`). Each has the type the
+program declares for it, or else the type of its value at the binding.
+`prepare_query(built, plan, :sampler; have)` is the same cut natively. `have`
+refuses what `cpp_source`'s refuses, each by name: `unconstrained`, a datum
+or a value the binding computes from the data, a name the program does not
+define and a name given twice. Bind a cut's gradient over a closure,
+`bind_gradient(lambda u, **d: log_density(u, k, **d), prepared)`.
+
 By default (`runtime_checks = :raise`), ordinary runtime checks raise.
 Use `runtime_checks = :nan` to handle them on the device in `log_density`,
 `log_prior`, `log_likelihood` and `log_jacobian`. The first failure in a
@@ -141,14 +154,14 @@ translates it needs no `Base.invokelatest`.
 """
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
                            float_type = Float64, plate_layout = nothing, cells = nothing,
-                           structure::Bool = false, runtime_checks = :raise) =
+                           structure::Bool = false, runtime_checks = :raise, have = ()) =
     # In the latest world, as `ReactiveKernels.jax_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
             _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure,
-                           runtime_checks)
+                           runtime_checks, cut = have)
         end
     end
 # A binding is the plan `bind_data` lowers it to (`_bound_plan`), here and for
@@ -156,7 +169,12 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
-                        cells = nothing, structure::Bool = false, runtime_checks = :raise)
+                        cells = nothing, structure::Bool = false, runtime_checks = :raise,
+                        cut = (), entries = nothing)
+    # `cut` names the values a cut's caller gives (`jax_source`'s and
+    # `cpp_source`'s `have`); `entries`, the functions, their docs and
+    # constants of a module other than the density's (the keyed generated
+    # query's, `jax_source(q)`).
     built = _binding_build(built, plan)
     isbound(plan) || throw(ContractValidationError(
         "[jax] jax_source requires a bound plan (bind_data first)"))
@@ -247,9 +265,13 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     readout === nothing || (constants = merge(constants, (STRUCTURE = readout.constant,)))
     # The binding's values of the data-only definitions the program computes,
     # so the definitions below and the values typing them are this binding's,
-    # whichever queries ran on it before.
-    _hold_data_definitions!(plan, spec, keys(data))
-    definitions = _jax_data_definitions(plan, keys(data))
+    # whichever queries ran on it before. A given value (`cut`) is the
+    # caller's, and so is a definition reading one, also one that reads no
+    # parameter (a keyed query's member draws from the data and their keys):
+    # neither is data, also when a query on the binding held it.
+    cutnames = cut isa Symbol ? (cut,) : Tuple(cut)
+    _hold_data_definitions!(plan, spec, keys(data); given = cutnames)
+    definitions = _without_given(_jax_data_definitions(plan, keys(data)), cutnames)
     # The authored value behind a bound copy only the program reads
     # (`_rkppl_value_r => :r`): the caller passes it, and `jax_source` types
     # that parameter by this binding's value.
@@ -265,6 +287,16 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
             (data = merge(data, NamedTuple{(nm,)}((_bound_value(plan, plan.columns, nm),))))
     end
     defined = Set{Symbol}(first.(definitions))
+    # A cut's given values, as `cpp_source(built, plan; have)` takes them:
+    # values the program computes, inputs after `unconstrained` (and the
+    # integer state and chart) in the order `cut` names them, typed as the
+    # program declares them or else as their values at the binding.
+    given = _given_values("[jax]", spec,
+        Set{Symbol}(Iterators.flatten((have, keys(data), defined))), cut)
+    if !isempty(given)
+        types = merge(types, _jax_given_types(built, plan, spec, given))
+        have = (have..., given...)
+    end
     # The model's own docstrings (`rkppl_documentation`), by author path.
     authored = rkppl_documentation(plan)
     documented(path) = join((d.markdown for d in authored if d.path == path), "\n")
@@ -283,7 +315,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         "Data: " * join(string.(_jax_data_name.(k for k in keys(data) if !(k in defined))), ", ") * ".",
         model_docs)
     call = "f(u, " * (isempty(integers) ? "" : "discrete, ") *
-        (chart === nothing ? "" : "chart, ") * "**prepared)"
+        (chart === nothing ? "" : "chart, ") * (isempty(given) ? "" : "given..., ") * "**prepared)"
     over = (chart === nothing ?
             " at `unconstrained`, the packed unconstrained parameters (length " *
             "`dimension(prepared)`), for the data `prepare_data` returned: `" * call * "`." :
@@ -295,7 +327,10 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
             "every chart value.") *
         (isempty(integers) ? "" :
          " The `discrete` argument is a nested dictionary of integer parameter values; " *
-         "array values retain their declared shapes. Differentiate with respect to `u`.")
+         "array values retain their declared shapes. Differentiate with respect to `u`.") *
+        (isempty(given) ? "" : entries !== nothing ? entries.given :
+         " `given` is the values the cut gives (`have`), in the order `have` names them: " *
+         join(("`" * string(g) * "`" for g in given), ", ") * "; `INPUTS` names them in Python.")
     function_docs = merge((
         log_density = "The log density a sampler targets" * over *
             "\n\nThe sum of `log_prior`, `log_likelihood` and `log_jacobian`.",
@@ -322,6 +357,10 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
              "under `statements`, each observed statement's role values (its location, its " *
              "scale, ...) by role, as `STRUCTURE` lists them, constants excepted; under " *
              "`values`, each named value `STRUCTURE` lists as linear in some parameter.",))
+    if entries !== nothing
+        functions, function_docs = entries.functions, entries.docs(over)
+        constants = merge(constants, entries.constants)
+    end
     src = _absent_refusal(plan, spec, have, :posterior) do
         # The definitions' callees resolve as `bind_data` resolves them
         # (`_eval_callee`): in the generated scope, whatever the caller imported.
@@ -332,10 +371,37 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
                    keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
                    function_docs, float_type, plate_layout, runtime_checks,
                    source_regions = _jax_submodel_regions(built, plan),
-                   rejecting = (:log_density, :log_prior, :log_likelihood, :log_jacobian))
+                   rejecting = entries === nothing ?
+                       (:log_density, :log_prior, :log_likelihood, :log_jacobian) : ())
     end
     src = _jax_with_layout(src, built.layout, aliases)
     readout === nothing ? src : _jax_with_structure(src, readout.reads)
+end
+
+# `definitions` (name => expression pairs) without the given values `given`
+# and what reads one, directly or through another definition.
+function _without_given(definitions, given)
+    isempty(given) && return definitions
+    dropped = Set{Symbol}(given)
+    while true
+        more = [nm for (nm, ex) in definitions
+                if !(nm in dropped) && any(in(dropped), _expr_value_symbols(ex))]
+        isempty(more) && break
+        union!(dropped, more)
+    end
+    filter(d -> !(first(d) in dropped), definitions)
+end
+
+# The types a cut module's given values (`have`) take: the type the program
+# declares for one, else the type of its value at the binding, an array dense.
+function _jax_given_types(built, plan, spec, given)
+    ports = getfield(spec, :ports)
+    types = Any[_declared_type(ports[nm]) for nm in given]
+    untyped = [i for (i, T) in enumerate(types) if !isconcretetype(T)]
+    for (i, value) in zip(untyped, _folded_values(built, plan, [given[i] for i in untyped]))
+        types[i] = _entry_type(value)
+    end
+    NamedTuple{Tuple(given)}(Tuple(types))
 end
 
 # A charted cell's chart value (`chart.jl`): the caller's dict by cell name,
@@ -1205,16 +1271,18 @@ end
 # `prepare_data` input (snag jax-source-raise-32cad379). A definition reading
 # an input this binding leaves absent (a rebinding's frozen fit data) has no
 # value here.
-function _hold_data_definitions!(plan::StructuralPlan, spec, names)
+function _hold_data_definitions!(plan::StructuralPlan, spec, names; given = ())
     plan.data_values === nothing && return nothing
     exprs, vector_defs = _definition_exprs(plan)
     known = _all_name_set(plan)
     absent = _absent_definition_sources(plan, plan.columns;
         supplied = keys(plan.frozen.values))
+    # A cut's given value (`have`) is no data, nor is what reads it.
+    given_reads = Dict{Symbol,Bool}(nm => false for nm in given)
     pending = Symbol[nm for nm in sort!(collect(keys(exprs)))
         if _symbol_haskey(spec.ports, nm) && !(nm in names) && !haskey(absent, nm) &&
             !_is_bound_value_call(exprs[nm]) && !_holds_bound_value(plan, plan.columns, nm) &&
-            _reads_data_only(plan, nm, known, Set{Symbol}())]
+            _reads_data_only(plan, nm, known, Set{Symbol}(), given_reads)]
     isempty(pending) && return nothing
     lookup = _definition_lookup(plan, plan.columns, exprs, vector_defs)
     for nm in pending
