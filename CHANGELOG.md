@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.84
+
+`RKPPLModel` and `RKPPLSubmodel` now resolve a caller-owned law supplied
+through `bindings` when selecting a geometry or density graph. This works
+for whole parameters and individual `@plate` cells, including constructors
+such as `Law{Family}`. The graph still receives the model's argument values
+at run time.
+
 ## 0.2.83
 
 This release corrects four cases where a model could silently compute the
