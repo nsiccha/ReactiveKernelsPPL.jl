@@ -590,7 +590,7 @@ function _compile_block!(c, block; group=nothing, required=Set{Symbol}())
                 value = _value(c,st.args[2];group,scalarize=name ∉ c.events)
                 temporary = gensym(:group_output)
                 active = _field(:_filter_active,group)
-                count = length(getproperty(c.groups,group))
+                count = _call(GlobalRef(Base,:length), _field(:_filter_times,group))
                 push!(result,quote
                     $temporary = $value
                     if $group == $(GlobalRef(Base,:first))($active)
@@ -693,7 +693,8 @@ function _prepare_filter(model::RKPPLModel; model_id::AbstractString,
         $body
         (_filter_next, Float64(_filter_score))
     end)
-    fn = Core.eval(model.mod, program)
+    scoped = macroexpand(model.mod, Expr(Symbol("hygienic-scope"), program, model.mod))
+    fn = RK.compile(scoped)
     prototype = NamedTuple{Tuple(first.(c.shapes))}(Tuple(zeros(last(s)...) for s in c.shapes))
     signature = deepcopy((; model_id=String(model_id), ast=PPL._program_identity(ast), observations=Tuple(observations),
         inputs=Tuple(inputs), parameters, data, drifting=Tuple(drifting), groups,
@@ -814,11 +815,6 @@ function _logsum(x)
     return m + log(sum(v -> exp(v-m), x))
 end
 
-# One member's particles advance in one call. The prepared transition was
-# evaluated after this extension loaded, so the caller crosses the world-age
-# barrier once per member; inside, `advance` has its concrete type and every
-# particle's call, carry and score are inferred, with no per-particle dynamic
-# dispatch or boxed result. Particles draw from `rng` in index order, as before.
 function _advance_member!(predicted, scores, advance::F, rng, carries, offset, parameters,
         data, inputs, observation, time, operations, group_times, active) where {F}
     for j in eachindex(scores)
@@ -885,7 +881,7 @@ function _filter_step(state::FilterState, observation::NamedTuple;
     taken = falses(n)
     for member in 1:k
         offset = (member-1)*n
-        Base.invokelatest(_advance_member!, predicted, scores, state.target.advance, rng,
+        _advance_member!(predicted, scores, state.target.advance, rng,
             state.carries, offset, state.ensemble[member], state.target.data, inputs,
             observation, state.time+1, state.target.operations, state.group_times, active)
         all(x -> isfinite(x) || x == -Inf,scores) || _fail("NaN or +Inf observation log weight")
