@@ -29,15 +29,15 @@ observe(mean) = Expr(:macrocall, Symbol("@plate"), LineNumberNode(2, :model),
 model(statements...) = Expr(:block, :(s ~ Exponential(1)), statements...)
 reads(ex, name) = ex === name || ex isa Expr && any(a -> reads(a, name), ex.args)
 
-function bound(ast; data = DATA)
+function bound(ast; data = DATA, conditioned = (:y,))
     names = Tuple(name for name in keys(data) if reads(ast, name))
     inputs = data[names]
-    return bind_data(lower_rkppl(ast, inputs; conditioned = (:y,), mod = @__MODULE__), inputs)
+    return bind_data(lower_rkppl(ast, inputs; conditioned, mod = @__MODULE__), inputs)
 end
 
 # The likelihood and its gradient in the unconstrained point `u`, against `expected(u)`.
-function check(ast, expected, u = [log(1.5)])
-    plan = bound(ast)
+function check(ast, expected, u = [log(1.5)]; data = DATA, conditioned = (:y,))
+    plan = bound(ast; data, conditioned)
     built = build_kernel(plan)
     likelihood = prepare_query(built, plan, :likelihood)
     @test likelihood(u) ≈ expected(u)
@@ -205,5 +205,152 @@ end
             (:(w[j] = s > k[j] ? s : 2s), (s, j) -> s > k[j] ? s : 2s))
         check(model(plate(:(1:4), cell), observe(:(w[i]))), u -> normal([value(exp(u[1]), j) for j in 1:4]))
     end
+end
+
+@testset "one-based plate ranges enforce bounds on indexed reads" begin
+    extra = merge(DATA, (;
+        k_neg4 = [2.0, 0.5, 1.0, -1.0],
+        g_oob = [1, 2, 3, 4],
+        g_tail_oob = [1, 2, 4, 4],
+        g_empty = Int[],
+        hi = 4,
+        idx = 4,
+        J = 3,
+        y_miss4 = Union{Float64,Missing}[-0.4, 0.0, 0.4, missing],
+    ))
+    obs_on(mean, dom; yname = :y) = Expr(:macrocall, Symbol("@plate"), LineNumberNode(2, :model),
+        :(for i in $dom; $yname[i] ~ Normal($mean, 1); end))
+
+    p13 = plate(:(1:3), :(w[j] = s * k[j]))
+    p1n = plate(:(1:n), :(w[j] = s * k[j]))
+
+    # Literal, endpoint, range, and data-indexed out-of-range reads name the range.
+    for p in (p13, p1n)
+        @test_throws "1:3" bound(model(p, :(y .~ Normal.(w[4], 1))); data = extra)
+        @test_throws "1:3" bound(model(p, observe(:(w[4]))); data = extra)
+        @test_throws "1:3" bound(model(p, observe(:(w[end + 1]))); data = extra)
+        @test_throws "1:3" bound(model(p, observe(:(w[idx]))); data = extra)
+        @test_throws "1:3" bound(model(p, :(v = w[2:4]), observe(:(sum(v)))); data = extra)
+        @test_throws "1:3" bound(model(p, :(v = w[1:hi]), observe(:(sum(v)))); data = extra)
+        @test_throws "1:3" bound(model(p, observe(:(w[g_oob[i]]))); data = extra)
+        @test_throws "1:3" bound(model(p, :(m = w[g_oob]), :(y .~ Normal.(m, 1))); data = extra)
+        @test_throws "1:3" bound(model(p, :(y .~ Normal.(w[g_oob], 1))); data = extra)
+        @test_throws "1:3" bound(model(p,
+            Expr(:macrocall, Symbol("@plate"), LineNumberNode(2, :model),
+                :(for i in eachindex(y); mu[i] = w[g_oob[i]]; end)),
+            :(y .~ Normal.(mu, 1))); data = extra)
+        @test_throws "1:3" bound(model(p, obs_on(:(w[i + 1]), :(1:3))); data = extra)
+        @test_throws "1:3" bound(model(p, observe(:(w[h[i] + 1]))); data = extra)
+    end
+    for idx_ex in (:(w[0]), :(w[begin - 1]))
+        @test_throws "1:3" bound(model(p13, observe(idx_ex)); data = extra)
+        @test_throws "1:n" bound(model(p1n, observe(idx_ex)); data = extra)
+    end
+
+    # Rebinding a data-bound range re-checks against the new range.
+    ast_rebind = model(p1n, :(y .~ Normal.(w[3], 1)))
+    ub = lower_rkppl(ast_rebind, (:k, :n, :y); conditioned = (:y,), mod = @__MODULE__)
+    b3 = bind_data(ub, (; k, n = 3, y))
+    @test prepare_query(build_kernel(b3), b3, :likelihood)([log(1.5)]) ≈ normal(1.5 * k[3])
+    @test_throws "1:2" bind_data(ub, (; k, n = 2, y))
+    @test_throws "1:2" bind_data(b3, (; k, n = 2, y))
+
+    ast_g = model(p1n, observe(:(w[g[i]])))
+    ub_g = lower_rkppl(ast_g, (:k, :n, :g, :y); conditioned = (:y,), mod = @__MODULE__)
+    bg_ok = bind_data(ub_g, (; k, n = 3, g = DATA.h, y))
+    @test prepare_query(build_kernel(bg_ok), bg_ok, :likelihood)([log(1.5)]) ≈
+        normal(1.5 .* k[DATA.h])
+    @test_throws "1:3" bind_data(bg_ok, (; k, n = 3, g = extra.g_oob, y))
+    @test_throws "1:2" bind_data(bg_ok, (; k, n = 2, g = DATA.h, y))
+
+    # In-range reads, `w[end]`, and direct queries see only the range's entries.
+    for r in (:(1:3), :(1:n))
+        p = plate(r, :(w[j] = s * k[j]))
+        check(model(p, observe(:(w[end]))), u -> normal(exp(u[1]) * k[3]))
+        check(model(p, observe(:(w[end - 1]))), u -> normal(exp(u[1]) * k[2]))
+        check(model(p, observe(:(w[h[i]]))), u -> normal(exp(u[1]) .* k[DATA.h]))
+        plan = bound(model(p, :(y[1:3] .~ Normal.(w, 1))))
+        wval = prepare_query(build_kernel(plan), plan, (:w,))([log(1.5)])
+        @test length(wval) == 3
+        @test wval ≈ 1.5 .* k[1:3]
+    end
+
+    # Wider later plates, observations, latent priors, elementwise defs, @generate, @scan.
+    @test_throws "1:3" bound(model(p13, plate(:(1:4), :(v[j] = w[j] + 1)), observe(:(sum(v)))); data = extra)
+    @test_throws "1:3" bound(model(p13, plate(:(1:hi), :(v[j] = w[j] + 1)), observe(:(sum(v)))); data = extra)
+    @test_throws "1:3" bound(model(p13, obs_on(:(w[i]), :(1:4))); data = extra)
+    @test_throws "1:3" bound(model(p13, observe(:(w[i]))); data = extra)
+    check(model(p13, obs_on(:(w[i]), :(1:2))), u -> normal(exp(u[1]) .* k[1:2], y[1:2]))
+    @test_throws "1:3" bound(model(p13,
+        Expr(:macrocall, Symbol("@plate"), LineNumberNode(2, :model),
+            :(for j in 1:4; z[j] ~ Normal(w[j], 1); end)),
+        :(y .~ Normal.(z, 1))); data = extra)
+    @test_throws "1:3" bound(model(p13, :(v = exp.(w)), observe(:(v[4]))); data = extra)
+    @test_throws "1:3" bound(model(p13, :(v = exp.(w)), observe(:(v[g_oob[i]]))); data = extra)
+    @test_throws "1:3" bound(model(p13, :(v = w), observe(:(v[4]))); data = extra)
+    @test_throws "1:3" bound(model(p13, :(v = w), observe(:(v[g_oob[i]]))); data = extra)
+    @test_throws "1:3" bound(model(p13, observe(:s),
+        Expr(:macrocall, Symbol("@generate"), LineNumberNode(3, :model),
+            Expr(:block, :(r = w[4])))); data = extra)
+    for r in (:(1:3), :(1:n))
+        @test_throws "1:3" bound(model(plate(r, :(w[j] = s * k[j])),
+            Expr(:macrocall, Symbol("@scan"), LineNumberNode(2, :model), Expr(:block,
+                :(x[1] = w[1]),
+                :(for t in 2:3; x[t] = x[t - 1] + w[4]; end))),
+            observe(:(x[3]))); data = extra)
+    end
+
+    # Unvisited entries never run; unselected tail, missing rows, lazy arms, empty ranges.
+    check(model(plate(:(1:3), :(w[j] = s * log(k_neg4[j]))), observe(:(w[end]))),
+        u -> normal(exp(u[1]) * log(extra.k_neg4[3])); data = extra)
+    check(model(p13, obs_on(:(w[g_tail_oob[i]]), :(1:2))),
+        u -> normal(exp(u[1]) .* k[extra.g_tail_oob[1:2]], y[1:2]); data = extra)
+    check(model(p13, obs_on(:(w[g_oob[i]]), :(eachindex(y_miss4)); yname = :y_miss4)),
+        u -> normal(exp(u[1]) .* k[extra.g_oob[1:3]], y[1:3]);
+        data = extra, conditioned = (:y_miss4,))
+    check(model(p13, :(m = false ? w[4] : w[1]), :(y .~ Normal.(m, 1))),
+        u -> normal(exp(u[1]) * k[1]))
+    check(model(p1n, :(m = n >= 4 ? w[4] : w[1]), :(y .~ Normal.(m, 1))),
+        u -> normal(exp(u[1]) * k[1]))
+    plan_taken = bound(model(p13, :(m = true ? w[4] : w[1]), :(y .~ Normal.(m, 1))))
+    @test_throws BoundsError prepare_query(build_kernel(plan_taken), plan_taken, :likelihood)([0.0])
+    @test_throws "1:3" bound(model(p13, :(m = w[4] > 0 ? 1.0 : 2.0), :(y .~ Normal.(m, 1))))
+    @test_throws "1:3" bound(model(p1n, :(m = w[4] > 0 ? 1.0 : 2.0), :(y .~ Normal.(m, 1))))
+    @test_throws "1:0" bound(model(plate(:(1:0), :(w[j] = s * k[j])), observe(:(w[1]))))
+    @test_throws "1:0" bound(model(plate(:(1:0), :(w[j] = s * k[j])), observe(:(w[end]))))
+    @test_throws "1:0" bound(model(p1n, observe(:(w[1]))); data = merge(extra, (; n = 0)))
+    @test_throws "1:0" bound(model(p1n, observe(:(w[end]))); data = merge(extra, (; n = 0)))
+    check(model(plate(:(1:0), :(w[j] = s * k[j])), :(v = w[g_empty]), observe(:(s + length(v)))),
+        u -> normal(exp(u[1])); data = extra)
+
+    # Matching-extent parameter needs no slice; wider parameter, data-only, mixed, constant.
+    ast_match = model(:(z[1:J] .~ Normal.(0, 1)), plate(:(1:J), :(w[j] = s * z[j])), observe(:(w[h[i]])))
+    plan_m = bound(ast_match; data = extra)
+    built_m = build_kernel(plan_m)
+    @test !occursin("_rkppl_range_z", string(kernel_expr(plan_m, built_m.layout)))
+    check(ast_match, u -> normal(exp(u[1]) .* u[2:4][DATA.h]), [log(1.5), 0.2, -0.3, 0.5]; data = extra)
+
+    check(model(:(z[1:4] .~ Normal.(0, 1)), plate(:(1:3), :(w[j] = s * z[j])), observe(:(w[end]))),
+        u -> normal(exp(u[1]) * u[4]), [log(1.5), 0.2, -0.3, 0.5, 9.9])
+    @test_throws "1:3" bound(model(:(z[1:4] .~ Normal.(0, 1)),
+        plate(:(1:3), :(w[j] = s * z[j])), observe(:(w[4]))))
+    @test_throws "1:3" bound(model(:(z[1:4] .~ Normal.(0, 1)),
+        plate(:(1:3), :(w[j] = s * z[j])), observe(:(w[g_oob[i]]))); data = extra)
+
+    p_data = plate(:(1:3), :(w[j] = 2 * k[j]))
+    @test_throws "1:3" bound(model(p_data, observe(:(s + w[4]))))
+    @test_throws "1:3" bound(model(p_data, observe(:(s + w[g_oob[i]]))); data = extra)
+    @test_throws "1:3" bound(model(p_data, observe(:(w[g_oob[i]]))); data = extra)
+    @test_throws "1:3" bound(model(p_data, :(m = w[g_oob]), :(y .~ Normal.(s .+ m, 1))); data = extra)
+
+    check(model(plate(:(1:3), :(z[j] ~ Normal(k[j], 1)), :(w[j] = s * z[j])), observe(:(w[end]))),
+        u -> normal(exp(u[1]) * u[4]), [log(1.5), 0.2, -0.3, 0.5])
+    check(model(:(z[1:4] .~ Normal.(0, 1)), plate(:(1:n), :(w[j] = s * z[h[j]])), observe(:(w[end]))),
+        u -> normal(exp(u[1]) * u[1 + DATA.h[3]]), [log(1.5), 0.2, -0.3, 0.5, 9.9])
+
+    p_const = plate(:(1:3), :(w[j] = s))
+    @test_throws "1:3" bound(model(p_const, observe(:(w[4]))))
+    @test_throws "1:3" bound(model(p_const, observe(:(w[g_oob[i]]))); data = extra)
+    check(model(p_const, observe(:(w[end]))), u -> normal(exp(u[1])))
 end
 end
