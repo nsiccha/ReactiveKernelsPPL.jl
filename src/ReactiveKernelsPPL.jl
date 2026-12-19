@@ -72,7 +72,7 @@ export prepare_prior, prepare_generated, keyed_sites, authored_roles, generated_
     generated_dependents, sampling_draw
 @compat public RetainedRows
 export ContractValidationError, validate_plan, validate_structure, validate_data
-export topological_order, isbound, bind_data, COLUMN_ROLES
+export topological_order, isbound, bind_data, bound_inputs, COLUMN_ROLES
 export FrozenValues, frozen_values, LoweringCache
 export admitted_families, admitted_terms, admitted_functions, admitted_elementwise
 export supports_term

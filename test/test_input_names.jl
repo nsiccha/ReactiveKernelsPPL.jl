@@ -1,6 +1,7 @@
 module InputNameTests
 
 using ReactiveKernelsPPL, Test
+import ReactiveKernels
 
 # Plan records carry tags (`:none` evidence, a law's `:gamma`), labels
 # (`:y_resp`, `:x_term`) and keyword names beside the model names they read. An
@@ -163,6 +164,56 @@ end
     for name in (:past, :none, :normal)
         @test response(name) ≈ expected
     end
+end
+
+function direct_value(plan, name, position)
+    built = build_kernel(plan)
+    bound = bound_inputs(plan)
+    @test bound isa NamedTuple
+    @test !haskey(bound, :unconstrained)
+    kernel = ReactiveKernels.prepare(built.spec;
+        have = (:unconstrained, keys(bound)...), want = (name,), bound)
+    result = Base.invokelatest(kernel, position)
+    @test result == Base.invokelatest(prepare_query(built, plan, (name,)), position)
+    return result
+end
+
+double(value) = 2value
+multiply(factor) = value -> factor * value
+
+@testset "bound_inputs supplies callable ports and the graph's scalar inputs" begin
+    program = quote
+        latent ~ Normal(0, 1)
+        location = helper(latent) + shift
+        response ~ Normal(location, 1)
+    end
+    data = (; response = 0.7, shift = 0.25)
+    for (helper, slope) in ((double, 2.0), (multiply(3.0), 3.0), (multiply(5.0), 5.0))
+        model = RKPPLModel(program; mod = @__MODULE__, bindings = (; helper))
+        structure = lower_rkppl(model, data; conditioned = (:response,))
+        @test_throws ContractValidationError bound_inputs(structure)
+        plan = bind_data(structure, data)
+        @test any(value -> value === helper, values(bound_inputs(plan)))
+        @test direct_value(plan, :location, [0.5]) == slope * 0.5 + data.shift
+    end
+end
+
+@testset "bound_inputs fixes a graph definition when the source changes" begin
+    model = @rkppl begin
+        saved = copy(features)
+        latent ~ Normal(0, 1)
+        location = saved .+ latent
+        response .~ Normal.(location, 1)
+    end
+    features = [1.0, 2.0]
+    response = [0.2, 0.3]
+    design = model(; features)
+    @test bound_inputs(design) == bound_inputs(bind_data(design))
+    fit = design | (; response)
+    replay = bind_data(fit, (; features = -features, response);
+        frozen = frozen_values(fit, :saved))
+    @test bound_inputs(replay).saved == features
+    @test direct_value(replay, :location, [0.5]) == features .+ 0.5
 end
 
 # A number is bound under an input of RKPPL's own (`_rkppl_value_s`), as is the
