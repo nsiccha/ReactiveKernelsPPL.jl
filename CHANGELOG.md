@@ -18,10 +18,14 @@ are recorded in the git history only.
 
 ## 0.2.84
 
-ReactiveKernels 0.2.128 and ReactiveKernelsDistributionKernels 0.1.39 are
-required, and this package pins ReactiveKernels 0.2.136. An environment that
-pins ReactiveKernels 0.2.62 to 0.2.127 is refused when it resolves: move its
-pin to 0.2.128 or later.
+ReactiveKernels 0.2.139 and ReactiveKernelsDistributionKernels 0.1.39 are
+required, and this package pins ReactiveKernels 0.2.139. An environment that
+pins an older ReactiveKernels is refused when it resolves: move its pin to
+0.2.139 or later.
+
+The floor is not lower because ReactiveKernels 0.2.104 to 0.2.138 could stop
+with an `UndefVarError` when a censored or interval-censored response has bound
+limits.
 
 ## 0.2.83
 

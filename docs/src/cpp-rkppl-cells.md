@@ -88,7 +88,7 @@ and `logjac` are `@kernel` graphs. Calling a Julia callback instead raises a
 `ContractValidationError` naming the latent. `jax_source` can translate those
 callbacks.
 
-With ReactiveKernels 0.2.136, the version this package pins, C++ entries
+With ReactiveKernels 0.2.139, the version this package pins, C++ entries
 do not yet support:
 
 - multivariate slices (`eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)`), in a
