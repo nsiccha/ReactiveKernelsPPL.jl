@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.84
+## 0.2.87
 
 ReactiveKernels 0.2.139 and ReactiveKernelsDistributionKernels 0.1.39 are
 required, and this package pins ReactiveKernels 0.2.139. An environment that
@@ -26,6 +26,29 @@ pins an older ReactiveKernels is refused when it resolves: move its pin to
 The floor is not lower because ReactiveKernels 0.2.104 to 0.2.138 could stop
 with an `UndefVarError` when a censored or interval-censored response has bound
 limits.
+
+## 0.2.86
+
+`prepare_predictive` works again for a model whose summed-out integer array
+has no elements, for example `marginalize(model(; trials = Int[]), :k)` with
+`k[axes(trials, 1)] .~ Binomial.(trials, 0.35)` and `y = Float64[]`. Its draws
+and laws of `y` are empty, as before ReactiveKernels 0.2.41. With that version
+and later it stopped with "type Array has no field `y`".
+
+## 0.2.85
+
+`bound_inputs(plan)` returns the fixed inputs for `ReactiveKernels.prepare`
+under the graph's names. Unlike `plan.columns`, it includes captured helpers
+and frozen graph values. Pass the record as `bound` and include its keys in
+`have`. Use `entry_data` for data under the caller's names instead.
+
+## 0.2.84
+
+`RKPPLModel` and `RKPPLSubmodel` now resolve a caller-owned law supplied
+through `bindings` when selecting a geometry or density graph. This works
+for whole parameters and individual `@plate` cells, including constructors
+such as `Law{Family}`. The graph still receives the model's argument values
+at run time.
 
 ## 0.2.83
 

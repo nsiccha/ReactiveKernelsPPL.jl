@@ -1160,57 +1160,57 @@ function _shape_walk_prepared!(env::Dict{Symbol,Any}, stmts, lookup, mod, names,
     return env
 end
 
-function _shape_walk_keyed_tuple!(keys::Tuple, cells, locals, cell, prepared,
-        mod, cellnames, complete)
-    K = Tuple{map(_shape_key_eltype, keys)...}
-    can_be_unkeyable = any(k -> _shape_key_eltype(k) === Any, keys)
-    verified = Set{K}()
-    all_complete = true
-    for (position, i) in enumerate(cells)
-        key = map(k -> _shape_extract_key(k, i), keys)
-        keyable = !can_be_unkeyable || !any(isnothing, key)
-        if keyable && key in verified
-            continue
-        end
-        empty!(locals)
-        cell.value = i
-        cell_complete = Ref(true)
-        _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
-        if cell_complete[]
-            keyable && push!(verified, key)
-        else
-            all_complete = false
-        end
+const _SHAPE_UNION_SPLIT_LIMIT = 4
+
+function _shape_key_union(type_of, specs, fallback)
+    result = Union{}
+    distinct = 0
+    for spec in specs
+        member = type_of(spec)
+        member <: result && continue
+        distinct += 1
+        distinct > _SHAPE_UNION_SPLIT_LIMIT && return fallback
+        result = Union{result, member}
     end
-    complete !== nothing && !all_complete && (complete[] = false)
-    return nothing
+    return result
 end
 
-function _shape_walk_keyed_vec!(keys::Vector{_ShapeCellKey}, cells, locals, cell, prepared,
-        mod, cellnames, complete)
-    verified = Set{Vector{Any}}()
+function _shape_key_buffers(specs::Vector{_ShapeCellKey})
+    spec_type = _shape_key_union(typeof, specs, _ShapeCellKey)
+    key_type = _shape_key_union(_shape_key_eltype, specs, Any)
+    return convert(Vector{spec_type}, specs), Vector{key_type}(undef, length(specs))
+end
+
+@inline function _shape_set_key!(probe, spec, cursor)
+    slot, index = cursor[]
+    value = _shape_extract_key(spec, index)
+    value === nothing && return false
+    probe[slot] = value
+    return true
+end
+
+function _shape_walk_keyed!(specs, probe, cells, locals, cell, prepared, mod, cellnames, complete)
+    verified = Set{typeof(probe)}()
+    cursor = Ref{Tuple{Int,eltype(cells)}}()
     all_complete = true
-    nkeys = length(keys)
-    for (position, i) in enumerate(cells)
-        key = Vector{Any}(undef, nkeys)
+    for (position, index) in enumerate(cells)
         keyable = true
-        for j in 1:nkeys
-            kv = _shape_extract_key(keys[j], i)
-            if kv === nothing
+        for slot in eachindex(specs)
+            cursor[] = (slot, index)
+            if !_shape_set_key!(probe, specs[slot], cursor)
                 keyable = false
                 break
             end
-            key[j] = kv
         end
-        if keyable && key in verified
+        if keyable && probe in verified
             continue
         end
         empty!(locals)
-        cell.value = i
+        cell.value = index
         cell_complete = Ref(true)
         _shape_walk_prepared!(locals, prepared, cell, mod, cellnames, cell_complete, position)
         if cell_complete[]
-            keyable && push!(verified, key)
+            keyable && push!(verified, copy(probe))
         else
             all_complete = false
         end
@@ -1258,13 +1258,8 @@ function _shape_plate!(env, loop, line, lookup, mod, names, complete = nothing)
         end
         complete !== nothing && !any_complete && (complete[] = false)
     elseif mode === :keyed
-        if length(key_specs) <= 4
-            _shape_walk_keyed_tuple!(Tuple(key_specs), cells, locals, cell, prepared,
-                mod, cellnames, complete)
-        else
-            _shape_walk_keyed_vec!(key_specs, cells, locals, cell, prepared,
-                mod, cellnames, complete)
-        end
+        specs, probe = _shape_key_buffers(key_specs)
+        _shape_walk_keyed!(specs, probe, cells, locals, cell, prepared, mod, cellnames, complete)
     else
         for (position, i) in enumerate(cells)
             empty!(locals)
