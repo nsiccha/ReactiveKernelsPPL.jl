@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.87
+## 0.2.90
 
 `marginalize` sums out an integer array that a count response reads one element
 at a time: `y .~ Poisson.(k .+ 1.0)`, `y .~ Binomial.(n, p)` and
@@ -36,6 +36,42 @@ stopped with "no method matching isless(::Float64, ::Vector{Float64})" for
 
 `prepare_predictive` on a summed-out integer array no longer warns that its
 laws are not concretely typed.
+
+## 0.2.89
+
+A kernel passed through `bindings` of an `RKPPLModel` or `RKPPLSubmodel` is now
+read like the same kernel defined in the model's module when a model binds.
+`bind_data` binds a data definition the kernel reads as a whole array, such as
+`x = axis(x_raw)` in `f = whole(x, a)`, and knows the axes of the kernel's
+output. It used to leave `x` to preparation, so `plan.columns` lacked it. With
+the shapes known, `bind_data` also refuses such a call when Julia does not
+define it, for example `X * a` of two vectors inside the kernel.
+
+## 0.2.88
+
+- **Breaking:** for models whose density was wrong. After
+  `@plate for j in 1:3; w[j] = s * k[j]; end` (or over a data-bound range
+  `1:n`), `w` always keeps only the entries of its range, even when later
+  statements only index it rather than reading it whole. Out-of-range indexed
+  reads — literal (`w[4]`, `w[end + 1]`, `w[2:4]`), data-indexed (`w[g[i]]`,
+  `w[g]`, `w[i + 1]`), or reads across a wider plate or `@scan` — now fail at
+  lowering or `bind_data` naming the range (`1:3`), instead of returning a
+  value computed from `k[4]`. A generated quantity that reads such an entry
+  through data fails when it is drawn. `w[end]` reads entry 3, unvisited
+  entries of `k` are never evaluated, lazy branch arms keep runtime semantics,
+  and in-range reads keep their speed (parameters already declared on the same
+  range need no slice).
+
+## 0.2.87
+
+`bound_value_inputs(plan)` is new. It tells which inputs a binding holds under
+a name of RKPPL's own, and the name the caller passed each of them by: a data
+number `tau` that the model reads as one value gives
+`Dict(:_rkppl_value_tau => :tau)`, and the value of a conditioned declaration is
+listed the same way. Use it to list a binding's inputs once each under the
+caller's names, or to translate the names of `bound_inputs`. `entry_data` cannot
+give that list when predicting without the response, because its record leaves
+out inputs that have no value.
 
 ## 0.2.86
 

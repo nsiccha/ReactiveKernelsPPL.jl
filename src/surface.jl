@@ -518,6 +518,7 @@ bound_inputs(source::_PlanSource) = bound_inputs(_bound_plan(source))
 kernel_expr(m::_PlanSource, layout::LayoutTable; kwargs...) =
     kernel_expr(_bound_plan(m), layout; kwargs...)
 assign_layout(m::_PlanSource) = assign_layout(_bound_plan(m))
+bound_value_inputs(m::_PlanSource) = bound_value_inputs(_bound_plan(m))
 
 function prepare_sampler(source::Union{StructuralPlan,_PlanSource},
         initial::Union{NamedTuple,AbstractVector{<:Real}}; backend, kwargs...)
@@ -7803,18 +7804,20 @@ function _expand_plates(args, data::Set{Symbol};
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
     scalar_names = _scalar_parameter_names(args)
     number_names = _number_value_names(args, data)
-    # Values a `@plate` over a range defines: `offsets` where the range does not
-    # start at 1, `extents` every value that has exactly its range's entries.
-    offsets, extents = _RangeOutputs(), _RangeOutputs()
-    whole_reads = _last_whole_reads(args)
+    # Values a `@plate` over a range defines: `ranges` tracks every range
+    # output (1-based and offset alike) so out-of-range reads fail naming the
+    # range and offset reads shift into position; `extents` tracks every value
+    # already known to have a range's exact entries so whole-column plates
+    # need no redundant slice or gather.
+    ranges, extents = _RangeOutputs(), _RangeOutputs()
     line = 0
-    for (position, arg) in enumerate(args)
+    for arg in args
         if arg isa LineNumberNode
             line = arg.line
             push!(expanded, arg)
             continue
         end
-        arg = _read_range_outputs(arg, offsets, scalar_names, line)
+        arg = _read_range_outputs(arg, ranges, scalar_names, line)
         if arg isa Expr && arg.head === :macrocall && !isempty(arg.args) &&
                 arg.args[1] === Symbol("@plate") && length(arg.args) == 3
             # Ordinary indexed plates lower over their authored range.
@@ -7860,21 +7863,20 @@ function _expand_plates(args, data::Set{Symbol};
             arg, locals = _scope_plate_locals(arg, plate_locals, taken)
             range = _plate_colon_range(arg.args[3])
             outputs = range === nothing ? Symbol[] : _plate_columns(arg.args[3])
-            own_entries = !isempty(outputs) && (!_range_from_one(range) ||
-                any(name -> get(whole_reads, name, 0) > position, outputs))
             data_locals = Dict{Symbol,Symbol}()
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
                 names = value_names, scalars = scalar_names,
-                range = own_entries ? range : nothing, extents, prior_defs, data_locals)
+                range = isempty(outputs) ? nothing : range, extents, ranges, prior_defs,
+                data_locals)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
             end
             _array_entry_values!(arrays, definitions)
             if range !== nothing
-                _range_from_one(range) || foreach(name -> offsets[name] = range, outputs)
+                foreach(name -> ranges[name] = range, outputs)
                 for name in _plate_columns(arg.args[3]; draws = true)
-                    (own_entries || name ∉ outputs) && name ∉ data && (extents[name] = range)
+                    name ∉ data && (extents[name] = range)
                 end
             end
             for st in stmts
@@ -7896,6 +7898,7 @@ function _expand_plates(args, data::Set{Symbol};
             append!(expanded, jointsums)
             continue
         end
+        _record_extent!(extents, arg, plate_data, scalar_names)
         push!(expanded, arg)
     end
     isempty(spliced) && return expanded, ctx, params
@@ -7947,13 +7950,66 @@ function _outside(o::_RangeOutputs, names)
 end
 
 # The range of `@plate for j in a:b` or `a:s:b`, else `nothing`.
+_is_colon_range(ex) = Meta.isexpr(ex, :call) && ex.args[1] === :(:) &&
+    length(ex.args) in (3, 4)
+function _canonical_colon_range(range)
+    _is_colon_range(range) || return range
+    args = range.args[2:end]
+    folded = map(_static_count, args)
+    replaced = Any[f === nothing ? a : f for (a, f) in zip(args, folded)]
+    return replaced == args ? range : Expr(:call, :(:), replaced...)
+end
+function _static_range(range)
+    _is_colon_range(range) || return nothing
+    vals = map(_static_count, range.args[2:end])
+    all(!isnothing, vals) || return nothing
+    length(vals) == 3 && vals[2] == 0 && return nothing
+    return (:)(vals...)
+end
+_static_range_empty(range) = (r = _static_range(range); r !== nothing && isempty(r))
 function _plate_colon_range(loop)
     Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) || return nothing
     range = loop.args[1].args[2]
-    return Meta.isexpr(range, :call) && range.args[1] === :(:) &&
-        length(range.args) in (3, 4) ? range : nothing
+    return _is_colon_range(range) ? _canonical_colon_range(range) : nothing
 end
 _range_from_one(range) = length(range.args) == 3 && _static_count(range.args[2]) == 1
+
+# Record known 1D colon-range extents of top-level declarations (`z[1:J] .~ …`,
+# `z[1:J] ~ …`), `@scan` trajectories (`1:T`), and elementwise definitions over
+# them, so later `@plate` blocks over the same range read them without slicing.
+function _record_extent!(extents::_RangeOutputs, st, data::Set{Symbol}, scalars)
+    st isa Expr || return extents
+    if st.head === :macrocall && !isempty(st.args) &&
+            st.args[1] == GlobalRef(Core, Symbol("@doc")) && length(st.args) >= 4
+        return _record_extent!(extents, st.args[end], data, scalars)
+    end
+    if st.head === :macrocall && !isempty(st.args) &&
+            st.args[1] === Symbol("@scan") && length(st.args) >= 3 &&
+            st.args[end] isa Expr && st.args[end].head === :block
+        sp = try
+            parse_scan_block(st.args[end])
+        catch
+            nothing
+        end
+        if sp !== nothing
+            range = _canonical_colon_range(Expr(:call, :(:), 1, sp.hi))
+            for name in sp.states
+                name ∉ data && (extents[name] = range)
+            end
+        end
+    elseif _is_sample(st) || _is_broadcast_sample(st)
+        lhs = st.args[2]
+        if Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
+                lhs.args[1] ∉ data && _is_colon_range(lhs.args[2]) &&
+                _range_from_one(lhs.args[2])
+            extents[lhs.args[1]] = _canonical_colon_range(lhs.args[2])
+        end
+    elseif Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+        range = _elementwise_range(st.args[2], extents, scalars)
+        range === nothing || (extents[st.args[1]] = range)
+    end
+    return extents
+end
 
 # The names a plate's cells define (`w[j] = …`) or draw (`z[j] ~ …`) per index.
 function _plate_columns(loop; draws::Bool = false)
@@ -7968,20 +8024,55 @@ function _plate_columns(loop; draws::Bool = false)
     return names
 end
 
-# The position of index `e` in a range's column. `cell` marks a plate cell,
-# where an index is one number; at model level it may be a vector of them.
-function _range_position(range, e, name, at; cell::Bool)
-    lo, hi = range.args[2], range.args[end]
-    n, m = _static_count(e), _static_count(lo)
-    last_one = _static_count(hi)
+# What `begin` and `end` are in an index into a column over `range`.
+_range_ends(range) = Dict{Symbol,Any}(:begin => range.args[2],
+    :end => length(range.args) == 3 ? range.args[end] : _range_last(range))
+
+# Refuse a statically out-of-range read `name[e]` (a literal position, endpoint
+# expression, or non-empty literal range) of a `@plate` output over `range`.
+function _check_static_range_index(range, e, name, at)
     # An index into the cell's own plate is checked against the cell's index too.
-    guarded = Meta.isexpr(e, :call, 5) && _is_earlier_index_head(e.args[1])
-    read = guarded ? _static_count(e.args[2]) : n
-    if read !== nothing && m !== nothing && (read < m || last_one !== nothing &&
-            !(read in (length(range.args) == 4 ? (m:something(_static_count(range.args[3]), 1):last_one) : (m:last_one))))
-        _sfail("the statement$at reads `$name[$read]`, but the `@plate` that defines " *
+    Meta.isexpr(e, :call, 5) && _is_earlier_index_head(e.args[1]) && (e = e.args[2])
+    resolved = _own_ends(e, _range_ends(range))
+    static = _static_range(range)
+    lo = _static_count(range.args[2])
+    hi = _static_count(range.args[end])
+    unit = length(range.args) == 3
+    n = _static_count(resolved)
+    if n !== nothing
+        bad = if static !== nothing
+            !(n in static)
+        elseif unit
+            (lo !== nothing && n < lo) || (hi !== nothing && n > hi)
+        else
+            false
+        end
+        bad && _sfail("the statement$at reads `$name[$e]`, but the `@plate` that defines " *
+            "`$name` has the indices `$range`, so there is no such entry")
+        return nothing
+    end
+    slice = _static_range(resolved)
+    if slice !== nothing && !isempty(slice)
+        bad = if static !== nothing
+            !(first(slice) in static && last(slice) in static) ||
+                (length(range.args) == 4 && !all(in(static), slice))
+        elseif unit
+            (lo !== nothing && (first(slice) < lo || last(slice) < lo)) ||
+                (hi !== nothing && (first(slice) > hi || last(slice) > hi))
+        else
+            false
+        end
+        bad && _sfail("the statement$at reads `$name[$e]`, but the `@plate` that defines " *
             "`$name` has the indices `$range`, so there is no such entry")
     end
+    return nothing
+end
+
+# The position of index `e` in an offset/stepped range's column. `cell` marks a
+# plate cell, where an index is one number; at model level it may be a vector.
+function _range_position(range, e; cell::Bool)
+    lo = range.args[2]
+    n, m = _static_count(e), _static_count(lo)
     length(range.args) == 4 &&
         return Expr(:call, GlobalRef(@__MODULE__, :_ppl_range_position), range, e)
     m === nothing && return _shifted_index(e, Expr(:call, :-, lo, 1), cell)
@@ -8023,25 +8114,38 @@ function _range_index_read(call, range)
         f === :firstindex ? range.args[2] : f === :lastindex ? _range_last(range) : nothing
 end
 
-# `ex` with every read of an offset column written as a position in it.
-_range_reads(ex, outputs::_RangeOutputs, at; cell::Bool = false) = ex
-function _range_reads(ex::Expr, outputs::_RangeOutputs, at; cell::Bool = false)
+# `ex` with every read of a range column checked for static bounds (outside
+# lazy branch arms) and every read of an offset column written as a position.
+_range_reads(ex, outputs::_RangeOutputs, at; cell::Bool = false, lazy::Bool = false) = ex
+function _range_reads(ex::Expr, outputs::_RangeOutputs, at;
+        cell::Bool = false, lazy::Bool = false)
     isempty(outputs) && return ex
-    walk(a; own = outputs, cell = cell) = _range_reads(a, own, at; cell)
+    walk(a; own = outputs, cell = cell, lazy = lazy) =
+        _range_reads(a, own, at; cell, lazy)
     h = ex.head
     if h in (:quote, :inert, :meta, :line)
         return ex
     elseif h === :ref && haskey(outputs, ex.args[1]) && length(ex.args) == 2 && ex.args[2] !== :(:)
         name = ex.args[1]
         range = outputs[name]
-        last_one = length(range.args) == 3 ? range.args[end] : _range_last(range)
-        ends = Dict{Symbol,Any}(:end => last_one, :begin => range.args[2])
+        if _range_from_one(range)
+            index = walk(ex.args[2])
+            lazy || _check_static_range_index(range, index, name, at)
+            return Expr(:ref, name, index)
+        end
+        ends = _range_ends(range)
         index = walk(_own_ends(ex.args[2], ends))
-        return Expr(:ref, name, _range_position(range, index, name, at; cell))
-    elseif h === :call && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2])
+        lazy || _check_static_range_index(range, index, name, at)
+        return Expr(:ref, name, _range_position(range, index; cell))
+    elseif h === :call && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2]) &&
+            !_range_from_one(outputs[ex.args[2]])
         indices = _range_index_read(ex, outputs[ex.args[2]])
         indices === nothing || return indices
         _base_callee(ex.args[1]) === :collect && return ex.args[2]
+    elseif h in (:if, :elseif)
+        return Expr(h, walk(ex.args[1]), (walk(a; lazy = true) for a in ex.args[2:end])...)
+    elseif h in (:&&, :||) && length(ex.args) == 2
+        return Expr(h, walk(ex.args[1]), walk(ex.args[2]; lazy = true))
     elseif h === :generator
         # A range reads the enclosing scope; the body and a filter don't see
         # an outer value whose name an iteration variable takes.
@@ -8055,7 +8159,10 @@ function _range_reads(ex::Expr, outputs::_RangeOutputs, at; cell::Bool = false)
         _scope_bound!(bound, ex)
         h === :for && union!(bound, _macro_definitions!(Symbol[], ex.args[2]))
         own = _outside(outputs, bound)
-        return Expr(h, (walk(a; own, cell = cell || h === :for) for a in ex.args)...)
+        empty_for = h === :for && (r = _plate_colon_range(ex);
+            r !== nothing && _static_range_empty(r))
+        return Expr(h, (walk(a; own, cell = cell || h === :for,
+            lazy = lazy || empty_for) for a in ex.args)...)
     elseif h === :macrocall
         return Expr(h, ex.args[1:2]..., (walk(a) for a in ex.args[3:end])...)
     end
@@ -8089,7 +8196,7 @@ function _elementwise_range(ex, outputs, scalars)
 end
 
 # Refuse a read that would need the indices of the whole value. `sum(w)`,
-# `sum(abs2, w)` and `sum(exp.(w))` don't.
+# `sum(abs2, w)` and `sum(exp.(w))` don't. One-based ranges already start at 1.
 function _check_whole_range_reads(st, outputs, scalars, at)
     whole = _whole_range_reads!(Set{Symbol}(), st, outputs, scalars)
     isempty(whole) && return nothing
@@ -8103,7 +8210,8 @@ function _check_whole_range_reads(st, outputs, scalars, at)
     end
     return nothing
 end
-_whole_range_reads!(out, ex, outputs, scalars) = haskey(outputs, ex) ? push!(out, ex) : out
+_whole_range_reads!(out, ex, outputs, scalars) =
+    haskey(outputs, ex) && !_range_from_one(outputs[ex]) ? push!(out, ex) : out
 function _whole_range_reads!(out, ex::Expr, outputs, scalars)
     ex.head in (:quote, :inert, :line) && return out
     args = if Meta.isexpr(ex, :ref, 2) && haskey(outputs, ex.args[1]) && ex.args[2] !== :(:)
@@ -8131,7 +8239,7 @@ function _range_output_reads(program::Expr, outputs::_RangeOutputs, scalars)
         push!(out.args, st)
         loop = _plate_loop(st)
         range = loop === nothing ? nothing : _plate_colon_range(loop)
-        range === nothing || _range_from_one(range) ||
+        range === nothing ||
             foreach(name -> outputs[name] = range, _plate_columns(loop))
     end
     return out
@@ -8140,13 +8248,17 @@ end
 # Before whole-column evaluation over `range`: each value the cells read at
 # their index supplies the entries of that range. `extents` holds the values
 # that have exactly these entries already.
-function _range_columns(cells, ivar, range, extents, own)
+function _range_columns(cells, ivar, range, extents, own, plate_defs, ranges, line)
     out, columns = Expr[], Dict{Symbol,Symbol}()
+    at = line > 0 ? " at line $line" : ""
     function walk(ex)
         ex isa Expr || return ex
         if Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar && ex.args[1] isa Symbol &&
                 ex.args[1] ∉ own && get(extents, ex.args[1], nothing) != range
             name = ex.args[1]
+            if haskey(ranges, name) && _range_from_one(ranges[name])
+                _check_static_range_index(ranges[name], range, name, at)
+            end
             column = get!(columns, name) do
                 part = ReactiveKernels._kernel_gensym(Symbol(:_rkppl_range_, name))
                 push!(out, Expr(:(=), part, Expr(:ref, name, range)))
@@ -8156,20 +8268,13 @@ function _range_columns(cells, ivar, range, extents, own)
         end
         return Expr(ex.head, map(walk, ex.args)...)
     end
+    # Only rewrite density factors on columns this plate defines; latent draws
+    # (`z[j] ~ D(…)`) already slice their arguments in `_desugar_cell_sample`.
+    is_factor(c) = c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) &&
+        Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[1] in plate_defs
     rewritten = Any[Meta.isexpr(c, :(=), 2) ? Expr(:(=), c.args[1], walk(c.args[2])) :
-        c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) ?
-            Expr(c.head, c.args[1], c.args[2], walk(c.args[3])) : c for c in cells]
+        is_factor(c) ? Expr(c.head, c.args[1], c.args[2], walk(c.args[3])) : c for c in cells]
     return out, rewritten, collect(values(columns))
-end
-
-# The last statement reading each name other than as `name[…]`, in one pass.
-function _last_whole_reads(args)
-    last_read = Dict{Symbol,Int}()
-    walk(ex, position) = ex isa Symbol && (last_read[ex] = position; nothing)
-    walk(ex::Expr, position) = foreach(a -> walk(a, position),
-        Meta.isexpr(ex, :ref) && ex.args[1] isa Symbol ? ex.args[2:end] : ex.args)
-    foreach(((position, st),) -> walk(st, position), enumerate(args))
-    return last_read
 end
 
 # One statement's reads of the columns in `outputs`, which the statement may add to.
@@ -8251,7 +8356,9 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
-        extents::_RangeOutputs = _RangeOutputs(), prior_defs::Set{Symbol} = Set{Symbol}())
+        extents::_RangeOutputs = _RangeOutputs(),
+        ranges::_RangeOutputs = _RangeOutputs(),
+        prior_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -8324,11 +8431,14 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     pidx = Set{Symbol}()
     if range !== nothing
         parts, cells, columns = _range_columns(cells, ivar, range, extents,
-            union(plate_defs, _cell_indexed_names(cells, ivar, data)))
-        append!(out, parts)
-        data = union(data, Set{Symbol}(p.args[1] for p in parts if _symbol_in(p.args[2].args[1], data)))
-        union!(plate_defs, setdiff(columns, data))
-        union!(pidx, setdiff(columns, data))
+            union(plate_defs, _cell_indexed_names(cells, ivar, data)),
+            plate_defs, ranges, line)
+        if !isempty(parts)
+            append!(out, parts)
+            data = union(data, Set{Symbol}(p.args[1] for p in parts if _symbol_in(p.args[2].args[1], data)))
+            union!(plate_defs, setdiff(columns, data))
+            union!(pidx, setdiff(columns, data))
+        end
     end
     if any(c -> _cell_uses_index_value(c, ivar), cells)
         indexname = ReactiveKernels._kernel_gensym(:_rkppl_index)
