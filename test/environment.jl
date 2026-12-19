@@ -4,7 +4,10 @@ using TOML
 # A flat environment for running test/runtests.jl directly (the CI test
 # shards, a fleet run of the whole suite): this package by path, its
 # dependencies and test dependencies from test/Project.toml, with their compat
-# bounds and [sources], which Julia 1.11 and later read. It replaces
+# bounds and [sources]. Julia 1.11 and later read [sources]; on Julia 1.10 this
+# script adds the url sources and develops the path sources itself. Julia 1.10
+# does not read a dependency's [sources] either, so test/Project.toml repeats
+# the pins its dependencies declare. It replaces
 # ReactiveKernels.jl's packages/setup_ppl_native.jl, which developed the
 # monorepo's packages by path.
 #
@@ -33,10 +36,30 @@ run(`git -C $checkout checkout --quiet --detach $(enzyme["rev"])`)
 sources["Enzyme"] = Dict("path" => checkout)
 sources["EnzymeCore"] = Dict("path" => joinpath(checkout, "lib", "EnzymeCore"))
 
-open(joinpath(env, "Project.toml"), "w") do io
-    TOML.print(io, Dict("deps" => deps, "compat" => compat, "sources" => sources))
+function write_project(env, deps, compat, sources)
+    open(joinpath(env, "Project.toml"), "w") do io
+        TOML.print(io, Dict("deps" => deps, "compat" => compat, "sources" => sources))
+    end
 end
-Pkg.activate(env)
+
+if VERSION < v"1.11"
+    # Add the url sources to the project without the path sources, then write
+    # the whole project and develop the path sources. Nothing precompiles yet.
+    paths = filter(pair -> haskey(last(pair), "path"), sources)
+    without_paths(table) = filter(pair -> !haskey(paths, first(pair)), table)
+    write_project(env, without_paths(deps), without_paths(compat), Dict())
+    Pkg.activate(env)
+    withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+        Pkg.add([Pkg.PackageSpec(; name, url = source["url"], rev = source["rev"],
+                                 subdir = get(source, "subdir", nothing))
+                 for (name, source) in without_paths(sources)])
+        write_project(env, deps, compat, sources)
+        Pkg.develop([Pkg.PackageSpec(; name, path = source["path"]) for (name, source) in paths])
+    end
+else
+    write_project(env, deps, compat, sources)
+    Pkg.activate(env)
+end
 Pkg.instantiate(; allow_autoprecomp = false)
 # Fresh processes: the installer writes Enzyme_jll's preferences, which must be
 # in place before Enzyme is first loaded or precompiled.
