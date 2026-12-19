@@ -126,6 +126,7 @@ const _PPL_TEST_FILES = (
     "test_jax_partition.jl",
     "test_jax_world_age.jl",
     "test_program_check_world_age.jl",
+    "test_generated_construction.jl",
     "test_integer_jax.jl",
     "test_integer_marginal_jax.jl",
     "test_integer_shared_marginal_jax.jl",
@@ -579,6 +580,15 @@ end
     @test m.after == 1
     @test _throw_ppl_test_failures(Pair{String,Any}[]) === nothing
     @test_throws ErrorException redirect_stdout(() -> _throw_ppl_test_failures(failures), devnull)
+
+    # A construction failure supplements an existing test failure. Simulate
+    # one increment without actually evaluating a generated definition.
+    before = PPLConstructionChecks.count_generated()
+    PPLConstructionChecks.check_file!(failures, "clean", before)
+    @test length(failures) == 1
+    PPLConstructionChecks.check_file!(failures, "model", before - 1)
+    @test first.(failures) == ["fixture", "model"]
+    @test occursin("construction code", sprint(showerror, last(failures).second))
 end
 
 _throw_ppl_test_failures(_PPL_TEST_FAILURES)

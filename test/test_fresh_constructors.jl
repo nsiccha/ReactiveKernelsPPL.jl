@@ -1,6 +1,8 @@
+isdefined(@__MODULE__, :PPLConstructionChecks) || include("constructor_checks.jl")
 module FreshConstructorTests
 
 using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+using ..PPLConstructionChecks: authored_signature
 const RK = ReactiveKernels
 const PPL = ReactiveKernelsPPL
 
@@ -124,7 +126,7 @@ end
             return y
         end)
         for _ in 1:2
-            k = prepare(RK._kernel_eval_definition(cache, def))
+            k = prepare(authored_signature(cache, def))
             @test Base.invokelatest(k, value) == value
         end
     end
