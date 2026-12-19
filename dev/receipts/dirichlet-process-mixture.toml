@@ -1,4 +1,4 @@
-reactivekernelsppl_version = "0.2.83"
+reactivekernelsppl_version = "0.2.84"
 page = "dirichlet-process-mixture"
 source_sha256 = "c3cb259a77d0e07072f787e8a2da271a1369167de175fadb286e9abeb7f34f4a"
 reactivekernels_version = "0.2.62"
