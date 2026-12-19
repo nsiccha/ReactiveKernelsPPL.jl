@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.87
+
+`bound_value_inputs(plan)` is new. It tells which inputs a binding holds under
+a name of RKPPL's own, and the name the caller passed each of them by: a data
+number `tau` that the model reads as one value gives
+`Dict(:_rkppl_value_tau => :tau)`, and the value of a conditioned declaration is
+listed the same way. Use it to list a binding's inputs once each under the
+caller's names, or to translate the names of `bound_inputs`. `entry_data` cannot
+give that list when predicting without the response, because its record leaves
+out inputs that have no value.
+
 ## 0.2.86
 
 `prepare_predictive` works again for a model whose summed-out integer array

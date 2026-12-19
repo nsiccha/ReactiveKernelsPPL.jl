@@ -518,6 +518,7 @@ bound_inputs(source::_PlanSource) = bound_inputs(_bound_plan(source))
 kernel_expr(m::_PlanSource, layout::LayoutTable; kwargs...) =
     kernel_expr(_bound_plan(m), layout; kwargs...)
 assign_layout(m::_PlanSource) = assign_layout(_bound_plan(m))
+bound_value_inputs(m::_PlanSource) = bound_value_inputs(_bound_plan(m))
 
 function prepare_sampler(source::Union{StructuralPlan,_PlanSource},
         initial::Union{NamedTuple,AbstractVector{<:Real}}; backend, kwargs...)

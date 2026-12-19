@@ -157,6 +157,9 @@ inputs `cpp_header` declares after `unconstrained`, in its order.
 `derived = false` leaves out the prepared values and gives the data alone,
 each value under the name the caller passed it by. Use it to list or describe
 a binding's data, whether or not C++ is emitted: `keys` are the names.
+An input the binding leaves without a value, such as the response when
+predicting, is not in the record; [`bound_value_inputs`](@ref) helps list those
+too.
 `plan.columns` is not that list. It also holds what binding computed, it holds
 a number `s` under an input of RKPPL's own (`_rkppl_value_s`), and it holds a
 number in place of each `missing` observation, where this record has `missing`.
