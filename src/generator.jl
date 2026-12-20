@@ -224,8 +224,7 @@ function _record_plan_globals(plan::StructuralPlan)
         _note_binding_read(:globals)
     return nothing
 end
-_fixed_global(x) = isbits(x) || x isa Union{Type,Module,Symbol,String,
-    KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton} ||
+_fixed_global(x) = isbits(x) || x isa Union{Type,Module,Symbol,String,_KernelObject} ||
     (x isa Function && Base.issingletontype(typeof(x)))
 
 function _plan_global_values(plan::StructuralPlan)
@@ -410,8 +409,7 @@ function _build_binding(globals, key, mod, name, literal, library_module=_build_
                 (Base.issingletontype(typeof(value)) || value isa ReactiveKernels.DerivativeRule)
         else
             # Distribution objects reconstruct their endpoints from frozen snapshots.
-            value isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton} ||
-                literal(value)
+            value isa _KernelObject || literal(value)
         end
         safe || return false
     end
@@ -582,7 +580,7 @@ function _stage_global!(globals, mod, name)
     value = something(binding)
     # Callers can add bindings to the evaluation module. Match the object
     # against its library binding before retaining its endpoint templates.
-    if value isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton}
+    if value isa _KernelObject
         return ReactiveKernels._global_value(DistributionKernelSources, name) === binding ||
             ReactiveKernels._global_value(@__MODULE__, name) === binding
     elseif value isa ReactiveKernels.DerivativeRule

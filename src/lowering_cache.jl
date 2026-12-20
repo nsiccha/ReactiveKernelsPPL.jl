@@ -131,7 +131,11 @@ end
 # depend on their ports and revision. Other objects need an explicit guard.
 function _lowering_syntax(x::_CapturedRef, mod, bindings)
     value = x.value
-    if value isa Function
+    if value isa _KernelObject
+        # Lowering checks endpoint names. Replay restores the current owner,
+        # whose frozen graph is spliced only when building the program.
+        return (_CapturedRef, x.name, typeof(value), ReactiveKernels.kernel_endpoint_names(value))
+    elseif value isa Function
         return (_CapturedRef, x.name, typeof(value))
     end
     guard = _lowering_binding(value)

@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.105
+
+`RKPPLModel` and `RKPPLSubmodel` now accept a kernel object from `bindings`
+in calls such as `gain(a).value()`. The captured object takes precedence over
+a same-named object in `mod`, including in scoped edits made with `merge`.
+
 ## 0.2.104
 
 When a prediction omits an observation `y`, `bind_data` now infers its rows

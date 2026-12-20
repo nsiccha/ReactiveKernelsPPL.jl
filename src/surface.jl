@@ -5167,10 +5167,8 @@ function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
     if _constructed_endpoint_head(fn)
         constructor = _resolve_module_calls(fn.args[1], mod, names, where; bind_reductions)
         binding = constructor.args[1]
-        binding isa GlobalRef || _sfail("$where constructs an endpoint from " *
-            "`$(repr(fn.args[1]))`, which is not a module-visible kernel object")
-        object = getglobal(binding.mod, binding.name)
-        object isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton} ||
+        object = binding isa _SourceRef ? _binding_value(binding) : nothing
+        object isa _KernelObject ||
             _sfail("$where constructs an endpoint from `$(repr(fn.args[1]))`, " *
                    "which is not a method-bearing kernel object")
         endpoint = fn.args[2].value
@@ -5318,8 +5316,8 @@ end
 # The endpoint a function of a law calls (`logpdf` gives `:logpdf`), or
 # `nothing`; the Distributions extension names Distributions' functions.
 _law_function_endpoint(f) = nothing
-_law_object_call(a) = Meta.isexpr(a, :call) && !isempty(a.args) && a.args[1] isa GlobalRef &&
-    _call_head_value(a.args[1]) isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton}
+_law_object_call(a) = Meta.isexpr(a, :call) && !isempty(a.args) && a.args[1] isa _SourceRef &&
+    _binding_value(a.args[1]) isa _KernelObject
 # The construction of the law an argument holds: the argument itself, or the
 # law of a name holding one.
 _law_construction(a::Symbol, laws::Dict{Symbol,Any}) = get(laws, a, nothing)
@@ -13122,6 +13120,10 @@ function _hsubst_head(f::Symbol, map::AbstractDict; shadow::Bool = false)
     return g isa _SourceRef ? g : f
 end
 function _hsubst_head(f::Expr, map::AbstractDict; shadow::Bool = false)
+    # In `gain(x).value()`, only the constructor's head names a callable.
+    # Its arguments need ordinary substitution, e.g. x => a in a submodel.
+    _constructed_endpoint_head(f) &&
+        return Expr(:., _hsubst(f.args[1], map; shadow), f.args[2])
     refs = filter(kv -> last(kv) isa _SourceRef, map)
     return isempty(refs) ? f : _hsubst(f, refs; shadow)
 end

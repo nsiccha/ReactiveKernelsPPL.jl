@@ -7,6 +7,7 @@ mutable struct _CapturedRef
     const value::Any
 end
 const _SourceRef = Union{GlobalRef,_CapturedRef}
+const _KernelObject = Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton}
 # Copying syntax must never duplicate a function's state or a child graph.
 Base.deepcopy_internal(ref::_CapturedRef, ::IdDict) = ref
 Base.show(io::IO, ref::_CapturedRef) = print(io, ref.name)
@@ -107,7 +108,7 @@ function _capture_inputs(ast, values, data)
     return program, inputs
 end
 
-_splice_capture(value) = value isa Union{KernelSpec,Type}
+_splice_capture(value) = value isa Union{KernelSpec,_KernelObject,Type}
 
 function _has_captures(plan)
     src = plan.draw_source
@@ -122,8 +123,8 @@ function _capture_arguments(plan)
     return NamedTuple{Tuple(names)}(Tuple(Any[src.bindings[n] for n in names]))
 end
 
-# Use RK's existing interpolation of child KernelSpecs. An ordinary callable
-# is a port, so a change of captures of the same type reuses the same source.
+# Interpolate child kernels and endpoint owners so RK can splice their graphs.
+# An ordinary callable is a port, so changing its captures can reuse the source.
 function _capture_reads(x; draw = false, inputs = nothing)
     if x isa _CapturedRef
         if inputs !== nothing
