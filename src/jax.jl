@@ -168,6 +168,54 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 # the partitioned form in `jax_partition.jl`.
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
+
+# Native queries take an ordinary captured function through a private port.
+# In Python its calls translate with the function the definition bound. Keep
+# the other ports (including captured arrays and numbers) as runtime data.
+function _jax_callees(plan)
+    args = _capture_arguments(plan)
+    isempty(args) && return args
+    names = Set{Symbol}(n for (n, v) in pairs(args) if v isa Function)
+    # A callable object need not be a subtype of Function. Only take an
+    # object used as a callee here, never a record read for its data.
+    function visit(ex)
+        ex isa Expr && ex.head !== :quote || return
+        if (ex.head === :call || _is_dotted_call(ex)) && first(ex.args) isa _CapturedRef
+            push!(names, first(ex.args).name)
+        end
+        foreach(visit, ex.args)
+    end
+    length(names) == length(args) || visit(plan.draw_source.model)
+    return (; (n => v for (n, v) in pairs(args) if n in names)...)
+end
+
+# If the density also calls the same helper, RK needs its lexical binding
+# there too. Construct that graph with the private names bound in its own
+# scope. Leave the caller's native graph and its signature intact.
+function _jax_kernel_def(def, callees)
+    isempty(callees) && return _eval_kernel_def(def)
+    sig, body = def.args
+    args = filter(sig.args[2:end]) do arg
+        !any(n -> haskey(callees, n), _bound_target_names(arg))
+    end
+    bound = Expr(:(=), Expr(:call, first(sig.args), args...), body)
+    KernelSpec(_declare_alternative_producers(bound); mod = PPLGeneratedModels, bindings = callees)
+end
+
+function _jax_model_spec(built, plan, have, callees)
+    spec = built.spec
+    isempty(callees) && return spec
+    # A recipe whose outputs are supplied by prepare_data never runs in
+    # the density. A model using helpers only there can keep its built graph.
+    ports = Set(spec.ports[n] for n in keys(callees) if haskey(spec.ports, n))
+    isempty(ports) && return spec
+    supplied = Set(spec.ports[n] for n in have if haskey(spec.ports, n))
+    any(r -> any(in(ports), r.inputs) && !all(in(supplied), r.outputs),
+        spec.graph.recipes) || return spec
+    def = _kernel_expr(plan, built.layout; validated = true)
+    _register_packed_check!(_jax_kernel_def(def, callees), built.layout)
+end
+
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false, runtime_checks = :raise,
                         cut = (), entries = nothing)
@@ -180,20 +228,23 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         "[jax] jax_source requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, values)
+    callees = _jax_callees(plan)
     # A charted program (`chart.jl`): the packed coordinates of the selected
     # latents are chart coordinates, and the chart is a runtime argument.
-    chart = cells === nothing ? nothing : _chart_program(built, plan, cells)
+    chart = cells === nothing ? nothing : _chart_program(built, plan, cells;
+        make_model = def -> _jax_kernel_def(def, callees))
     isempty(events) || chart === nothing || throw(ContractValidationError(
         "[jax] a partitioned module has no charted form yet"))
-    spec = chart === nothing ? built.spec : chart.spec
     have = chart === nothing ? _query_have(plan) : chart.have
+    isempty(callees) || (have = filter(n -> !haskey(callees, n), have))
+    spec = chart === nothing ? _jax_model_spec(built, plan, have, callees) : chart.spec
     # The structure read-out (`structure.jl`): read tables `prepare_data`
     # computes and keeps, and the role and curve values at a point.
     readout = structure ? _structure_readout(built, plan, spec) : nothing
     isempty(events) || readout === nothing || throw(ContractValidationError(
         "[jax] a partitioned module has no structure read-out yet"))
     readout === nothing || (spec = readout.spec)
-    data = _query_bound(plan)
+    data = Base.structdiff(_query_bound(plan), callees)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
     chart === nothing || (types = merge(types, (; _ppl_chart = chart.chart_type)))
@@ -271,7 +322,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     # neither is data, also when a query on the binding held it.
     cutnames = cut isa Symbol ? (cut,) : Tuple(cut)
     _hold_data_definitions!(plan, spec, keys(data); given = cutnames)
-    definitions = _without_given(_jax_data_definitions(plan, keys(data)), cutnames)
+    definitions = _without_given(_jax_data_definitions(plan, keys(data), callees), cutnames)
     # The authored value behind a bound copy only the program reads
     # (`_rkppl_value_r => :r`): the caller passes it, and `jax_source` types
     # that parameter by this binding's value.
@@ -1311,7 +1362,7 @@ end
 # missing observations is computed as guarded, reading that mask.
 # Frozen definitions (`frozen_values`) stay inputs, as their values come from
 # another binding.
-function _jax_data_definitions(plan::StructuralPlan, names)
+function _jax_data_definitions(plan::StructuralPlan, names, callees)
     b = _data_boundary(plan, names)
     exprs, derived = b.exprs, b.derived_exprs
     available = b.available
@@ -1419,9 +1470,14 @@ function _jax_data_definitions(plan::StructuralPlan, names)
     raw = [nm for nm in order if raw_read(found[nm])]
     # `jax_source` resolves their callees in the generated scope, as binding
     # does, where the value vocabulary's `logistic` is `_ppl_logistic`.
-    Pair{Symbol,Any}[[nm => _argument_value_calls(found[nm]) for nm in raw];
+    # Resolve each lexical slot by value, even when two scopes used the
+    # same spelling. Kernels and types were already spliced in the graph.
+    resolve(x) = x isa _CapturedRef && (_splice_capture(x.value) || haskey(callees, x.name)) ?
+        _binding_value(x) : x
+    translate(nm) = nm => _argument_value_calls(found[nm], resolve)
+    Pair{Symbol,Any}[[translate(nm) for nm in raw];
                      missing_responses;
-                     [nm => _argument_value_calls(found[nm]) for nm in order if !(nm in raw)]]
+                     [translate(nm) for nm in order if !(nm in raw)]]
 end
 _jax_data_name(nm::Symbol) = nm
 

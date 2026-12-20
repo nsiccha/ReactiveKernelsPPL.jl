@@ -43,7 +43,7 @@ function _chart_pack_cells(cells, dims, block)
 end
 
 function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
-        u0 = nothing, on_error = nothing)
+        u0 = nothing, on_error = nothing, make_model = _eval_kernel_def)
     for (name, cell) in pairs(cells)
         cell isa NamedTuple && haskey(cell, :source) && throw(ContractValidationError(
             "[chart] `$name.source`: a charted program takes its chart as a runtime " *
@@ -67,7 +67,7 @@ function _chart_program(built, plan::StructuralPlan, cells::NamedTuple;
     end
     def, flats = _chart_model_def(def, r.records, entries)
     chart_type = NamedTuple{names,NTuple{length(names),Float64}}
-    model = _register_packed_check!(_eval_kernel_def(def), layout)
+    model = _register_packed_check!(make_model(def), layout)
     fragment = _eval_kernel_def(_chart_fragment_def(model, entries, r.records,
         r.kernel_names, chart_type, flats, layout.cell_latents))
     spec = ReactiveKernels.compose(model, fragment)
