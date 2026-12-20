@@ -16000,9 +16000,9 @@ end
 const _AUXILIARY_LINKS = Dict(:exp => LogLink, :logistic => LogitLink,
     :normcdf => ProbitLink, :cexpexp => CloglogLink)
 
-function _argument_value_calls(ex)
-    ex isa Expr || return ex
-    args = Any[_argument_value_calls(a) for a in ex.args]
+function _argument_value_calls(ex, resolve = identity)
+    ex isa Expr || return resolve(ex)
+    args = Any[_argument_value_calls(a, resolve) for a in ex.args]
     if ex.head in (:call, :.) && !isempty(args) && args[1] === :logistic
         args[1] = GlobalRef(PPLGeneratedModels, :_ppl_logistic)
     end

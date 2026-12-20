@@ -109,7 +109,10 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
     built = _binding_build(global_factors.catalogue.built, plan)
     sites = _DensitySite[]
     spec = ReactiveKernels._within_kernel_names(:ppl_model) do
-        _density_factor_spec(plan, built.layout, sites)
+        callees = _jax_callees(plan)
+        isempty(callees) && return _density_factor_spec(plan, built.layout, sites)
+        def = _density_kernel_expr(plan, built.layout, sites)
+        _register_packed_check!(_jax_kernel_def(def, callees), built.layout)
     end
     obs = _observation_plates(built, plan, ownership.names)
     ports = Symbol[[obs[n] for n in ownership.names]; [something(s.plate, s.total) for s in sites]]

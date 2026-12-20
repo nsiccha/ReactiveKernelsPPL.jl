@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.98
+
+`jax_source(built, plan)` now uses the kernels and functions supplied in
+`bindings` when translating data definitions for `prepare_data`. For example,
+a model can compute category indices from the caller's labels and levels.
+When a function has no host translation, `jax_data_inputs` asks for the
+computed result and leaves out the Julia function.
+
 ## 0.2.97
 
 `KernelBuildCache` now reuses the constructor for a direct assignment such
