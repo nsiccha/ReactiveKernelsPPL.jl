@@ -483,16 +483,71 @@ end
         y .~ Normal.(q,1)
     end); mod=Provider, bindings=(; Tools=Supplied))
     check(() -> called, (; y=data.y), 2.0)
-    # An endpoint needs a module-visible object, so a captured one is refused
-    # rather than read as `Provider.gain`.
+end
+
+@kernel triple(x::Float64) = begin
+    tripled = 3x
+    value() = tripled
+end
+
+@testset "captured endpoint owners" begin
     endpoint(bindings) = RKPPLModel(:(begin
         a ~ Normal(0,1)
         w = gain(a).value()
         y .~ Normal.(w,1)
     end); mod=Provider, bindings)
-    check(() -> endpoint((;)), (; y=data.y), 2.0)
-    err = @test_throws SurfaceLoweringError endpoint((; gain=Provider.gain))() | (; y=data.y)
-    @test occursin("not a module-visible kernel object", sprint(showerror, err.value))
+    data = (; y=[0.1, 0.4])
+    function at_point(bindings)
+        u = [0.2]
+        sampler = prepare_sampler(endpoint(bindings)() | data, u; backend)
+        sampler_value_and_gradient!(sampler, similar(u), u)
+    end
+    @test at_point((; gain=Provider.gain)) == at_point((;))
+
+    cache, builds = LoweringCache(), KernelBuildCache()
+    captured = check(() -> endpoint((; gain=Provider.gain)), data, 2.0; cache, builds)
+    @test length(cache.entries) == 1
+    # The same syntax can be lowered again with a different endpoint graph.
+    # A previous build would silently give the wrong slope on this binding.
+    other = endpoint((; gain=triple))
+    changed = check(() -> other, data, 3.0; cache, builds)
+    @test_throws ContractValidationError prepare_query(captured.built, changed.plan, :sampler)
+    @test captured.target([0.2]) != changed.target([0.2])
+    for n in (0, 17)
+        again = check(() -> other, (; y=fill(0.3, n)), 3.0; cache, builds)
+        @test ReactiveKernelsPPL._same_program(changed.built.program, again.built.program)
+        @test length(recipe_inventory(changed.built.spec)) == length(recipe_inventory(again.built.spec))
+    end
+
+    piece = RKPPLSubmodel(:(piece(x) = begin
+        w = gain(x).value()
+        return w
+    end); mod=Provider, bindings=(; gain=triple))
+    parent = RKPPLModel(quote
+        a ~ Normal(0,1)
+        q ~ piece(a)
+        y .~ Normal.(q,1)
+    end; mod=Provider, bindings=(; piece, gain=Provider.gain))
+    check(() -> parent, data, 3.0; cache, builds)
+    check(() -> merge(parent, :(q.w = gain(a).value())), data, 2.0; cache, builds)
+
+    # A function of a captured law also calls its endpoint. The difference
+    # of the two Normal log densities below is 2a.
+    law = ReactiveKernelsPPL.DistributionKernelSources.normal
+    @test_throws SurfaceLoweringError endpoint((; gain=law))() | data
+    density = RKPPLModel(quote
+        a ~ Normal(0,1)
+        w = logpdf(law(a, 1.0), 1.0) - law(a, 1.0).logpdf(-1.0)
+        y .~ Normal.(w,1)
+    end; mod=@__MODULE__, bindings=(; law))
+    check(() -> density, data, 2.0)
+
+    generated = RKPPLModel(quote
+        a ~ Normal(0,1)
+        w = gain(a).value()
+    end; mod=Provider, bindings=(; gain=triple))
+    draw = prepare_generated(generated())(Float64[], Xoshiro(1))
+    @test draw.w ≈ 3draw.a
 end
 
 @testset "retained models reuse no other model's captured values" begin
