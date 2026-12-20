@@ -721,14 +721,9 @@ end
 
 # The plate and single-element access of a density term `term = sum(P)`, or
 # `nothing` if `term` does not sum a single-element-per-cell plate.
-function _integer_term_plate(statements, term, accesses, dependent, positions, dims)
-    term isa Symbol || return nothing
-    st = _named_statement(statements, term)
-    st === nothing && return nothing
-    rhs = st.args[2]
-    Meta.isexpr(rhs, :call, 2) && rhs.args[1] === :sum && rhs.args[2] isa Symbol ||
-        return nothing
-    plate_name = rhs.args[2]::Symbol
+function _integer_term_plate(plan, statements, term, accesses, dependent, positions, dims)
+    plate_name = _term_plate(plan, statements, term, dependent)
+    plate_name === nothing && return nothing
     pst = _named_statement(statements, plate_name)
     pst === nothing && return nothing
     _gibbs_plate_parts(pst.args[2]) === nothing && return nothing
@@ -782,7 +777,7 @@ end
 # support is empty and no candidate cells were evaluated).
 function _plate_shape_expr(plan, statements, plate_name::Symbol, dependent)
     for r in plan.responses
-        _pw_name(r.label) === plate_name || continue
+        plate_name in (_pw_name(r.label), _kernel_plate_name(r.label)) || continue
         if r.range === nothing && haskey(plan.columns, r.response)
             return :($(GlobalRef(Base, :size))($(r.response)))
         elseif r.range !== nothing
@@ -827,6 +822,10 @@ function _integer_array_marginal_program(plan, p, def)
     plates = Dict(:prior => Symbol[], :likelihood => Symbol[])
     plate_access = Dict{Symbol,_IntegerAccess}()
     kept = Dict(:prior => Any[], :likelihood => Any[])
+    # A split likelihood's data-only normalizer is the same for every integer
+    # state: its sum stays a likelihood term, and its cells join the response's
+    # pointwise factors, so no state evaluates it.
+    normalizers = Dict{Symbol,Pair{Symbol,Symbol}}()
     fast_one_to_one = true
     for role in (:prior, :likelihood)
         st = _named_statement(statements, role)
@@ -835,7 +834,7 @@ function _integer_array_marginal_program(plan, p, def)
                 push!(kept[role], term)
                 continue
             end
-            found = _integer_term_plate(statements, term, accesses, dependent,
+            found = _integer_term_plate(plan, statements, term, accesses, dependent,
                 positions, dims)
             found === nothing && _integer_array_fail(x, _integer_array_term_label(role, term) *
                 " reads several of its elements together (as `sum($x)` or a recurrence " *
@@ -845,11 +844,17 @@ function _integer_array_marginal_program(plan, p, def)
             # Keep the fused per-element fast path only when every term is
             # structurally one cell per element across every binding.
             fast_one_to_one &= _structurally_one_to_one(plan, p, term, acc) &&
-                _gibbs_elementwise_plate(statements, term, elementwise, dependent,
+                _gibbs_elementwise_plate(plan, statements, term, elementwise, dependent,
                     positions) !== nothing &&
                 _one_cell_per_element(plan, p, term)
             push!(plates[role], plate_name)
             plate_access[plate_name] = acc
+            r = _split_likelihood(plan, statements, term)
+            if r !== nothing && plate_name === _kernel_plate_name(r.label)
+                push!(kept[role], last(_gibbs_sum_terms(
+                    _named_statement(statements, term).args[2])))
+                normalizers[_pw_name(r.label)] = plate_name => _normalizer_plate_name(r.label)
+            end
         end
     end
     # Pointwise fields holding a likelihood's cells take its sequential
@@ -858,7 +863,7 @@ function _integer_array_marginal_program(plan, p, def)
     pointwise_name = Symbol(:_ppl_array_pointwise_, x)
     pointwise = _named_statement(statements, :pointwise)
     pointwise_rhs = pointwise === nothing ? nothing : _integer_array_pointwise_expr!(order,
-        pointwise.args[2], plates[:likelihood], dependent, x, pointwise_name)
+        pointwise.args[2], plates[:likelihood], normalizers, dependent, x, pointwise_name)
     likelihoods = Symbol[order..., setdiff(plates[:likelihood], order)...]
     support, values, value = Symbol(:_ppl_support_, x), Symbol(:_ppl_support_values_, x),
         Symbol(:_ppl_support_value_, x)
@@ -1131,22 +1136,28 @@ _integer_predictive_owners(x::Integer) = fill(Int(x), 1)
 
 function _integer_array_law_columns(cells, dims)
     # Without elements there is no candidate value, so no cell to stack: the
-    # empty columns come from the cells' type.
+    # empty columns come from the cells' type. Converting them to the type of
+    # the stacked columns lets a reader infer one type for both.
     isempty(cells) && 0 in dims &&
-        return ReactiveKernels._replicated_empty_output(eltype(cells))
+        return convert(Base.promote_op(_integer_conditional_columns, typeof(cells)),
+            ReactiveKernels._replicated_empty_output(eltype(cells)))
     return _integer_conditional_columns(cells)
 end
 
 # The pointwise NamedTuple with each field that holds a likelihood plate of
 # the array replaced by its element-wise sequential factor; `order` collects
 # those plates in field order.
-function _integer_array_pointwise_expr!(order, ex, plates, dependent, x, name)
+function _integer_array_pointwise_expr!(order, ex, plates, normalizers, dependent, x, name)
     if Meta.isexpr(ex, :tuple) || Meta.isexpr(ex, :parameters)
         return Expr(ex.head, Any[_integer_array_pointwise_expr!(order, a, plates,
-            dependent, x, name) for a in ex.args]...)
+            normalizers, dependent, x, name) for a in ex.args]...)
     elseif (Meta.isexpr(ex, :(=), 2) || Meta.isexpr(ex, :kw, 2)) && ex.args[1] isa Symbol
         return Expr(ex.head, ex.args[1], _integer_array_pointwise_expr!(order, ex.args[2],
-            plates, dependent, x, name))
+            plates, normalizers, dependent, x, name))
+    elseif ex isa Symbol && haskey(normalizers, ex)
+        kernel, normalizer = normalizers[ex]
+        push!(order, kernel)
+        return :($name[$(length(order))] .+ $normalizer)
     elseif ex isa Symbol && ex in plates
         push!(order, ex)
         return :($name[$(length(order))])
