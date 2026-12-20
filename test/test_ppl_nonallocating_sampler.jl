@@ -572,10 +572,45 @@ end
     @test first(sampler_value_and_gradient!(qf, gf, u)) ≈
         first(sampler_value_and_gradient!(q, g, u)) rtol = 1e-12
     @test gf ≈ g rtol = 1e-10 atol = 1e-12
-    # Retained outputs over a non-allocating kernel are not built in
-    # ReactiveKernels yet (capability gap, not a refused shape).
-    @test_broken (prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
-        nonallocating = true, retain = (:pointwise,)); true)
+end
+
+@testset "retained sampler reuses both programs and returns owned pointwise values" begin
+    model = @rkppl begin
+        mu ~ Normal(0, 1)
+        y .~ Normal.(mu, 1)
+    end
+    y = [1.0, 2.0]
+    plan = model() | (; y)
+    built = build_kernel(plan)
+    u, v, g = [0.0], [0.5], zeros(1)
+    options = (; backend = NA_SAMPLER_BACKEND, retain = (:pointwise,))
+    default = prepare_sampler(plan, u; options...)
+    forced = prepare_sampler(built, plan, u; options..., nonallocating = true)
+    ordinary = prepare_sampler(built, plan, u; options..., nonallocating = false)
+    batched = prepare_sampler(built, plan, u; options..., native_forward_batch = true)
+    for q in (ordinary, batched)
+        @test !(q.kernel isa NonAllocatingKernel)
+        @test !(q.ad.kernel isa NonAllocatingKernel)
+    end
+    for q in (default, forced)
+        @test q.kernel isa NonAllocatingKernel
+        @test q.ad.kernel isa NonAllocatingKernel
+        value, gradient, previous = sampler_value_gradient_and_retained!(q, g, u)
+        @test value ≈ ordinary(u)
+        @test gradient === g && g ≈ [3.0]
+        @test previous.pointwise.y ≈ -0.5 .* (y.^2 .+ log(2pi))
+        saved = copy(previous.pointwise.y)
+        for x in (v, u, v)
+            @test Base.invokelatest(_na_gradient_bytes, q, g, x) == 0
+            @test only(g) ≈ 3 - 3 * only(x)
+        end
+        next_value, _, later = sampler_value_gradient_and_retained!(q, g, v)
+        @test next_value ≈ ordinary(v)
+        @test g ≈ [1.5]
+        @test later.pointwise.y ≈ -0.5 .* ((y .- 0.5).^2 .+ log(2pi))
+        @test !Base.mightalias(previous.pointwise.y, later.pointwise.y)
+        @test previous.pointwise.y == saved
+    end
 end
 
 # The default, `nonallocating = :auto` (decision `0nxki1e`): the non-allocating
@@ -599,11 +634,12 @@ end
             nonallocating = :auto))
         @test agrees(q)
     end
-    # The requests that keep the ordinary sampler under `:auto`.
     retained = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
         retain = (:pointwise,))
-    @test !(retained.kernel isa NonAllocatingKernel)
+    @test retained.kernel isa NonAllocatingKernel
+    @test retained.ad.kernel isa NonAllocatingKernel
     @test agrees(retained)
+    # The requests that keep the ordinary sampler under `:auto`.
     batched = prepare_sampler(built, plan, u; backend = AutoEnzyme(),
         native_forward_batch = true)
     @test !(batched.kernel isa NonAllocatingKernel)

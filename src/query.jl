@@ -905,9 +905,10 @@ before any preparation work). The non-allocating sampler (the default, below)
 also evaluates the density once at `u0` to give its operations their buffers:
 operations that evaluation does not reach, including those after a throw (an
 ODE that does not integrate at `u0`, say), allocate on every gradient call,
-with unchanged values and gradients. A density that throws at `u0` is prepared
-anyway, with a warning naming the error; prepare at a point where the model
-evaluates, such as a start point, for every buffer to be reused. `backend` is a
+with unchanged values and gradients. Without retained outputs, a density that
+throws at `u0` is prepared anyway, with a warning naming the error. With
+`retain`, choose a point where the model evaluates so that preparation can
+size the extra outputs. `backend` is a
 `DifferentiationInterface.AbstractADType` that calls the program with `Float64`
 points: `AutoEnzyme(; mode = Enzyme.Reverse)` for sampling. To check its gradient
 independently, prepare a second query with `AutoEnzyme(; mode = Enzyme.Forward)`
@@ -960,20 +961,20 @@ ordinary reverse preparation. The opt-in forward preparation keeps a reverse
 operator for a later input with a different active shape.
 
 The sampler is non-allocating by default. `nonallocating = :auto` prepares
-the density and its gradient over `ReactiveKernels.prepare_nonallocating`
-unless the request needs the ordinary sampler:
-- `retain`: ReactiveKernels does not build retained outputs over a
-  non-allocating kernel yet;
-- `native_forward_batch = true`: forward batching does not apply;
-- a backend other than reverse-mode `AutoEnzyme`, such as forward mode or
-  finite differences;
-- a program with a multi-output recipe (a destructuring assignment), which a
-  non-allocating kernel does not take;
-- a program whose plates run as matrix products (ReactiveKernels' batched
-  plates), which a non-allocating program runs cell by cell.
+the density and its gradient over `ReactiveKernels.prepare_nonallocating`.
+With `retain`, both the density program and the gradient program with the
+extra outputs must qualify. The ordinary sampler handles the following cases.
 
-`nonallocating = true` requires it, and those requests then fail;
-`nonallocating = false` prepares the ordinary sampler.
+- `native_forward_batch = true`
+- A backend other than reverse-mode `AutoEnzyme`, such as forward mode or
+  finite differences
+- A program with a multi-output recipe (a destructuring assignment), which a
+  non-allocating kernel does not take
+- A program whose plates run as matrix products (ReactiveKernels' batched
+  plates), which a non-allocating program runs cell by cell
+
+`nonallocating = true` requests buffer reuse explicitly, skipping the
+automatic selection checks. `nonallocating = false` prepares the ordinary sampler.
 
 Sampler gradients default to ReactiveKernels' `:vector` plate reverse.
 With native Enzyme reverse, eligible summed plates use a generated reverse
@@ -1007,8 +1008,7 @@ function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real}
         native_forward_batch::Bool = false, nonallocating::Union{Bool,Symbol} = :auto,
         discrete = nothing, progress = nothing)
     choice = nonallocating
-    nonallocating = _sampler_nonallocating(choice, backend, retain,
-                                           native_forward_batch)
+    nonallocating = _sampler_nonallocating(choice, backend, native_forward_batch)
     built = _sampler_build(_binding_build(built, plan), plan)
     return _prepare_sampler(built, plan, u0, choice, nonallocating;
         backend, on_error, retain, warm, native_forward_batch, discrete, progress)
@@ -1021,8 +1021,7 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
         native_forward_batch::Bool = false, nonallocating::Union{Bool,Symbol} = :auto,
         discrete = nothing, progress = nothing)
     choice = nonallocating
-    nonallocating = _sampler_nonallocating(choice, backend, retain,
-                                           native_forward_batch)
+    nonallocating = _sampler_nonallocating(choice, backend, native_forward_batch)
     return _prepare_sampler(built, plan, u0, choice, nonallocating;
         backend, on_error, retain, warm, native_forward_batch, discrete, progress)
 end
@@ -1038,15 +1037,11 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     backend === nothing && _check_density_only(retain, warm, native_forward_batch)
     discrete = _query_integer_state(plan, layout, discrete)
     exemplar = (u, _discrete_args(discrete)...)
-    # Let ReactiveKernels select the reusable program before compiling an
-    # ordinary one that neither the density nor its gradient would run.
-    selection = choice === :auto && nonallocating ?
-        ReactiveKernels._NonallocatingSelection(ReactiveKernels._nonallocating_plan_supported) : nothing
     if backend === nothing
         return Treebars.@progress_scope progress begin
             Treebars.@progress "prepare the density program"
             kern, _, may_fail, _ = _sampler_programs(built, plan, exemplar, discrete,
-                selection, choice, nonallocating, retain, native_forward_batch,
+                choice, nonallocating, retain, native_forward_batch,
                 backend, on_error)
             _sampler_query(kern, nothing, layout, discrete, may_fail)
         end
@@ -1057,7 +1052,7 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     Treebars.@progress_scope progress begin
         Treebars.@progress "prepare the density program"
         kern, gradient_kernel, may_fail, keywords = _sampler_programs(built, plan,
-            exemplar, discrete, selection, choice, nonallocating, retain,
+            exemplar, discrete, choice, nonallocating, retain,
             native_forward_batch, backend, on_error)
         Treebars.@progress "prepare its gradient"
         prep = Base.invokelatest(_prepare_sampler_ad, gradient_kernel, backend, exemplar...;
@@ -1092,8 +1087,12 @@ end
 # The sampler's density program, the program its gradient differentiates,
 # whether either may fail numerically, and the keywords `prepare_ad` takes for
 # that gradient.
-function _sampler_programs(built, plan, exemplar, discrete, selection, choice,
+function _sampler_programs(built, plan, exemplar, discrete, choice,
         nonallocating, retain, native_forward_batch, backend, on_error)
+    # Only a shared program can skip ordinary preparation here. With retained
+    # outputs we need the second plan before selecting either kernel.
+    selection = choice === :auto && nonallocating && isempty(retain) ?
+        ReactiveKernels._NonallocatingSelection(ReactiveKernels._nonallocating_plan_supported) : nothing
     kern = _prepare_wants(built, plan, workflow_wants(:sampler); on_error,
         exemplars = exemplar, nonallocating = selection)
     # Read from the program as prepared, which the gradient also runs.
@@ -1112,8 +1111,7 @@ function _sampler_programs(built, plan, exemplar, discrete, selection, choice,
     # kernel cannot take, and for a program whose plates run as
     # matrix products, which a non-allocating program runs cell by cell.
     choice === :auto && nonallocating && (nonallocating =
-        ReactiveKernels._nonallocating_plan_supported(kern.plan) &&
-        !ReactiveKernels._runs_batched_plates(kern))
+        _sampler_can_reuse(kern) && (isempty(wants) || _sampler_can_reuse(gradient_kernel)))
     # Read from the programs as prepared: a non-allocating kernel and the
     # gradient run the same operations.
     may_fail = _numerical_failure_possible(kern, gradient_kernel)
@@ -1129,16 +1127,17 @@ function _sampler_programs(built, plan, exemplar, discrete, selection, choice,
     return kern, gradient_kernel, may_fail, (; retain = wants, native_forward_batch = forward)
 end
 
+_sampler_can_reuse(kern) = ReactiveKernels._nonallocating_plan_supported(kern.plan) &&
+    !ReactiveKernels._runs_batched_plates(kern)
+
 # `nonallocating = :auto` (decision `0nxki1e`): the non-allocating sampler
 # wherever it applies, the ordinary one where the request needs it.
-_sampler_nonallocating(choice::Bool, backend, retain::Tuple, forward_batch::Bool) = choice
-function _sampler_nonallocating(choice::Symbol, backend, retain::Tuple,
-                                forward_batch::Bool)
+_sampler_nonallocating(choice::Bool, backend, forward_batch::Bool) = choice
+function _sampler_nonallocating(choice::Symbol, backend, forward_batch::Bool)
     choice === :auto || throw(ArgumentError(
         "`nonallocating` must be `true`, `false` or `:auto`; got $(repr(choice))"))
     # Without a backend there is no gradient to run: the program alone decides.
-    isempty(retain) && !forward_batch &&
-        (backend === nothing || ReactiveKernels._nonallocating_ad_default(backend))
+    !forward_batch && (backend === nothing || ReactiveKernels._nonallocating_ad_default(backend))
 end
 
 # The WANT nodes for retained presets. The sampler density is the gradient's
@@ -1274,15 +1273,21 @@ Posterior value and gradient at unconstrained `u` as
 by `prepare_sampler(...; retain)` evaluated by the same primal sweep. Returns
 `(value, g, retained)`, where `retained` is a `NamedTuple` keyed by those
 preset names (`retained.pointwise` has the shape `prepare_query(…, :pointwise)`
-returns). Each call returns freshly computed retained values. The retained
+returns). Each call returns owned arrays that later evaluations leave intact.
+Use [`sampler_value_and_gradient!`](@ref) to skip those copies. The retained
 presets have no value where a numerical method cannot evaluate the model, so
 this call throws that `ReactiveKernels.NumericalFailure` instead of answering
 `-Inf`.
 """
-function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector,
+@inline function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector,
         u::AbstractVector)
     v = u isa Vector{Float64} ? u : Vector{Float64}(u)
-    return Base.invokelatest(_sampler_retained!, getfield(q, :cell), g, v)
+    cell = getfield(q, :cell)
+    _sampler_direct(q) && return _sampler_retained!(cell, g, v)
+    # Keep the value and destination inferred even though the retained
+    # fields depend on the program visible to the latest world.
+    value, _, retained = Base.invokelatest(_sampler_retained!, cell, g, v)
+    return (convert(Float64, value)::Float64, g, retained)
 end
 _sampler_retained!(::_SamplerCell{<:Any,Nothing}, g, u) = _no_sampler_gradient()
 _sampler_retained!(q::_SamplerCell, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
