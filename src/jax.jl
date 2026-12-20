@@ -169,53 +169,6 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 
-# Native queries take an ordinary captured function through a private port.
-# In Python its calls translate with the function the definition bound. Keep
-# the other ports (including captured arrays and numbers) as runtime data.
-function _jax_callees(plan)
-    args = _capture_arguments(plan)
-    isempty(args) && return args
-    names = Set{Symbol}(n for (n, v) in pairs(args) if v isa Function)
-    # A callable object need not be a subtype of Function. Only take an
-    # object used as a callee here, never a record read for its data.
-    function visit(ex)
-        ex isa Expr && ex.head !== :quote || return
-        if (ex.head === :call || _is_dotted_call(ex)) && first(ex.args) isa _CapturedRef
-            push!(names, first(ex.args).name)
-        end
-        foreach(visit, ex.args)
-    end
-    length(names) == length(args) || visit(plan.draw_source.model)
-    return (; (n => v for (n, v) in pairs(args) if n in names)...)
-end
-
-# If the density also calls the same helper, RK needs its lexical binding
-# there too. Construct that graph with the private names bound in its own
-# scope. Leave the caller's native graph and its signature intact.
-function _jax_kernel_def(def, callees)
-    isempty(callees) && return _eval_kernel_def(def)
-    sig, body = def.args
-    args = filter(sig.args[2:end]) do arg
-        !any(n -> haskey(callees, n), _bound_target_names(arg))
-    end
-    bound = Expr(:(=), Expr(:call, first(sig.args), args...), body)
-    KernelSpec(_declare_alternative_producers(bound); mod = PPLGeneratedModels, bindings = callees)
-end
-
-function _jax_model_spec(built, plan, have, callees)
-    spec = built.spec
-    isempty(callees) && return spec
-    # A recipe whose outputs are supplied by prepare_data never runs in
-    # the density. A model using helpers only there can keep its built graph.
-    ports = Set(spec.ports[n] for n in keys(callees) if haskey(spec.ports, n))
-    isempty(ports) && return spec
-    supplied = Set(spec.ports[n] for n in have if haskey(spec.ports, n))
-    any(r -> any(in(ports), r.inputs) && !all(in(supplied), r.outputs),
-        spec.graph.recipes) || return spec
-    def = _kernel_expr(plan, built.layout; validated = true)
-    _register_packed_check!(_jax_kernel_def(def, callees), built.layout)
-end
-
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false, runtime_checks = :raise,
                         cut = (), entries = nothing)
@@ -228,16 +181,17 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         "[jax] jax_source requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, values)
-    callees = _jax_callees(plan)
+    callees = _capture_callees(plan)
     # A charted program (`chart.jl`): the packed coordinates of the selected
     # latents are chart coordinates, and the chart is a runtime argument.
     chart = cells === nothing ? nothing : _chart_program(built, plan, cells;
-        make_model = def -> _jax_kernel_def(def, callees))
+        make_model = def -> _callee_kernel_def(def, callees))
     isempty(events) || chart === nothing || throw(ContractValidationError(
         "[jax] a partitioned module has no charted form yet"))
     have = chart === nothing ? _query_have(plan) : chart.have
     isempty(callees) || (have = filter(n -> !haskey(callees, n), have))
-    spec = chart === nothing ? _jax_model_spec(built, plan, have, callees) : chart.spec
+    # A recipe whose outputs `prepare_data` supplies never runs in the density.
+    spec = chart === nothing ? _callee_model_spec(built, plan, callees; supplied = have) : chart.spec
     # The structure read-out (`structure.jl`): read tables `prepare_data`
     # computes and keeps, and the role and curve values at a point.
     readout = structure ? _structure_readout(built, plan, spec) : nothing
