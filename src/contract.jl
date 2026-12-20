@@ -9773,8 +9773,11 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
     # observation (`y[2:end]`) stays in the program: a binding may leave the
     # observation absent, with no value to slice.
     observed = union(resps, plan.conditioned)
-    data_range(ex) = _is_range_read(ex) && ex.args[1] isa Symbol &&
-        !haskey(nodes, ex.args[1]) && ex.args[1] ∉ observed
+    function data_range(ex)
+        _is_range_read(ex) || return false
+        name = ex.args[1]
+        return name isa Symbol && !haskey(nodes, name) && name ∉ observed
+    end
     names = Set{Symbol}(nm for (nm, ex) in nodes
         if nm ∉ resps && !_constructed_endpoint_call(ex) &&
             ((_contains_module_call(ex) && !_is_plate_column_expr(ex)) ||
