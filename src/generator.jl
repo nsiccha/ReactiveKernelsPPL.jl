@@ -1069,6 +1069,11 @@ _same_program(x::Expr, y::Expr) = x.head === y.head &&
     length(x.args) == length(y.args) && all(_same_program(a, b) for (a, b) in zip(x.args, y.args))
 _same_program(x::Array, y::Array) = typeof(x) === typeof(y) &&
     axes(x) == axes(y) && all(_same_program(a, b) for (a, b) in zip(x, y))
+# A record that holds programs (an SMC coordinate's bounds and law) compares
+# field by field, so that an array literal inside one is compared by value too.
+const _ProgramRecord = Union{Tuple,NamedTuple,Pair}
+_same_program(x::_ProgramRecord, y::_ProgramRecord) = typeof(x) === typeof(y) &&
+    all(_same_program(getfield(x, i), getfield(y, i)) for i in 1:nfields(x))
 
 # The source surface admits ordinary dotted scalar math, but an opaque array
 # assignment hides each producer from RK's plate-to-plate reduction fusion.
