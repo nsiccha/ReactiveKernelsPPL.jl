@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.106
+
+Sampler gradients now use ReactiveKernels' generated reverse for summed
+plates whose reverse sweep runs as vector code. An explicit `plate_reverse`
+project preference or enclosing `ReactiveKernels.with_plate_reverse` still
+takes precedence. Set `plate_reverse = "off"` for ordinary backend reverse.
+
 ## 0.2.105
 
 `cpp_source` now emits data and sampler entries for a plate that draws

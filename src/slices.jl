@@ -321,7 +321,7 @@ function _prepare_slice(s::SliceSampler, key::Tuple)
     selected = _slice_closure!(s, reached)
     coordinates = sort!(collect(reached))
     events = s.events[selected]
-    prior = isempty(events) ? nothing : Base.invokelatest(prepare_query_ad, prepare_ad,
+    prior = isempty(events) ? nothing : Base.invokelatest(prepare_query_ad, _prepare_sampler_ad,
         s.built, s.plan, select_factors(s.catalogue, events), s.backend, s.exemplar;
         coordinates, locality = s.locality === nothing ? :error : s.locality,
         on_error = s.on_error)
