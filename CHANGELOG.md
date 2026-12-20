@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.91
+
+`prepare_filter`, `filter_parameter_names` and `filter_parameters` now read
+`bindings` on `RKPPLModel` and `RKPPLSubmodel` (and their scoped `merge`
+rewrites) like `lower_rkppl` does. Captured `@kernel` scan providers,
+`@traceable` helpers, ordinary functions and closures, submodels, modules,
+custom law heads and fixed numerical/array values work in finite-state filters
+without putting names in the model's module; locals, declarations, parameters,
+inputs, observations and data still shadow `bindings`, and built-in law
+spellings keep their built-in lowerings. Filter checkpoints remain data-only,
+normalizing captured references and checking captured numeric/array values on
+`resume_filter`.
+
 ## 0.2.90
 
 A literal range of a computed vector, such as `(c .* z)[4:10]`, can now be the
