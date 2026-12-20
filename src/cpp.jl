@@ -304,23 +304,31 @@ entry_kernel(built::NamedTuple, m::_PlanSource; kwargs...) =
     entry_kernel(built, _bound_plan(m); kwargs...)
 function entry_kernel(built::NamedTuple, plan::StructuralPlan; want = :sampler,
                       record::Symbol = :data, have = ())
+    _entry_kernel(built, plan, want, have, record)
+end
+
+# Keyed draws use the same cut, keeping each datum as a separate argument.
+function _entry_kernel(built, plan, want, have, record)
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.KernelSpec) do
         _, split, inputs = _entry_split(built, plan, "entry_kernel")
-        prepared = split.prepared
-        haskey(getfield(split.varying, :ports), record) && throw(ContractValidationError(
-            "[cpp] the program has a value `$record`, the name of the data record's input; " *
-            "name the record another way with `record`"))
-        given = _entry_given(split.varying, inputs, prepared, want, have)
+        record !== nothing && haskey(getfield(split.varying, :ports), record) &&
+            throw(ContractValidationError(
+                "[cpp] the program has a value `$record`, the name of the data record's input; " *
+                "name the record another way with `record`"))
+        given = _entry_given(split.varying, inputs, split.prepared, want, have)
         spec, entry_have, wants, _ = _entry_selection(plan, split, inputs, want, given)
-        # Each datum by the caller's name, each prepared value by its own; the
-        # given values stay inputs of their own.
-        labels = Dict{Symbol,Symbol}(inputs)
-        fields = [get(labels, port, port) => port for port in entry_have
-                  if port !== :unconstrained && !(port in given)]
         k = want === :data ? spec :
             ReactiveKernels.extract(spec; have = entry_have, want = Tuple(first.(wants)))
-        ReactiveKernels.record_input(k, record => fields)
+        record === nothing && return k
+        ReactiveKernels.record_input(k, record => _entry_fields(inputs, entry_have, given))
     end
+end
+
+# Map entry_data names to graph ports. Prepared values keep their own names.
+function _entry_fields(inputs, entry_have, given)
+    labels = Dict{Symbol,Symbol}(inputs)
+    [get(labels, port, port) => port for port in entry_have
+     if port !== :unconstrained && !(port in given)]
 end
 
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
@@ -405,16 +413,7 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     ports = ReactiveKernels._cpp_gradient_ports(gradient)
     _cpp_check_gradient(ports, want, inputs, prepared)
     _, entry_have, wants, p = _entry_selection(plan, split, inputs, want, given)
-    length(p.have) == length(entry_have) || throw(ContractValidationError("[cpp] `have` " *
-        "names a value the entry already takes as another input; name each value once"))
-    # Input types come from `split.types` for data and prepared ports; a given
-    # value's port takes its declared type when concrete, else the C-ABI type of
-    # its value (`_entry_type`), which one native evaluation gives.
-    stypes = split.types
-    input_types = Any[
-        haskey(stypes, nm) ? stypes[nm] :
-        haskey(stypes, v.name) ? stypes[v.name] : _declared_type(v)
-        for (nm, v) in zip(entry_have, p.have)]
+    input_types = _entry_input_types(built, plan, split, entry_have, given, p)
     # The entry's C names are the caller's: the model's data names, the
     # prepared values' names, the given values' names, and the selection's
     # names for the output record. `plan` keeps one input per value asked for,
@@ -422,11 +421,6 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     # alias (`sigma`, a submodel's return `sigma.scale`) arrives under its
     # alias class's name and is relabeled back to `have`'s name.
     labels = Dict{Symbol,Symbol}(inputs)
-    slots = [i for (i, nm) in enumerate(entry_have) if nm in given]
-    untyped = [i for i in slots if !isconcretetype(input_types[i])]
-    for (i, value) in zip(untyped, _folded_values(built, plan, [entry_have[i] for i in untyped]))
-        input_types[i] = _entry_type(value)
-    end
     for (nm, v) in zip(entry_have, p.have)
         if (nm in prepared || nm in given) && v.name !== nm
             labels[v.name] = nm
@@ -438,6 +432,25 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
         p.candidates, p.checks)
     _cpp_check_cell_callbacks(plan, entry)
     entry, input_types, ports
+end
+
+function _entry_input_types(built, plan, split, entry_have, given, p)
+    length(p.have) == length(entry_have) || throw(ContractValidationError("[cpp] `have` " *
+        "names a value the entry already takes as another input; name each value once"))
+    # Input types come from `split.types` for data and prepared ports; a given
+    # value's port takes its declared type when concrete, else the C-ABI type of
+    # its value (`_entry_type`), which one native evaluation gives.
+    stypes = split.types
+    input_types = Any[
+        haskey(stypes, nm) ? stypes[nm] :
+        haskey(stypes, v.name) ? stypes[v.name] : _declared_type(v)
+        for (nm, v) in zip(entry_have, p.have)]
+    untyped = [i for (i, nm) in enumerate(entry_have)
+               if nm in given && !isconcretetype(input_types[i])]
+    for (i, value) in zip(untyped, _folded_values(built, plan, [entry_have[i] for i in untyped]))
+        input_types[i] = _entry_type(value)
+    end
+    input_types
 end
 
 # A cell latent whose geometry has a Julia callback as an endpoint the entry

@@ -111,6 +111,59 @@ stream = random_fold(33, 1)
 t
 ```
 
+## Call a draw from another kernel
+
+`entry_kernel(q)` returns the ReactiveKernels graph for one draw. Here the
+query supplies two standard Normal draws per row. The enclosing kernel
+applies a fitted factor to introduce scale and correlation. It can take
+the number of new rows as an argument.
+
+```@example keyed
+@rkppl standard_rows(rows) = begin
+    z[1:rows, 1:2] .~ Normal.(0, 1)
+    return z
+end
+groups = @rkppl begin
+    g ~ standard_rows(n)
+end
+site = Symbol("g.z")
+noise = prepare_generated(groups(; n = 3), (site,); keyed = true)
+draw_rows = entry_kernel(noise)
+s = entry_signature(noise)
+@assert Base.keys(s.inputs) == (:unconstrained, s.data.n, s.keys[site], s.position)
+@assert s.inputs[s.data.n] == Int64
+s
+```
+
+`s.inputs` maps the kernel's input names to Julia types in argument order.
+The first input is always the packed parameter vector, empty here.
+Pass each value of `entry_data(noise)` separately in order, including any
+prepared values. Here the only field is `n`. Then pass the keys in
+`keyed_sites(noise)` order, any retained row arguments in the order
+described below for C++, and the absolute draw position.
+
+```@example keyed
+@kernel effects(u::Vector{Float64}, n::Int64, key::Int64, position::Int64,
+                factor::Matrix{Float64}) = begin
+    z = draw_rows(u, n, key, position)
+    b = z * transpose(factor)
+    return b
+end
+simulate = prepare(effects)
+factor = [1.5 0.0; -0.3 0.8]
+@assert simulate(Float64[], 3, 11, 7, factor) ≈
+    noise(Float64[], Dict(site => 11), 7).g.z * transpose(factor)
+@assert size(simulate(Float64[], 5, 11, 7, factor)) == (5, 2)
+entry = cpp_entry(effects; name = :effects)
+print(cpp_header(entry))
+```
+
+The same C++ entry accepts both row counts. `s.data`, `s.keys` and
+`s.retained` map the data fields and authored sites to input ports.
+`s.outputs` maps selected names such as `Symbol("g.z")` to output ports
+in the query's result order. One output returns directly, here as a
+matrix. For several outputs, destructure the results in that order.
+
 ## JAX
 
 `jax_source(q)` emits the same draws as a JAX module. `prepare_data(**raw)`

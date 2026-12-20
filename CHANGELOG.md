@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.110
+
+`entry_kernel(q)` exposes one draw of a keyed generated query as a
+ReactiveKernels kernel. An enclosing kernel can supply the data, keys,
+retained row inputs and position at run time and translate the whole
+computation to C++ in one entry. `entry_signature(q)` gives the input
+types and maps data fields and authored names, including dotted sites,
+to the kernel's ports.
+
 ## 0.2.109
 
 The keyed generated query draws `eachrow` blocks of Student-t rows,
