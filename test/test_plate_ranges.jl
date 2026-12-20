@@ -80,6 +80,46 @@ normal(mean, y = y) = sum(logpdf.(Normal.(mean, 1), y))
     end
 end
 
+@testset "one entry of a stepped range is read outside a plate" begin
+    data = merge(DATA, (; hi = 4, t = 4))
+    w(u, j) = exp(u[1]) * j
+    for (range, reads) in ((:(1:2:4), (:(w[3]) => 3, :(w[begin]) => 1, :(w[end]) => 3, :(w[n]) => 3)),
+            (:(lo:2:hi), (:(w[4]) => 4, :(w[begin]) => 2, :(w[end]) => 4, :(w[t]) => 4, :(w[t - 2]) => 2)),
+            (:(1:2:6), (:(w[end]) => 5,))), (read, j) in reads
+        stepped = plate(range, :(w[j] = s * j))
+        check(model(stepped, :(y .~ Normal.($read, 1))), u -> normal(w(u, j)); data)
+        check(model(stepped, :(m = $read), :(y .~ Normal.(m, 1))), u -> normal(w(u, j)); data)
+    end
+    stepped = plate(:(lo:2:hi), :(w[j] = s * j))
+    check(model(stepped, :(y .~ Normal.(w[v], 1))), u -> normal(w.(Ref(u), [2, 4, 4, 2]));
+        data = merge(data, (; v = [2, 4, 4, 2])))
+    literal = plate(:(1:2:4), :(w[j] = s * j))
+    @test_throws "has the indices `1:2:4`" bound(model(literal, :(y .~ Normal.(w[2], 1))))
+    for (first_plate, read) in ((literal, :(w[lo])), (stepped, :(w[3])), (stepped, :(w[n])), (stepped, :(w[t + 1])))
+        @test_throws "BoundsError" bound(model(first_plate, :(y .~ Normal.($read, 1))); data)
+        @test_throws "BoundsError" bound(model(first_plate, :(m = $read), :(y .~ Normal.(m, 1))); data)
+    end
+end
+
+# The same reads of a range without a step: a number bound as data is one index.
+@testset "one entry is read at an index bound as data" begin
+    data = merge(DATA, (; hi = 4, t = 4))
+    w(u, j) = exp(u[1]) * j
+    for range in (:(1:4), :(2:4), :(lo:hi)), (read, j) in (:(w[n]) => 3, :(w[t - 1]) => 3, :(w[end]) => 4)
+        first_plate = plate(range, :(w[j] = s * j))
+        check(model(first_plate, :(y .~ Normal.($read, 1))), u -> normal(w(u, j)); data)
+        check(model(first_plate, :(m = $read), :(y .~ Normal.(m, 1))), u -> normal(w(u, j)); data)
+    end
+    # One-based ranges are checked at binding, others when the density runs.
+    for statement in (:(y .~ Normal.(w[t], 1)), :(y .~ Normal.(w[lo - 2], 1)))
+        @test_throws "outside `1:3`" bound(model(plate(:(1:3), :(w[j] = s * j)), statement); data)
+        for range in (:(2:3), :(lo:3))
+            plan = bound(model(plate(range, :(w[j] = s * j)), statement); data)
+            @test_throws BoundsError prepare_query(build_kernel(plan), plan, :likelihood)([0.0])
+        end
+    end
+end
+
 @testset "ranges carry through later definitions" begin
     w(u) = Entries(j -> exp(u[1]) * j, 2:4)
     first_plate = plate(:(2:4), :(w[j] = s * j))

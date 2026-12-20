@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.98
+
+One entry of a `@plate` output over a stepped range can be read outside a plate.
+After `@plate for j in 1:2:4; w[j] = s * j; end`, both `m = w[3]` and
+`y .~ Normal.(w[3], 1)` build, as do `w[begin]`, `w[end]` and `w[n]` with a
+number `n` bound as data, also over a range such as `lo:2:hi`. These reads
+failed with "array_info requires rank ≥ 1". So did `m = w[n]` and `m = w[end]`
+over `lo:hi`, and `w[n]` over a literal range such as `1:4` could fail with
+"factor base must be a bare coefficient vector"; both build now. An index the
+range does not hold is still an error.
+
 ## 0.2.97
 
 `KernelBuildCache` now reuses the constructor for a direct assignment such
