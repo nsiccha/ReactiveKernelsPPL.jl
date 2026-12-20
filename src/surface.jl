@@ -3131,7 +3131,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         # (`_one_distribution_number`).
         number_arguments = Pair{Symbol,String}[],
         # Definitions whose whole value one extracted column holds
-        # (`_whole_value_terms`); lowering replans them as values.
+        # (`_whole_value_terms`), and those with terms a composed predictor
+        # cannot represent (`_lower_composed_predictor`). Replan both as values.
         whole_values = Set{Symbol}(),
         negated = Dict{Symbol,Symbol}(),
         leaf_exprs = Dict{Any,Symbol}(),
@@ -4042,8 +4043,9 @@ function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_Sh
         _is_array_value_ref(ex, data, detmap, memo, walk, env) &&
             return _array_ref_shape(ex, data, detmap, memo, walk, env)
         _is_gather(ex, data, detmap, env) || return :scalar
-        return _obs_axis(ex, data, detmap, memo, walk, env) ?
-            :vector : :scalar
+        _obs_axis(ex, data, detmap, memo, walk, env) && return :vector
+        # A slice of a computed whole value (`(c .* z)[1:7]`) is an array.
+        return any(_is_slice_position, ex.args[2:end]) ? :array : :scalar
     end
     head === Symbol("'") && return _symbol_in(shape(ex.args[1]), (:array, :matrix)) ?
         shape(ex.args[1]) : :scalar
@@ -4153,8 +4155,11 @@ function _array_ref_shape(ex::Expr, data, detmap, memo, walk, env)
     return shape
 end
 
-# Reads of an array (`z[g]` per observation, `phi[1]` scalar, `L[:, 1]`
-# array); every other ref keeps the slice-1 scalar shape. Predictor
+# An index that reads a slice of its axis: `:`, or a literal range.
+_is_slice_position(i) = i === :(:) || _is_range_position(i)
+
+# Reads of an array (`z[g]` per observation, `phi[1]` scalar, `L[:, 1]` and
+# `v[2:3]` arrays); every other ref keeps the slice-1 scalar shape. Predictor
 # coefficient roles classify by use site, independently of this shape.
 function _ref_shape(ex, gathers)
     idx = ex.args[2:end]
@@ -4164,7 +4169,7 @@ function _ref_shape(ex, gathers)
         any(i -> i === :(:), idx) && return :matrix
         return :vector
     end
-    any(i -> i === :(:), idx) && return :array
+    any(_is_slice_position, idx) && return :array
     return :scalar
 end
 
@@ -17543,9 +17548,11 @@ function _composed_scalar_leaf!(pname, node, ctx, scalars)
     return nm
 end
 
-"""Lower a composed predictor at a response/scale location: intern the
-affine subs (scale-predictor pattern, IdentityLink), then push the
-composed predictor itself. Nested compositions fail in the guard."""
+"""Lower a composed predictor at a response or scale location.
+Intern its affine sub-predictors with IdentityLink. If a definition
+contains a term outside that representation, replan it as a single value
+for all readers. For example, `eta = log(dose) .+ b .* x` is affine in
+`b`, but stores the computed scalar `log(dose)` as a value term."""
 function _lower_composed_predictor(pname, rhs, ctx, lhs, pred_link,
         predictors, pred_idx, coefuse)
     subs = Symbol[]
@@ -17554,19 +17561,15 @@ function _lower_composed_predictor(pname, rhs, ctx, lhs, pred_link,
     tree = _extract_composed_tree(pname, rhs, ctx, subs, scalars, datas)
     for s in subs
         if haskey(pred_idx, s)
-            pred = predictors[pred_idx[s]]
-            all(t -> t.kind in _COMPOSED_SUB_KINDS, pred.terms) || _sfail(
-                "predictor $pname: sub-predictor $s must be affine " *
-                "(no nested compositions, latents, or other summands)")
+            all(t -> t.kind in _COMPOSED_SUB_KINDS, predictors[pred_idx[s]].terms) ||
+                push!(ctx.whole_values, s)
             push!(ctx.absorbed, s)
             continue
         end
         srhs = ctx.detmap[s]
         terms, uses = _analyze_predictor(s, srhs, ctx, lhs;
             composed_sub = true)
-        all(t -> t.kind in _COMPOSED_SUB_KINDS, terms) || _sfail(
-            "predictor $pname: sub-predictor $s must be affine " *
-            "(no nested compositions, latents, or other summands)")
+        all(t -> t.kind in _COMPOSED_SUB_KINDS, terms) || push!(ctx.whole_values, s)
         _record_coefuses!(coefuse, s, uses, lhs)
         push!(predictors, PredictorSpec(s, IdentityLink, terms, s))
         pred_idx[s] = length(predictors)

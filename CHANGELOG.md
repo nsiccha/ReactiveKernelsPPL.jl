@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.89
+## 0.2.94
 
 One entry of a `@plate` output over a stepped range can be read outside a plate.
 After `@plate for j in 1:2:4; w[j] = s * j; end`, both `m = w[3]` and
@@ -26,6 +26,75 @@ failed with "array_info requires rank ≥ 1". So did `m = w[n]` and `m = w[end]`
 over `lo:hi`, and `w[n]` over a literal range such as `1:4` could fail with
 "factor base must be a bare coefficient vector"; both build now. An index the
 range does not hold is still an error.
+
+## 0.2.93
+
+`marginalize` sums out an integer array that a count response reads one element
+at a time: `y .~ Poisson.(k .+ 1.0)`, `y .~ Binomial.(n, p)` and
+`y .~ NegativeBinomial2.(mu, phi)` with a `p` or `mu` that reads `k`, latent
+trials `y .~ Binomial.(k, p)`, and `LogNormal` responses. It refused them with
+"reads several of its elements together". Every data-only normalizing term is
+evaluated once, not once per integer value.
+
+`prepare_gibbs` now draws all elements of such an array at once, as it does for
+other responses. The draws have the same distribution, but a seeded chain gives
+different values than before.
+
+A positive location that adds an array parameter to a scalar through a log link,
+such as `y .~ NegativeBinomial2.(exp.(b .+ 0.3 .* z), phi)`, now evaluates. It
+stopped with "no method matching isless(::Float64, ::Vector{Float64})" for
+`NegativeBinomial2`, `Exponential`, `Weibull` and `InverseGaussian` responses.
+
+`prepare_predictive` on a summed-out integer array no longer warns that its
+laws are not concretely typed.
+
+## 0.2.92
+
+A response can now use a named value such as `eta` below inside a larger
+expression when `dose` is a number supplied with the data.
+
+```julia
+eta = log(dose) .+ b .* time
+y .~ Normal.(c .* eta, s)
+```
+
+This used to fail with “sub-predictor eta must be affine”. For a curve that
+also reads a declared parameter array, a response using `exp.(eta)` could
+fail if another response read `eta` first. Both response orders now give
+the same density as naming each step separately.
+
+## 0.2.91
+
+`prepare_filter`, `filter_parameter_names` and `filter_parameters` now read
+`bindings` on `RKPPLModel` and `RKPPLSubmodel` (and their scoped `merge`
+rewrites) like `lower_rkppl` does. Captured `@kernel` scan providers,
+`@traceable` helpers, ordinary functions and closures, submodels, modules,
+custom law heads and fixed numerical/array values work in finite-state filters
+without putting names in the model's module; locals, declarations, parameters,
+inputs, observations and data still shadow `bindings`, and built-in law
+spellings keep their built-in lowerings. Filter checkpoints remain data-only,
+normalizing captured references and checking captured numeric/array values on
+`resume_filter`.
+
+## 0.2.90
+
+A literal range of a computed vector, such as `(c .* z)[4:10]`, can now be the
+only term beside an intercept, or a whole predictor, in a location or under an
+inverse link. `y .~ Normal.(a .+ (c .* z)[4:10], 1.0)` and
+`y .~ Normal.(a, exp.((c .* z)[4:10]))` stopped at binding with "term
+references missing column _rkppl_leaf_1". Beside another term with one value
+per row, the same range already worked. The slice is Julia's: one that does not
+broadcast with the rows is still refused when the data are bound.
+
+## 0.2.89
+
+A kernel passed through `bindings` of an `RKPPLModel` or `RKPPLSubmodel` is now
+read like the same kernel defined in the model's module when a model binds.
+`bind_data` binds a data definition the kernel reads as a whole array, such as
+`x = axis(x_raw)` in `f = whole(x, a)`, and knows the axes of the kernel's
+output. It used to leave `x` to preparation, so `plan.columns` lacked it. With
+the shapes known, `bind_data` also refuses such a call when Julia does not
+define it, for example `X * a` of two vectors inside the kernel.
 
 ## 0.2.88
 

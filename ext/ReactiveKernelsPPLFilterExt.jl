@@ -40,10 +40,17 @@ function _declaration_name(lhs)
     return name
 end
 
+function _expand_filter_model(model::RKPPLModel, supplied::Set{Symbol})
+    source, _ = PPL._documentation_source(model.ast)
+    bindings = PPL._capture_bindings(model.bindings, source, supplied)
+    ast = PPL._capture_names(source, bindings)
+    rewrites = PPL._capture_edits(model.rewrites, bindings)
+    return PPL._expand_submodels(ast, supplied, model.mod; rewrites, with_scopes=true)
+end
+
 function PPL.filter_parameter_names(model::RKPPLModel; observations=(:y,),inputs=(),data::NamedTuple=(;))
     supplied = Set{Symbol}((observations...,inputs...,keys(data)...,keys(model.fixed)...))
-    ast,scopes = PPL._expand_submodels(model.ast,Set(n for n in supplied if !occursin('.',String(n))),model.mod;
-        rewrites=model.rewrites,with_scopes=true)
+    ast,scopes = _expand_filter_model(model, Set{Symbol}(n for n in supplied if !occursin('.',String(n))))
     paths = PPL._scope_name_paths(scopes)
     found = Symbol[]
     function visit(block)
@@ -97,6 +104,7 @@ mutable struct FilterCompiler
     observed::Set{Symbol}
     mod::Module
     operations::Vector{Any}
+    captures::IdDict{PPL._CapturedRef,Int}
     provider_count::Int
     authored_names::Dict{Symbol,Symbol}
     series::Set{Symbol}
@@ -118,16 +126,44 @@ end
 _temporal(c,ex;group=nothing) = _bare_series(c,ex;group) ||
     ex isa Expr && any(a -> _temporal(c,a;group),ex.args)
 
-_provider(c,head) = head isa GlobalRef ? getglobal(head.mod,head.name) :
-    head isa Symbol && isdefined(c.mod,head) ? getglobal(c.mod,head) : nothing
+function _provider(c, head)
+    head isa PPL._CapturedRef && return PPL._binding_value(head)
+    head isa GlobalRef && return isdefined(head.mod, head.name) ? getglobal(head.mod, head.name) : nothing
+    head isa Symbol && return isdefined(c.mod, head) ? getglobal(c.mod, head) : nothing
+    if Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode && head.args[2].value isa Symbol
+        base = _provider(c, head.args[1])
+        base isa Module && isdefined(base, head.args[2].value) && return getglobal(base, head.args[2].value)
+    end
+    return nothing
+end
+
+_has_captured_ref(x) = x isa PPL._CapturedRef ||
+    (x isa Expr && x.head !== :quote && any(_has_captured_ref, x.args))
+
+function _capture_expr!(c, ref::PPL._CapturedRef)
+    value = PPL._binding_value(ref)
+    if value isa Module && isdefined(value, nameof(value)) && getglobal(value, nameof(value)) === value
+        return GlobalRef(value, nameof(value))
+    end
+    index = get!(c.captures, ref) do
+        push!(c.operations, value isa PPL.ColumnData ? deepcopy(value) : value)
+        length(c.operations)
+    end
+    return _ref(:_filter_operations, index)
+end
 
 # Types select the recorded method without executing it. Unbound temporal
 # ports use this filter's existing scalar-Float64 streaming contract.
 function _source_type(c,ex;group=nothing)
     ex isa Symbol && return get(c.types,ex,ex in c.series ? Vector{Float64} : Any)
-    ex isa GlobalRef && return typeof(getglobal(ex.mod,ex.name))
+    ex isa PPL._CapturedRef && return typeof(PPL._binding_value(ex))
+    ex isa GlobalRef && return isdefined(ex.mod,ex.name) ? typeof(getglobal(ex.mod,ex.name)) : Any
     ex isa QuoteNode && return typeof(ex.value)
     ex isa Expr || return typeof(ex)
+    if Meta.isexpr(ex,:.,2) && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+        value = _provider(c,ex)
+        value === nothing || return typeof(value)
+    end
     if Meta.isexpr(ex,:ref)
         group !== nothing && length(ex.args)==2 && ex.args[2]==group &&
             ex.args[1] in c.inputs && !haskey(c.types,ex.args[1]) &&
@@ -169,10 +205,40 @@ function _group_local(ex, g)
     return Expr(ex.head, (_group_local(a, g) for a in ex.args)...)
 end
 
+function _scan_local(ex, g)
+    raw = _group_local(ex, g)
+    raw isa Expr && raw.head === :block || return raw
+    stmts = _stmts(raw)
+    isempty(stmts) && return raw
+    loop = last(stmts)
+    if Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) &&
+            Meta.isexpr(loop.args[1].args[2], :call, 3) &&
+            loop.args[1].args[2].args[1] === :(:) &&
+            loop.args[1].args[2].args[3] isa PPL._CapturedRef
+        hi = loop.args[1].args[2].args[3]
+        hival = PPL._binding_value(hi)
+        rng = Expr(:call, :(:), loop.args[1].args[2].args[2], hival isa Int ? hival : hi.name)
+        newloop = Expr(:for, Expr(:(=), loop.args[1].args[1], rng), loop.args[2])
+        args = copy(raw.args)
+        idx = findlast(x -> !(x isa LineNumberNode), args)
+        args[idx] = newloop
+        return Expr(:block, args...)
+    end
+    return raw
+end
+
 function _group_domain_value(c,ex,axis)
     ex isa Integer && return ex
     ex isa AbstractRange && return ex
+    if ex isa PPL._CapturedRef
+        value = PPL._binding_value(ex)
+        return value isa Union{Integer,AbstractRange,AbstractArray} ? value : nothing
+    end
     ex isa Symbol && haskey(c.data,ex) && return getproperty(c.data,ex)
+    if Meta.isexpr(ex,:.,2) && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+        value = _provider(c,ex)
+        return value isa Union{Integer,AbstractRange,AbstractArray} ? value : nothing
+    end
     if Meta.isexpr(ex,:call)
         head,args = ex.args[1],ex.args[2:end]
         if head in (:eachindex,:length) && length(args)==1
@@ -193,6 +259,7 @@ end
 # Single-time-slice projection. Every carried read is either current or a
 # statically bounded lag. Whole-trajectory work is not silently truncated.
 function _value(c, ex; time=nothing, seed=false, group=nothing, scalarize=false)
+    ex isa PPL._CapturedRef && return _capture_expr!(c, ex)
     if ex isa Symbol
         if haskey(c.states, ex)
             scalarize || _fail("whole trajectory $ex is not a finite-state expression")
@@ -293,6 +360,15 @@ function _value(c, ex; time=nothing, seed=false, group=nothing, scalarize=false)
             ex.args[1] in c.inputs && ex.args[2] == group
         return ex.args[1]
     end
+    ex.head === :quote && return ex
+    if ex.head === :kw && length(ex.args) == 2
+        return Expr(:kw, ex.args[1], _value(c, ex.args[2]; time, seed, group, scalarize))
+    end
+    if Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol &&
+            _has_captured_ref(ex.args[1])
+        base = _provider(c, ex.args[1])
+        base isa Module && isdefined(base, ex.args[2].value) && return GlobalRef(base, ex.args[2].value)
+    end
     return Expr(ex.head, (_value(c, a; time, seed, group, scalarize) for a in ex.args)...)
 end
 
@@ -323,7 +399,9 @@ function _law(c, rhs; kwargs...)
         pushfirst!(args, QuoteNode(Val(head === :HalfNormal ? :normal : :cauchy)))
         head = _global(:_half)
     end
-    if head isa Symbol && isdefined(D, head)
+    if head isa PPL._CapturedRef || head isa Expr
+        head = _value(c, head; kwargs...)
+    elseif head isa Symbol && isdefined(D, head)
         head = GlobalRef(D, head)
     end
     return dotted ? Expr(:., head, Expr(:tuple, args...)) : _call(head, args...)
@@ -368,7 +446,7 @@ function _site(c, lhs, rhs, sampled; group=nothing, time=nothing, seed=false, br
 end
 
 function _scan!(c, ex, group)
-    raw = _group_local(ex.args[end], group)
+    raw = _scan_local(ex.args[end], group)
     scan = PPL.parse_scan_block(raw)
     PPL._scan_has_history(scan) && _fail("scan $(scan.label) reads arbitrary history; use full-history update_smc")
     any(k -> !(k isa Int), Iterators.flatten(values(PPL._scan_lags(scan.step, scan.states, scan.loopvar)))) &&
@@ -482,7 +560,7 @@ function _compile_block!(c, block; group=nothing, required=Set{Symbol}())
     horizons = Set{Symbol}()
     for st in stmts
         if _macro(st, :scan)
-            s = PPL.parse_scan_block(_group_local(st.args[end], group))
+            s = PPL.parse_scan_block(_scan_local(st.args[end], group))
             s.hi isa Symbol && push!(horizons, s.hi)
         end
     end
@@ -491,7 +569,7 @@ function _compile_block!(c, block; group=nothing, required=Set{Symbol}())
     # authored after a scan that consumes them. Hoist state-independent ones.
     scanned = Set{Symbol}()
     for st in stmts
-        _macro(st, :scan) && union!(scanned, PPL.parse_scan_block(_group_local(st.args[end], group)).states)
+        _macro(st, :scan) && union!(scanned, PPL.parse_scan_block(_scan_local(st.args[end], group)).states)
     end
     union!(c.series,scanned)
     changed = true
@@ -632,7 +710,8 @@ function PPL.prepare_filter(model::RKPPLModel, bound::PPL.StructuralPlan;
         n in value_inputs && (n=Symbol(chopprefix(String(n),"_rkppl_value_")))
         return haskey(paths,n) ? Symbol(join(paths[n],".")) : n
     end
-    excluded = Set{Symbol}((observations...,inputs...,keys(parameters)...,keys(model.fixed)...))
+    captured = bound.draw_source === nothing ? () : keys(bound.draw_source.bindings)
+    excluded = Set{Symbol}((observations...,inputs...,keys(parameters)...,keys(model.fixed)...,captured...))
     # Recompute authored covariate definitions from new inputs. Only explicitly
     # frozen definitions substitute their fitted value; never freeze a design
     # merely because binding happened to evaluate it on training rows.
@@ -647,6 +726,24 @@ end
 
 PPL.prepare_filter(model::RKPPLModel;kwargs...) = _prepare_filter(model;kwargs...)
 
+function _signature_ast(ast)
+    slots = IdDict{PPL._CapturedRef, Symbol}()
+    function visit(x)
+        if x isa PPL._CapturedRef
+            v = PPL._binding_value(x)
+            if v isa Module && isdefined(v, nameof(v)) && getglobal(v, nameof(v)) === v
+                return GlobalRef(v, nameof(v))
+            end
+            return get!(slots, x) do
+                Symbol("##rkppl_capture_", length(slots) + 1, "_", x.name)
+            end
+        end
+        x isa Expr && x.head !== :quote || return x
+        return Expr(x.head, Any[visit(a) for a in x.args]...)
+    end
+    return PPL._program_identity(visit(ast))
+end
+
 function _prepare_filter(model::RKPPLModel; model_id::AbstractString,
         observations=(:y,), inputs=(), parameters::NamedTuple=(;), data::NamedTuple=(;),
         drifting=(), groups::NamedTuple=(;), frozen::PPL.FrozenValues=PPL.FrozenValues(),
@@ -658,15 +755,15 @@ function _prepare_filter(model::RKPPLModel; model_id::AbstractString,
     length(unique(allnames)) == length(allnames) || _fail("observation, input, parameter and fixed data names must be disjoint")
     names = PPL._all_symbols!(Set{Symbol}(), model.ast)
     any(n -> startswith(String(n), "_filter_"), names) && _fail("model uses reserved _filter_ names")
-    ast,scopes = PPL._expand_submodels(model.ast, Set{Symbol}(n for n in allnames if !occursin('.',String(n))),
-        model.mod; rewrites=model.rewrites,with_scopes=true)
+    locals = Set{Symbol}(n for n in allnames if !occursin('.',String(n)))
+    ast,scopes = _expand_filter_model(model, locals)
     paths = Dict(n => Symbol(join(path,".")) for (n,path) in PPL._scope_name_paths(scopes))
     private_names = Dict(v=>k for (k,v) in paths)
     parameter_names = Tuple(get(private_names,n,n) for n in keys(parameters))
     compiler_data = NamedTuple{Tuple(get(private_names,n,n) for n in keys(data))}(values(data))
     c = FilterCompiler(Tuple(observations), Tuple(inputs), parameter_names, compiler_data, groups,
         Dict{Symbol,Tuple{Symbol,Int,Any}}(), Pair{Symbol,Tuple{Int,Int}}[], Set{Symbol}(), Set{Symbol}(),
-        model.mod,Any[],0,paths,Set{Symbol}((inputs...,observations...)),Set{Symbol}(),
+        model.mod,Any[],IdDict{PPL._CapturedRef,Int}(),0,paths,Set{Symbol}((inputs...,observations...)),Set{Symbol}(),
         Set{Tuple{Symbol,Symbol}}(),Set{Symbol}(),
         merge(Dict{Symbol,Any}(get(private_names,n,n)=>typeof(v) for (n,v) in pairs(merge(parameters,data))),
             Dict{Symbol,Any}(get(private_names,n,n)=>T for (n,T) in pairs(_input_types))))
@@ -696,9 +793,13 @@ function _prepare_filter(model::RKPPLModel; model_id::AbstractString,
     scoped = macroexpand(model.mod, Expr(Symbol("hygienic-scope"), program, model.mod))
     fn = RK.compile(scoped)
     prototype = NamedTuple{Tuple(first.(c.shapes))}(Tuple(zeros(last(s)...) for s in c.shapes))
-    signature = deepcopy((; model_id=String(model_id), ast=PPL._program_identity(ast), observations=Tuple(observations),
+    captured_data = Tuple(sort!([(index, deepcopy(c.operations[index]))
+        for (ref, index) in c.captures if PPL._binding_value(ref) isa PPL.ColumnData];
+        by = first))
+    signature = deepcopy((; model_id=String(model_id), ast=_signature_ast(ast), observations=Tuple(observations),
         inputs=Tuple(inputs), parameters, data, drifting=Tuple(drifting), groups,
         shapes=c.shapes))
+    isempty(captured_data) || (signature = merge(signature, (; captured_data)))
     return FilterTarget(fn, deepcopy(parameters), deepcopy(data), signature, prototype, program,Tuple(c.operations))
 end
 
