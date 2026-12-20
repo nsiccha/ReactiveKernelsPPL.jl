@@ -1929,7 +1929,35 @@ function _declare_alternative_producers(def::Expr)
         end
         push!(body, s)
     end
-    return changed ? Expr(:(=), def.args[1], Expr(:block, body...)) : def
+    block = changed ? Expr(:block, body...) : def.args[2]
+    filter!(_is_kernel_function, defined)
+    isempty(defined) || (block = _bind_shadowed_calls(block, defined))
+    return block === def.args[2] ? def : Expr(:(=), def.args[1], block)
+end
+
+_is_kernel_function(name::Symbol) = isdefined(PPLGeneratedModels, name) &&
+    getglobal(PPLGeneratedModels, name) isa Union{Function,Type}
+
+# A bare call head names a function in the generated module. A kernel input
+# or result with the same name is a value: in `sum(sum)` only the second
+# `sum` reads it. Bind the head once the whole definition is known, after
+# rewrites that recognize the bare spelling (including plate reductions).
+function _bind_shadowed_calls(ex, names)
+    ex isa Expr && ex.head ∉ (:quote, :inert) && !isempty(names) || return ex
+    if Meta.isexpr(ex, (:->, :function), 2)
+        inner = setdiff(names, _lambda_locals(ex))
+        return _map_expr_args(a -> _bind_shadowed_calls(a, inner), ex)
+    elseif ex.head === :generator
+        return _map_generator(_bind_shadowed_calls, ex, names,
+            setdiff(names, _generator_binders(ex)))
+    end
+    expr = _map_expr_args(a -> _bind_shadowed_calls(a, names), ex)
+    if (expr.head === :call || _is_dotted_call(expr)) && !isempty(expr.args)
+        head = expr.args[1]
+        head isa Symbol && head in names &&
+            return Expr(expr.head, _vocabulary_ref(head), expr.args[2:end]...)
+    end
+    return expr
 end
 
 # The names an assignment target or a signature argument binds: `x`,
@@ -7282,8 +7310,7 @@ _scan_translate_head(h, translate) = _scan_computed_head(h) ? translate(h) :
 # (`_resolve_scan`), with `logistic` the inverse link. `nothing` when it
 # names neither there.
 _scan_function_leaf(ex::Symbol) =
-    ex === :logistic || (isdefined(PPLGeneratedModels, ex) &&
-        getfield(PPLGeneratedModels, ex) isa Union{Function,Type}) ?
+    ex === :logistic || _is_kernel_function(ex) ?
     _scan_translate_head(ex, identity) : nothing
 
 # A module path passed as a value (`sum(Base.abs2, x)`, `Core.Float64[a, b]`)
