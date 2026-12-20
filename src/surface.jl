@@ -2583,10 +2583,7 @@ end
 
 function _literal_row_range(ex)
     ex isa Expr && ex.head === :call && length(ex.args) == 3 || return false
-    fn = ex.args[1]
-    colon = fn === :(:) || (fn isa GlobalRef &&
-        getfield(fn.mod, fn.name) === getfield(Base, :(:)))
-    return colon && all(x -> x isa Integer, ex.args[2:end])
+    return _is_colon_head(ex.args[1]) && all(x -> x isa Integer, ex.args[2:end])
 end
 
 # Ordinary parameters may have any number of readers. Legacy
@@ -3758,6 +3755,16 @@ _is_module_value_call(ex) =
 const _WHOLE_READ_FNS = (:size, :axes, :levels, :eachindex, :Ref)
 const _ADDITIVE_OPS = (:+, :-, :.+, :.-)
 
+# Whether `i` reads one position, by the definitions lowering holds
+# (`_is_value_position` is the same rule on a plan).
+_is_one_position(i, detmap::AbstractDict{Symbol}) =
+    _is_position_term(i, Dict{Symbol,Bool}()) do name
+        haskey(detmap, name) ? Any[detmap[name]] : Any[]
+    end
+# `n .- 1` of two numbers is the number `n - 1`.
+_undotted_shift(ex) = Meta.isexpr(ex, :call, 3) && _symbol_in(ex.args[1], (:.+, :.-)) ?
+    Expr(:call, ex.args[1] === :.+ ? :+ : :-, ex.args[2:end]...) : ex
+
 # An inline data-only index expression (a module call, a gather, or a
 # broadcast such as `start .+ size`) is the same bind-time value as its named
 # definition. Give it a hygienic name before observation-axis analysis,
@@ -3780,6 +3787,11 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
         # run time. A nested reference resolves its own endpoints, so
         # `z[g[2:end]]` still names `g[2:end]`.
         ReactiveKernels._kernel_ref_has_endpoint(ex) && return ex
+        # One position, such as an entry's place in a `@plate` range's column
+        # (`_range_position`), is read in place, as `g[T - 1]` is: a named
+        # definition of it would be a column, read once per observation.
+        position = _undotted_shift(ex)
+        _is_one_position(position, detmap) && return position
         value = resolve(ex)
         # A broadcast over data (`start .+ size`) is an index vector exactly
         # as its named definition is.
@@ -18372,9 +18384,11 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
             idx !== ctx.factor_axes[base][1]
         return _extract_summand(pname, core, sign, ctx)
     end
-    # A literal element (`b[1]`, `x[1]`) is one scalar value, broadcast
-    # onto the predictor as Julia does, not a per-level column.
-    idx isa Integer && return _extract_summand(pname, core, sign, ctx)
+    # One element (`b[1]`, `x[1]`, `w[n]` with a number `n` bound as data)
+    # is one scalar value, broadcast onto the predictor as Julia does, not a
+    # per-level column.
+    (idx isa Integer || _is_one_position(idx, ctx.detmap)) &&
+        return _extract_summand(pname, core, sign, ctx)
     base isa Symbol || _gather_grammar_error(pname, core, ctx,
         "factor base must be a bare coefficient vector, got $(repr(base))")
     haskey(ctx.detmap, base) && _sfail("predictor $pname: $base is a " *

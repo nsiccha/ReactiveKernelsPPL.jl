@@ -1499,25 +1499,35 @@ _is_value_position(plan::StructuralPlan, i) =
         _is_position_term(plan, i, Dict{Symbol,Bool}())
     end
 
-function _is_position_term(plan::StructuralPlan, i, known::Dict{Symbol,Bool})
+_is_position_term(plan::StructuralPlan, i, known::Dict{Symbol,Bool}) =
+    _is_position_term(i, known) do name
+        Any[a.expr for a in plan.assignments if a.name === name]
+    end
+# `definitions(name)`: the expressions that define `name`, none for a name
+# that is no definition.
+function _is_position_term(definitions::Function, i, known::Dict{Symbol,Bool})
     (i isa Int || _is_endpoint(i)) && return true
+    _is_bound_value_call(i) && return !_is_bound_array_value_call(i)
     if i isa Symbol
         return _definition_answer!(known, i) do
-            defs = filter(a -> a.name === i, plan.assignments)
-            !isempty(defs) && all(defs) do a
-                _is_bound_value_call(a.expr) ? !_is_bound_array_value_call(a.expr) :
-                    (a.expr isa Int || Meta.isexpr(a.expr, :call)) &&
-                        _is_position_term(plan, a.expr, known)
+            defs = definitions(i)
+            !isempty(defs) && all(defs) do ex
+                (ex isa Int || Meta.isexpr(ex, :call)) &&
+                    _is_position_term(definitions, ex, known)
             end
         end
     end
     operands = _stepped_range_operands(i)
     operands === nothing ||
-        return all(a -> _is_position_term(plan, a, known), operands)
+        return all(a -> _is_position_term(definitions, a, known), operands)
     return Meta.isexpr(i, :call) && length(i.args) >= 2 &&
         _symbol_in(i.args[1], _ENDPOINT_OPS) &&
-        all(a -> _is_position_term(plan, a, known), i.args[2:end])
+        all(a -> _is_position_term(definitions, a, known), i.args[2:end])
 end
+
+# The head of a range `a:b` or `a:s:b`, as written or resolved to its binding.
+_is_colon_head(f) = f === :(:) || (f isa GlobalRef &&
+    getfield(f.mod, f.name) === getfield(Base, :(:)))
 
 # Lowering writes an index `e` into a `@plate` output over a stepped range as
 # `_ppl_range_position(lo:s:hi, e)`, and that range's last index as
@@ -1528,7 +1538,7 @@ function _stepped_range_operands(i)
     i.args[1] === GlobalRef(@__MODULE__, :_ppl_range_position) && length(i.args) == 3 ||
         i.args[1] === GlobalRef(Base, :last) && length(i.args) == 2 || return nothing
     range = i.args[2]
-    Meta.isexpr(range, :call, 4) && range.args[1] === :(:) || return nothing
+    Meta.isexpr(range, :call, 4) && _is_colon_head(range.args[1]) || return nothing
     return Any[range.args[2:end]; i.args[3:end]]
 end
 
@@ -1549,16 +1559,16 @@ _is_slice_index(plan::StructuralPlan, i) = _is_index_position(plan, i) ||
 function _position_value(plan::StructuralPlan, i, first::Int, last::Int)
     i isa Int && return i
     _is_endpoint(i) && return _endpoint_value(i, first, last)
+    if _is_bound_value_call(i)
+        input = i.args[2]
+        _holds_bound_value(plan, plan.columns, input) || return missing
+        v = _bound_value(plan, plan.columns, input)
+        return v isa Integer && !(v isa Bool) ? Int(v) : nothing
+    end
     if i isa Symbol
         d = nothing
         for a in plan.assignments
             a.name === i && (d = a; break)
-        end
-        if _is_bound_value_call(d.expr)
-            input = d.expr.args[2]
-            _holds_bound_value(plan, plan.columns, input) || return missing
-            v = _bound_value(plan, plan.columns, input)
-            return v isa Integer && !(v isa Bool) ? Int(v) : nothing
         end
         return _position_value(plan, d.expr, first, last)
     end
