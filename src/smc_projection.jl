@@ -3,6 +3,14 @@
 _smc_output_name(e::LayoutEntry) = e.kind === :coefficient ? e.predictor : e.name
 _smc_output_path(layout,e) = get(layout.name_paths,_smc_output_name(e),(_smc_output_name(e),))
 
+# The record evaluates its bounds, and a carry read from disk compares with
+# them. Name a captured function through its module where that finds it.
+function _smc_callee(head)
+    head isa _CapturedRef || return head
+    literal=_sampling_ast_literal(head)
+    return literal isa GlobalRef ? literal : head
+end
+
 function _smc_parameter_projection(layout::LayoutTable,parameters)
     names=Tuple(Symbol.(parameters))
     !isempty(names) && length(unique(names))==length(names) ||
@@ -42,6 +50,9 @@ function _smc_parameter_projection(layout::LayoutTable,parameters)
         ex isa Real && return ex
         # One bound per element, already this binding's numbers.
         ex isa AbstractArray{<:Real} && return copy(ex)
+        # The message of a generated check, such as the one that an argument
+        # of `Uniform(a, b)` is a number. It is syntax, not bound data.
+        ex isa QuoteNode && ex.value isa Symbol && return ex
         if !any(dynamic,_value_symbols(ex))
             value=_eval_value_expr(ex,lookup,:selected_parameter_bound)
             value isa Real || throw(ArgumentError(
@@ -62,7 +73,7 @@ function _smc_parameter_projection(layout::LayoutTable,parameters)
             # Function names are syntax, not bound data. Only their arguments
             # are folded; ordinary host constrain keeps the transform math.
             if ex.head===:call
-                return Expr(:call,ex.args[1],map(freeze,ex.args[2:end])...)
+                return Expr(:call,_smc_callee(ex.args[1]),map(freeze,ex.args[2:end])...)
             end
             return Expr(ex.head,map(freeze,ex.args)...)
         end
