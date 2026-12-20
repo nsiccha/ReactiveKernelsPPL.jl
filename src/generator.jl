@@ -931,7 +931,11 @@ function _kernel_expr_latest(plan::StructuralPlan, layout::LayoutTable;
     push!(stmts, :(posterior::Float64 = prior + likelihood + log_jacobian))
     push!(stmts, :(return posterior))
     body = Expr(:block, stmts...)
-    if plan.draw_source !== nothing && !isempty(plan.draw_source.bindings)
+    # Whether the model captured values is a recorded fact, so a binding without
+    # any shares its definition with later ones. A definition with captures
+    # holds their types, and child kernels that can change in place:
+    # `_capture_arguments` reads them undeclared, so it is never kept.
+    if _data_fact(_has_captures, plan)::Bool
         for (port, value) in pairs(_capture_arguments(plan))
             push!(args, Expr(:(::), port, Core.Typeof(value)))
         end

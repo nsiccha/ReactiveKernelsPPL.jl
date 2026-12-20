@@ -498,6 +498,39 @@ end
     end
 end
 
+@testset "a definition with captured values serves no other binding" begin
+    # Without captures, an equal binding takes the definition already generated.
+    # The type of a captured helper is in the definition's signature, so the
+    # same structure with another helper generates its own. Nothing is observed:
+    # the generator reads bound columns undeclared, which ends reuse by itself.
+    ppl = ReactiveKernelsPPL
+    source = quote
+        a ~ Normal(0,1)
+        mu = helper(a)
+        b ~ Normal(mu,1)
+    end
+    bound(bindings) = bind_data(lower_rkppl(RKPPLModel(source; mod=Provider, bindings), (;)), (;))
+    definition(plan) = ppl._private_build_definitions(plan, ppl.assign_layout(plan)).def
+    plain, captured = bound((;)), bound((; helper=times(4.0)))
+    draws = captured.draw_source
+    port = only(keys(draws.bindings))
+    other = ppl._with(captured; draw_source=ppl._DrawSource(
+        (f === :bindings ? Dict{Symbol,Any}(port => sin) : getfield(draws, f)
+            for f in fieldnames(ppl._DrawSource))...))
+    argument(def) = only(a for a in def.args[1].args
+        if Meta.isexpr(a, :(::), 2) && a.args[1] === port)
+    # One scope, so that every call reads the same recorded definitions: a
+    # plan no binding registered keeps its analyses for the scope only.
+    ppl._with_build_structural_cache() do
+        @test ppl._structural_cache(other) === ppl._structural_cache(captured)
+        @test definition(plain) === definition(plain)
+        first_captured = definition(captured)
+        @test argument(first_captured).args[2] === typeof(times(4.0))
+        @test argument(definition(other)).args[2] === typeof(sin)
+        @test definition(captured) !== first_captured
+    end
+end
+
 @testset "a keyed generated query lowers the captured model again" begin
     # The keyed form lowers the model a second time (`_keyed_model`). That
     # lowering reads the same captured values: `helper` is the captured 4x,
