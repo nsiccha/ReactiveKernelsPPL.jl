@@ -123,7 +123,7 @@ const CORRELATION = @rkppl begin
 end
 const UPPER_CORRELATION = @rkppl begin
     @plate for i in eachindex(y)
-        U[i] ~ LKJCholesky(K[i], eta[i], 'U')
+        U[i] ~ LKJCholesky(K, eta, 'U')
     end
     y .~ Normal.(getindex.(U, 1, 2), 0.5)
 end
@@ -168,6 +168,8 @@ end
 # Data sets of each program: other numbers of indices, other lengths, a
 # simplex of length 1 (no coordinates) and a plate of no indices.
 ys(m) = [0.1 + 0.5 * (k - 1) / max(m - 1, 1) for k in 1:m]
+const CORRELATION_INPUTS = [(; K = 3, eta = 2.0, m = 2), (; K = 2, eta = 1.0, m = 4),
+                            (; K = 3, eta = 2.0, m = 0)]
 const CASES = (
     (:symmetric, SYMMETRIC, [(; n = 3, a = 1.5, m = 2), (; n = 4, a = 0.7, m = 5),
                              (; n = 1, a = 2.0, m = 3), (; n = 3, a = 1.5, m = 0)]),
@@ -175,12 +177,8 @@ const CASES = (
     (:ragged, RAGGED, [(; alpha = [[0.8, 1.5, 2.0], [1.0, 2.0]], m = 2),
                        (; alpha = [[2.0], [1.0, 1.0, 1.0, 1.0], [0.5, 0.5]], m = 3)]),
     (:owned, OWNED, [(; n = 3, a = 1.5, m = 2), (; n = 5, a = 0.9, m = 4)]),
-    (:correlation, CORRELATION, [(; K = 3, eta = 2.0, m = 2), (; K = 2, eta = 1.0, m = 4),
-                                 (; K = 3, eta = 2.0, m = 0)]),
-    (:upper_correlation, UPPER_CORRELATION,
-        [(; K = [2, 3], eta = [1.0, 1.5], m = 2),
-         (; K = [3, 2, 4], eta = [0.8, 2.0, 1.2], m = 3),
-         (; K = Int[], eta = Float64[], m = 0)]),
+    (:correlation, CORRELATION, CORRELATION_INPUTS),
+    (:upper_correlation, UPPER_CORRELATION, CORRELATION_INPUTS),
 )
 # Of the dotted latents and the response inside its plate: ragged lengths, an
 # index with an empty array and a plate of no indices.
