@@ -698,8 +698,9 @@ function _external_graph_density(args)
     return (endpoint=endpoint, constructor=nothing, first_argument=2, graph=nothing)
 end
 
-# Direct nested-kernel calls consume graph ports. Preserve literal and computed
-# arguments as visible assignments before that call, including inside a plate.
+# Name computed arguments and numerical literals so nested kernels can read
+# them as graph ports. Direct endpoints can take a literal character in place.
+# Assigning the LKJ triangle marker in a plate would repeat it in a Char column.
 function _external_graph_density_call(graph_density, arguments, keywords)
     if graph_density.graph !== nothing
         arguments = _sampling_graph_arguments(graph_density.graph, arguments, keywords)
@@ -708,7 +709,7 @@ function _external_graph_density_call(graph_density, arguments, keywords)
     statements = Expr[]
     ports = Any[]
     for argument in arguments
-        if argument isa Symbol
+        if argument isa Symbol || (argument isa Char && graph_density.constructor === nothing)
             push!(ports, argument)
         else
             port = ReactiveKernels._kernel_gensym(:_ppl_density_arg)
