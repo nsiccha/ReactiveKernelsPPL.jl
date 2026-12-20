@@ -12122,6 +12122,10 @@ function _resolve_submodel(rhs, mod::Module)
         return _sampling_fragment(head.value, head.name)
     elseif head isa GlobalRef
         mod, head = head.mod, head.name
+    elseif _constructed_endpoint_head(head)
+        # Scoped edits also visit definitions. In gain(a).value(), the
+        # constructor owns the endpoint and cannot qualify a submodel.
+        return nothing
     elseif head isa Expr && head.head === :. && length(head.args) == 2 &&
             head.args[2] isa QuoteNode && head.args[2].value isa Symbol
         mod = _resolve_module_path(head.args[1], mod, "submodel call")
