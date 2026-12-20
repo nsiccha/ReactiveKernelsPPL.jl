@@ -113,8 +113,7 @@ end
             @test_throws "prepared with `backend = nothing`" sampler_value_gradient_and_retained!(q, zeros(n), u)
         end
     end
-    # A program that factors a sampled covariance, whose gradient differentiates
-    # the ordinary program, and one that can fail numerically.
+    # Factoring a sampled covariance can fail numerically even without a gradient.
     gp = @rkppl begin
         s ~ Exponential(1)
         y ~ MvNormal(m, s .* C)

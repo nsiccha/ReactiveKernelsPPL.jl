@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.107
+
+When `prepare_sampler` selects the non-allocating kernel, reverse gradients
+of `MvNormal` and `MvTDist` slices now reuse the factor and solve buffers
+for a sampled covariance or scale matrix. This applies to both
+`nonallocating = :auto` and `true`. Use `nonallocating = false` for the
+ordinary program.
+
 ## 0.2.106
 
 Sampler gradients now use ReactiveKernels' generated reverse for summed
