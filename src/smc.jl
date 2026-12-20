@@ -345,17 +345,18 @@ of fresh priors, including old hyperparameters absent from the likelihood,
 belong to the active set. Joint factors and coupled transforms remain intact.
 Fresh events are selected by [`factor_coordinates`](@ref) ownership, never by
 their read support. A density on a derived expression that owns no coordinates
-and whose structural support includes fresh ones cannot be assigned automatically
-and is rejected rather than omitted. This support can conservatively include
-whole arrays for compound scalar expressions such as `z[1]^2`; direct scalar
-index reads use native locality lowering. Fresh-factor discovery inherits
-[`density_factors`](@ref)'s
-explicit limitation for stochastic scans inside cells; a top-level scan's prior is
-one atomic event, so a window cannot take only some of its steps fresh.
+is rejected if its structural support includes fresh coordinates. This support
+can be conservative. For example, when `z[1]` is retained and `z[2]` is fresh,
+a density on `z[1]^2` stays in the carry, while one on `sum(z)^2` reads the
+fresh coordinate and is rejected. Fresh-factor discovery inherits the
+[`density_factors`](@ref) limitation for stochastic scans inside cells.
+A top-level scan's prior is one atomic event, so a window cannot take only
+some of its steps fresh.
 The likelihood must satisfy native partition locality. Sparse observations
 selecting elements of simplex/ordered slice-transformed arrays currently lack
-an observation row lowering and are rejected; their fresh atomic priors are
-supported. No full-coordinate fallback is performed.
+an observation row lowering and are rejected. The prior and Jacobian of a
+fresh simplex read only that event's packed row or column plus any prior
+parameters. No full-coordinate fallback is performed.
 
 Inspect [`smc_window_coordinates`](@ref) before supplying a compact initial
 point, reference or mutation metric. Particle positions and gradients use that

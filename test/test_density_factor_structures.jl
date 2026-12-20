@@ -231,10 +231,11 @@ end
     end
 end
 
-@testset "independent coupled transforms retain local whole-event evaluation" begin
+@testset "independent coupled transforms stay local ($orientation)" for orientation in (:rows, :cols)
+    lhs = orientation === :rows ? :(eachrow(P[1:J, 1:3])) : :(eachcol(P[1:3, 1:J]))
     model = RKPPLModel(quote
         unrelated ~ Normal(0.0, 1.0)
-        eachrow(P[1:J, 1:3]) .~ Dirichlet([1.0, 2.0, 3.0])
+        $lhs .~ Dirichlet([1.0, 2.0, 3.0])
         seen ~ Normal(unrelated + sum(P), 1.0)
     end, @__MODULE__)
     for J in (3, 103)
@@ -247,7 +248,7 @@ end
         @test length(select_factors(catalogue; kind = :log_jacobian, site = :P)) == J
         selected = select_factors(catalogue; site = :P, entries = 2)
         e = only(e for e in built.layout.entries if e.name === :P)
-        support = e.offset .+ [1, J + 1]
+        support = orientation === :rows ? e.offset .+ [1, J + 1] : e.offset .+ [2, 3]
         @test factor_coordinates(selected) == support
         @test all(event -> factor_coordinates(catalogue, event) == support, selected)
         reference = point -> begin

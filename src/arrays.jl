@@ -2574,13 +2574,14 @@ function _array_transform_statements(e::LayoutEntry)
     if _is_slice_transform(e.transform)
         U = _array_slices_packed_name(e.name)
         flat = _array_flat_name(U, 2)
-        raw = Symbol(flat, :_raw)
         cfn, _ = _slice_function_names(e.transform)
         o = _orientation_expr(_slice_transform_orientation(e.transform))
+        # Selected priors and Jacobians gather one event from the packed view.
+        # Going through vec(U) would request whole matrix rows, so a single
+        # column would read every other column as well.
         stmts = Expr[
-            :($raw = $(_entry_view(e))),
-            :($U::Matrix{Float64} = Float64.(reshape($raw, $(_entry_axes(e)...)))),
-            :($flat = vec($U)),
+            :($flat = $(_entry_view(e))),
+            :($U::Matrix{Float64} = Float64.(reshape($flat, $(_entry_axes(e)...)))),
         ]
         if e.transform in (:simplex_rows, :simplex_cols)
             L = _array_simplex_log(e.name)
