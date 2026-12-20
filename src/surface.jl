@@ -18316,7 +18316,7 @@ function _data_read_in_definition(pname, core)
             "For a Julia array, use an integer position such as `$base[1]` " *
             "(decision `0qvzfus`)")
     end
-    slice = any(i -> i === :(:) || Meta.isexpr(i, :call) && i.args[1] === :(:),
+    slice = any(i -> _is_slice_position(i) || Meta.isexpr(i, :call) && i.args[1] === :(:),
         core.args[2:end])
     slice && _sfail("predictor $pname reads `$read`, a slice of data `$base`, " *
         "which RKPPL does not read in a law yet (Julia's value is that slice); " *
@@ -18371,13 +18371,15 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
         _is_array_def(core.args[1], ctx) ||
         _is_model_value_def(core.args[1], ctx)) &&
         return _extract_summand(pname, core, sign, ctx)
-    # A single data entry (`M[1, end]`, `v[n - 1]`, `centers[k + 1]`)
-    # and a gather at a parameter's positions (`centers[z]`) are values.
+    # A single data entry (`M[1, end]`, `v[n - 1]`, `centers[k + 1]`), a
+    # literal range of a data vector (`v[4:10]`) and a gather at a parameter's
+    # positions (`centers[z]`) are values.
     if _symbol_in(core.args[1], ctx.data)
         linear = length(core.args) == 2
-        parameter = linear && (_symbol_in(core.args[2], ctx.value_arrays) ||
+        value = linear && (_is_range_position(core.args[2]) ||
+            _symbol_in(core.args[2], ctx.value_arrays) ||
             _symbol_in(core.args[2], ctx.prior_names))
-        if parameter || all(i -> _data_position(i, ctx, linear), core.args[2:end])
+        if value || all(i -> _data_position(i, ctx, linear), core.args[2:end])
             return _extract_summand(pname, core, sign, ctx)
         end
         _data_read_in_definition(pname, core)

@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.99
+
+A law can read a literal range of a data vector in place:
+`y .~ Normal.(a .+ c .* z[4:10], exp.(d .* z[4:10]))`, also alone
+(`Normal.(z[4:10], s)`), as `z[4:end]`, and inside a definition
+(`mu = a .+ z[4:10]`). It used to be refused, either asking for the slice as
+data under its own name or with "call `:` is not in the slice-1 elementwise
+vocabulary", and `w = z[4:10]` was refused when a law read `w` alone. The
+range is the one its named definition holds: `bind_data` takes the slice once,
+and refuses one that does not broadcast with the rows or reads positions the
+vector does not have. A range of an observation (`y[2:end]` in another law)
+stays in the program, so a binding may still leave the observation absent.
+Rows of a data matrix (`M[4:10, 1]`) are still refused in a law; bind them as
+data.
+
 ## 0.2.98
 
 One entry of a `@plate` output over a stepped range can be read outside a plate.

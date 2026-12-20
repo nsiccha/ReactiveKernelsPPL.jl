@@ -61,9 +61,9 @@ end
 # equal the plain-Julia `oracle` of the constrained values, in value and
 # gradient.
 # A `twin` of `nothing` checks against the oracle alone.
-function _lr_check(literal, twin, oracle; data = _LR_DATA)
-    lit = _lr_build(literal, data)
-    ref = twin === nothing ? nothing : _lr_build(twin, data)
+function _lr_check(literal, twin, oracle; data = _LR_DATA, conditioned = (:y,))
+    lit = _lr_build(literal, data; conditioned)
+    ref = twin === nothing ? nothing : _lr_build(twin, data; conditioned)
     layout = lit.built.layout
     u = [0.37 * sin(1.3 * i) - 0.2 for i in 1:layout.total]
     if ref !== nothing
@@ -182,6 +182,81 @@ _lr_matrix_oracle(sel) = (nt, d) ->
             (nt, d) -> logpdf(Normal(), nt.b) + sum(logpdf.(Normal.(
                 LiteralRangeModels.spread(nt.b)[2:end] .- 2nt.b, 1), d.y));
             data = _LR_Y2)
+    end
+
+    # A literal range of a data vector, read where the law writes it, is the
+    # range its named definition holds (todo 0vibhcu). Until 0.2.99 only the
+    # named one was read ("call `:` is not in the slice-1 elementwise
+    # vocabulary", or a refusal asking for a definition).
+    @testset "a data vector, inside a law" begin
+        z, x = cos.(1:12), sin.(1:7)
+        data = (; x, z, y = 0.3 .* sin.(2 .* (1:7)))
+        model(read, location, scale, definitions...) = begin
+            put(ex) = ex === :R ? read :
+                ex isa Expr ? Expr(ex.head, map(put, ex.args)...) : ex
+            Expr(:block, :(w = z[4:10]), (:($s ~ Normal(0, 1)) for s in (:a, :c, :d))...,
+                map(put, definitions)..., put(:(y .~ Normal.($location, $scale))))
+        end
+        oracle(location, scale) = (nt, d) -> sum(v -> logpdf(Normal(), v), values(nt)) +
+            sum(logpdf.(Normal.(location(nt, d.z[4:10]), scale(nt, d.z[4:10])), d.y))
+        one(nt, r) = 1.0
+        inline = :(z[4:10])
+        for (read, location, scale, definitions, f, g) in (
+                (inline, :(a .+ c .* R), 1.0, (), (nt, r) -> nt.a .+ nt.c .* r, one),
+                (inline, :(a .- R), :(exp.(c .* R)), (),
+                    (nt, r) -> nt.a .- r, (nt, r) -> exp.(nt.c .* r)),
+                (Expr(:ref, :z, Expr(:call, _LR_COLON, 4, 10)), :R, :(exp.(R .+ d .* x)), (),
+                    (nt, r) -> r, (nt, r) -> exp.(r .+ nt.d .* x)),
+                (:(z[4:(end - 2)]), :(a .+ R), :(exp.(c .* R)), (),
+                    (nt, r) -> nt.a .+ r, (nt, r) -> exp.(nt.c .* r)),
+                (inline, :mu, :s, (:(mu = a .+ R), :(s = exp.(c .* R))),
+                    (nt, r) -> nt.a .+ r, (nt, r) -> exp.(nt.c .* r)))
+            lit = _lr_check(model(read, location, scale, definitions...),
+                model(:w, location, scale, definitions...), oracle(f, g); data)
+            # Binding takes the slice, once: no evaluation slices again.
+            @test any(==(z[4:10]), values(lit.plan.columns))
+        end
+        # Read whole, a slice keeps its own length, and a lazy arm that is not
+        # taken reads nothing.
+        _lr_check(model(inline, :(a .+ sum(q) .* x), 1.0, :(q = c .* z[4:9])), nothing,
+            oracle((nt, r) -> nt.a .+ sum(nt.c .* z[4:9]) .* x, one); data)
+        _lr_check(model(inline, :(a .+ q), 1.0, :(q = k > 3 ? c .* R : z[8:14])), nothing,
+            oracle((nt, r) -> nt.a .+ nt.c .* r, one); data = (; data..., k = 4))
+        # The program is the same whatever the data's length.
+        grown = map((7, 70)) do n
+            m = _lr_build(model(:(z[4:end]), :(a .+ c .* R), :(exp.(R .+ d .* x))),
+                (; x = sin.(1:n), z = cos.(1:(n + 3)), y = cos.(1:n)))
+            string(kernel_expr(m.plan, m.built.layout))
+        end
+        @test allequal(grown)
+        # A range of an observation stays in the program, so a binding may
+        # leave the observation absent.
+        for read in (:(y[2:end]), :(y[1:6]))
+            body = quote
+                a ~ Normal(0, 1)
+                c ~ Normal(0, 1)
+                y .~ Normal.(a .+ c .* x, 1.0)
+                t .~ Normal.(a .+ c .* $read, 1.0)
+            end
+            given = (; x, t = cos.(1:6))
+            supplied = (; given..., data.y)
+            range = read == :(y[2:end]) ? (2:7) : (1:6)
+            _lr_check(body, nothing, (nt, d) -> sum(v -> logpdf(Normal(), v), values(nt)) +
+                sum(logpdf.(Normal.(nt.a .+ nt.c .* d.x, 1.0), d.y)) +
+                sum(logpdf.(Normal.(nt.a .+ nt.c .* d.y[range], 1.0), d.t));
+                data = supplied, conditioned = (:y, :t))
+            plan = lower_rkppl(body, supplied; conditioned = (:y, :t))
+            absent = bind_data(plan, given)
+            u = [0.3, -0.4]
+            prior = prepare_query(build_kernel(absent), absent, :prior)
+            @test Base.invokelatest(prior, u) ≈ sum(logpdf.(Normal(), u)) rtol = 1e-12
+        end
+        # refused: in Julia six entries beside seven rows are a
+        # `DimensionMismatch`, and positions outside the vector a `BoundsError`.
+        for read in (:(z[4:9]), :(z[8:14]), :(z[0:6]), :(z[8:(end + 2)])),
+                (location, scale) in ((:(a .+ R), 1.0), (:(a .+ c .* x), :(exp.(c .* R))))
+            @test_throws ContractValidationError _lr_build(model(read, location, scale), data)
+        end
     end
 
     @testset "in a prior" begin
