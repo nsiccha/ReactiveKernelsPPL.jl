@@ -70,12 +70,24 @@ function _retained_data()
     (; g, t, nt = -t, dose, y, c)
 end
 
-function _check_retained(plan, retain)
+# A buffered sweep can round individual cells differently from the separate
+# primal query. Check every observation, including the small ones in a row.
+function _check_retained_cells(actual, expected::AbstractArray)
+    @test axes(actual) == axes(expected)
+    for i in eachindex(actual, expected)
+        _check_retained_cells(actual[i], expected[i])
+    end
+end
+function _check_retained_cells(actual, expected::Number)
+    @test actual ≈ expected rtol = 8eps(Float64)
+end
+
+function _check_retained(plan, retain; nonallocating = :auto)
     built = build_kernel(plan)
     n = built.layout.total
     u = [0.1 * sin(k) for k in 1:n]
     q = prepare_sampler(built, plan, u; backend = _RETAINED_BACKEND)
-    qr = prepare_sampler(built, plan, u; backend = _RETAINED_BACKEND, retain)
+    qr = prepare_sampler(built, plan, u; backend = _RETAINED_BACKEND, retain, nonallocating)
     queries = map(preset -> prepare_query(built, plan, preset), retain)
     g, gr = zeros(n), zeros(n)
     previous = nothing
@@ -90,9 +102,13 @@ function _check_retained(plan, retain)
         @test keys(retained) == retain
         for (preset, query) in zip(retain, queries)
             expected = Base.invokelatest(query, point)
-            # Cells are identical; a summed preset agrees to rounding.
             if expected isa Number
                 @test retained[preset] ≈ expected rtol = 1e-12
+            elseif qr.ad.kernel isa NonAllocatingKernel
+                @test keys(retained[preset]) == keys(expected)
+                for (name, cells) in pairs(expected)
+                    _check_retained_cells(retained[preset][name], cells)
+                end
             else
                 @test retained[preset] == expected
             end
@@ -130,6 +146,7 @@ end
         plan = _retained_ragged(; nts = [d.nt[r] for r in rows],
                                  doses = [d.dose[r] for r in rows]) |
                (; ys = [d.y[r] for r in rows])
+        _check_retained(plan, (:pointwise,); nonallocating = false)
         _, qr = _check_retained(plan, (:pointwise,))
         n = qr.layout.total
         _, _, retained = sampler_value_gradient_and_retained!(qr, zeros(n), zeros(n))
