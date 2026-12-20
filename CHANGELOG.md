@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.93
+## 0.2.94
 
 ReactiveKernels 0.2.139 and ReactiveKernelsDistributionKernels 0.1.39 are
 required, and this package pins ReactiveKernels 0.2.139. An environment that
@@ -30,6 +30,27 @@ limits.
 `cpp_source` translates the data entry of a dotted cell latent whose arguments
 broadcast together at an index, such as `v[i] .~ Normal.(mu[i], sd[i])` with
 `sd[i]` a number or a vector. Before, only the sampler entry translated.
+
+## 0.2.93
+
+`marginalize` sums out an integer array that a count response reads one element
+at a time: `y .~ Poisson.(k .+ 1.0)`, `y .~ Binomial.(n, p)` and
+`y .~ NegativeBinomial2.(mu, phi)` with a `p` or `mu` that reads `k`, latent
+trials `y .~ Binomial.(k, p)`, and `LogNormal` responses. It refused them with
+"reads several of its elements together". Every data-only normalizing term is
+evaluated once, not once per integer value.
+
+`prepare_gibbs` now draws all elements of such an array at once, as it does for
+other responses. The draws have the same distribution, but a seeded chain gives
+different values than before.
+
+A positive location that adds an array parameter to a scalar through a log link,
+such as `y .~ NegativeBinomial2.(exp.(b .+ 0.3 .* z), phi)`, now evaluates. It
+stopped with "no method matching isless(::Float64, ::Vector{Float64})" for
+`NegativeBinomial2`, `Exponential`, `Weibull` and `InverseGaussian` responses.
+
+`prepare_predictive` on a summed-out integer array no longer warns that its
+laws are not concretely typed.
 
 ## 0.2.92
 

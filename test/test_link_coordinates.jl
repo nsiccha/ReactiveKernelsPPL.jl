@@ -8,6 +8,9 @@ import Distributions as D
 include(pkgdir(ReactiveKernels, "test", "jax_python.jl"))
 @isdefined(jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
 
+# A call whose result has no stated shape.
+scaled_entries(z) = 0.3 .* z
+
 # Compute the tails in extended precision. The original real-scale formulas
 # remain an independent oracle when the Float64 inverse link would round away.
 function linked_check(rhs, obs, eta, reference)
@@ -363,6 +366,26 @@ end
         y .~ Gamma.(2.0, exp.(eta))
     end, positive)
     @test binds(named.text, :gamma, :scale) && binds(named.text, :gamma, :log_scale)
+    # A scalar plus an array parameter is a value per row: the array is read
+    # in a term's expression and no data column gives the predictor its rows.
+    # So is a scalar plus a call whose shape nothing states.
+    @testset "$law with an array parameter" for (law, own, linked, response, y, reference) in laws,
+            summand in (:(0.3 .* z), :(scaled_entries(z)))
+        fit = sampled(quote
+            t ~ Normal(0, 1)
+            z[axes(x, 1)] .~ Normal.(x, 1.0)
+            y .~ $(response(:(exp.(t .+ $summand))))
+        end, y)
+        @test !binds(fit.text, law, own)
+        @test first(fit.names) === :t && length(fit.names) == n + 1
+        density(u) = D.logpdf(D.Normal(0, 1), u[1]) + sum(D.logpdf.(D.Normal.(x, 1.0), u[2:end])) +
+            sum(D.logpdf.(reference.(exp.(u[1] .+ 0.3 .* u[2:end])), y))
+        value, gradient = fit.at(fit.u)
+        @test value ≈ density(fit.u) rtol = 1e-12
+        step(i) = [j == i ? 1e-5 : 0.0 for j in eachindex(fit.u)]
+        @test gradient ≈ [(density(fit.u + step(i)) - density(fit.u - step(i))) / 2e-5
+            for i in eachindex(fit.u)] rtol = 1e-7
+    end
     # A parameter beside the primary one follows the same rule.
     shape = sampled(one(:(Weibull.(exp(t), 1.5))), positive)
     shape_rows = sampled(one(:(Weibull.(exp.(t .+ zrow), 1.5))), positive)

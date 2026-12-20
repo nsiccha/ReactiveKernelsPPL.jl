@@ -33,6 +33,12 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
             y[i] ~ Normal(mu[z[g[i]]], 1.0)
         end
     end
+    grouped_poisson = @rkppl begin
+        w ~ Dirichlet(ones(K))
+        mu[1:K] .~ Normal.(0, 5)
+        z[1:G] .~ Categorical(w)
+        y .~ Poisson.(exp.(mu[z[g]]))
+    end
     prior_one = @rkppl begin
         p ~ Beta(2, 3)
         z[1:1] .~ Bernoulli(p)
@@ -49,7 +55,8 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
     mktempdir() do dir
         for (name, model) in (("shared_cols", cols), ("shared_rows_binom", rows_binom),
                 ("shared_one", one_z), ("shared_group", grouped),
-                ("shared_group_loop", grouped_loop), ("shared_prior", prior_one),
+                ("shared_group_loop", grouped_loop),
+                ("shared_group_poisson", grouped_poisson), ("shared_prior", prior_one),
                 ("shared_prior_group", prior_group))
             @testset "$name" begin
                 program = nothing
@@ -58,12 +65,14 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
                         reshape(collect(range(-0.2, 0.8; length = 3n)), 3, n)
                     elseif name == "shared_rows_binom"
                         reshape(collect(range(-0.2, 0.8; length = 3n)), n, 3)
+                    elseif name == "shared_group_poisson"
+                        mod.(1:n, 4)
                     else
                         collect(range(-0.2, 0.8; length = n))
                     end
                     inputs = if name == "shared_rows_binom"
                         (; trials = reshape(Int[mod(i, max(n, 1)) for i in 1:n], n, 1))
-                    elseif name in ("shared_group", "shared_group_loop")
+                    elseif name in ("shared_group", "shared_group_loop", "shared_group_poisson")
                         (; K = 3, G = 4, g = Int[mod1(i, 4) for i in 1:n])
                     elseif name == "shared_prior"
                         (; N = n)

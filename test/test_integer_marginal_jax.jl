@@ -70,6 +70,18 @@ end
         z[axes(y, 1), axes(y, 2)] .~ Bernoulli(p)
         y .~ Normal.(z, 1.0)
     end
+    # Split likelihoods: a normalizer that reads data only, and one that reads
+    # the summed-out trials.
+    poisson = @rkppl begin
+        p ~ Normal(0, 1)
+        z[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+        y .~ Poisson.(exp.(p .+ 0.3 .* z))
+    end
+    latent_trials = @rkppl begin
+        p ~ Beta(2, 3)
+        z[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+        y .~ Binomial.(z, p)
+    end
     joint = @rkppl begin
         p ~ Beta(2, 3)
         a ~ Bernoulli(p)
@@ -80,17 +92,22 @@ end
         for (name, model, eliminated) in (("array_guide", guide, (:z,)),
                 ("array_counts", counts, (:z,)), ("array_matrix", matrix, (:z,)),
                 ("array_joint", joint, (:a, :z)), ("array_uniform", uniform, (:z,)),
-                ("array_categorical", categorical, (:z,)))
+                ("array_categorical", categorical, (:z,)),
+                ("array_poisson", poisson, (:z,)), ("array_trials", latent_trials, (:z,)))
             @testset "$name" begin
                 program = nothing
                 for n in (name == "array_joint" ? (2, 13) : (2, 13, 0))
                     y = name == "array_matrix" ?
                         reshape(collect(range(-0.2, 0.8; length = 2n)), n, 2) :
+                        name == "array_poisson" ? mod.(1:n, 4) :
+                        name == "array_trials" ? mod.(1:n, 2) :
                         collect(range(-0.2, 0.8; length = n))
                     inputs = if name == "array_guide"
                         (; K = n == 2 ? 3 : 5)
                     elseif name == "array_counts"
                         (; trials = mod.(1:n, n))
+                    elseif name in ("array_poisson", "array_trials")
+                        (; trials = 1 .+ mod.(1:n, 3))
                     elseif name == "array_uniform"
                         (; lo = collect(1:n), hi = collect(1:n) .+ mod.(1:n, 3))
                     elseif name == "array_categorical"

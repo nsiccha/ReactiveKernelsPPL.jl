@@ -97,6 +97,143 @@ end
     @test checked([1:0, 1:0], (2,)) == [1:0, 1:0]
 end
 
+# A likelihood that adds a kernel's sum to a data-only normalizer's
+# (`_additive_plate_stmts!`) still reads each element in its own cell.
+logistic(x) = 1 / (1 + exp(-x))
+central(f, u; h = 1e-6) = [(f(u .+ h .* (eachindex(u) .== i)) -
+    f(u .- h .* (eachindex(u) .== i))) / 2h for i in eachindex(u)]
+const COUNT_TRIALS = [2, 5, 1]
+# `[i][s + 1]` is the joint log mass of element `i` at `k[i] = s`, with the
+# observations `owner` assigns to the element.
+count_terms(law, b, y; trials = COUNT_TRIALS, owner = eachindex(y)) =
+    [[logpdf(Binomial(trials[i], 0.35), s) +
+      sum(logpdf(law(b, s, r), y[r]) for r in eachindex(y) if owner[r] == i; init = 0.0)
+      for s in 0:trials[i]] for i in eachindex(trials)]
+
+@testset "a split likelihood sums out element by element ($label)" for (label, model, law, data, y) in (
+        ("Poisson", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            y .~ Poisson.(exp.(b .+ 0.3 .* k))
+        end), (b, s, i) -> Poisson(exp(b + 0.3s)), (;), [1, 4, 0]),
+        ("Poisson rate in a loop", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            @plate for i in eachindex(y)
+                y[i] ~ Poisson(k[i] + exp(b))
+            end
+        end), (b, s, i) -> Poisson(s + exp(b)), (;), [1, 4, 0]),
+        ("Binomial", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            y .~ Binomial.(n, logistic.(b .+ 0.3 .* k))
+        end), (b, s, i) -> Binomial([4, 6, 3][i], logistic(b + 0.3s)), (; n = [4, 6, 3]), [1, 4, 0]),
+        # The trials are the summed-out integers: the normalizer reads them.
+        ("Binomial trials", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            y .~ Binomial.(k, logistic(b))
+        end), (b, s, i) -> Binomial(s, logistic(b)), (;), [1, 3, 0]),
+        ("NegativeBinomial2", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            y .~ NegativeBinomial2.(exp.(b .+ 0.3 .* k), 1.5)
+        end), (b, s, i) -> NegativeBinomial(1.5, 1.5 / (1.5 + exp(b + 0.3s))), (;), [1, 4, 0]),
+        ("LogNormal", (@rkppl begin
+            b ~ Normal(0, 1)
+            k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+            y .~ LogNormal.(b .+ 0.3 .* k, 0.7)
+        end), (b, s, i) -> LogNormal(b + 0.3s, 0.7), (;), [1.2, 3.9, 0.4]))
+    u = [0.2]
+    plan = marginalize(model(; trials = COUNT_TRIALS, data...), :k) | (; y)
+    built = build_kernel(plan)
+    terms = count_terms(law, only(u), y)
+    masses = logsumexp.(terms)
+    density(u) = logpdf(Normal(0, 1), only(u)) + sum(logsumexp, count_terms(law, only(u), y))
+    @test prepare_query(built, plan, :sampler)(u) ≈ density(u)
+    @test prepare_query(built, plan, :prior)(u) ≈ logpdf(Normal(0, 1), only(u))
+    @test prepare_query(built, plan, :likelihood)(u) ≈ sum(masses)
+    @test prepare_query(built, plan, :pointwise)(u).y ≈ masses
+    value, gradient = sampler_value_and_gradient!(
+        prepare_sampler(built, plan, u; backend = BACKEND), zeros(1), u)
+    @test value ≈ density(u)
+    @test gradient ≈ central(density, u) rtol = 1e-6
+    # Each element's posterior, and draws that condition on it.
+    latents = prepare_discrete_latents(built, plan)
+    record = latents(u).parameters.elements.k
+    @test record.values == 0:5
+    for i in eachindex(y)
+        @test record.probabilities[i, 1:length(terms[i])] ≈ exp.(terms[i] .- masses[i])
+        @test all(iszero, record.probabilities[i, length(terms[i])+1:end])
+    end
+    laws = predictive_laws(prepare_predictive(built, plan), u).y
+    @test size(laws) == size(y)
+    @test pdf(laws[2], y[2]) ≈ sum(exp(terms[2][s+1] - masses[2]) * pdf(law(only(u), s, 2), y[2])
+        for s in 0:COUNT_TRIALS[2])
+    # `prepare_gibbs` draws every element at once from the same cells.
+    free = model(; trials = COUNT_TRIALS, data...) | (; y)
+    d = (; k = copy(COUNT_TRIALS))
+    block = only(prepare_gibbs(build_kernel(free), free, u; discrete = d,
+        backend = BACKEND).integers)
+    @test block.elementwise
+    candidates, L = PPL._gibbs_elementwise_logweights(block, u, d)
+    for i in eachindex(y)
+        weights = PPL._gibbs_weights(L[i, :])
+        @test weights[1:length(terms[i])] ≈ exp.(terms[i] .- masses[i])
+    end
+    # One program for every number of elements, none included.
+    none = marginalize(model(; trials = Int[], map(empty, data)...), :k) | (; y = empty(y))
+    @test build_kernel(none).program == built.program
+    @test prepare_query(built, none, :likelihood)(u) == 0
+    @test isempty(prepare_query(built, none, :pointwise)(u).y)
+    @test isempty(prepare_predictive(built, none)(u, Xoshiro(1)).y)
+end
+
+@testset "a split likelihood beside other readers of the integers" begin
+    # Its pointwise factor follows the responses before it.
+    model = @rkppl begin
+        b ~ Normal(0, 1)
+        k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+        a .~ Normal.(k, 0.7)
+        y .~ Poisson.(exp.(b .+ 0.3 .* k))
+        c .~ Normal.(b .+ k, 1.0)
+    end
+    u, a, y, c = [0.2], [1.2, 3.9, 0.1], [1, 4, 0], [0.5, 2.0, 1.1]
+    plan = marginalize(model(; trials = COUNT_TRIALS), :k) | (; a, y, c)
+    built = build_kernel(plan)
+    cells = [(s, i) -> logpdf(Normal(s, 0.7), a[i]),
+        (s, i) -> logpdf(Poisson(exp(0.2 + 0.3s)), y[i]),
+        (s, i) -> logpdf(Normal(0.2 + s, 1.0), c[i])]
+    mass(n) = [logsumexp([logpdf(Binomial(COUNT_TRIALS[i], 0.35), s) +
+        sum(f(s, i) for f in cells[1:n]; init = 0.0) for s in 0:COUNT_TRIALS[i]]) for i in 1:3]
+    pointwise = prepare_query(built, plan, :pointwise)(u)
+    @test pointwise.a ≈ mass(1)
+    @test pointwise.y ≈ mass(2) .- mass(1)
+    @test pointwise.c ≈ mass(3) .- mass(2)
+    @test prepare_query(built, plan, :likelihood)(u) ≈ sum(mass(3))
+
+    # Several observations of one element, and one that no observation reads.
+    grouped = @rkppl begin
+        b ~ Normal(0, 1)
+        k[axes(trials, 1)] .~ Binomial.(trials, 0.35)
+        y .~ Poisson.(exp.(b .+ 0.3 .* k[g]))
+    end
+    g, y = [2, 1, 2, 2], [1, 0, 4, 2]
+    plan = marginalize(grouped(; trials = COUNT_TRIALS, g), :k) | (; y)
+    built = build_kernel(plan)
+    law(b, s, r) = Poisson(exp(b + 0.3s))
+    density(u) = logpdf(Normal(0, 1), only(u)) +
+        sum(logsumexp, count_terms(law, only(u), y; owner = g))
+    @test prepare_query(built, plan, :sampler)(u) ≈ density(u)
+    # Sequential factors: each observation given those before it.
+    running(n) = sum(logsumexp, count_terms(law, only(u), y[1:n]; owner = g[1:n]))
+    @test prepare_query(built, plan, :pointwise)(u).y ≈ [running(n) - running(n - 1) for n in 1:4]
+    value, gradient = sampler_value_and_gradient!(
+        prepare_sampler(built, plan, u; backend = BACKEND), zeros(1), u)
+    @test value ≈ density(u)
+    @test gradient ≈ central(density, u) rtol = 1e-6
+end
+
 @testset "a matrix of integers sums out entry by entry" begin
     model = @rkppl begin
         z[1:2, 1:3] .~ Bernoulli(0.3)
