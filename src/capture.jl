@@ -109,9 +109,14 @@ end
 
 _splice_capture(value) = value isa Union{KernelSpec,Type}
 
-function _capture_arguments(plan)
+function _has_captures(plan)
     src = plan.draw_source
-    (src === nothing || isempty(src.bindings)) && return (;)
+    return src !== nothing && !isempty(src.bindings)
+end
+
+function _capture_arguments(plan)
+    _has_captures(plan) || return (;)
+    src = plan.draw_source
     names = sort!(Symbol[name for (name,value) in src.bindings
         if !(value isa ColumnData) && !_splice_capture(value)])
     return NamedTuple{Tuple(names)}(Tuple(Any[src.bindings[n] for n in names]))
