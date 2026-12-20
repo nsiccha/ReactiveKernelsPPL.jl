@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.94
+
+`KernelBuildCache` now reuses the constructor for a direct assignment such
+as `v = child(a)` when `RKPPLModel` receives the child kernel in `bindings`.
+Previously these builds left the cache empty. Each build uses the current
+child graph, including when the constructor came from a package image.
+
 ## 0.2.93
 
 `marginalize` sums out an integer array that a count response reads one element

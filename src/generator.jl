@@ -23,8 +23,10 @@ keep this handle in its workload image and use it again after loading. Each
 call assigns the current layout and returns an independently editable graph.
 Assembly can include the package's distribution and parameter-transform endpoints.
 Direct positional calls over distinct named ports splice the supplied child
-or bind the named Julia function on each build. A Julia function's call may
-also pass numbers, such as `c = f(45.9)`: the number is part of the program,
+or bind the named Julia function on each build. This includes a child supplied
+through `RKPPLModel`'s `bindings` in an assignment like `v = child(a)`.
+A Julia function's call may also pass numbers, such as `c = f(45.9)`.
+The number is part of the program,
 so a build over another number gets instructions of its own. Bind a number that
 changes between builds, such as a fitted constant, as data: with `c = f(loc)`,
 builds over any `loc` of one type share the instructions, also those kept in a
@@ -441,9 +443,18 @@ _build_native_ports(rhs) = Expr(:call, first(rhs.args),
 function _build_call(rhs, index; nested=false)
     Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 || return nothing
     ref = first(rhs.args)
-    ref isa GlobalRef && !_build_module(ref.mod) && isdefined(ref.mod, ref.name) || return nothing
+    if ref isa KernelSpec
+        # _capture_reads splices the child itself. A direct assignment names
+        # its result, so only the slot needs a stable label. A nested call
+        # would expose that label as a new port instead of an anonymous value.
+        nested && return nothing
+        f, name = ref, Symbol("##rkppl_child")
+    elseif ref isa GlobalRef && !_build_module(ref.mod) && isdefined(ref.mod, ref.name)
+        f, name = _binding_value(ref), ref.name
+    else
+        return nothing
+    end
     args = rhs.args[2:end]
-    f = getglobal(ref.mod, ref.name)
     if f isa KernelSpec
         any(x -> x isa Expr && x.head in (:kw, :parameters, :...), args) && return nothing
         f.call_signature isa ReactiveKernels._KernelEndpointCallSignature && return nothing
@@ -462,7 +473,7 @@ function _build_call(rhs, index; nested=false)
     else
         return nothing
     end
-    (; slot=ReactiveKernels._KernelBuildCall(index, ref.name, ins, outs), f, call)
+    (; slot=ReactiveKernels._KernelBuildCall(index, name, ins, outs), f, call)
 end
 
 # A parameterized package type can itself hold a private type or a value.
