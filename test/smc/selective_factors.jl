@@ -4,27 +4,56 @@ using ..SMCSelectiveFixture
 using ReactiveKernels, ReactiveKernelsPPL, Random, LinearAlgebra, Test
 const F = SMCSelectiveFixture
 
+# In these growing arrays the retained coordinates keep their relative order.
+# With no active old coordinates the carry integrates to one, so the window is
+# the full density divided by the old one, including both transform Jacobians.
+function check_fresh_window(oldbuild, next, target, oldpoint, fresh, points)
+    descriptor = smc_window_coordinates(target)
+    @test descriptor.current_indices == fresh
+    @test isempty(descriptor.active_old)
+    point = zeros(next.built.layout.total)
+    retained = setdiff(eachindex(point), fresh)
+    point[retained] = oldpoint
+    oldq = prepare_sampler(oldbuild.built, oldbuild.plan, oldpoint; backend=F.BACKEND)
+    full = prepare_sampler(next.built, next.plan, point; backend=F.BACKEND)
+    oldgradient = zero(oldpoint)
+    oldvalue = first(sampler_value_and_gradient!(oldq, oldgradient, oldpoint))
+    for u in points
+        point[fresh] = u
+        fullgradient, gradient = zero(point), zero(u)
+        fullvalue = first(sampler_value_and_gradient!(full, fullgradient, point))
+        @test fullgradient[retained] ≈ oldgradient atol=1e-10
+        @test F.EXT._density(target, u) ≈ fullvalue - oldvalue atol=1e-11
+        @test F.EXT._gradient(target, gradient, u) ≈ fullvalue - oldvalue atol=1e-11
+        @test gradient ≈ fullgradient[fresh] atol=1e-10
+    end
+    return oldvalue, oldgradient
+end
+
 @testset "An old factor reading a fresh parent remains replaced by the carry" begin
     source = quote
         a[1:nb] .~ Normal.(0, 1)
         z ~ Normal(sum(a), 2)
-        y .~ Normal.(a[block], 1)
+        y .~ Normal.(z, 1)
     end
-    oldbuild = F.build(1, Int[], Float64[]; source)
+    # Observing z gives it a fitted coordinate. With no new observations,
+    # its prior is the only old factor that would read the new a[2].
+    oldbuild = F.build(1, [1], [1.4]; source)
     old = F.calibration(oldbuild, SMCReference([0.3, -0.7], [0.4, 0.6]))
-    next = F.build(2, [2], [1.4]; source)
+    next = F.build(2, Int[], Float64[]; source)
     target = F.window(next, old)
     names = coordinate_names(next.built.layout)
+    @test :z in names
     descriptor = smc_window_coordinates(target)
     @test isempty(descriptor.active_old)
-    @test length(descriptor.fresh_slots) == 1
-    @test names[only(descriptor.current_indices)] != :z
+    @test descriptor.fresh_slots == [1]
+    @test names[only(descriptor.current_indices)] == Symbol("a.2")
     for x in (-0.4, 0.0, 1.2)
         gradient = zeros(1)
-        expected = F.normal(x, 0, 1) + F.normal(1.4, x, 1)
+        expected = F.normal(x, 0, 1)
         @test F.EXT._density(target, [x]) ≈ expected atol=1e-12
         @test F.EXT._gradient(target, gradient, [x]) ≈ expected atol=1e-12
-        @test gradient ≈ [1.4-2x] atol=1e-10
+        @test gradient ≈ [-x] atol=1e-10
     end
 end
 
@@ -42,29 +71,12 @@ end
         old = F.calibration(oldbuild, SMCReference(oldpoint, ones(4)))
         next = F.build(3, Int[], Float64[]; source)
         target = F.window(next, old)
-        descriptor = smc_window_coordinates(target)
-        @test length(descriptor.current_indices) == 2
-        @test isempty(descriptor.active_old)
-        oldq = prepare_sampler(oldbuild.built, oldbuild.plan, oldpoint; backend=F.BACKEND)
-        full = prepare_sampler(next.built, next.plan, zeros(6); backend=F.BACKEND)
-        current = ReactiveKernelsPPL._smc_coordinate_records(next.built.layout)
-        matching = ReactiveKernelsPPL._smc_match_coordinates(old.frame.coordinates, current)
-        for u in ([0.2, -0.1], [-0.7, 0.4])
-            point = zeros(6)
-            for i in eachindex(point)
-                iszero(matching.old[i]) || (point[i] = oldpoint[matching.old[i]])
-            end
-            point[descriptor.current_indices] = u
-            fullgradient, gradient = zeros(6), zeros(2)
-            fullvalue = first(sampler_value_and_gradient!(full, fullgradient, point))
-            expected = fullvalue - oldq(oldpoint)
-            @test F.EXT._density(target, u) ≈ expected atol=1e-11
-            @test F.EXT._gradient(target, gradient, u) ≈ expected atol=1e-11
-            @test gradient ≈ fullgradient[descriptor.current_indices] atol=1e-10
-        end
+        fresh = orientation === :rows ? [3, 6] : [5, 6]
+        check_fresh_window(oldbuild, next, target, oldpoint, fresh,
+            ([0.2, -0.1], [-0.7, 0.4]))
         # One coupled simplex event cannot be split into old and fresh factors.
         @test_throws ArgumentError ReactiveKernelsPPL._smc_fresh_window_terms(
-            next.built, next.plan, descriptor.current_indices[1:1], zeros(6))
+            next.built, next.plan, fresh[1:1], zeros(6))
         # The current whole-array slice transform has no observation row
         # lowering. Refuse this shape rather than materializing old coordinates.
         @test_throws ReactiveKernels.PartitionLocalityError F.window(
@@ -89,46 +101,40 @@ end
 end
 
 @testset "Derived densities cannot silently disappear at a fresh boundary" begin
-    source = quote
+    derived(expression) = quote
         z[1:nb] .~ Normal.(0, 1)
-        squared = sum(z)^2
-        squared ~ Normal(0.3, 1.7)
+        value = $expression
+        value ~ Normal(0.3, 1.7)
         y .~ Normal.(z[block], 1)
     end
-    old = F.calibration(F.build(1, Int[], Float64[]; source),
-        SMCReference([0.3], [0.4]))
     # The extra density owns no coordinate. There is no automatic assignment
     # of it to q_old versus p(fresh | active), so fail instead of omitting it.
-    @test_throws ArgumentError F.window(F.build(2, [2], [1.4]; source), old)
-    # Retained-only densities are already represented by the carried summary.
-    old_only = F.window(F.build(1, [1], [1.4]; source), old)
-    @test F.EXT._density(old_only, [0.2]) ≈
-        F.normal(0.2, 0.3, 0.4) + F.normal(1.4, 0.2, 1)
-    retained_source = quote
-        z[1:nb] .~ Normal.(0, 1)
-        squared = z[1]^2
-        squared ~ Normal(0.3, 1.7)
-        y .~ Normal.(z[block], 1)
+    for expression in (:(sum(z)^2), :(z[nb]^2))
+        source = derived(expression)
+        old = F.calibration(F.build(1, Int[], Float64[]; source),
+            SMCReference([0.3], [0.4]))
+        @test_throws ArgumentError F.window(F.build(2, [2], [1.4]; source), old)
+        old_only = F.window(F.build(1, [1], [1.4]; source), old)
+        @test F.EXT._density(old_only, [0.2]) ≈
+            F.normal(0.2, 0.3, 0.4) + F.normal(1.4, 0.2, 1)
     end
-    retained_old = F.calibration(F.build(1, Int[], Float64[]; source=retained_source),
-        SMCReference([0.3], [0.4]))
-    # A compound scalar recipe currently has conservative whole-array
-    # support. Preserve the explicit refusal; do not infer its reads by value.
-    @test_throws ArgumentError F.window(
-        F.build(2, [2], [1.4]; source=retained_source), retained_old)
-    # Direct scalar indexing has native locality and is provably retained-only.
-    indexed_source = quote
-        z[1:nb] .~ Normal.(0, 1)
-        retained = z[1]
-        retained ~ Normal(0.3, 1.7)
-        y .~ Normal.(z[block], 1)
+    # A read confined to z[1] belongs to the carry, even inside a power.
+    for (expression, power) in ((:(z[1]), 1), (:(z[1]^2), 2))
+        source = derived(expression)
+        oldbuild = F.build(1, Int[], Float64[]; source)
+        x = -0.4
+        oldpoint = [x]
+        old = F.calibration(oldbuild, SMCReference(oldpoint, [0.4]))
+        next = F.build(2, [2], [1.4]; source)
+        target = F.window(next, old)
+        value, gradient = check_fresh_window(oldbuild, next, target, oldpoint, [2],
+            ([0.2], [-0.7]))
+        # Check the retained term itself, which cancels in the density ratio.
+        @test value ≈ F.normal(x, 0, 1) + F.normal(x^power, 0.3, 1.7)
+        @test only(gradient) ≈ -x - (x^power - 0.3) * power * x^(power - 1) / 1.7^2
+        @test F.EXT._density(target, [0.2]) ≈
+            F.normal(0.2, 0, 1) + F.normal(1.4, 0.2, 1)
     end
-    indexed_old = F.calibration(F.build(1, Int[], Float64[]; source=indexed_source),
-        SMCReference([0.3], [0.4]))
-    fresh_only = F.window(F.build(2, [2], [1.4]; source=indexed_source), indexed_old)
-    @test smc_window_coordinates(fresh_only).current_indices == [2]
-    @test F.EXT._density(fresh_only, [0.2]) ≈
-        F.normal(0.2, 0, 1) + F.normal(1.4, 0.2, 1)
 end
 
 @testset "Fresh native work stays local as inactive history grows" begin

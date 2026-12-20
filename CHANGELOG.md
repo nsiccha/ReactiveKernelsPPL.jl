@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.102
+
+Selecting the prior and Jacobian of one column of independent simplexes
+now reads just that column's packed coordinates and any prior parameters.
+When `eachcol(P[1:3, 1:n]) .~ Dirichlet(alpha)` grows by one column with
+fixed `alpha` and no new observations, `prepare_smc_window` with
+`coordinates=:auto` samples the two new coordinates. Earlier columns stay
+in the carried reference, as earlier rows already did for `eachrow`.
+
 ## 0.2.101
 
 `jax_source(built, plan)` now uses the kernels and functions supplied in
