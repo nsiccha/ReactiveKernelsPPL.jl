@@ -324,7 +324,188 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.CVI0971Z.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span></code></pre></div><p>The coordinates are one packed vector. The data entry computes each index&#39;s dimensions, the offsets of the blocks, the packed length and the entries of <code>mu</code> in plate order, once per data set. The same source serves any number of indices and any lengths, an empty array among them. A matrix <code>A[i]</code> gives a matrix per index, packed column-major as Julia stores it. A sized declaration <code>v[i][1:n[i]] .~ Normal.(0.0, 1.0)</code> takes each extent from <code>n</code>.</p><h2 id="An-observation-inside-its-plate" tabindex="-1">An observation inside its plate <a class="header-anchor" href="#An-observation-inside-its-plate" aria-label="Permalink to “An observation inside its plate”">​</a></h2><p>From the same version, <code>y[i] ~ …</code> can be observed inside a plate over its own indices, <code>eachindex(y)</code> or <code>axes(y, 1)</code>:</p><div class="language-julia" dir="ltr"><button title="Copy code" data-copied="Copied" class="copy"></button><span class="lang">julia</span><pre class="shiki shiki-themes github-light github-dark" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e;" tabindex="0" dir="ltr"><code><span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">model </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> @rkppl</span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;"> begin</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span></code></pre></div><p>The coordinates are one packed vector. The data entry computes each index&#39;s dimensions, the offsets of the blocks, the packed length and the entries of <code>mu</code> in plate order, once per data set. The same source serves any number of indices and any lengths, an empty array among them. A matrix <code>A[i]</code> gives a matrix per index, packed column-major as Julia stores it. A sized declaration <code>v[i][1:n[i]] .~ Normal.(0.0, 1.0)</code> takes each extent from <code>n</code>.</p><p>From ReactiveKernelsPPL 0.2.103, both C++ entries support <code>v[i] .~ Normal.(mu[i], sd[i])</code>. Julia&#39;s broadcast rules apply separately at each index. For example, a scalar scale applies to every entry of a matrix. A <code>1 × 2</code> mean and a <code>3 × 1</code> scale give a <code>3 × 2</code> draw. If the two shapes are incompatible at any index, the data entry returns status 1.</p><h2 id="A-correlation-factor-per-index" tabindex="-1">A correlation factor per index <a class="header-anchor" href="#A-correlation-factor-per-index" aria-label="Permalink to “A correlation factor per index”">​</a></h2><p>From ReactiveKernelsPPL 0.2.105, each cell can draw a Cholesky factor of a correlation matrix. Here <code>y[i]</code> measures the correlation between the first two variables with Gaussian noise.</p><div class="language-julia" dir="ltr"><button title="Copy code" data-copied="Copied" class="copy"></button><span class="lang">julia</span><pre class="shiki shiki-themes github-light github-dark" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e;" tabindex="0" dir="ltr"><code><span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">model </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> @rkppl</span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;"> begin</span></span>
+<span class="line"><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">    @plate</span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;"> for</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> i </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">in</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> eachindex</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(y)</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">        L[i] </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">~</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> LKJCholesky</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(K, eta)</span></span>
+<span class="line"><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">    end</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">    y </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">.~</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> Normal</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">.(</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">getindex</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">.(L, </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">2</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">, </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">1</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">), </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">0.5</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">)</span></span>
+<span class="line"><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">end</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">bound </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> model</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(; K </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> 3</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">, eta </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> 2.0</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">) </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">|</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> (; y </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> [</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">0.1</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">, </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">0.6</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">])</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">built </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> build_kernel</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(bound)</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">data </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> cpp_source</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(built, bound; want </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> :data</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">, name </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> :prepare</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">)</span></span>
+<span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">sampler </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> cpp_source</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(built, bound; want </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> :sampler</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">, name </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> :log_density</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">)</span></span>
+<span class="line"><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">print</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">cpp_header</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(data), </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">cpp_header</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(sampler))</span></span></code></pre></div><div class="language-" dir="ltr"><button title="Copy code" data-copied="Copied" class="copy"></button><span class="lang"></span><pre class="shiki shiki-themes github-light github-dark" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e;" tabindex="0" dir="ltr"><code><span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifndef RK_CPP_C_HEADER_prepare_INCLUDED</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_C_HEADER_prepare_INCLUDED</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdint.h&gt;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdbool.h&gt;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifndef RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct rk_cpp_workspace rk_cpp_workspace;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_inputs_rk_y {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const double* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_inputs_rk_y;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_inputs {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk_K;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_eta;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_inputs_rk_y rk_y;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_inputs;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk__rkppl_latent_L_offsets {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk__rkppl_latent_L_offsets;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk__rkppl_latent_L_shape_cells_element {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_1;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_2;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk__rkppl_latent_L_shape_cells_element;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk__rkppl_latent_L_shape_cells {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_shape_cells_element* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk__rkppl_latent_L_shape_cells;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk__rkppl_latent_L_shapes_element {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_1;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_2;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk__rkppl_latent_L_shapes_element;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk__rkppl_latent_L_shapes {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_shapes_element* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk__rkppl_latent_L_shapes;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk____rkppl_local_087377269949000004 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_087377269949000004;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000036 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000047 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000057 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_offsets rk__rkppl_latent_L_offsets;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_shape_cells rk__rkppl_latent_L_shape_cells;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_shapes rk__rkppl_latent_L_shapes;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_L_size;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_087377269949000004 rk____rkppl_local_087377269949000004;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000029 rk___plate_argument_777955178101000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000036 rk___plate_argument_777955178101000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000047 rk___plate_argument_777955178101000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000057 rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int prepare(const prepare_inputs* rk_inputs, prepare_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int prepare_ws(rk_cpp_workspace* rk_workspace, const prepare_inputs* rk_inputs, prepare_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">rk_cpp_workspace* prepare_workspace_new(void);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">void prepare_workspace_free(rk_cpp_workspace* rk_workspace);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifndef RK_CPP_C_HEADER_log_density_INCLUDED</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_C_HEADER_log_density_INCLUDED</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdint.h&gt;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#include &lt;stdbool.h&gt;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifndef RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#define RK_CPP_WORKSPACE_TYPEDEF</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct rk_cpp_workspace rk_cpp_workspace;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk_unconstrained {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const double* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk_unconstrained;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk_y {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const double* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk_y;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk__rkppl_latent_L_offsets {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk__rkppl_latent_L_offsets;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk__rkppl_latent_L_shape_cells_element {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_1;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_2;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk__rkppl_latent_L_shape_cells_element;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk__rkppl_latent_L_shape_cells {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const log_density_inputs_rk__rkppl_latent_L_shape_cells_element* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk__rkppl_latent_L_shape_cells;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk__rkppl_latent_L_shapes_element {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_1;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t item_2;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk__rkppl_latent_L_shapes_element;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk__rkppl_latent_L_shapes {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const log_density_inputs_rk__rkppl_latent_L_shapes_element* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk__rkppl_latent_L_shapes;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk____rkppl_local_087377269949000004 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk____rkppl_local_087377269949000004;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000036 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000047 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000057 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_unconstrained rk_unconstrained;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk_K;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_eta;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_y rk_y;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_L_offsets rk__rkppl_latent_L_offsets;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_L_shape_cells rk__rkppl_latent_L_shape_cells;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_L_shapes rk__rkppl_latent_L_shapes;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_L_size;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk____rkppl_local_087377269949000004 rk____rkppl_local_087377269949000004;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000029 rk___plate_argument_777955178101000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000036 rk___plate_argument_777955178101000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000047 rk___plate_argument_777955178101000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000057 rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_outputs {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_sampler;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_outputs;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int log_density(const log_density_inputs* rk_inputs, log_density_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">int log_density_ws(rk_cpp_workspace* rk_workspace, const log_density_inputs* rk_inputs, log_density_outputs* rk_outputs);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">rk_cpp_workspace* log_density_workspace_new(void);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">void log_density_workspace_free(rk_cpp_workspace* rk_workspace);</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span></code></pre></div><p>The default factor is lower triangular. To draw an upper triangular factor, use <code>U[i] ~ LKJCholesky(K, eta, &#39;U&#39;)</code> and read <code>U[i][1, 2]</code> instead. Each factor uses <code>K * (K - 1) ÷ 2</code> unconstrained coordinates. The two factors above use six in total.</p><h2 id="An-observation-inside-its-plate" tabindex="-1">An observation inside its plate <a class="header-anchor" href="#An-observation-inside-its-plate" aria-label="Permalink to “An observation inside its plate”">​</a></h2><p>From ReactiveKernelsPPL 0.2.80, <code>y[i] ~ …</code> can be observed inside a plate over its own indices, <code>eachindex(y)</code> or <code>axes(y, 1)</code>:</p><div class="language-julia" dir="ltr"><button title="Copy code" data-copied="Copied" class="copy"></button><span class="lang">julia</span><pre class="shiki shiki-themes github-light github-dark" style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;--shiki-light-bg:#fff;--shiki-dark-bg:#24292e;" tabindex="0" dir="ltr"><code><span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">model </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">=</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> @rkppl</span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;"> begin</span></span>
 <span class="line"><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">    @plate</span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;"> for</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> i </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">in</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> eachindex</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(y)</span></span>
 <span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">        theta[i] </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">~</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> Dirichlet</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(n, a)</span></span>
 <span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">        y[i] </span><span style="--shiki-light:#c62739;--shiki-dark:#F97583;">~</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;"> Normal</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">(theta[i][</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">1</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">], </span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF;">0.2</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;">)</span></span>
@@ -372,42 +553,42 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.CVI0971Z.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_725444243368000002;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_730978542848000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_421147594692000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_730978542848000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_730978542848000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_421147594692000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_421147594692000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_730978542848000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_730978542848000045 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_421147594692000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_421147594692000045 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_730978542848000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_730978542848000052 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_421147594692000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_421147594692000052 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_730978542848000052;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_730978542848000059 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_421147594692000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_421147594692000059 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_730978542848000059;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_421147594692000059;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_offsets rk__rkppl_latent_theta_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_shapes rk__rkppl_latent_theta_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_theta_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_range_y_resp rk__rkppl_range_y_resp;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_725444243368000002 rk____rkppl_local_725444243368000002;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_730978542848000029 rk___plate_argument_730978542848000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_730978542848000038 rk___plate_argument_730978542848000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_730978542848000045 rk___plate_argument_730978542848000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_730978542848000052 rk___plate_argument_730978542848000052;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_730978542848000059 rk___plate_argument_730978542848000059;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_421147594692000029 rk___plate_argument_421147594692000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_421147594692000038 rk___plate_argument_421147594692000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_421147594692000045 rk___plate_argument_421147594692000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_421147594692000052 rk___plate_argument_421147594692000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_421147594692000059 rk___plate_argument_421147594692000059;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
@@ -419,4 +600,4 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.CVI0971Z.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span></code></pre></div><p>The data entry computes the plate&#39;s indices from <code>y</code>, so the caller passes <code>y</code> alone.</p><h2 id="Limitations" tabindex="-1">Limitations <a class="header-anchor" href="#Limitations" aria-label="Permalink to “Limitations”">​</a></h2><p>A caller-defined <code>ParameterGeometry</code> per index translates when <code>constrain</code> and <code>logjac</code> are <code>@kernel</code> graphs. Calling a Julia callback instead raises a <code>ContractValidationError</code> naming the latent. <code>jax_source</code> can translate those callbacks.</p><p>With ReactiveKernels 0.2.62, the version this package pins, C++ entries do not yet support:</p><ul><li><p>multivariate slices (<code>eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)</code>), in a plate or not, whose sampler needs ReactiveKernels 0.2.94;</p></li><li><p>a cell <code>LKJCholesky</code>, whose <code>Char</code> argument ReactiveKernels translates from 0.2.122;</p></li><li><p>the data entry of a dotted latent whose arguments broadcast together at an index, such as <code>Normal.(mu[i], sd[i])</code>.</p></li></ul>`,20)]])}]]);export{i as __pageData,a as default};
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#endif</span></span></code></pre></div><p>The data entry computes the plate&#39;s indices from <code>y</code>, so the caller passes <code>y</code> alone.</p><h2 id="Limitations" tabindex="-1">Limitations <a class="header-anchor" href="#Limitations" aria-label="Permalink to “Limitations”">​</a></h2><p>A caller-defined <code>ParameterGeometry</code> per index translates when <code>constrain</code> and <code>logjac</code> are <code>@kernel</code> graphs. Calling a Julia callback instead raises a <code>ContractValidationError</code> naming the latent. <code>jax_source</code> can translate those callbacks.</p><p>With ReactiveKernels 0.2.139, the C++ sampler cannot yet translate the helpers for multivariate slices such as <code>eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)</code>. This applies both inside and outside a plate.</p>`,25)]])}]]);export{i as __pageData,a as default};
