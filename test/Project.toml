@@ -62,13 +62,14 @@ ExpressionExplorer = "1"
 LinearSolve = "5.19.0"
 LogDensityProblems = "2"
 LogExpFunctions = "0.3.6, 1.0.2"
-MutatingFunctions = "0.1.6"
+MutatingFunctions = "0.1.10"
 Optim = "2"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PrecompileTools = "1.2"
-ReactiveKernels = "0.2.139"
+# Reverse AD can retain outputs on a NonAllocatingKernel from 0.2.186.
+ReactiveKernels = "0.2.186"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
-# 0.1.39 is the version beside ReactiveKernels 0.2.139.
+# 0.1.39 is the version beside ReactiveKernels 0.2.186.
 ReactiveKernelsDistributionKernels = "0.1.39"
 SciMLBase = "2.150, 3.46"
 SciMLSensitivity = "7.119"
@@ -89,14 +90,14 @@ julia = "1.10"
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
 DocStringExtensions = {url = "https://github.com/JuliaDocs/DocStringExtensions.jl", rev = "7c7eb4eb364c26c3dbca3df57a46272aa5742377"}
 LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333b02512afdfa9d788106f8c5daa506b870d4d5"}
-MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
 OptimizationBase = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationBase"}
 OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationOptimJL"}
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3bbb5aa73dbcee704ea516fe74b193e8ccd6a78f"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3bbb5aa73dbcee704ea516fe74b193e8ccd6a78f", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}

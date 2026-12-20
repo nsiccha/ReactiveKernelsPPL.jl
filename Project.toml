@@ -55,9 +55,9 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # BayesianRegressionModels, ReactiveKernelMethods and the Distributions fork do:
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
-MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3bbb5aa73dbcee704ea516fe74b193e8ccd6a78f"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "3bbb5aa73dbcee704ea516fe74b193e8ccd6a78f", subdir = "packages/ReactiveKernelsDistributionKernels"}
+MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -70,7 +70,7 @@ Distributions = "0.25"
 Enzyme = "0.13"
 LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
-MutatingFunctions = "0.1.6"
+MutatingFunctions = "0.1.10"
 Optim = "2"
 SequentialMonteCarlo = "0.7"
 Treebars = "0.1.14"
@@ -136,9 +136,10 @@ PrecompileTools = "1.2"
 # definition contributes its endpoint graph (0.2.128). From 0.2.104 to 0.2.138
 # a censored or interval-censored response with bound limits could stop with
 # "`prepared standard.logcdf` not defined".
-ReactiveKernels = "0.2.139"
+# Reverse AD can retain outputs on a NonAllocatingKernel from 0.2.186.
+ReactiveKernels = "0.2.186"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
-# 0.1.39 is the version beside ReactiveKernels 0.2.139.
+# 0.1.39 is the version beside ReactiveKernels 0.2.186.
 ReactiveKernelsDistributionKernels = "0.1.39"
 SpecialFunctions = "2"
 julia = "1.10"
