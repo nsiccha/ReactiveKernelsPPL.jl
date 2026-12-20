@@ -50,7 +50,7 @@ function _prepare_smc_selective(built, binding, u0; previous, backend, model_id,
         union_indices=joint_indices[indices], joint_order, joint_coordinates,
         current_coordinates=records, previous=old))
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
-        program=built.program, layout=(length(indices), records[indices]),
+        program=_smc_program(built.program, binding), layout=(length(indices), records[indices]),
         selection=(; indices, active_old, active_slots, fresh_slots),
         carried=(; previous.reference, previous.frame, previous.calibration_id)))
     SMCSelectiveTarget(query, backend, signature, prior, conditional, selection)
