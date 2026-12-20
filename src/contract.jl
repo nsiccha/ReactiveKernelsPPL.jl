@@ -10640,20 +10640,16 @@ function _materialize_module_data!(plan::StructuralPlan,
         columns[nm] = _bound_column_value(v)
         memo[nm] = columns[nm]
     end
-    # A plate over eachindex(y) needs y's inferred extent even when its
-    # cell only captures a shared value (e.g. a named scale). Its absent
-    # stand-in cannot supply that extent. Bind independent data first,
-    # then evaluate the plate once over the final indices.
+    # Bind independent data first so the laws can size omitted observations.
+    # A definition that reads one, even indirectly, needs its inferred axes:
+    # the provisional singleton truncates y[2:end] and rejects y[1:6].
     deferred = Symbol[]
     for nm in sort!(collect(names); by = nm -> (nm ∉ range_inputs, nm))
         if size_responses && haskey(absent, nm)
-            it = _value_plate_iterator(nm, exprs[nm]; include_generated = true)
-            if it !== nothing && get(columns, it.args[2], nothing) isa _Absent
-                push!(deferred, nm)
-                continue
-            end
+            push!(deferred, nm)
+        else
+            materialize(nm)
         end
-        materialize(nm)
     end
     size_responses && _size_absent_responses!(plan, columns)
     foreach(materialize, deferred)

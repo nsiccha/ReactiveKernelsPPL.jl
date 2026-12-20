@@ -1101,7 +1101,7 @@ function _shape_eval_law_args(node::_ShapeLawArgNode, st, line, lookup, complete
     end
     if _shape_probability_law(node.head, length(out)) &&
             last(out) isa Base.RefValue{<:AbstractMatrix}
-        any(isempty, _shape_combined(out)) || _shape_matrix_probabilities(node.head, st, line)
+        _shape_empty_broadcast(out) || _shape_matrix_probabilities(node.head, st, line)
     end
     return out
 end
@@ -1482,7 +1482,13 @@ function _shape_check_broadcast_axes(target, arguments, st, line)
             "Julia's broadcast of its laws throws `ArgumentError`: " *
             "$(e.msg) (decision `0qvzfus`)"))
         e isa DimensionMismatch || return nothing
-        laws = _shape_axes_text(_shape_combined(arguments))
+        combined = _shape_combined(arguments)
+        if combined === nothing
+            sizes = join((_shape_axes_text(axes(a)) for a in arguments), ", ", " and ")
+            throw(_ShapeRefusal("$(_shape_where(st, line)): the law's arguments, " *
+                "of sizes $sizes, do not broadcast with each other (Julia's `DimensionMismatch`)"))
+        end
+        laws = _shape_axes_text(combined)
         throw(_ShapeRefusal("$(_shape_where(st, line)): its laws, of size $laws, " *
             "do not broadcast with its left side, of size $(_shape_axes_text(axes(target))) " *
             "(Julia's `DimensionMismatch`)"))
@@ -1540,7 +1546,12 @@ end
 _shape_combined(arguments) = try
     Base.Broadcast.combine_axes(arguments...)
 catch
-    ()
+    nothing
+end
+
+function _shape_empty_broadcast(arguments)
+    ax = _shape_combined(arguments)
+    return ax !== nothing && any(isempty, ax)
 end
 
 _shape_axes_text(ax::Tuple) = isempty(ax) ? "() (a scalar)" :
@@ -1599,7 +1610,7 @@ function _shape_law_arguments(rhs, st, line, lookup, mod, names; declared = fals
     f = first(rhs.args)
     if _shape_probability_law(f, length(out)) && last(out) isa Base.RefValue{<:AbstractMatrix}
         # A broadcast over zero trials constructs no laws.
-        any(isempty, _shape_combined(out)) || _shape_matrix_probabilities(f, st, line)
+        _shape_empty_broadcast(out) || _shape_matrix_probabilities(f, st, line)
     end
     return out
 end

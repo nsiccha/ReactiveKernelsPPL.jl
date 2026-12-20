@@ -748,7 +748,17 @@ end
 # reader alone holds and nothing changes. Each fact has a key, so a walk
 # that meets one column or parameter many times reads it once.
 _column_metadata(plan::StructuralPlan, name::Symbol) =
-    _data_fact(plan -> _OS.value_info(plan.columns[name]), plan, (:column, name))
+    _data_fact(plan -> _column_value_info(plan.columns[name]), plan, (:column, name))
+
+_column_value_info(v) = _OS.value_info(v)
+# An absent observation represents an ordinary one-based array. Describe
+# that array, since the stand-in's custom indexing hides the axes of a slice
+# from OutputSignatures and changes which predictors can add terms by row.
+function _column_value_info(v::_AbsentArray{T,N}) where {T<:Real,N}
+    N == 0 && return _OS.value_info(v)
+    return _OS.array_info(T, size(v)...; container_type = AbstractArray{T,N})
+end
+
 # The type of the number an observed scalar declaration binds (an absent one:
 # the type it stands for), or `nothing` when it binds none.
 _observed_number_type(plan::StructuralPlan, name::Symbol) =
