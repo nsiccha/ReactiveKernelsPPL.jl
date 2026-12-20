@@ -75,6 +75,29 @@ end
     @info "Static geometry after history projection" old_lengths=(8,4096) retained_bytes=Base.summarysize(projections[1].record) bound_geometry_bytes=Base.summarysize(records[1])
 end
 
+module PortableBounds
+above(x) = abs(x)+1
+end
+@testset "A captured function in a portable bound" begin
+    function projected()
+        model=RKPPLModel(quote
+            a ~ Normal()
+            b ~ Uniform(a,a+above(a))
+            y .~ Normal.(a+b,1)
+        end;mod=@__MODULE__,bindings=(;PortableBounds.above))
+        data=(;y=[0.2])
+        plan=bind_data(lower_rkppl(model,data;conditioned=(:y,)),data)
+        layout=build_kernel(plan).layout
+        (;layout,R._smc_parameter_projection(layout,(:a,:b)).record)
+    end
+    (;layout,record)=projected()
+    @test constrain(R._smc_projection_layout(record),[0.2,-0.7])==constrain(layout,[0.2,-0.7])
+    @test F.EXT._same(record,projected().record)
+    io=IOBuffer()
+    serialize(io,record)
+    @test F.EXT._same(record,deserialize(seekstart(io)))
+end
+
 @rkppl projection_ar(T) = begin
     phi_raw ~ Normal()
     @scan begin

@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.98
+
+A sequential Monte Carlo checkpoint resumes on a rebuilt model, or in another
+process, when a law with its own geometry reads a captured binding:
+`a[1:2] ~ MyLaw(center(z))` with `MyLaw` or `center` in the model's `bindings`.
+Resuming refused it with "target/model/binding/frame differs", even for the
+unchanged model, and an adaptive pilot failed at its first checkpoint. The same
+holds for a carried reference whose coordinates have bounds or plate cells that
+call a captured function. A captured closure is matched by its name and the
+values it closes over, so it resumes in a new process that runs the same code.
+
+`carry_smc(state; parameters, calibration_id)` accepts a parameter whose bound
+reads another parameter again, such as `b ~ Uniform(a, a + width)`. It refused
+it with "a selected transform still needs nonscalar calibration data".
+
 ## 0.2.97
 
 `KernelBuildCache` now reuses the constructor for a direct assignment such

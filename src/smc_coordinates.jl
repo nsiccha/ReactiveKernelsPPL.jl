@@ -226,6 +226,8 @@ function _smc_bound_identity(layout)
         ex isa Real && return ex
         # One bound per element, already this binding's numbers.
         ex isa AbstractArray{<:Real} && return copy(ex)
+        # A captured function in a dotted call. Captured numbers fold below.
+        ex isa _CapturedRef && !(ex.value isa Union{Number,AbstractArray}) && return ex
         if !any(dynamic, _value_symbols(ex))
             # Fold data-only subexpressions, so a bound depending on a
             # scalar summary retains that summary instead of old data.
@@ -244,11 +246,61 @@ function _smc_bound_identity(layout)
     freeze
 end
 
-# Sampling expressions are identity metadata, never executable checkpoint
+# Authored expressions are identity metadata here, never executable checkpoint
 # state. Use the same namespace normalization as the built program: a fresh
-# lowering module must not survive inside a serialized coordinate frame.
+# lowering module must not survive inside a serialized coordinate frame. Nor
+# may a captured reference: it is one lowering's lexical slot and equals only
+# itself, so a rebuilt model or a deserialized record never holds it.
+function _smc_expression_id(ex)
+    visit(x) = x
+    visit(x::_CapturedRef) = _smc_capture_id(x)
+    visit(x::Expr) = x.head === :quote ? x : _map_expr_args(visit, x)
+    return _program_identity(visit(ex))
+end
+
+# What a captured reference stands for, as data. A type, and a function its
+# module names, read as they do outside a capture. A child kernel is its
+# program. Any other value belongs to the caller's binding identity, as data
+# does: record its slot, quoted so that two slots keep different names.
+function _smc_capture_id(ref::_CapturedRef)
+    value = _binding_value(ref)
+    value isa KernelSpec && return code_expr(value)
+    literal = _sampling_ast_literal(ref)
+    return literal isa QuoteNode ? QuoteNode(ref.name) : literal
+end
+
+# The built program as data. An input that holds a function is declared with the
+# function's type, and a geometry's arguments can hold the function itself.
+# A closure is an object of the process that lowered it: Julia's Serialization
+# restores one from `Main` with a new type, and two closures over equal arrays
+# are not equal. Record a function by its type's name and owner, and by the
+# values it closes over. An edit of its body with the same name is covered by
+# the caller's model identity and the stored endpoint scores, as it is for a
+# function the program names.
+function _smc_program_id(program)
+    visit(x) = x
+    visit(T::Type) = _smc_type_id(T)
+    visit(x::QuoteNode) = x.value isa Function ? _smc_function_id(x.value) : x
+    visit(x::Expr) = Expr(x.head, Any[visit(a) for a in x.args]...)
+    return visit(program)
+end
+_smc_type_id(x) = x
+function _smc_type_id(T::DataType)
+    parameters = Any[_smc_type_id(p) for p in T.parameters]
+    if T <: Function && startswith(String(nameof(T)), "#")
+        owner = Any[Base.isgensym(n) ? :_ : n for n in fullname(parentmodule(T))]
+        return Expr(:curly, Expr(:tuple, owner..., nameof(T)), parameters...)
+    end
+    all(i -> parameters[i] === T.parameters[i], eachindex(parameters)) && return T
+    return Expr(:curly, Base.typename(T).wrapper, parameters...)
+end
+_smc_function_id(x) = x
+_smc_function_id(f::Function) = startswith(String(nameof(typeof(f))), "#") ?
+    Expr(:call, _smc_type_id(typeof(f)),
+        (_smc_function_id(getfield(f, i)) for i in 1:nfields(f))...) : f
+
 _smc_sampling_id(::Nothing) = nothing
-_smc_sampling_id(s) = (; rhs=_program_identity(s.rhs), s.broadcast, s.constructor_broadcast)
+_smc_sampling_id(s) = (; rhs=_smc_expression_id(s.rhs), s.broadcast, s.constructor_broadcast)
 
 function _smc_coordinate_records(layout::LayoutTable)
     records = NamedTuple[]
@@ -280,10 +332,13 @@ function _smc_coordinate_records(layout::LayoutTable)
             for k in eachindex(shapes), j in offsets[k]+1:offsets[k+1]
                 event_shapes[j] = (offsets[k+1]-offsets[k], Tuple(shapes[k]))
             end
-            sampling = (; arguments=cell.arguments, keywords=cell.keywords,
+            arguments = Pair{Symbol,Any}[k => _smc_expression_id(v) for (k, v) in cell.arguments]
+            keywords = Pair{Symbol,Pair{Symbol,Any}}[name => (k => _smc_expression_id(v))
+                for (name, (k, v)) in cell.keywords]
+            sampling = (; arguments, keywords,
                 coordinates=cell.geometry.coordinate_names)
         end
-        lo, hi = bound_identity(entry.lo), bound_identity(entry.hi)
+        lo, hi = _smc_expression_id(bound_identity(entry.lo)), _smc_expression_id(bound_identity(entry.hi))
         for j in 1:entry.size
             label = string(labels[entry.offset+j-1])
             geometry = (; kind=entry.kind, transform=entry.transform,

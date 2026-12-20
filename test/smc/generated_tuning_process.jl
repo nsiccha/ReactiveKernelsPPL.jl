@@ -1,6 +1,8 @@
 # The emitted namespace deliberately does not exist in the reading process.
 # A named law lives in its owner's module, just as a BRM law does; its authored
-# arguments call a helper resolved in the fresh model module.
+# arguments call a helper resolved in the fresh model module. The "captured"
+# variant binds the same law and helper to the model instead: its references
+# are objects of one lowering, which no other model or process holds.
 include("tuning_lifecycle_fixture.jl")
 using .SMCTuningLifecycleFixture, ReactiveKernels, ReactiveKernelsPPL
 using DifferentiationInterface, Enzyme, Random, Serialization, Test
@@ -22,20 +24,30 @@ ReactiveKernelsPPL.sampling_geometry(::Type{NormalVector}, args, shape) =
         constrain=to_model, unconstrain=from_model, logjac)
 end
 
+mode, directory, variant = ARGS
+variant in ("module", "captured") || error("expected module or captured")
+
 function generated_target(; shift=0.25, binding_id="rows-v1")
-    mod = Module(gensym(:RKEmittedModels))
-    Core.eval(mod, :(const NormalVector = $(GeneratedSMCGeometry.NormalVector)))
-    Core.eval(mod, :(center(x) = x .+ $shift))
     source = quote
         a[1:2] ~ NormalVector(center(zeros(2)))
         y .~ Normal.(a[1] .+ a[2] .* x, 1.0)
     end
     data = (; x=[-1.0, 0.0, 1.0], y=[0.2, 0.4, 0.1])
-    plan = bind_data(lower_rkppl(source, data; conditioned=(:y,), mod), data)
+    lowered = if variant == "module"
+        mod = Module(gensym(:RKEmittedModels))
+        Core.eval(mod, :(const NormalVector = $(GeneratedSMCGeometry.NormalVector)))
+        Core.eval(mod, :(center(x) = x .+ $shift))
+        lower_rkppl(source, data; conditioned=(:y,), mod)
+    else
+        lower_rkppl(RKPPLModel(source; mod=@__MODULE__, bindings=(;
+            NormalVector=GeneratedSMCGeometry.NormalVector, center=x -> x .+ shift)),
+            data; conditioned=(:y,))
+    end
+    plan = bind_data(lowered, data)
     built = build_kernel(plan)
     target = prepare_smc(built, plan, [0.1,-0.2]; backend=AutoEnzyme(mode=Enzyme.Reverse),
         model_id="generated-helper-model", binding_id)
-    (; target, built, plan, mod)
+    (; target, built, plan)
 end
 
 function work_snapshot(partial)
@@ -48,9 +60,8 @@ function work_snapshot(partial)
         evaluations=w.total_evaluation_counter, window=w.outer_counter)
 end
 
-mode, directory = ARGS
 if mode == "write"
-    @testset "Generated helper checkpoint producer" begin
+    @testset "Checkpoint producer, $variant law and helper" begin
         f = generated_target()
         expected = F.signature(F.tune(f.target))
         serialize(joinpath(directory,"expected.jls"), expected)
@@ -82,14 +93,15 @@ if mode == "write"
         @test F.EXT._same(records, PPL._smc_coordinate_records(generated_target().built.layout))
     end
 elseif mode == "read"
-    @testset "Generated helper fresh-process checkpoint consumer" begin
+    @testset "Fresh-process checkpoint consumer, $variant law and helper" begin
         # Deserialize before constructing any replacement model module.
         partial = deserialize(joinpath(directory,"partial.jls"))
         expected = deserialize(joinpath(directory,"expected.jls"))
         carry = deserialize(joinpath(directory,"carry.jls"))
         batch = deserialize(joinpath(directory,"batch.jls"))
         records = deserialize(joinpath(directory,"coordinates.jls"))
-        @test_throws UndefVarError deserialize(joinpath(directory,"legacy-rhs.jls"))
+        variant == "module" &&
+            @test_throws UndefVarError deserialize(joinpath(directory,"legacy-rhs.jls"))
         f = generated_target()
         before = F.bytes(partial)
         next = F.tune(f.target; resume=partial, rng=Xoshiro(999),

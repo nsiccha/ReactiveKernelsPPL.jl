@@ -101,7 +101,7 @@ _execution_target(t::PreparedSMCTarget) = PreparedSMCTarget(t.make_problem,
 # covariance is introduced. The caller's model_id additionally covers external
 # geometry/preprocessing semantics that cannot be inferred from coordinate names.
 _entry(e) = (e.kind, e.predictor, e.name, e.labels, e.offset, e.size,
-    e.transform, e.lo, e.hi, e.dims, map(_entry, e.scan_blocks), PPL._smc_sampling_id(e.sampling))
+    e.transform, PPL._smc_expression_id(e.lo), PPL._smc_expression_id(e.hi), e.dims, map(_entry, e.scan_blocks), PPL._smc_sampling_id(e.sampling))
 _layout(layout) = (layout.total, map(_entry, layout.entries), layout.name_paths)
 
 # A build records each spliced child's kernel_revision so a query cannot
@@ -151,7 +151,7 @@ function PPL.prepare_smc(built, binding::StructuralPlan, u0::AbstractVector;
     binding = PPL._fixed_integer_query(binding, PPL.assign_layout(binding), discrete)
     query = prepare_sampler(built, binding, u0; backend, kwargs...)
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
-        program=_smc_program(built.program, binding), layout=_layout(query.layout)))
+        program=PPL._smc_program_id(_smc_program(built.program, binding)), layout=_layout(query.layout)))
     return SMCTarget(query, backend, signature)
 end
 
@@ -213,7 +213,7 @@ function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVect
     carried = carry_smc(SMCTarget(query, backend, frame), previous.reference;
         calibration_id=previous.calibration_id)
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
-        program=_smc_program(built.program, binding), layout=frame.layout,
+        program=PPL._smc_program_id(_smc_program(built.program, binding)), layout=frame.layout,
         carried=(; reference=carried.reference, frame=carried.frame,
             calibration_id=carried.calibration_id)))
     prior = _reference(SMCTarget(query, backend, signature), carried.reference)
