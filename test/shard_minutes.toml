@@ -94,6 +94,7 @@
 "test_density_factor_overlay_views.jl" = 11.7
 "test_jax_source.jl" = 70.1
 "test_cpp_source.jl" = 9.4
+"test_cpp_capture.jl" = 0.4
 "test_cut_given_values.jl" = 1.1
 "test_law_branches.jl" = 2.9
 "test_jax_plate_layout.jl" = 6.8

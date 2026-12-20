@@ -33,7 +33,9 @@ run-time inputs, so one source serves every data set of the program.
 The entry takes `unconstrained`, the packed unconstrained parameters in the
 order of `coordinate_names(built.layout)`, then the model's data by the names
 the model reads them, in sorted order; the declarations
-`ReactiveKernels.cpp_header` returns name them. Lengths and extents stay
+`ReactiveKernels.cpp_header` returns name them. A function the model gets
+through `bindings` is no input: its calls translate as a module's function
+does. Lengths and extents stay
 run-time values: a declared array `b[1:K]` reads `K` from its argument, and the
 length of `unconstrained` must be the layout's total for that data, else the
 entry returns status 2, the length error, as native evaluation throws.

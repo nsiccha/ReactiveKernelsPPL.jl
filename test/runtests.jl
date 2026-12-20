@@ -119,6 +119,7 @@ const _PPL_TEST_FILES = (
     "test_cpp_level_axes.jl",
     "test_cpp_cell_latents.jl",
     "test_cut_given_values.jl",
+    "test_cpp_capture.jl",
     "test_law_branches.jl",
     "test_jax_plate_layout.jl",
     "test_jax_compact_observations.jl",
