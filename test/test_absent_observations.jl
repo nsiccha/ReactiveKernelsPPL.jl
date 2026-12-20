@@ -433,6 +433,53 @@ end
     @test _ao_refused(() -> prepare_query(built, d, :sampler), :k)
 end
 
+@testset "absent observations: slices have the axes inferred from the law" begin
+    function check_slice(stmts...; n = 7, rows = nothing)
+        body = Expr(:block, :(a ~ Normal(0, 1)), :(c ~ Normal(0, 1)),
+            :(y .~ Normal.(a .+ c .* x, 1.0)), stmts...)
+        x = _ao_x(n)
+        design = rows === nothing ? (; x) : (; x, t = cos.(1:rows))
+        data = (; design..., y = sin.(x))
+        conditioned = rows === nothing ? (:y,) : (:y, :t)
+        plan = lower_rkppl(body, data; conditioned)
+        missing_y = bind_data(plan, design)
+        fit = bind_data(plan, data)
+        built = build_kernel(missing_y)
+        program = Base.remove_linenums!(kernel_expr(missing_y, built.layout))
+        @test program == Base.remove_linenums!(kernel_expr(fit, build_kernel(fit).layout))
+        @test size(missing_y.columns[:y]) == (n,)
+        return (; program, built, missing_y, fit, data)
+    end
+    for read in (:(y[2:end]), :(y[1:6]), :(y[6:-1:1]))
+        check_slice(:(t .~ Normal.(a .+ c .* $read, 1.0)); rows = 6)
+    end
+    check_slice(:(t .~ Normal.(a .+ y[2:end], 1.0)); rows = 6)
+    check_slice(:(t .~ Normal.(a .+ y[1:3], 1.0)); rows = 3)
+    check_slice(:(t .~ Normal.(a, exp.(c .* y[1:3]))); rows = 3)
+    check_slice(:(w = y[1:6]), :(t .~ Normal.(a .+ c .* w, 1.0)); rows = 6)
+    check_slice(:(q = sum(y[1:3])))
+    check_slice(:(q = c .* y[1:3]), :(r = sum(q)))
+
+    # The program does not specialize on the slice length. It can score
+    # real observations again, but the omitted values are never query inputs.
+    named(n) = check_slice(:(w = y[2:end]), :(t .~ Normal.(a .+ c .* w, 1.0));
+        n, rows = n - 1)
+    m = named(7)
+    @test m.program == named(70).program
+    @test _ao_refused(() -> prepare_query(m.built, m.missing_y, :sampler), :y)
+    a, c = 0.3, -0.4
+    u = unconstrain(m.built.layout, (; a, c))
+    prior = logpdf(Normal(), a) + logpdf(Normal(), c)
+    @test _ao_eval(prepare_query(m.built, m.missing_y, :prior), u) ≈ prior
+    ad = prepare_query_ad(prepare_ad, m.built, m.fit, :sampler, _AO_BACKEND, u)
+    value, g = ad_value_and_gradient!(ad, zeros(length(u)), u)
+    locations = [m.data.x; m.data.y[2:end]]
+    residuals = [m.data.y; m.data.t] .- (a .+ c .* locations)
+    @test value ≈ prior + sum(logpdf.(Normal(), residuals))
+    expected = (; a = sum(residuals) - a, c = sum(residuals .* locations) - c)
+    @test g ≈ [expected[name] for name in coordinate_names(m.built.layout)]
+end
+
 @testset "absent observations: values computed from an absent observation" begin
     X = _ao_x(6)
     Y = 1.0 .+ X
@@ -446,8 +493,11 @@ end
     fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
     built = build_kernel(fit)
     d = bind_data(fit, Dict{Symbol,Any}(:x => X[1:2]))
-    # `ybar` reads `y`, so it is absent too; `mu` reads neither.
-    @test sort(ReactiveKernelsPPL._absent_inputs(d)) == [:y, :ybar]
+    # The private check of Normal's argument also reads ybar. Only y and
+    # ybar are absent among authored inputs, and both trace back to y.
+    inputs = ReactiveKernelsPPL._absent_inputs(d)
+    @test filter(!ReactiveKernelsPPL._generated_value_name, inputs) == [:y, :ybar]
+    @test ReactiveKernelsPPL._absent_observations(d) == [:y]
     u = unconstrain(built.layout, (; a = 0.7, s = 1.1))
     @test _ao_eval(_ao_prepare(built, d, (:mu,)), u) ≈ 0.7 .+ X[1:2] rtol = 1e-12
     @test _ao_refused(() -> prepare_query(built, d, :prior), :y)

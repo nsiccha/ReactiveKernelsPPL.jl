@@ -257,6 +257,14 @@ _lr_matrix_oracle(sel) = (nt, d) ->
                 (location, scale) in ((:(a .+ R), 1.0), (:(a .+ c .* x), :(exp.(c .* R))))
             @test_throws ContractValidationError _lr_build(model(read, location, scale), data)
         end
+        # Julia cannot broadcast seven rows with six (todo 1xxjc0j).
+        # Distinguish a mismatch inside Normal from one against y.
+        bad = model(:((c .* z)[4:9]), :(a .+ x), :(exp.(R)))
+        mismatch = "arguments, of sizes (7,) and (6,), do not broadcast with each other"
+        @test_throws mismatch _lr_build(bad, data)
+        short = model(:(z[4:9]), :(a .+ R), 1.0)
+        mismatch = "its laws, of size (6,), do not broadcast with its left side, of size (7,)"
+        @test_throws mismatch _lr_build(short, data)
     end
 
     @testset "in a prior" begin

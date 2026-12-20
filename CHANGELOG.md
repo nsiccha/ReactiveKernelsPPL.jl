@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.100
+
+When a prediction omits an observation `y`, `bind_data` now infers its rows
+from the law before sizing definitions such as `w = y[1:6]` or
+`q = sum(y[1:3])`. A predictor reading `y[2:end]` uses the same program
+with or without `y`. Queries that need the missing values still fail by name.
+
+If a law's arguments cannot broadcast together, the error now gives their
+individual sizes. For example, a seven-row location and a six-row scale
+used to be described as a scalar law.
+
 ## 0.2.99
 
 A law can read a literal range of a data vector in place:
