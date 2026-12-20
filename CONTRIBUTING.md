@@ -52,6 +52,8 @@ Backend compilation for a concrete shape is separate from model-source generatio
 
 By default a derivative is the backend's ordinary reverse path over the authored primal, with no runtime activity, activity annotations or custom rules. That ordinary derivative is also the reference every derivative RK supplies is checked against, or an independent reference where the backend cannot yet differentiate the primal.
 
+RKPPL sampler gradients opt in to RK's `:vector` setting for summed plates whose generated reverse sweep runs as vector code. An explicit project preference or enclosing `with_plate_reverse` takes precedence. RK's own default and the ordinary derivative used for comparison stay unchanged.
+
 When RK supplies a numerical primitive's derivatives itself, author them once in a pure mathematical graph: a stable primal with named partials, or forward and reverse branches in one multi-output graph. Generate every backend adapter from activity-selected cuts of that graph and attach it to an owned callable. Derivative code that RK generates for a program region from the prepared program, such as the opt-in generated plate reverse, follows the same rule: it is generated, attached to an owned callable, and checked against the ordinary derivative.
 
 Do not maintain separately authored backend JVP/VJP rules, hand-written EnzymeRules or ChainRules methods, activity annotations, or finite-difference substitutions as durable fixes. Never attach a rule in RK to a foreign function.

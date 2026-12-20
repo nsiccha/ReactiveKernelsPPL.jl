@@ -975,10 +975,14 @@ unless the request needs the ordinary sampler:
 `nonallocating = true` requires it, and those requests then fail;
 `nonallocating = false` prepares the ordinary sampler.
 
-The opt-in generated plate reverse (`ReactiveKernels.with_plate_reverse`)
-also applies to non-allocating gradients. Eligible summed plates use their
-generated reverse after cache activity and ownership have been determined;
-other regions keep the backend's ordinary reverse.
+Sampler gradients default to ReactiveKernels' `:vector` plate reverse.
+With native Enzyme reverse, eligible summed plates use a generated reverse
+whose sweep over rows runs as vector code. Other regions keep the backend's
+ordinary reverse. This also applies to non-allocating gradients, after cache
+activity and ownership have been determined. A project `plate_reverse`
+preference or an enclosing `ReactiveKernels.with_plate_reverse` takes
+precedence. For ordinary reverse, set `plate_reverse = "off"` or prepare
+the sampler inside `ReactiveKernels.with_plate_reverse(false) do … end`.
 
 A non-allocating sampler writes every operation with a destination-passing form
 into a buffer the query owns: an evaluation reuses the same memory instead of
@@ -1059,9 +1063,17 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
             exemplar, discrete, selection, choice, nonallocating, retain,
             native_forward_batch, backend, on_error)
         Treebars.@progress "prepare its gradient"
-        prep = Base.invokelatest(prepare_ad, gradient_kernel, backend, exemplar...;
+        prep = Base.invokelatest(_prepare_sampler_ad, gradient_kernel, backend, exemplar...;
             active = :unconstrained, warm, keywords..., _progress_keyword(__progress__)...)
         _sampler_query(kern, prep, layout, discrete, may_fail)
+    end
+end
+
+# Scope the default to gradient preparation. Samplers that select factors
+# pass this same operator to prepare_query_ad, leaving other queries alone.
+function _prepare_sampler_ad(args...; kwargs...)
+    ReactiveKernels.with_plate_reverse(:vector; default = true) do
+        prepare_ad(args...; kwargs...)
     end
 end
 
@@ -1795,7 +1807,7 @@ function prepare_cell_sampler(built, plan::StructuralPlan, observations,
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
     q = prepare_cell_query(built, plan, observations; on_error, locality, discrete)
-    ad = Base.invokelatest(prepare_ad, q.kernel, backend, Vector{Float64}(u0), 1;
+    ad = Base.invokelatest(_prepare_sampler_ad, q.kernel, backend, Vector{Float64}(u0), 1;
         active = :unconstrained)
     return CellSampler(q.kernel, ad, layout, q.observations)
 end
@@ -2021,7 +2033,7 @@ function prepare_compact_cell_sampler(built, plan::StructuralPlan, observations,
     plan = _fixed_integer_query(plan, built.layout, discrete)
     c = _prepare_compact_cell(:prepare_compact_cell_sampler, built, plan, observations,
         base0, indices0; on_error, locality)
-    ad = Base.invokelatest(prepare_ad, c.kernel, backend, base0, c.active0, c.slots, 1;
+    ad = Base.invokelatest(_prepare_sampler_ad, c.kernel, backend, base0, c.active0, c.slots, 1;
         active = :_ppl_cell_active)
     CompactCellSampler(ad, built.layout, c.names, c.selected, c.slots)
 end
@@ -3015,7 +3027,7 @@ function _prepare_partition_sampler(built, plan::StructuralPlan, by, names, layo
         plans, _ = _partition_plans_each(label -> _partition_plan_for(kernels, (exemplar, label)),
             labels)
         ad = _partition_prepare_ad(labels) do label
-            Base.invokelatest(prepare_ad, _partition_kernel(kernels, (exemplar, label)),
+            Base.invokelatest(_prepare_sampler_ad, _partition_kernel(kernels, (exemplar, label)),
                 backend, exemplar, label, plans[label]; active = :unconstrained)
         end
         return PartitionSampler(kernel, ad, layout, names, keys_by_name, labels, exemplar,
@@ -3044,7 +3056,7 @@ function _prepare_partition_sampler(built, plan::StructuralPlan, by, names, layo
         compact_args(label)), labels)
     ad = _partition_prepare_ad(labels) do label
         args = compact_args(label)
-        Base.invokelatest(prepare_ad, _partition_kernel(compact_kernels, args), backend,
+        Base.invokelatest(_prepare_sampler_ad, _partition_kernel(compact_kernels, args), backend,
             args..., plans[label]; active = :_ppl_cell_active)
     end
     PartitionSampler(kernel, ad, layout, names, keys_by_name, labels, exemplar, footprints,
@@ -3361,7 +3373,7 @@ function _prepare_partition_local(parts, layout, labels, exemplar, footprints,
             _compact_cell_slots(layout.total, selection), label, plans[label], cached...)
         label_kernel = typeof(label) === typeof(first(labels)) ? kernel :
             Base.invokelatest(prepare, plan; exemplars=label_args, on_error)
-        Base.invokelatest(prepare_ad, label_kernel, backend, label_args...; active=:_ppl_cell_active)
+        Base.invokelatest(_prepare_sampler_ad, label_kernel, backend, label_args...; active=:_ppl_cell_active)
     end
     _PartitionLocal(ad, selections, selected, slots, active, zeros(length(active)), plans)
 end
@@ -3400,7 +3412,7 @@ function _prepare_shared_partition_sampler(kernel, parts, layout, names, by, lab
         # Keep that boundary consistent with each AD context signature.
         label_kernel = typeof(label) === typeof(first(labels)) ? residual :
             Base.invokelatest(prepare, residual_plan; exemplars = label_args, on_error)
-        Base.invokelatest(prepare_ad, label_kernel, backend, label_args...; active = selector)
+        Base.invokelatest(_prepare_sampler_ad, label_kernel, backend, label_args...; active = selector)
     end
     local_state = _prepare_partition_local(parts, layout, labels, exemplar,
         local_footprints, coordinate_labels, cached, backend, on_error; pool)

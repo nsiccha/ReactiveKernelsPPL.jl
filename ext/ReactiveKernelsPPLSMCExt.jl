@@ -185,7 +185,7 @@ function _reference(target, reference)
         prepare(_structured_normal_reference; want=:density),
             (r.location, scale, first(logabsdet(scale)))
     end
-    ad = Base.invokelatest(prepare_ad, kernel, target.backend,
+    ad = Base.invokelatest(PPL._prepare_sampler_ad, kernel, target.backend,
         copy(r.location), arguments...; active=:u)
     return ReferenceTarget(r, kernel, ad, arguments, _reference_sd(r.scale))
 end
@@ -208,7 +208,7 @@ function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVect
     u = Vector{Float64}(u0)
     kernel = ReactiveKernels._kernel_latest_prepared(
         prepare_query(built, binding, :likelihood; exemplars=(u,)))
-    ad = Base.invokelatest(prepare_ad, kernel, backend, u; active=:unconstrained, warm)
+    ad = Base.invokelatest(PPL._prepare_sampler_ad, kernel, backend, u; active=:unconstrained, warm)
     query = SamplerQuery(kernel, ad, built.layout)
     carried = carry_smc(SMCTarget(query, backend, frame), previous.reference;
         calibration_id=previous.calibration_id)

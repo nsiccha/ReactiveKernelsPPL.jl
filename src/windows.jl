@@ -191,7 +191,7 @@ function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
             coordinates[slots[k][i]].window == k)
         events = _window_dropped_events(builds[k], plans[k], exemplars[k], slots[k], own, k)
         isempty(events.factors) && continue
-        dropped[k] = only(Base.invokelatest(prepare_query_ad, prepare_ad, builds[k], plans[k],
+        dropped[k] = only(Base.invokelatest(prepare_query_ad, _prepare_sampler_ad, builds[k], plans[k],
             [events], backend, exemplars[k]; on_error))
     end
 

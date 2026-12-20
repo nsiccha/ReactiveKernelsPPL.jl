@@ -454,22 +454,35 @@ end
         @test err isa RK._PRIneligible && occursin("not a summed cell loop", err.reason)
     end
 
-    @testset "off by default" begin
+    @testset "sampler default and explicit ordinary reverse for Poisson regression" begin
         rng = MersenneTwister(15)
-        N, J = 50, 5
-        x = randn(rng, N); g = [mod1(i, J) for i in 1:N]; y = randn(rng, N)
+        x = collect(range(-1.0, 1.0; length = 40))
+        y = rand(rng, 0:6, length(x))
         built, bound = _prv_build(quote
-            a ~ Normal(0, 5)
-            sd ~ Exponential(1)
-            sigma ~ Exponential(1)
-            z[1:J] .~ Normal.(0, 1)
-            mu = a .+ sd .* z[g]
-            y .~ Normal.(mu, sigma)
-        end, Dict(:y => y, :x => x, :g => g, :J => J), (:y, :x, :g, :J))
-        u = zeros(built.layout.total)
-        q = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
-        @test ReactiveKernels._plate_reverse_enabled() === false
-        # Without the switch, no rule enters the AD kernel.
-        @test !occursin("_PlateSumRule", string(typeof(q)))
+            a ~ Normal(0, 2)
+            b ~ Normal(0, 1)
+            y .~ Poisson.(exp.(a .+ b .* x))
+        end, Dict(:y => y, :x => x), (:y, :x))
+        backend = AutoEnzyme(; mode = Enzyme.Reverse)
+        u = [0.2, -0.3]
+        before = ReactiveKernels._plate_reverse_setting()
+        sampler = prepare_sampler(built, bound, u; backend)
+        @test ReactiveKernels._plate_reverse_setting() === before
+        ordinary = with_plate_reverse(false) do
+            prepare_sampler(built, bound, u; backend)
+        end
+        # Inspect the actual AD preparation, since an eligible plate can still
+        # be declined when the backend checks it at the exemplar.
+        has_rule(q) = occursin("_PlateSumRule", string(typeof(q.ad)))
+        @test !has_rule(ordinary)
+        prefs = Base.get_preferences(Base.PkgId(ReactiveKernels).uuid)
+        @test has_rule(sampler) == (get(prefs, "plate_reverse", nothing) != "off")
+        g, ref = similar(u), similar(u)
+        for point in (u, [-0.5, 0.7])
+            value, _ = sampler_value_and_gradient!(sampler, g, point)
+            expected, _ = sampler_value_and_gradient!(ordinary, ref, point)
+            @test isapprox(value, expected; rtol = 1e-12)
+            @test isapprox(g, ref; rtol = 1e-9, atol = 1e-12)
+        end
     end
 end

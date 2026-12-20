@@ -33,7 +33,7 @@ function _prepare_smc_selective(built, binding, u0; previous, backend, model_id,
     marginal = ReactiveKernels._gaussian_marginal(old, active_old)
     compact_kernel = PPL._smc_selected_kernel(terms, indices, u0)
     u = Vector{Float64}(u0[indices])
-    ad = Base.invokelatest(prepare_ad, compact_kernel, backend, u;
+    ad = Base.invokelatest(PPL._prepare_sampler_ad, compact_kernel, backend, u;
         active=:_ppl_smc_active, warm)
     query = SamplerQuery(compact_kernel, ad, (; total=length(indices)))
     prior = _compact_reference(backend, length(active_old), _gaussian_reference(marginal))
