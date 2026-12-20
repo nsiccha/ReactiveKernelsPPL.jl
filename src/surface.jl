@@ -4030,8 +4030,9 @@ function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_Sh
         _is_array_value_ref(ex, data, detmap, memo, walk, env) &&
             return _array_ref_shape(ex, data, detmap, memo, walk, env)
         _is_gather(ex, data, detmap, env) || return :scalar
-        return _obs_axis(ex, data, detmap, memo, walk, env) ?
-            :vector : :scalar
+        _obs_axis(ex, data, detmap, memo, walk, env) && return :vector
+        # A slice of a computed whole value (`(c .* z)[1:7]`) is an array.
+        return any(_is_slice_position, ex.args[2:end]) ? :array : :scalar
     end
     head === Symbol("'") && return _symbol_in(shape(ex.args[1]), (:array, :matrix)) ?
         shape(ex.args[1]) : :scalar
@@ -4141,8 +4142,11 @@ function _array_ref_shape(ex::Expr, data, detmap, memo, walk, env)
     return shape
 end
 
-# Reads of an array (`z[g]` per observation, `phi[1]` scalar, `L[:, 1]`
-# array); every other ref keeps the slice-1 scalar shape. Predictor
+# An index that reads a slice of its axis: `:`, or a literal range.
+_is_slice_position(i) = i === :(:) || _is_range_position(i)
+
+# Reads of an array (`z[g]` per observation, `phi[1]` scalar, `L[:, 1]` and
+# `v[2:3]` arrays); every other ref keeps the slice-1 scalar shape. Predictor
 # coefficient roles classify by use site, independently of this shape.
 function _ref_shape(ex, gathers)
     idx = ex.args[2:end]
@@ -4152,7 +4156,7 @@ function _ref_shape(ex, gathers)
         any(i -> i === :(:), idx) && return :matrix
         return :vector
     end
-    any(i -> i === :(:), idx) && return :array
+    any(_is_slice_position, idx) && return :array
     return :scalar
 end
 

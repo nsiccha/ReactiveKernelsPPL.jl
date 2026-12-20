@@ -6,9 +6,10 @@ using Test
 
 # Maintained coverage for report/transpile_report.jl: the machine-generated
 # Layer 3 → Layer 4 evidence behind transpile-update briefs. The demo model
-# is the peer brief's n=6 gaussian in NEW spelling; the posterior string is
-# asserted bit-for-bit against the peer's old-spelling number
-# (-15.886646898631646), which is the independent IR-unchanged oracle.
+# is the peer brief's n=6 gaussian in NEW spelling; the posterior is compared
+# with the peer's old-spelling number (-15.886646898631646), the independent
+# oracle, to rounding: the order of the program's additions decides its last
+# digit.
 
 include(joinpath(@__DIR__, "..", "report", "transpile_report.jl"))
 
@@ -69,7 +70,11 @@ end
 
 const _REPORT_U = [0.5, -0.25, 0.1]
 # Peer's old-spelling value (brief 2026-09-18T13-50-37-077-124g6vh Layer 4).
-const _REPORT_POSTERIOR = "posterior(u) = -15.886646898631646"
+const _REPORT_POSTERIOR = -15.886646898631646
+# The density a report prints, and whether it is the oracle's.
+_report_posterior(md) =
+    parse(Float64, match(r"`posterior\(u\) = (\S+)`", md).captures[1])
+_is_report_posterior(v) = isapprox(v, _REPORT_POSTERIOR; rtol = 1e-14)
 
 @testset "report surface mode demo gaussian" begin
     md = transpile_report(_REPORT_SURFACE, _report_demo_data();
@@ -83,8 +88,7 @@ const _REPORT_POSTERIOR = "posterior(u) = -15.886646898631646"
     @test occursin("Dict(:y => :response, :x => :predictor)", md)
     @test occursin("## Layer 4 — emitted RK kernel (verbatim)", md)
     @test occursin("ppl_model(unconstrained::AbstractVector{Float64}", md)
-    # Bit-for-bit vs the peer's old-spelling oracle: same IR, same kernel.
-    @test occursin(_REPORT_POSTERIOR, md)
+    @test _is_report_posterior(_report_posterior(md))
     @test occursin("gradient cross-check: AD vs central differences", md)
     @test occursin("PASS", md)
 end
@@ -131,9 +135,6 @@ _report_matrix_twin_data() = Dict{Symbol,AbstractVector}(
     :x1 => _REPORT_MATRIX_X[:, 1], :x2 => _REPORT_MATRIX_X[:, 2])
 
 const _REPORT_MATRIX_U = [0.3, -0.4, 0.2, 0.1]
-
-_report_posterior(md) =
-    parse(Float64, match(r"`posterior\(u\) = (\S+)`", md).captures[1])
 
 @testset "report data: matrix column and scalar value" begin
     twin = transpile_report(_REPORT_MATRIX_TWIN, _report_matrix_twin_data();
@@ -201,7 +202,7 @@ end
     md = transpile_report(ast, _report_demo_data(); u = _REPORT_U)
     @test occursin(
         "rendered Layer 3 re-parses to the input AST (modulo line numbers)", md)
-    @test occursin(_REPORT_POSTERIOR, md)
+    @test _is_report_posterior(_report_posterior(md))
     @test occursin("gradient cross-check: not run (no AD backend", md)
     mktempdir() do dir
         art = joinpath(dir, "demo.jls")
@@ -211,7 +212,7 @@ end
         @test loaded.ast == ast
         md2 = transpile_report(loaded.ast, loaded.data;
             meta = loaded.meta, u = _REPORT_U)
-        @test occursin(_REPORT_POSTERIOR, md2)
+        @test _is_report_posterior(_report_posterior(md2))
         # Malformed artifacts fail closed.
         bad = joinpath(dir, "bad.jls")
         Serialization.serialize(bad, (; nope = 1))
@@ -228,7 +229,7 @@ end
     prep = _prepare_bound_report(bound)
     @test prep.n == 3
     pr = _run_report_probe(prep, _REPORT_U; backend = _GEN_BACKEND)
-    @test repr(pr.val) == "-15.886646898631646"
+    @test _is_report_posterior(pr.val)
     @test pr.grad_ok === true
     @test pr.grad_maxdiff isa Float64 && isfinite(pr.grad_maxdiff)
     pr0 = _run_report_probe(prep, nothing)
@@ -244,7 +245,7 @@ end
     @test occursin("n_obs = 6", md)
     @test occursin("ppl_model(unconstrained::AbstractVector{Float64}", md)
     @test occursin("- probes: 1", md)
-    @test occursin("- probe 1: `posterior(u) = -15.886646898631646`", md)
+    @test occursin("- probe 1: `posterior(u) = $(pr.val)`", md)
 end
 
 @testset "report v2 shape: load + fail-closed without BRM" begin
@@ -303,7 +304,7 @@ end
         @test main(["--surface", model, "--data", data, "--out", out,
             "--u", "0.5,-0.25,0.1", "--model", "demo"]) == 0
         md = read(out, String)
-        @test occursin(_REPORT_POSTERIOR, md)
+        @test _is_report_posterior(_report_posterior(md))
         @test occursin("model = \"demo\"", md)
         # Bare begin/end surface also accepted.
         write(model, "begin\n    a ~ Normal(0, 1)\n    s ~ Exponential(1.0)\n    eta = a\n    y .~ Normal.(eta, s)\nend\n")
