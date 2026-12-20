@@ -8021,10 +8021,11 @@ function _record_extent!(extents::_RangeOutputs, st, data::Set{Symbol}, scalars)
         end
     elseif _is_sample(st) || _is_broadcast_sample(st)
         lhs = st.args[2]
-        if Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
-                lhs.args[1] ∉ data && _is_colon_range(lhs.args[2]) &&
-                _range_from_one(lhs.args[2])
-            extents[lhs.args[1]] = _canonical_colon_range(lhs.args[2])
+        if Meta.isexpr(lhs, :ref, 2)
+            name, range = lhs.args
+            if name isa Symbol && name ∉ data && _is_colon_range(range) && _range_from_one(range)
+                extents[name] = _canonical_colon_range(range)
+            end
         end
     elseif Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
         range = _elementwise_range(st.args[2], extents, scalars)
@@ -8297,7 +8298,7 @@ function _range_columns(cells, ivar, range, extents, own, plate_defs, ranges, li
     # Only rewrite density factors on columns this plate defines; latent draws
     # (`z[j] ~ D(…)`) already slice their arguments in `_desugar_cell_sample`.
     is_factor(c) = c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)) &&
-        Meta.isexpr(c.args[2], :ref, 2) && c.args[2].args[1] in plate_defs
+        Meta.isexpr(c.args[2], :ref, 2) && _symbol_in(c.args[2].args[1], plate_defs)
     rewritten = Any[Meta.isexpr(c, :(=), 2) ? Expr(:(=), c.args[1], walk(c.args[2])) :
         is_factor(c) ? Expr(c.head, c.args[1], c.args[2], walk(c.args[3])) : c for c in cells]
     return out, rewritten, collect(values(columns))
