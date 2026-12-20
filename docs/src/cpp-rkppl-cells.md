@@ -61,13 +61,40 @@ indices and any lengths, an empty array among them. A matrix `A[i]` gives a
 matrix per index, packed column-major as Julia stores it. A sized declaration
 `v[i][1:n[i]] .~ Normal.(0.0, 1.0)` takes each extent from `n`.
 
-Arguments can broadcast together at an index, from ReactiveKernelsPPL 0.2.87:
-in `v[i] .~ Normal.(mu[i], sd[i])`, `sd[i]` is a number or an array of the
-same size as `mu[i]`.
+From ReactiveKernelsPPL 0.2.103, both C++ entries support
+`v[i] .~ Normal.(mu[i], sd[i])`. Julia's broadcast rules apply separately at
+each index. For example, a scalar scale applies to every entry of a matrix.
+A `1 × 2` mean and a `3 × 1` scale give a `3 × 2` draw. If the two shapes
+are incompatible at any index, the data entry returns status 1.
+
+## A correlation factor per index
+
+From ReactiveKernelsPPL 0.2.105, each cell can draw a Cholesky factor of
+a correlation matrix. Here `y[i]` measures the correlation between the
+first two variables with Gaussian noise.
+
+```@example cppcells
+model = @rkppl begin
+    @plate for i in eachindex(y)
+        L[i] ~ LKJCholesky(K, eta)
+    end
+    y .~ Normal.(getindex.(L, 2, 1), 0.5)
+end
+bound = model(; K = 3, eta = 2.0) | (; y = [0.1, 0.6])
+built = build_kernel(bound)
+data = cpp_source(built, bound; want = :data, name = :prepare)
+sampler = cpp_source(built, bound; want = :sampler, name = :log_density)
+print(cpp_header(data), cpp_header(sampler))
+```
+
+The default factor is lower triangular. To draw an upper triangular factor,
+use `U[i] ~ LKJCholesky(K, eta, 'U')` and read `U[i][1, 2]` instead.
+Each factor uses `K * (K - 1) ÷ 2` unconstrained coordinates. The two
+factors above use six in total.
 
 ## An observation inside its plate
 
-From the same version, `y[i] ~ …` can be observed inside a plate over its own
+From ReactiveKernelsPPL 0.2.80, `y[i] ~ …` can be observed inside a plate over its own
 indices, `eachindex(y)` or `axes(y, 1)`:
 
 ```@example cppcells
@@ -92,11 +119,7 @@ and `logjac` are `@kernel` graphs. Calling a Julia callback instead raises a
 `ContractValidationError` naming the latent. `jax_source` can translate those
 callbacks.
 
-With ReactiveKernels 0.2.139, the version this package pins, C++ entries
-do not yet support:
-
-- multivariate slices (`eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)`), in a
-  plate or not: the sampler calls slice helpers of this package that have no
-  C++ translation;
-- a cell `LKJCholesky`: the sampler reads its triangle, `'L'` or `'U'`, from
-  an array of `Char`, which has no C++ translation.
+With ReactiveKernels 0.2.139, the C++ sampler cannot yet translate the
+helpers for multivariate slices such as
+`eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)`. This applies both inside
+and outside a plate.

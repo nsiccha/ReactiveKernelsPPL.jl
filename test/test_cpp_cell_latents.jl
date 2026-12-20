@@ -96,14 +96,36 @@ const DOTTED = @rkppl begin
     y .~ Normal.(s, 1)
 end
 # A matrix per index, column-major, with a shared scale. Its dimensions are
-# its argument's axes; arguments broadcast together per index need RK's
-# `broadcast_shape` (snag `cpp-source-axes-26eb8124`).
+# its argument's axes.
 const MATRICES = @rkppl begin
     @plate for i in eachindex(A)
         M[i] .~ Normal.(A[i], 0.5)
         s[i] = sum(M[i])
     end
     y .~ Normal.(s, 1)
+end
+# Arguments broadcast together at each index: two arrays, whose axes combine by
+# `Base.Broadcast.broadcast_shape`, and an array beside a number, whose axes
+# are `()` (snag `cpp-source-axes-26eb8124`).
+const BROADCAST = @rkppl begin
+    @plate for i in eachindex(mu)
+        v[i] .~ Normal.(mu[i], sd[i])
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+# A correlation factor per index.
+const CORRELATION = @rkppl begin
+    @plate for i in eachindex(y)
+        L[i] ~ LKJCholesky(K, eta)
+    end
+    y .~ Normal.(getindex.(L, 2, 1), 0.5)
+end
+const UPPER_CORRELATION = @rkppl begin
+    @plate for i in eachindex(y)
+        U[i] ~ LKJCholesky(K, eta, 'U')
+    end
+    y .~ Normal.(getindex.(U, 1, 2), 0.5)
 end
 # A positive family: the packed coordinates are logarithms.
 const POSITIVE = @rkppl begin
@@ -146,6 +168,8 @@ end
 # Data sets of each program: other numbers of indices, other lengths, a
 # simplex of length 1 (no coordinates) and a plate of no indices.
 ys(m) = [0.1 + 0.5 * (k - 1) / max(m - 1, 1) for k in 1:m]
+const CORRELATION_INPUTS = [(; K = 3, eta = 2.0, m = 2), (; K = 2, eta = 1.0, m = 4),
+                            (; K = 3, eta = 2.0, m = 0)]
 const CASES = (
     (:symmetric, SYMMETRIC, [(; n = 3, a = 1.5, m = 2), (; n = 4, a = 0.7, m = 5),
                              (; n = 1, a = 2.0, m = 3), (; n = 3, a = 1.5, m = 0)]),
@@ -153,6 +177,8 @@ const CASES = (
     (:ragged, RAGGED, [(; alpha = [[0.8, 1.5, 2.0], [1.0, 2.0]], m = 2),
                        (; alpha = [[2.0], [1.0, 1.0, 1.0, 1.0], [0.5, 0.5]], m = 3)]),
     (:owned, OWNED, [(; n = 3, a = 1.5, m = 2), (; n = 5, a = 0.9, m = 4)]),
+    (:correlation, CORRELATION, CORRELATION_INPUTS),
+    (:upper_correlation, UPPER_CORRELATION, CORRELATION_INPUTS),
 )
 # Of the dotted latents and the response inside its plate: ragged lengths, an
 # index with an empty array and a plate of no indices.
@@ -162,6 +188,16 @@ const DOTTED_CASES = (
                        (; mu = Vector{Float64}[], m = 0)]),
     (:matrices, MATRICES, [(; A = [[1.0 2.0; 3.0 4.0], [5.0 6.0 7.0]], m = 2),
                            (; A = [reshape([0.1, 0.2, 0.3], 3, 1)], m = 1)]),
+    (:broadcast_vectors, BROADCAST,
+        [(; mu = [[0.1, 0.2], [0.3]], sd = [[1.0, 2.0], [0.5]], m = 2),
+         (; mu = [[0.5], [0.1, -0.2], Float64[]], sd = [[1.0, 0.4, 2.0], [0.7], [0.3]], m = 3),
+         (; mu = Vector{Float64}[], sd = Vector{Float64}[], m = 0)]),
+    (:broadcast_matrices, BROADCAST,
+        [(; mu = [[1.0 2.0; 3.0 4.0], [5.0 6.0 7.0]], sd = [fill(0.5, 2, 2), fill(2.0, 1, 3)], m = 2),
+         (; mu = [[1.0 2.0]], sd = [reshape([0.5, 1.0, 1.5], 3, 1)], m = 1)]),
+    (:broadcast_number, BROADCAST,
+        [(; mu = [[1.0 2.0; 3.0 4.0], [5.0 6.0 7.0]], sd = [1.0, 0.5], m = 2),
+         (; mu = [reshape([0.1, 0.2, 0.3], 3, 1)], sd = [2.0], m = 1)]),
     (:positive, POSITIVE, [(; mu = [[1.0, 2.0], [0.5]], m = 2), (; mu = [[3.0, 1.0, 0.2]], m = 1)]),
     (:sized, SIZED, [(; n = [2, 0, 3], m = 3), (; n = [1], m = 1), (; n = Int[], m = 0)]),
     (:inplate, INPLATE, [(; n = 3, a = 1.5, m = 3), (; n = 2, a = 0.8, m = 5),
@@ -310,14 +346,44 @@ end
 
 @testset "C++ entries of joint cell latents" begin
     for (label, model, datasets) in CASES
-        check_entries(label, model, datasets)
+        @testset "$label" check_entries(label, model, datasets)
     end
 end
 
 @testset "C++ entries of dotted cell latents and of a response inside its plate" begin
     for (label, model, datasets) in DOTTED_CASES
-        check_entries(label, model, datasets)
+        @testset "$label" check_entries(label, model, datasets)
     end
+end
+
+# The portable entry reports an invalid shape as status 1. Call the same
+# compiled function on valid data first, keeping the input record in ABI order.
+function check_shape_error(good, invalid)
+    source = cpp_source(build_kernel(good), good; want = :data, name = :check_data)
+    COMPILER === nothing && (@test_skip "a C++17 compiler is needed to call the data entry"; return)
+    mktempdir() do dir
+        handle = compile(dir, "check", [source])
+        try
+            full, raw = entry_data(good), entry_data(good; derived = false)
+            prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
+            entry = Libdl.dlsym(handle, :check_data)
+            for (data, status) in ((raw, 0), (merge(raw, invalid), 1))
+                inputs, keep = record(values(data))
+                outs, buffers = outputs(prepared)
+                @test GC.@preserve keep buffers call(entry, inputs, outs) == status
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "C++ data entry: per-index arguments that do not broadcast" begin
+    # Lengths 2 and 3 have no common broadcast shape at the first index.
+    bad = (; mu = [[0.1, 0.2], [0.3]], sd = [[1.0, 2.0, 3.0], [0.5]], m = 2)
+    @test_throws ContractValidationError build_kernel(binding_of(BROADCAST, bad))
+    good = binding_of(BROADCAST, (; mu = bad.mu, sd = [[1.0, 2.0], [0.5]], m = 2))
+    check_shape_error(good, (; sd = bad.sd))
 end
 
 @testset "C++ joint cell latents: the checks native binding makes" begin
@@ -325,23 +391,7 @@ end
     # argument error, status 1.
     @test_throws Exception build_kernel(binding_of(SYMMETRIC, (; n = -1, a = 1.5, m = 2)))
     good = binding_of(SYMMETRIC, (; n = 3, a = 1.5, m = 2))
-    source = cpp_source(build_kernel(good), good; want = :data, name = :negative_data)
-    if COMPILER === nothing
-        @test_skip "a C++17 compiler is needed to call the data entry"
-    else
-        mktempdir() do dir
-            handle = compile(dir, "negative", [source])
-            try
-                full, raw = entry_data(good), entry_data(good; derived = false)
-                prepared = Tuple(full[k] for k in keys(full) if !haskey(raw, k))
-                inputs, keep = record((1.5, -1, ys(2)))
-                outs, buffers = outputs(prepared)
-                @test GC.@preserve keep buffers call(Libdl.dlsym(handle, :negative_data), inputs, outs) == 1
-            finally
-                Libdl.dlclose(handle)
-            end
-        end
-    end
+    check_shape_error(good, (; n = -1))
 end
 
 @testset "C++ joint cell latents: Julia callback endpoints are refused" begin

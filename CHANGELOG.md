@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.105
+
+`cpp_source` now emits data and sampler entries for a plate that draws
+one correlation factor per index with `L[i] ~ LKJCholesky(K, eta)`.
+The sampler keeps the triangle marker (`'L'` or `'U'`) in the density
+call, so it no longer needs a column of characters.
+
 ## 0.2.104
 
 When a prediction omits an observation `y`, `bind_data` now infers its rows
