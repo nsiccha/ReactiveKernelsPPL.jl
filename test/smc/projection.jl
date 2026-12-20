@@ -1,5 +1,6 @@
 include("projection_fixture.jl")
 using .SMCProjectionFixture
+include("../stored_bytes.jl")
 using ReactiveKernels, ReactiveKernelsPPL, Random, Test, Serialization
 const P=SMCProjectionFixture
 const F=P.F
@@ -53,7 +54,7 @@ end
         R._smc_parameter_projection(f.built.layout,(:theta,:sigma))
     end
     @test F.EXT._same(projections[1].record,projections[2].record)
-    @test Base.summarysize(projections[1].record)==Base.summarysize(projections[2].record)
+    @test stored_bytes(projections[1].record)==stored_bytes(projections[2].record)
     records=map((8,4096)) do n
         data=(;x=fill(3.0,n),y=[0.2])
         plan=bind_data(lower_rkppl(quote
@@ -71,8 +72,8 @@ end
         projected.record
     end
     @test F.EXT._same(records[1],records[2])
-    @test Base.summarysize(records[1])==Base.summarysize(records[2])
-    @info "Static geometry after history projection" old_lengths=(8,4096) retained_bytes=Base.summarysize(projections[1].record) bound_geometry_bytes=Base.summarysize(records[1])
+    @test stored_bytes(records[1])==stored_bytes(records[2])
+    @info "Static geometry after history projection" old_lengths=(8,4096) retained_bytes=stored_bytes(projections[1].record) bound_geometry_bytes=stored_bytes(records[1])
 end
 
 module PortableBounds
