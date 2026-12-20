@@ -1416,6 +1416,19 @@ function _range_position_check(label, ex, i, last::Int)
     return true
 end
 
+# One literal range read of a value: `z[4:10]`.
+_is_range_read(ex) = Meta.isexpr(ex, :ref, 2) && _is_range_position(ex.args[2])
+
+# A literal range of a bound array reads positions the array has. An absent
+# observation has none to check.
+function _check_data_range_ref(ex::Expr, plan::StructuralPlan, label)
+    _is_range_read(ex) && ex.args[1] isa Symbol || return nothing
+    col = get(plan.columns, ex.args[1], nothing)
+    col isa AbstractArray && !(col isa _Absent) &&
+        _range_position_check(label, ex, ex.args[2], length(col))
+    return nothing
+end
+
 # A per-observation index: a column name (data or derived), including a
 # definition computed from data only (`i = positions(g)`), which binding
 # evaluates into a column, or an integer-array column/gather (`z`, `z[g]`,

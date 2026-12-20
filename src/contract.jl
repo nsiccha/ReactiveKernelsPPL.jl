@@ -4603,7 +4603,10 @@ function _collect_model_value_ref!(refs, ex::Expr, plan, label, bound::Bool)
     length(ex.args) == 2 && _check_gather_index(ex, plan, label, false)
     _collect_array_ref!(refs, ex, plan, label, bound;
         allow_gather=false) && return nothing
-    bound && _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
+    bound && _data_check(plan) do plan
+        _check_plate_range_ref!(ex, plan, label)
+        _check_data_range_ref(ex, plan, label)
+    end
     obj = ex.args[1]
     if obj isa Symbol && _is_derived(plan, obj)
         # A gather reads its gathered value whole, as a module call's
@@ -5057,11 +5060,16 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
         allow_gather = true) && return nothing
     if head === :ref && length(ex.args) == 2
         # Gather (`cum[c]`): a whole model-level value indexed by a
-        # row-varying integer column keeps n_obs.
+        # row-varying integer column keeps n_obs. A literal range (`z[4:10]`)
+        # reads positions, as in an assignment: it names nothing.
         _check_gather_index(ex, plan, label, bound)
-        bound && _data_check(plan -> _check_plate_range_ref!(ex, plan, label), plan)
+        bound && _data_check(plan) do plan
+            _check_plate_range_ref!(ex, plan, label)
+            _check_data_range_ref(ex, plan, label)
+        end
         _collect_opaque_refs!(refs, ex.args[1], plan, label, bound)
-        _collect_vector_refs!(refs, ex.args[2], plan, label, bound)
+        _is_range_position(ex.args[2]) ||
+            _collect_vector_refs!(refs, ex.args[2], plan, label, bound)
         return nothing
     end
     head === :ref && return _fail(label, "indexing changes length — " *
@@ -5225,7 +5233,7 @@ function _is_vector_valued(ex, plan::StructuralPlan)
     ex isa Expr || return false
     head = ex.head
     head === :ref && length(ex.args) == 2 &&
-        return _literal_row_range(ex.args[2]) || _is_vector_valued(ex.args[2], plan)
+        return _is_range_position(ex.args[2]) || _is_vector_valued(ex.args[2], plan)
     if head === :call
         isempty(ex.args) && return false
         _is_matrix_math(ex, plan) && return true
@@ -9293,10 +9301,12 @@ function _split_data_definitions(plan::StructuralPlan, raw::Set{Symbol})
             rewritten[name] = ex
             for stmt in stmts
                 tmp, rhs = stmt.args
-                # Naming a broadcast inside a column must preserve its row
-                # axis. Whole-value calls and scalar broadcasts stay assignments.
+                # Naming a broadcast or a literal range inside a column must
+                # preserve its row axis. Whole-value calls and scalar broadcasts
+                # stay assignments.
                 if d isa VectorAssignmentSpec &&
-                        (_is_dotted_call(rhs) || _is_dotted_operator_call(rhs)) &&
+                        (_is_dotted_call(rhs) || _is_dotted_operator_call(rhs) ||
+                            _is_range_read(rhs)) &&
                         _is_vector_valued(rhs, unbound)
                     push!(added_derived, VectorAssignmentSpec(tmp, rhs, d.label))
                 else
@@ -9758,10 +9768,17 @@ function _uncached_module_data_names(plan::StructuralPlan, raw::AbstractSet{Symb
     union!(required, axes)
     # A data-only plate column binds only for a bind-time slot (weights, a
     # scale, nu or zi, a dimension or index); otherwise preparation folds it.
+    # A literal range of data binds whoever names it: the `:` of `w = z[4:10]`
+    # resolved to a call, that of a law's own `z[4:10]` did not. One of an
+    # observation (`y[2:end]`) stays in the program: a binding may leave the
+    # observation absent, with no value to slice.
+    observed = union(resps, plan.conditioned)
+    data_range(ex) = _is_range_read(ex) && ex.args[1] isa Symbol &&
+        !haskey(nodes, ex.args[1]) && ex.args[1] ∉ observed
     names = Set{Symbol}(nm for (nm, ex) in nodes
         if nm ∉ resps && !_constructed_endpoint_call(ex) &&
             ((_contains_module_call(ex) && !_is_plate_column_expr(ex)) ||
-             nm in required) && dataonly(nm, Set{Symbol}()))
+             data_range(ex) || nm in required) && dataonly(nm, Set{Symbol}()))
     bind_only || return names
     onlydata = union(raw, Set{Symbol}(nm for nm in keys(nodes)
         if dataonly(nm, Set{Symbol}())))
