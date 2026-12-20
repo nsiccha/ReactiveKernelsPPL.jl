@@ -993,12 +993,10 @@ depend on the values of bound numbers: another binding of the same build
 reuses the compiled density and gradient, and each query still owns its
 buffers.
 
-A program that factors a sampled covariance (`MvNormal` with a computed
-covariance, such as a Gaussian process) keeps a non-allocating density but
-differentiates the ordinary program, and its gradient allocates what the
-ordinary gradient does. With every array of that density reused, reverse mode
-must tape them, because it cannot prove one buffer disjoint from another:
-the gradient took 1.4 to 3 times the ordinary one.
+For a computed `MvNormal` covariance or `MvTDist` scale matrix, the
+non-allocating density and its gradient each reuse their own Cholesky
+factor and solve buffers. Reverse mode may still save intermediate values
+for the backward pass.
 """
 function prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real};
         backend, on_error = nothing, retain::Tuple = (), warm::Bool = false,
@@ -1036,11 +1034,10 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
     backend === nothing && _check_density_only(retain, warm, native_forward_batch)
     discrete = _query_integer_state(plan, layout, discrete)
     exemplar = (u, _discrete_args(discrete)...)
-    # `:auto` takes the non-allocating program wherever the checks below would
-    # (`_sampler_selects_nonallocating`), and ReactiveKernels then prepares no
-    # more of the ordinary program than that decision needs: nothing runs it.
+    # Let ReactiveKernels select the reusable program before compiling an
+    # ordinary one that neither the density nor its gradient would run.
     selection = choice === :auto && nonallocating ?
-        ReactiveKernels._NonallocatingSelection(_sampler_selects_nonallocating) : nothing
+        ReactiveKernels._NonallocatingSelection(ReactiveKernels._nonallocating_plan_supported) : nothing
     if backend === nothing
         return Treebars.@progress_scope progress begin
             Treebars.@progress "prepare the density program"
@@ -1105,32 +1102,20 @@ function _sampler_programs(built, plan, exemplar, discrete, selection, choice,
     choice === :auto && nonallocating && (nonallocating =
         ReactiveKernels._nonallocating_plan_supported(kern.plan) &&
         !ReactiveKernels._runs_batched_plates(kern))
-    # A factored sampled covariance differentiates the ordinary program.
-    ordinary_gradient = nonallocating && isempty(wants) && _factors_covariance(kern)
     # Read from the programs as prepared: a non-allocating kernel and the
     # gradient run the same operations.
     may_fail = _numerical_failure_possible(kern, gradient_kernel)
     if nonallocating
-        density_kernel = Base.invokelatest(ReactiveKernels.prepare_nonallocating, kern, exemplar...)
-        ordinary_gradient || (gradient_kernel = isempty(wants) ? density_kernel :
-            Base.invokelatest(ReactiveKernels.prepare_nonallocating, gradient_kernel, exemplar...))
-        kern = density_kernel
+        kern = Base.invokelatest(ReactiveKernels.prepare_nonallocating, kern, exemplar...)
+        gradient_kernel = isempty(wants) ? kern :
+            Base.invokelatest(ReactiveKernels.prepare_nonallocating, gradient_kernel, exemplar...)
+        return kern, gradient_kernel, may_fail, (; retain = wants)
     end
-    # The non-allocating `prepare_ad` method takes no forward-batching keyword.
     u = first(exemplar)
-    forward = nonallocating && !ordinary_gradient ? (;) :
-        (; native_forward_batch = native_forward_batch && discrete === nothing &&
-        isempty(wants) && ReactiveKernels._native_forward_batch_eligible(
-            backend, gradient_kernel, u))
-    return kern, gradient_kernel, may_fail, (; retain = wants, forward...)
+    forward = native_forward_batch && discrete === nothing && isempty(wants) &&
+        ReactiveKernels._native_forward_batch_eligible(backend, gradient_kernel, u)
+    return kern, gradient_kernel, may_fail, (; retain = wants, native_forward_batch = forward)
 end
-
-# The residual plans whose sampler `:auto` prepares non-allocating, given that
-# their ordinary program runs no plate as matrix products: a plan a
-# non-allocating kernel takes, which factors no sampled covariance (whose
-# gradient differentiates the ordinary program).
-_sampler_selects_nonallocating(p::ReactiveKernels.Plan) =
-    ReactiveKernels._nonallocating_plan_supported(p) && !_factors_covariance(p)
 
 # `nonallocating = :auto` (decision `0nxki1e`): the non-allocating sampler
 # wherever it applies, the ordinary one where the request needs it.
@@ -1143,19 +1128,6 @@ function _sampler_nonallocating(choice::Symbol, backend, retain::Tuple,
     isempty(retain) && !forward_batch &&
         (backend === nothing || ReactiveKernels._nonallocating_ad_default(backend))
 end
-
-# Whether a program factors a covariance: a recipe, in any plate or scan body,
-# calls the `MvNormal` or `MvTDist` slices density, whose `@traceable` body
-# calls `_covariance_cholesky`. `prepare_sampler` keeps its gradient on the ordinary
-# program under `nonallocating = true` (decision `0tqz3lo`): the covariance, its
-# factor and its solved margins would otherwise all sit in reused buffers that
-# reverse mode tapes, as `Enzyme.API.printperf!` reports.
-_source_mentions(ex, name::Symbol) = ex === name ||
-    (ex isa Expr && any(a -> _source_mentions(a, name), ex.args))
-_factors_covariance(kernel) = any(entry ->
-        _source_mentions(entry.recipe.source, :_mvnormal_slices_logpdf) ||
-        _source_mentions(entry.recipe.source, :_mvt_slices_logpdf),
-    ReactiveKernels.recipe_inventory(kernel))
 
 # The WANT nodes for retained presets. The sampler density is the gradient's
 # own value, so it is not a retained output.

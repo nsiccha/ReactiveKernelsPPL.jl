@@ -326,19 +326,43 @@ end
             q = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
                 warm = true, nonallocating = true)
             @test Base.invokelatest(_na_density_bytes, q.kernel, u) == 0
-            bytes = Base.invokelatest(_na_gradient_bytes, q, zeros(length(u)), u)
-            if label == "Gaussian process"
-                # A factored sampled covariance differentiates the ordinary
-                # program (decision `0tqz3lo`), so its gradient allocates what
-                # the ordinary gradient does, and no more.
-                ordinary = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
-                    warm = true, nonallocating = false)
-                @test 0 < bytes <= Base.invokelatest(_na_gradient_bytes, ordinary,
-                    zeros(length(u)), u)
-            else
-                @test bytes == 0
-            end
+            @test Base.invokelatest(_na_gradient_bytes, q, zeros(length(u)), u) == 0
         end
+    end
+end
+
+# Check the selected gradient separately. The density already reused the
+# covariance, factor and solve when the gradient still made fresh arrays.
+function _na_covariance_calls(q, ordinary, u, v)
+    worker = deepcopy(q)
+    g, h = similar(u), similar(u)
+    @test q.kernel isa NonAllocatingKernel
+    @test q.ad.kernel isa NonAllocatingKernel
+    @test q.kernel.caches !== worker.kernel.caches
+    for (x, y) in ((u, v), (v, u), (u, v), (v, u))
+        value, returned = sampler_value_and_gradient!(q, g, x)
+        other, copied = sampler_value_and_gradient!(worker, h, y)
+        @test returned === g && copied === h
+        for (sampler, point, lp, grad) in ((q, x, value, g), (worker, y, other, h))
+            expected, reference = sampler_value_and_gradient!(ordinary, similar(u), point)
+            @test lp ≈ expected rtol = 1e-12
+            @test sampler(point) ≈ expected rtol = 1e-12
+            @test grad ≈ reference rtol = 1e-10 atol = 1e-12
+            @test (@allocated sampler_value_and_gradient!(sampler, grad, point)) == 0
+            @test (@allocations sampler_value_and_gradient!(sampler, grad, point)) == 0
+        end
+    end
+end
+
+@testset "sampled covariance gradients reuse storage on each worker" begin
+    plan = _na_process(; D = [0.0 1.0; 1.0 0.0], n = 2) | (; r = [0.12, 0.8])
+    built = build_kernel(plan)
+    u = zeros(built.layout.total)
+    ordinary = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
+        nonallocating = false)
+    for nonallocating in (:auto, true)
+        q = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND, nonallocating)
+        Base.invokelatest(_na_covariance_calls, q, ordinary, u, u .+ 0.1)
     end
 end
 
