@@ -61,6 +61,17 @@ const SCOPED = @rkppl begin
     g ~ effect(mu, 1.5)
 end
 
+const STANDARD = @rkppl begin
+    z[1:n, 1:2] .~ Normal.(0, 1)
+end
+@rkppl standard_rows(rows) = begin
+    z[1:rows, 1:2] .~ Normal.(0, 1)
+    return z
+end
+const SCOPED_STANDARD = @rkppl begin
+    g ~ standard_rows(n)
+end
+
 # `eachrow` blocks of multivariate normal rows (todo
 # `ReactiveKernelsPPL:keyed-generated/todos/2026-12-18T01-40-37-758-1r95yuy`).
 const ROWS = @rkppl begin
@@ -268,6 +279,91 @@ end
         (:theta_new, :yrep, :ynew, :z, :shift, :grid, :spread, :flag)
 end
 
+@testset "a keyed kernel takes prepared data and returns selected values in query order" begin
+    fit = keyed_fit()
+    q = prepare_generated(fit, (:shift, :yrep); keyed = true)
+    k, s, d = entry_kernel(q), entry_signature(q), entry_data(q)
+    @test keys(s.data) == keys(d)
+    @test length(d) > length(entry_data(q; derived = false))
+    @test keys(s.keys) == Tuple(first.(keyed_sites(q))) == (:theta_new, :yrep, :z)
+    @test keys(s.inputs) == Tuple(k.have_names) ==
+        (:unconstrained, values(s.data)..., values(s.keys)..., s.position)
+    @test values(s.outputs) == Tuple(k.want_names)
+    u = randn(Xoshiro(7), length(coordinate_names(build_kernel(fit).layout)))
+    stream = (; theta_new = 5, yrep = [21, 22, 23], z = 6)
+    args = (u, values(d)..., values(stream)..., 9)
+    @test values(s.inputs) == map(typeof, args)
+    expected = q(u, stream, 9)
+    @test keys(s.outputs) == keys(expected) == (:yrep, :shift)
+    @test Tuple(prepare(k)(args...)) == values(expected)
+end
+
+# The fitted factor belongs to the caller. Only the standard draws come from
+# the keyed graph. Build the parent by binding the actual returned KernelSpec.
+function keyed_effects(q)
+    draw = entry_kernel(q)
+    KernelSpec(:(effects(u::Vector{Float64}, n::Int64, key::Int64, position::Int64,
+                        factor::Matrix{Float64}) = begin
+        z = draw(u, n, key, position)
+        b = z * transpose(factor)
+        return b
+    end); mod = @__MODULE__, bindings = (; draw))
+end
+
+@testset "one composed keyed entry for changing row counts, keys and positions" begin
+    site = Symbol("g.z")
+    flat = prepare_generated(KeyedFixtures.STANDARD(; n = 3), (:z,); keyed = true)
+    scoped(n) = prepare_generated(KeyedFixtures.SCOPED_STANDARD(; n), (site,); keyed = true)
+    q3, q5 = scoped(3), scoped(5)
+    for (q, name) in ((flat, :z), (q3, site))
+        k, s = entry_kernel(q), entry_signature(q)
+        @test k isa KernelSpec
+        @test keys(s.inputs) == Tuple(k.have_names) ==
+            (:unconstrained, s.data.n, s.keys[name], s.position)
+        @test values(s.inputs) == (Vector{Float64}, Int64, Int64, Int64)
+        @test isempty(s.retained)
+        @test keys(s.outputs) == (name,)
+        @test s.outputs[name] == only(k.want_names)
+        @test prepare(k)(Float64[], 3, 11, 7) == flat(Float64[], (; z = 11), 7).z
+        @test !isempty(cpp_entry(k; types = s.inputs, name = :draw).source)
+    end
+    @test entry_signature(q3) == entry_signature(q5)
+    parent = keyed_effects(q3)
+    native = prepare(parent)
+    source = cpp_entry(parent; name = :effects).source
+    @test source == cpp_entry(keyed_effects(q5); name = :effects).source
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the composed keyed entry"
+    else
+        eigen = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
+        isempty(eigen) && (eigen = joinpath(Eigen_jll.artifact_dir, "include", "eigen3"))
+        mktempdir() do dir
+            file, library = joinpath(dir, "effects.cpp"), joinpath(dir, "effects." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -ffp-contract=off -isystem $eigen $file -o $library`)
+            Libdl.dlopen(library) do handle
+                entry = Libdl.dlsym(handle, :effects)
+                u = Float64[]
+                for q in (q3, q5), (key, pos) in ((11, 7), (-5, 7), (-5, 1_000_003))
+                    n = entry_data(q).n
+                    F = key == 11 ? [1.5 0.0; -0.3 0.8] : [0.7 0.0; 0.2 1.1]
+                    expected = q(u, Dict(site => key), pos).g.z * transpose(F)
+                    @test native(u, n, key, pos, F) ≈ expected
+                    out = fill(NaN, n, 2)
+                    GC.@preserve u F out begin
+                        inputs = Ref((pointer(u), Int64(0), n, key, pos, pointer(F), Int64(2), Int64(2)))
+                        outputs = Ref((pointer(out), Int64(length(out)), Int64(-1), Int64(-1)))
+                        @test ccall(entry, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs) == 0
+                        @test outputs[][3:4] == size(expected) == (n, 2)
+                    end
+                    @test out ≈ expected atol = 1e-12
+                end
+            end
+        end
+    end
+end
+
 @testset "the keyed query's C++ entry agrees with native Julia" begin
     fit = keyed_fit()
     built = build_kernel(fit)
@@ -387,6 +483,25 @@ const ROW_F = [2.0 0.0; -0.9 1.2]
 const ROW_FITTED = [1.25 -2.0; 0.7 1.5; 101.0 102.0]
 row_stream(key, position, k) = random_normals(random_fold(key, position), 0, k)
 const RR = ReactiveKernelsPPL.RetainedRows
+
+@testset "a keyed kernel takes retained row inputs after the keys" begin
+    for (model, weights) in ((KeyedFixtures.ROWS(; n = 3, mu = ROW_MU, F = ROW_F), nothing),
+                             (KeyedFixtures.STUDENT_ROWS(; n = 3, mu = ROW_MU, F = ROW_F,
+                                                        nu = 5.0), [0.5, 2.0, 1.3]))
+        q = prepare_generated(model, (:B,); keyed = true, retained = (:B,))
+        s = entry_signature(q)
+        @test keys(s.inputs) ==
+            (:unconstrained, values(s.data)..., s.keys.B, s.retained.B..., s.position)
+        stream = Int64[11, 12, 13]
+        kept = RR(ROW_FITTED, [2, missing, 1], [1]; weights)
+        expected = q(Float64[], (; B = stream), 5; retained = (; B = kept)).B
+        extra = weights === nothing ? () : (weights,)
+        args = (Float64[], values(entry_data(q))..., stream, ROW_FITTED,
+                Int64[2, 0, 1], Int64[1], extra..., 5)
+        @test values(s.inputs) == map(typeof, args)
+        @test prepare(entry_kernel(q))(args...) ≈ expected
+    end
+end
 
 @testset "keyed eachrow rows: whole rows and the conditional law of retained columns" begin
     mu, F, S = ROW_MU, ROW_F, ROW_F * ROW_F'

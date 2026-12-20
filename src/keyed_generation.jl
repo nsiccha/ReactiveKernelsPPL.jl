@@ -709,7 +709,7 @@ function (q::_KeyedDrawQuery)(u::AbstractVector{<:Real}, keys, position::Integer
     return _keyed_result(q, values)
 end
 
-# ── C++ ────────────────────────────────────────────────────────────────
+# ── Entry kernel and C++ ──────────────────────────────────────────────
 # A keyed query's entry is the cut of its program at the keys and the
 # position (`have`): it takes `unconstrained`, the data and what the data
 # entry prepares, then the keys in `keyed_sites` order, each retaining site's
@@ -717,6 +717,59 @@ end
 
 _keyed_wants(q::_KeyedDrawQuery) =
     NamedTuple{Tuple(_keyed_port("", _draw_site_name(q.paths, n)) for n in q.want)}(q.want)
+
+"""
+    entry_kernel(q) -> KernelSpec
+
+The graph for one draw of a keyed generated query (`prepare_generated` with
+`keyed = true`). Call it from a kernel or with `prepare`. Pass the packed
+unconstrained vector, each value of `entry_data(q)` separately in order,
+the keys in [`keyed_sites`](@ref) order, any retained row inputs and the
+absolute draw position. These are the arguments of `cpp_entry(q)` in Julia.
+One selection returns its value directly. Several return their values in
+the query's output order, with no submodel nesting.
+
+For `z[1:n, 1:2] .~ Normal.(0, 1)` alone, call the kernel as
+`k(u, n, key, position)`. See [`entry_signature`](@ref) for the port names
+and input types, including for dotted sites.
+"""
+entry_kernel(q::_KeyedDrawQuery) =
+    _entry_kernel(q.built, q.plan, _keyed_wants(q), _keyed_have(q), nothing)
+
+"""
+    entry_signature(q) -> NamedTuple
+
+The ordered ports of [`entry_kernel`](@ref) for one keyed draw. `inputs`
+maps input ports to Julia types, starting with `unconstrained`. Pass it as
+`types` to `cpp_entry` on the kernel. The other fields identify the ports
+without requiring a caller to construct their names:
+
+- `data` maps each field of `entry_data(q)` to its input port.
+- `keys` maps each authored site in `keyed_sites(q)` to its key port.
+- `retained` maps each retaining site to a tuple of input ports for its
+  values, row map (0 for a new row), columns and, for Student-t rows, weights.
+- `position` names the final input, the absolute draw position.
+- `outputs` maps the selected authored names to result ports in order.
+
+For a submodel site use its full name, e.g. `s.keys[Symbol("g.z")]` for
+`s = entry_signature(q)`.
+"""
+function entry_signature(q::_KeyedDrawQuery)
+    ReactiveKernels._translate_in_latest_world(NamedTuple) do
+        built, split, inputs = _entry_split(q.built, q.plan, "entry_signature")
+        want = _keyed_wants(q)
+        given = _entry_given(split.varying, inputs, split.prepared, want, _keyed_have(q))
+        _, have, wants, p = _entry_selection(q.plan, split, inputs, want, given)
+        types = _entry_input_types(built, q.plan, split, have, given, p)
+        (; inputs = NamedTuple{have}(Tuple(types)),
+           data = (; _entry_fields(inputs, have, given)...),
+           keys = (; (s.site => s.port for s in q.sites)...),
+           retained = (; (s.site => _keyed_retained_ports(s) for s in q.sites if s.retained)...),
+           position = _KEYED_POSITION,
+           outputs = (; (_draw_site_name(q.paths, n) => port
+                         for (n, (port, _)) in zip(q.want, wants))...))
+    end
+end
 
 ReactiveKernels.cpp_source(q::_KeyedDrawQuery; name = :generated, runtime = :portable) =
     ReactiveKernels.cpp_source(q.built, q.plan; want = _keyed_wants(q), name, runtime,

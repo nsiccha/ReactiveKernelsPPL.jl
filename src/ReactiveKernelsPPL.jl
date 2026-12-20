@@ -79,7 +79,7 @@ export supports_term
 export block_name
 export build_kernel, kernel_expr, KernelBuildCache
 export jax_source
-export entry_data, entry_kernel
+export entry_data, entry_kernel, entry_signature
 export model_view, RKPPLModelView
 export DesignShape, DesignBlock, design_shape, coefficient_priors
 export LayoutTable, LayoutEntry, assign_layout, coordinate_names, coordinate_identities,
