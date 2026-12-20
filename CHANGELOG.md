@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.94
+
+`resume_smc` now accepts a copied or serialized checkpoint when the rebuilt
+model captures the same child kernels through `RKPPLModel` bindings. Batch
+and window targets compare the children's generated programs. Previously
+even a copy of the original checkpoint failed with "SMC checkpoint
+target/model/binding differs".
+
 ## 0.2.93
 
 `marginalize` sums out an integer array that a count response reads one element

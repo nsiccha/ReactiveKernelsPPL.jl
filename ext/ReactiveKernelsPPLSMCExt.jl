@@ -104,6 +104,28 @@ _entry(e) = (e.kind, e.predictor, e.name, e.labels, e.offset, e.size,
     e.transform, e.lo, e.hi, e.dims, map(_entry, e.scan_blocks), PPL._smc_sampling_id(e.sampling))
 _layout(layout) = (layout.total, map(_entry, layout.entries), layout.name_paths)
 
+# A build records each spliced child's kernel_revision so a query cannot
+# reuse a graph after an edit. That token identifies a live object and even
+# deepcopy changes it. For replay, use it only to locate the child in the
+# checked binding. Record the program at its default call boundary once per
+# child. External bindings remain covered by the caller's IDs and scores.
+function _smc_program(program, binding)
+    src = binding.draw_source
+    (src === nothing || isempty(src.bindings)) && return program
+    children = Dict(kernel_revision(k) => k for k in values(src.bindings) if k isa KernelSpec)
+    isempty(children) && return program
+    programs = IdDict{KernelSpec,Expr}()
+    function snapshot(x)
+        x isa Expr && return PPL._map_expr_args(snapshot, x)
+        child = get(children, x, nothing)
+        child === nothing && return x
+        get!(programs, child) do
+            PPL._program_identity(code_expr(child))
+        end
+    end
+    return snapshot(program)
+end
+
 _frame(target::AbstractSMCTarget) =
     (; model_id=target.signature.model_id, layout=target.signature.layout)
 _frame(target::Union{SMCTarget,SMCWindowTarget}) =
@@ -129,7 +151,7 @@ function PPL.prepare_smc(built, binding::StructuralPlan, u0::AbstractVector;
     binding = PPL._fixed_integer_query(binding, PPL.assign_layout(binding), discrete)
     query = prepare_sampler(built, binding, u0; backend, kwargs...)
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
-        program=built.program, layout=_layout(query.layout)))
+        program=_smc_program(built.program, binding), layout=_layout(query.layout)))
     return SMCTarget(query, backend, signature)
 end
 
@@ -191,7 +213,7 @@ function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVect
     carried = carry_smc(SMCTarget(query, backend, frame), previous.reference;
         calibration_id=previous.calibration_id)
     signature = deepcopy((; model_id=String(model_id), binding_id=String(binding_id),
-        program=built.program, layout=frame.layout,
+        program=_smc_program(built.program, binding), layout=frame.layout,
         carried=(; reference=carried.reference, frame=carried.frame,
             calibration_id=carried.calibration_id)))
     prior = _reference(SMCTarget(query, backend, signature), carried.reference)

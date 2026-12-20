@@ -266,6 +266,7 @@ end
 end
 
 include("checkpoint_rescore.jl")
+include("captured_kernel.jl")
 include("nonfinite.jl")
 include("prepared_logdensity.jl")
 include("rejuvenation.jl")
