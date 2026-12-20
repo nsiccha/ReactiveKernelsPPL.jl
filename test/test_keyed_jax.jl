@@ -76,6 +76,11 @@ const KEYED_JAX_ROWS = @rkppl begin
     y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
     eachrow(B[1:n, 1:2]) .~ MvNormalCholesky(mu, F)
 end
+const KEYED_JAX_STUDENT_ROWS = @rkppl begin
+    mu[1:2] .~ Normal.(0, 1)
+    y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
+    eachrow(B[1:n, 1:2]) .~ MvTDistCholesky(nu, mu, F)
+end
 # The length of `v` is computed from a parameter.
 const KEYED_JAX_RUNTIME = @rkppl begin
     sigma ~ Exponential(1)
@@ -146,6 +151,38 @@ end
             # Retained columns are the fitted values.
             for (i, r) in enumerate(rows)
                 r == 0 || @test j.B[i, columns] == fitted[r, columns]
+            end
+        end
+    end
+end
+
+@testset "keyed Student-t rows and retained rows in JAX" begin
+    F = [1.0 0.0; 0.6 0.8]
+    fitted, weights = [0.4 -0.5; -1.0 0.3; 1.2 0.8], [0.5, 2.0, 1.3]
+    # `nu` below 2 takes the Gamma draw's branch for shapes below 1.
+    for nu in (5.0, 0.7)
+        raw = (; n = 3, x = [0.0, 1.0, 2.0], F, nu, y = [0.3, 1.1, 2.2])
+        fit = KEYED_JAX_STUDENT_ROWS(; n = 3, x = raw.x, F, nu) | (; y = raw.y)
+        u = unconstrain(build_kernel(fit).layout, (; mu = [0.1, 0.5]))
+        q = prepare_generated(fit, (:B,); keyed = true)
+        qr = prepare_generated(fit, (:B,); keyed = true, retained = (:B,))
+        whole, retaining = jax_source(q), jax_source(qr)
+        @test whole isa JAXSource && retaining isa JAXSource
+        if !rk_jax_available()
+            @test_skip "RK_JAX_PYTHON not set"
+        else
+            @test only(keyed_jax(whole, raw, u, [([31, 32, 33], 1)])).B ≈
+                q(u, (; B = [31, 32, 33]), 1).B rtol = 1e-12
+            cases = (([1, 2, 0], [1]), ([2, 0, 1], [2]), ([1, 2, 3], Int[]), ([3, 1, 0], [2, 1]))
+            jaxed = keyed_jax(retaining, raw, u,
+                [([31, 32, 33], fitted, rows, columns, weights, 5) for (rows, columns) in cases])
+            for ((rows, columns), j) in zip(cases, jaxed)
+                native = qr(u, (; B = [31, 32, 33]), 5; retained = (; B = RetainedRows(fitted,
+                    [i == 0 ? missing : i for i in rows], columns; weights))).B
+                @test j.B ≈ native rtol = 1e-12
+                for (i, r) in enumerate(rows)
+                    r == 0 || @test j.B[i, columns] == fitted[r, columns]
+                end
             end
         end
     end

@@ -76,8 +76,21 @@ const FITTED_ROWS = @rkppl begin
     y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
     eachrow(B[1:n, 1:2]) .~ MvNormalCholesky(mu, F)
 end
+# Student-t rows (todo
+# `ReactiveKernelsPPL:keyed-generated/todos/2026-12-18T08-08-25-187-1hdwlqq`).
 const STUDENT_ROWS = @rkppl begin
     eachrow(B[1:n, 1:length(mu)]) .~ MvTDistCholesky(nu, mu, F)
+end
+const STUDENT_ROW_LOCATIONS = @rkppl begin
+    eachrow(B[1:n, 1:2]) .~ MvTDistCholesky.(nu, eachrow(M), Ref(F))
+end
+const FITTED_STUDENT_ROWS = @rkppl begin
+    mu[1:2] .~ Normal.(0, 1)
+    y .~ Normal.(mu[1] .+ mu[2] .* x, 1)
+    eachrow(B[1:n, 1:2]) .~ MvTDistCholesky(nu, mu, F)
+end
+const STUDENT_COVARIANCE_ROWS = @rkppl begin
+    eachrow(B[1:n, 1:length(mu)]) .~ MvTDist(nu, mu, S)
 end
 const COLUMN_BLOCKS = @rkppl begin
     eachcol(B[1:length(mu), 1:n]) .~ MvNormalCholesky(mu, F)
@@ -490,11 +503,156 @@ end
         RR(ROW_FITTED, [2, missing, 3], [1, 2])]))
 end
 
+# A Student-t row's independent reference: its Gamma draw is the one at the
+# counter after its normals.
+student_scale(key, position, k, nu) =
+    sqrt((nu / 2) / random_gamma(random_fold(key, position), k, nu / 2))
+student_row(key, position, nu, mu, F) =
+    mu .+ student_scale(key, position, length(mu), nu) .* (F * row_stream(key, position, length(mu)))
+
+@testset "keyed Student-t rows: whole rows and their law" begin
+    mu, F = ROW_MU, ROW_F
+    keys = (; B = [11, 12, 13])
+    for nu in (5.0, 5, 0.7)
+        q = prepare_generated(KeyedFixtures.STUDENT_ROWS(; n = 3, mu, F, nu); keyed = true)
+        @test keyed_sites(q) == [:B => :rows]
+        @test q(Float64[], keys, 5).B ≈
+            reduce(vcat, student_row(keys.B[i], 5, nu, mu, F)' for i in 1:3) rtol = 1e-14
+    end
+    # A broadcast law: row i's location from `M`, and one `nu` or row i's.
+    M = [0.2 -1.0; 0.1 2.0; 0.0 0.5]
+    for nu in (4.0, [3.0, 8.0, 30.0])
+        q = prepare_generated(KeyedFixtures.STUDENT_ROW_LOCATIONS(; n = 3, M, F, nu); keyed = true)
+        @test q(Float64[], keys, 2).B ≈ reduce(vcat, student_row(keys.B[i], 2,
+            nu isa Real ? nu : nu[i], M[i, :], F)' for i in 1:3) rtol = 1e-14
+    end
+    # The law itself: a row's squared Mahalanobis distance over k is F(k, nu),
+    # which a Gaussian row, or one multiplier per entry, is not.
+    n, nu = 20_000, 4.0
+    q = prepare_generated(KeyedFixtures.STUDENT_ROWS(; n, mu, F, nu); keyed = true)
+    B = q(Float64[], (; B = collect(1:n)), 1).B
+    Z = F \ (B .- mu')'
+    u = cdf.(FDist(2, nu), vec(sum(abs2, Z; dims = 1)) ./ 2)
+    # Four standard errors of the empirical distribution function.
+    @test all(abs(mean(<=(p), u) - p) <= 4 * sqrt(p * (1 - p) / n) for p in 0.1:0.1:0.9)
+    @test all(abs(mean(<=(p), cdf.(TDist(nu), Z[j, :])) - p) <= 4 * sqrt(p * (1 - p) / n)
+        for p in 0.1:0.1:0.9, j in 1:2)
+end
+
+@testset "keyed Student-t rows: retained columns at their fitted weights" begin
+    mu, F, S, nu = ROW_MU, ROW_F, ROW_F * ROW_F', 5.0
+    weights = [0.5, 2.0, 1.3]
+    model = KeyedFixtures.STUDENT_ROWS(; n = 3, mu, F, nu)
+    keys = (; B = [11, 12, 13])
+    q = prepare_generated(model; keyed = true, retained = (:B,))
+    whole = prepare_generated(model; keyed = true)(Float64[], keys, 5).B
+    rows = [2, missing, 1]
+    original = deepcopy((ROW_FITTED, rows, weights))
+    for (c, j) in ((1, 2), (2, 1))
+        out = q(Float64[], keys, 5; retained = (; B = RR(ROW_FITTED, rows, [c]; weights))).B
+        for (i, old) in enumerate(rows)
+            if ismissing(old)
+                @test out[i, :] ≈ whole[i, :] rtol = 1e-14
+            else
+                @test out[i, c] === ROW_FITTED[old, c]
+                m = mu[j] + S[j, c] / S[c, c] * (ROW_FITTED[old, c] - mu[c])
+                v = weights[old] * (S[j, j] - S[j, c]^2 / S[c, c])
+                @test out[i, j] ≈ m + sqrt(v) * only(row_stream(keys.B[i], 5, 1))
+            end
+        end
+    end
+    @test isequal(original, (ROW_FITTED, rows, weights))
+    # Dividing the retained observation by sqrt(w) would overflow, even
+    # though both the conditional mean and the residual are finite.
+    extreme = RR([1.0e200 0.0], [1, 1, 1], [1]; weights = [1.0e-240])
+    out = q(Float64[], keys, 5; retained = (; B = extreme)).B
+    @test out[:, 1] == fill(1.0e200, 3)
+    @test out[:, 2] ≈ fill(S[2, 1] / S[1, 1] * 1.0e200, 3)
+    # A joint residual block at row locations, columns given out of order.
+    factor = [1. 0 0 0; 0.5 2 0 0; 0.3 -0.8 1 0; 0.2 0.4 0.9 1]
+    covariance = factor * factor'
+    keep, free = [4, 2], [1, 3]
+    old, center = [0.1 2.0 1.2 0.3], [0.3, -0.2, 0.1, 0.6]
+    beta = covariance[free, keep] / covariance[keep, keep]
+    C = covariance[free, free] - beta * covariance[keep, free]
+    wide = prepare_generated(KeyedFixtures.STUDENT_ROWS(; n = 3, mu = center, F = factor, nu);
+        keyed = true, retained = (:B,))
+    out = wide(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], keep; weights = [1.7]))).B
+    for i in 1:3
+        @test out[i, keep] == old[1, keep]
+        @test out[i, free] ≈ center[free] + beta * (old[1, keep] - center[keep]) +
+            sqrt(1.7) * cholesky(Symmetric(C)).L * row_stream(keys.B[i], 2, 2)
+    end
+    # Every column retained copies the row and none retained draws it whole:
+    # neither reads a weight.
+    @test wide(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], [3, 1, 4, 2]))).B == repeat(old, 3)
+    @test wide(Float64[], keys, 2; retained = (; B = RR(old, [1, 1, 1], Int[]))).B ≈
+        reduce(vcat, student_row(keys.B[i], 2, nu, center, factor)' for i in 1:3) rtol = 1e-14
+    # The row count and the width are data, empty and one-row blocks included.
+    sources = String[]
+    for n in (0, 1, 37), (m, A) in ((mu, F), (center, factor))
+        qn = prepare_generated(KeyedFixtures.STUDENT_ROWS(; n, mu = m, F = A, nu); keyed = true,
+            retained = (:B,))
+        k = length(m)
+        out = qn(Float64[], (; B = collect(1:n)), 3;
+            retained = (; B = RR(old[:, 1:k], ones(Int, n), [1]; weights = [0.8]))).B
+        @test size(out) == (n, k) && all(out[:, 1] .== old[1, 1])
+        @test count("_keyed_retained_mvt_rows", string(code_expr(qn.prepared))) == 1
+        push!(sources, cpp_source(qn; name = :rows))
+    end
+    @test allequal(sources)
+    # A row's draws depend on its own key alone.
+    r = (; B = RR(ROW_FITTED, rows, [1]; weights))
+    a, b = q(Float64[], keys, 5; retained = r).B, q(Float64[], (; B = [11, 120, 13]), 5; retained = r).B
+    @test a[[1, 3], :] == b[[1, 3], :] && all(a[2, :] .!= b[2, :])
+    # Batched over posterior draws: one RetainedRows for all, or one per draw
+    # with its own weights.
+    fit = KeyedFixtures.FITTED_STUDENT_ROWS(; n = 3, x = [0.0, 1.0, 2.0], F, nu) | (; y = [0.3, 1.1, 2.2])
+    qf = prepare_generated(fit, (:B,); keyed = true, retained = (:B,))
+    U = randn(Xoshiro(3), length(coordinate_names(build_kernel(fit).layout)), 4)
+    per_draw = [RR(ROW_FITTED .+ s, [2, missing, s == 4 ? 1 : 3], [s == 3 ? 1 : 2];
+        weights = weights .* s) for s in 1:4]
+    for given in (per_draw, RR(ROW_FITTED, rows, [2]; weights))
+        out = qf(U, keys, 1:4; retained = (; B = given)).B
+        @test all(out[:, :, s] == qf(U[:, s], keys, s;
+            retained = (; B = given isa Vector ? given[s] : given)).B for s in 1:4)
+    end
+end
+
+@testset "keyed Student-t rows: refused inputs" begin
+    mu, F, keys = ROW_MU, ROW_F, (; B = [1, 2, 3])
+    message(f) = try f(); "" catch e; sprint(showerror, e) end
+    student(nu) = prepare_generated(KeyedFixtures.STUDENT_ROWS(; n = 3, mu, F, nu); keyed = true,
+        retained = (:B,))
+    q = student(5.0)
+    call(q, r) = q(Float64[], keys, 1; retained = (; B = r))
+    @test occursin("weights", message(() -> call(q, RR(ROW_FITTED, [1, 2, 3], [1]))))
+    @test_throws DimensionMismatch call(q, RR(ROW_FITTED, [1, 2, 3], [1]; weights = ones(2)))
+    for w in (0.0, -1.0, Inf, NaN)
+        bad = RR(ROW_FITTED, [1, missing, missing], [1]; weights = [w, 1.0, 1.0])
+        @test occursin("finite and positive", message(() -> call(q, bad)))
+        # A weight that no row reads is not checked, as in the RNG form.
+        @test all(isfinite, call(q, RR(ROW_FITTED, [2, missing, 3], [1]; weights = [w, 1.0, 1.0])).B)
+    end
+    whole = RR(ROW_FITTED, [missing, missing, missing], [1])
+    for nu in (0.0, -1.0, Inf, NaN)
+        @test occursin("degrees of freedom", message(() -> call(student(nu), whole)))
+    end
+    # One `nu` per row: a vector of another length is refused as it is bound,
+    # and by the program, which the C++ entry runs on its caller's data.
+    M = [0.2 -1.0; 0.1 2.0; 0.0 0.5]
+    @test occursin("MvTDistCholesky", message(() -> prepare_generated(
+        KeyedFixtures.STUDENT_ROW_LOCATIONS(; n = 3, M, F, nu = [3.0, 8.0]); keyed = true)))
+    @test_throws DimensionMismatch ReactiveKernelsPPL._keyed_check_dof([3.0, 8.0], 3)
+end
+
 @testset "keyed eachrow rows: refusals name the site or the input" begin
     mu, F = ROW_MU, ROW_F
     message(f) = try f(); "" catch e; sprint(showerror, e) end
-    student = message(() -> prepare_generated(KeyedFixtures.STUDENT_ROWS(; n = 3, mu, F, nu = 5.0); keyed = true))
-    @test occursin("`B`", student) && occursin("`MvTDistCholesky`", student) && occursin("Gamma", student)
+    covariance = message(() -> prepare_generated(
+        KeyedFixtures.STUDENT_COVARIANCE_ROWS(; n = 3, mu, S = F * F', nu = 5.0); keyed = true))
+    @test occursin("`B`", covariance) && occursin("`MvTDist`", covariance) &&
+        occursin("`MvTDistCholesky`", covariance)
     @test occursin("`eachcol`", message(() ->
         prepare_generated(KeyedFixtures.COLUMN_BLOCKS(; n = 3, mu, F); keyed = true)))
     model = KeyedFixtures.ROWS(; n = 3, mu, F)
@@ -587,6 +745,61 @@ end
                 @test first(call(1, ROW_FITTED, Int64[2, 0], Int64[1])) == 1
             finally
                 Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "a keyed Student-t eachrow entry in C++ agrees with native Julia" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the keyed rows entry"
+    else
+        eigen = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
+            isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
+        end
+        # `nu` below 2 takes the Gamma draw's branch for shapes below 1.
+        for nu in (5.0, 0.7)
+            model = KeyedFixtures.STUDENT_ROWS(; n = 3, mu = ROW_MU, F = ROW_F, nu)
+            q = prepare_generated(model, (:B,); keyed = true, retained = (:B,))
+            d = entry_data(q)
+            @test collect(Base.keys(d)) == [:F, :mu, :n, :nu]
+            mktempdir() do dir
+                file, library = joinpath(dir, "rows.cpp"), joinpath(dir, "rows." * Libdl.dlext)
+                write(file, cpp_source(q; name = :rows))
+                run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -ffp-contract=off -isystem $eigen $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    row_keys = Int64[11, 12, 13]
+                    function call(position, values, rowmap, columns, weights)
+                        u, out, F, mu = Float64[], fill(NaN, 6), d.F, d.mu
+                        outputs = Ref((pointer(out), Int64(6), Int64(-1), Int64(-1)))
+                        entry = Libdl.dlsym(handle, :rows)
+                        status = GC.@preserve u out F mu row_keys values rowmap columns weights begin
+                            inputs = Ref((pointer(u), Int64(0), pointer(F), Int64(2), Int64(2),
+                                pointer(mu), Int64(2), Int64(d.n), Float64(d.nu), pointer(row_keys),
+                                Int64(3), pointer(values), Int64(size(values, 1)),
+                                Int64(size(values, 2)), pointer(rowmap), Int64(length(rowmap)),
+                                pointer(columns), Int64(length(columns)), pointer(weights),
+                                Int64(length(weights)), Int64(position)))
+                            ccall(entry, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs)
+                        end
+                        return status, status == 0 ? reshape(out, outputs[][3], outputs[][4]) : nothing
+                    end
+                    weights = [0.5, 2.0, 1.3]
+                    for (columns, rowmap) in (([1], [2, 0, 1]), ([2], [2, 0, 1]), (Int64[], [1, 2, 3]),
+                            ([2, 1], [3, 1, 0])), position in (1, 7, 1_000_003)
+                        status, out = call(position, ROW_FITTED, Int64.(rowmap), Int64.(columns), weights)
+                        @test status == 0
+                        r = RR(ROW_FITTED, [i == 0 ? missing : i for i in rowmap], columns; weights)
+                        native = q(Float64[], (; B = row_keys), position; retained = (; B = r)).B
+                        @test maximum(abs.(out .- native)) <= 1e-12
+                    end
+                    @test first(call(1, ROW_FITTED, Int64[2, 0, 1], Int64[1], [0.5, -1.0, 1.0])) == 1
+                    @test first(call(1, ROW_FITTED, Int64[2, 0, 1], Int64[1], [0.5, 1.0])) == 1
+                finally
+                    Libdl.dlclose(handle)
+                end
             end
         end
     end

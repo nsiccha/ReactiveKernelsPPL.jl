@@ -296,5 +296,5 @@ q(Xoshiro(7), 4)
 - A scale, length or branch can depend on the draw. If the draw fails,
   `prepare_generated` reports the quantity's name and Julia's error message.
 - The JAX and C++ sources of a binding hold the fitted program. They draw no
-  generated quantity. The C++ entry of a keyed query draws its `Normal`
-  sites and `MvNormalCholesky` rows. A keyed query has no JAX module yet.
+  generated quantity. Those of a [keyed query](keyed-draws.md) draw its
+  `Normal` sites and its `MvNormalCholesky` and `MvTDistCholesky` rows.
