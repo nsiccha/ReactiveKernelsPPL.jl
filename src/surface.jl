@@ -5467,6 +5467,18 @@ end
 # Names a binder introduces inside these heads are local to them.
 const _BINDING_VALUE_HEADS = (:comprehension, :generator, :->, :do, :let)
 
+# The ranges read the outer scope. The body and filters see the iteration
+# names too. Use the same scopes when resolving source and emitted calls.
+function _map_generator(scoped, ex, outer, inner)
+    clause(c) = Meta.isexpr(c, :(=), 2) ?
+        Expr(:(=), c.args[1], scoped(c.args[2], outer)) : scoped(c, outer)
+    clauses = map(ex.args[2:end]) do it
+        Meta.isexpr(it, :filter) && !isempty(it.args) || return clause(it)
+        Expr(:filter, scoped(it.args[1], inner), map(clause, it.args[2:end])...)
+    end
+    return Expr(:generator, scoped(ex.args[1], inner), clauses...)
+end
+
 function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         values::Bool = true, types::Bool = values, bind_reductions::Bool = false)
     # Names only: an interpolated `missing` value compares as `missing`.
@@ -5547,14 +5559,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         inner = union(names, _generator_binders(ex))
         scoped(a, n) = _resolve_module_calls(a, mod, n, where;
             values = false, types, bind_reductions)
-        # An iteration range is evaluated outside the generator's names.
-        clause(c) = Meta.isexpr(c, :(=), 2) ?
-            Expr(:(=), c.args[1], scoped(c.args[2], names)) : scoped(c, names)
-        clauses = map(ex.args[2:end]) do it
-            Meta.isexpr(it, :filter) && !isempty(it.args) || return clause(it)
-            Expr(:filter, scoped(it.args[1], inner), map(clause, it.args[2:end])...)
-        end
-        return Expr(:generator, scoped(ex.args[1], inner), clauses...)
+        return _map_generator(scoped, ex, names, inner)
     end
     if ex.head === :call && !isempty(ex.args)
         head = _julia_reduction_call(ex.args[1], ex.args[2:end]) ?

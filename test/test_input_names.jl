@@ -137,6 +137,13 @@ end
     end
 end
 
+function response_density(program, name, value, others = (;))
+    data = merge(NamedTuple{(name,)}((value,)), others)
+    plan = lower_rkppl(rename(program, name), data;
+        conditioned = keys(data), mod = @__MODULE__)
+    return density(bind_data(plan, data))
+end
+
 @testset "a grouping column and a response can have a tag's name" begin
     groups = quote
         z[levels(INPUT)] .~ Normal.(0.0, 1.0)
@@ -148,22 +155,51 @@ end
         @test density(bound(groups, name, labels, Y5)) == expected
     end
 
-    response(name) = begin
-        program = rename(:(begin
-            a ~ Normal(0.0, 1.0)
-            INPUT .~ Normal.(a, 1.0)
-        end), name)
-        data = NamedTuple{(name,)}((Y5.y,))
-        density(bind_data(lower_rkppl(program, data; conditioned = (name,),
-            mod = @__MODULE__), data))
+    response = quote
+        a ~ Normal(0.0, 1.0)
+        INPUT .~ Normal.(a, 1.0)
     end
     # A response named after the density its program calls (`normal`) gets a
     # renamed cell variable, so its sum may round differently.
     a = 0.2 * cos(1)
     expected = -(a^2 + sum(abs2, Y5.y .- a) + 6log(2pi)) / 2
-    for name in (:past, :none, :normal)
-        @test response(name) ≈ expected
+    for name in (:past, :none, :normal, :sum)
+        @test response_density(response, name, Y5.y) ≈ expected
     end
+end
+
+@testset "an observation cannot mask generated calls" begin
+    # Even a scalar observation shares a kernel with the reduction for y.
+    for (statement, value) in ((:(INPUT ~ Normal(a, 0.1)), 0.0),
+                               (:(INPUT .~ Normal.(a, 0.1)), [0.0]))
+        program = quote
+            a ~ Normal(0.0, 1.0)
+            $statement
+            y .~ Normal.(a, 1.0)
+        end
+        expected = response_density(program, :past, value, Y5)
+        @test response_density(program, :sum, value, Y5) ≈ expected
+    end
+
+    # The simplex transform and prior use both ordinary and dotted calls.
+    simplex = quote
+        w ~ Dirichlet([1.0, 2.0, 3.0])
+        INPUT .~ Normal.(w[1], 1.0)
+    end
+    expected = response_density(simplex, :past, Y5.y)
+    for name in (:sum, :exp, :log, :length, :view, :plate)
+        @test response_density(simplex, name, Y5.y) ≈ expected
+    end
+end
+
+@testset "only free call heads take the kernel function binding" begin
+    bind_calls(ex) = ReactiveKernelsPPL._bind_shadowed_calls(ex, Set([:sum]))
+    f = ReactiveKernelsPPL._vocabulary_ref(:sum)
+    @test bind_calls(:(sum(sum; sum=sum))) == :($f(sum; sum=sum))
+    @test bind_calls(:(obj.sum(sum))) == :(obj.sum(sum))
+    @test bind_calls(:(sum -> sum(xs))) == :(sum -> sum(xs))
+    @test bind_calls(:((sum(x) for sum in sum(xs) if sum(y)))) ==
+        :((sum(x) for sum in $f(xs) if sum(y)))
 end
 
 function direct_value(plan, name, position)
