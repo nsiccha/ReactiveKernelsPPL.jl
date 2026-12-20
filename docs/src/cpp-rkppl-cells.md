@@ -61,6 +61,10 @@ indices and any lengths, an empty array among them. A matrix `A[i]` gives a
 matrix per index, packed column-major as Julia stores it. A sized declaration
 `v[i][1:n[i]] .~ Normal.(0.0, 1.0)` takes each extent from `n`.
 
+Arguments can broadcast together at an index, from ReactiveKernelsPPL 0.2.87:
+in `v[i] .~ Normal.(mu[i], sd[i])`, `sd[i]` is a number or an array of the
+same size as `mu[i]`.
+
 ## An observation inside its plate
 
 From the same version, `y[i] ~ …` can be observed inside a plate over its own
@@ -88,12 +92,11 @@ and `logjac` are `@kernel` graphs. Calling a Julia callback instead raises a
 `ContractValidationError` naming the latent. `jax_source` can translate those
 callbacks.
 
-With ReactiveKernels 0.2.62, the version this package pins, C++ entries
+With ReactiveKernels 0.2.139, the version this package pins, C++ entries
 do not yet support:
 
 - multivariate slices (`eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)`), in a
-  plate or not, whose sampler needs ReactiveKernels 0.2.94;
-- a cell `LKJCholesky`, whose `Char` argument ReactiveKernels translates from
-  0.2.122;
-- the data entry of a dotted latent whose arguments broadcast together at an
-  index, such as `Normal.(mu[i], sd[i])`.
+  plate or not: the sampler calls slice helpers of this package that have no
+  C++ translation;
+- a cell `LKJCholesky`: the sampler reads its triangle, `'L'` or `'U'`, from
+  an array of `Char`, which has no C++ translation.

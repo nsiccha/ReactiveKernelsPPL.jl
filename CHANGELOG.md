@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.103
+
+ReactiveKernels 0.2.139 and ReactiveKernelsDistributionKernels 0.1.39 are
+required, and this package pins ReactiveKernels 0.2.139. An environment that
+pins an older ReactiveKernels is refused when it resolves: move its pin to
+0.2.139 or later.
+
+The floor is not lower because ReactiveKernels 0.2.104 to 0.2.138 could stop
+with an `UndefVarError` when a censored or interval-censored response has bound
+limits.
+
+`cpp_source` translates the data entry of a dotted cell latent whose arguments
+broadcast together at an index, such as `v[i] .~ Normal.(mu[i], sd[i])` with
+`sd[i]` a number or a vector. Before, only the sampler entry translated.
+
 ## 0.2.102
 
 Selecting the prior and Jacobian of one column of independent simplexes
