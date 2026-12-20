@@ -263,7 +263,8 @@ end
             @test isequal(data, saved)
             push!(programs, c.built.program)
         end
-        @test allequal(programs)
+        # Julia 1.13 compares a value inside an Expr by identity.
+        @test all(p -> ReactiveKernelsPPL._same_program(p, first(programs)), programs)
     end
     # What binds follows the kernel bound to the name, also where models that
     # differ only in it share a lowering cache: `totals` leaves `x` to
