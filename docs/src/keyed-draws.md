@@ -1,15 +1,15 @@
 # Keyed draws
 
-`prepare_generated(bound, names; keyed = true)` draws the `Normal` sites
-that `names` read inside the RK program, with ReactiveKernels'
-counter-based random numbers, instead of from a Julia RNG. The query then
-batches over posterior draws, and its C++ entry draws the same values.
+`prepare_generated(bound, names; keyed = true)` draws Normal sites and
+correlated Gaussian or Student-t rows inside the RK program. The query
+uses ReactiveKernels' counter-based random numbers, batches over posterior
+draws and reproduces the draws in C++ and JAX to rounding.
 
 Call `q(u, keys, position)`. `keyed_sites(q)` lists the keys `keys` must
 hold. A site takes one `Int64` key. A site directly inside one `@plate`
 takes a vector of keys, one per member, indexed by the plate's index.
 `position` is the `Int64` number of the posterior draw. Entry `j` of a
-site, in column-major order, is `location + scale * random_normal(k, j - 1)`
+Normal site, in column-major order, is `location + scale * random_normal(k, j - 1)`
 with `k = random_fold(key, position)`. A draw is therefore a pure function
 of its key, its position and its entry. A member's draws depend on its own
 key alone, so another member's size does not move them, and positions can
@@ -84,20 +84,43 @@ b
 ```
 
 The batched call takes one `RetainedRows` for every draw, or a vector of
-them with one per column of `U`. Student-t rows need a keyed Gamma draw,
-so they are refused for now.
+them with one per column of `U`.
+
+Rows of `MvTDistCholesky(nu, mu, F)` take the same keys. Each new row of
+width `k` uses counters `0:k-1` for the normals and counter `k` for one
+Gamma(`nu / 2`, 1) draw `g`. The whole deviation from `mu` is multiplied by
+`sqrt((nu / 2) / g)`. With `MvTDistCholesky.(nu, eachrow(M), Ref(F))`,
+`nu` can be a scalar or a vector of degrees of freedom, one per row.
+
+A partially retained row uses its fitted variance multiplier
+`weights[rows[i]]` in place of a new Gamma draw. Only the conditional
+noise is scaled by the square root of that weight.
+
+```@example keyed
+heavy = @rkppl begin
+    eachrow(b[1:n, 1:2]) .~ MvTDistCholesky(nu, mu, F)
+end
+qt = prepare_generated(heavy(; n = 3, nu = 5.0, mu = [0.1, 0.5], F); keyed = true,
+    retained = (:b,))
+kept = ReactiveKernelsPPL.RetainedRows(bfit, [1, 2, missing], [1]; weights = [0.5, 2.0, 1.3])
+t = qt(Float64[], (; b = [31, 32, 33]), 1; retained = (; b = kept)).b
+stream = random_fold(33, 1)
+@assert t[1:2, 1] == bfit[1:2, 1]
+@assert t[3, :] ≈ [0.1, 0.5] .+ sqrt(2.5 / random_gamma(stream, 2, 2.5)) .*
+    (F * random_normals(stream, 0, 2))
+t
+```
 
 ## JAX
 
 `jax_source(q)` emits the same draws as a JAX module. `prepare_data(**raw)`
 prepares the data, and `generated(u, given..., **prepared)` returns a dict
 of the draws. `given` holds what the C++ entry takes after its data: the
-keys in `keyed_sites` order, the retained values, rows and columns, and the
-position. `INPUTS` names them, and `KEYED_SITES` lists the sites. The draws
-equal the native query's to rounding:
+keys in `keyed_sites` order, the retained values, rows, columns and Student-t
+weights, and the position. `INPUTS` names them, and `KEYED_SITES` lists the sites.
 
 ```@example keyed
-lines = split(string(jax_source(qb)), '\n')
+lines = split(string(jax_source(qt)), '\n')
 print(join(filter(startswith(r"INPUTS|KEYED_SITES"), lines), "\n"))
 ```
 
@@ -117,8 +140,9 @@ matrices as a JAX output, even when the data determine every shape.
 It takes `unconstrained`, the data and the values the data entry prepares,
 as `cpp_source(built, bound)` does (see `entry_data(q)`). Then it takes the
 keys in `keyed_sites` order, a vector with its length for a plate or rows
-site. Each retained site follows with its values, its row map (0 for a new
-row) and its columns, and the position comes last. Compile with
+site. Each retained site follows with its values, row map (0 for a new
+row) and columns. For a Student-t site, pass a vector of weights after
+the columns, one per fitted row. The position comes last. Compile with
 `-ffp-contract=off` for the same digits as native Julia (RK's random
 draws); the rows' conditional law needs Eigen. Any other law is refused
 when the query is prepared, naming the site and its law. So is a site in a

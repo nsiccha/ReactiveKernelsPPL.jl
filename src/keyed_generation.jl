@@ -1,14 +1,12 @@
 # ── Keyed generated quantities ─────────────────────────────────────────
 #
-# `prepare_generated(bound, names; keyed = true)` draws the generated Normal
-# sites that `names` read inside the RK graph, from ReactiveKernels'
-# counter-based random numbers (`random_fold`, `random_normal`,
-# `random_normals`; RK `docs/src/random.md`). The query is an RK program, so
-# it batches over posterior draws and translates to C++ with the binding's
-# other entries (BRM decision `0sce9rm`).
+# `prepare_generated(bound, names; keyed = true)` draws Normal sites and
+# multivariate Gaussian and Student-t rows inside the RK graph. It uses
+# ReactiveKernels' counter-based draws (RK `docs/src/random.md`), batches
+# over posterior draws and translates to C++ and JAX.
 #
 # Lowering the binding's model again under a keyed request rewrites each
-# needed generated `~` or `.~` of a `Normal` into a definition that reads the
+# needed generated `~` or `.~` into a definition that reads the
 # site's key and the draw's position, keeps the generated definitions the
 # selection reads, and leaves out every other generated statement
 # (`_keyed_program`). A key and the position are definitions of their own,
@@ -43,18 +41,15 @@ end
 # is `location + factor * z`, with `z` the standard normals at the counters
 # `0:k-1` of its key folded with the position.
 @traceable function _keyed_row_laws(keys, n, k, location, factor)
-    # One literal per message: `*` on strings emits C++ that does not compile
-    # (RK snag `cpp-source-strin-bd83b987`). C++ entries return a status; the
-    # message is for native Julia.
     length(keys) == n || throw(DimensionMismatch("a keyed `eachrow` draw takes one \
         key per row: $n rows, $(length(keys)) keys"))
     if location isa AbstractMatrix
         size(location, 1) == n && size(location, 2) == k || throw(DimensionMismatch(
-            "MvNormalCholesky rows have $n rows of length $k, but their locations \
+            "MvNormalCholesky or MvTDistCholesky rows have $n rows of length $k, but their locations \
             have size ($(size(location, 1)), $(size(location, 2)))"))
     else
-        length(location) == k || throw(DimensionMismatch("MvNormalCholesky slices \
-            have length $k, but the location has length $(length(location))"))
+        length(location) == k || throw(DimensionMismatch("MvNormalCholesky or \
+            MvTDistCholesky slices have length $k, but the location has length $(length(location))"))
     end
     _keyed_check_factor(factor, k)
     return nothing
@@ -78,12 +73,19 @@ end
     end
     return nothing
 end
+@traceable _keyed_row_value(x::Real, i) = x
+@traceable _keyed_row_value(x, i) = x[i]
+
 @traceable function _keyed_mvnormal_rows(keys, position, n, k, location, factor)
     _keyed_row_laws(keys, n, k, location, factor)
+    return _keyed_rows(keys, position, n, k, location, factor, 1.0)
+end
+@traceable function _keyed_rows(keys, position, n, k, location, factor, scales)
     rows = zeros(n, k)
     for i in 1:n
         mean = location isa AbstractMatrix ? location[i, :] : location
-        x = mean .+ factor * random_normals(random_fold(keys[i], position), 0, k)
+        z = random_normals(random_fold(keys[i], position), 0, k)
+        x = mean .+ _keyed_row_value(scales, i) .* (factor * z)
         for j in 1:k
             rows[i, j] = x[j]
         end
@@ -102,6 +104,10 @@ end
 @traceable function _keyed_retained_mvnormal_rows(keys, position, n, k, location, factor,
         values, rows, columns)
     _keyed_row_laws(keys, n, k, location, factor)
+    _keyed_check_retained(n, k, values, rows)
+    return _keyed_conditional_rows(keys, position, n, k, location, factor, values, rows, columns, 1.0)
+end
+@traceable function _keyed_check_retained(n, k, values, rows)
     length(rows) == n && size(values, 2) == k || throw(DimensionMismatch(
         "RetainedRows needs $n row indices and a matrix with $k columns"))
     fitted = size(values, 1)
@@ -109,6 +115,10 @@ end
         (rows[i] >= 0) & (rows[i] <= fitted) || throw(ArgumentError(
             "RetainedRows row indices must name fitted rows or be missing"))
     end
+    return nothing
+end
+@traceable function _keyed_conditional_rows(keys, position, n, k, location, factor,
+        values, rows, columns, scales)
     m = length(columns)
     retained = zeros(Int64, k)
     order = zeros(Int64, k)
@@ -129,7 +139,7 @@ end
     fresh = order[m+1:k]
     scale = factor * transpose(factor)
     L = ReactiveKernels._cholesky_lower([scale[order[a], order[b]] for a in 1:k, b in 1:k],
-        _FactorizationFailure("MvNormalCholesky rows' scale matrix is not positive definite"))
+        _FactorizationFailure("MvNormalCholesky or MvTDistCholesky rows' scale matrix is not positive definite"))
     leading = L[1:m, 1:m]
     shift = L[m+1:k, 1:m]
     residual = L[m+1:k, m+1:k]
@@ -137,8 +147,9 @@ end
     for i in 1:n
         mean = location isa AbstractMatrix ? location[i, :] : location
         stream = random_fold(keys[i], position)
+        s = _keyed_row_value(scales, i)
         if (rows[i] == 0) | (m == 0)
-            x = mean .+ factor * random_normals(stream, 0, k)
+            x = mean .+ s .* (factor * random_normals(stream, 0, k))
             for j in 1:k
                 draws[i, j] = x[j]
             end
@@ -149,8 +160,10 @@ end
             end
             if m < k
                 standard = LinearAlgebra.LowerTriangular(leading) \ (kept .- mean[columns])
+                # The common scale cancels from the regression. Scaling only
+                # the noise avoids dividing retained values by a tiny scale.
                 x = mean[fresh] .+ shift * standard .+
-                    residual * random_normals(stream, 0, k - m)
+                    s .* (residual * random_normals(stream, 0, k - m))
                 for b in 1:(k - m)
                     draws[i, fresh[b]] = x[b]
                 end
@@ -158,6 +171,64 @@ end
         end
     end
     return draws
+end
+
+# The rows of `eachrow(B[1:n, 1:k]) .~ MvTDistCholesky(nu, location, factor)`,
+# one key per row: `location + s * (factor * z)`, where `z` is the same as for
+# a Gaussian row and `s^2 = (nu / 2) / g` is the variance multiplier. `g` is the
+# Gamma(`nu / 2`, 1) draw at the counter `k` of the row's key folded with the
+# position, the first counter its normals leave. `nu` is one number, or a
+# vector holding row `i`'s in entry `i`.
+@traceable _keyed_t_scale(stream, k, nu) = sqrt((nu / 2) / random_gamma(stream, k, nu / 2))
+@traceable function _keyed_check_dof(nu::Real, n)
+    (nu > 0) & (nu < Inf) || throw(ArgumentError(
+        "MvTDist or MvTDistCholesky degrees of freedom nu must be positive and finite"))
+    return nothing
+end
+@traceable function _keyed_check_dof(nu, n)
+    length(nu) == n || throw(DimensionMismatch(
+        "MvTDistCholesky rows have $n rows, but $(length(nu)) degrees of freedom"))
+    for i in 1:n
+        _keyed_check_dof(nu[i], n)
+    end
+    return nothing
+end
+@traceable function _keyed_mvt_rows(keys, position, n, k, nu, location, factor)
+    _keyed_row_laws(keys, n, k, location, factor)
+    _keyed_check_dof(nu, n)
+    scales = zeros(n)
+    for i in 1:n
+        scales[i] = _keyed_t_scale(random_fold(keys[i], position), k, _keyed_row_value(nu, i))
+    end
+    return _keyed_rows(keys, position, n, k, location, factor, scales)
+end
+
+# Given its variance multiplier, a Student-t row is Gaussian.
+# A partially retained row's multiplier is the fitted `weights[rows[i]]`, and
+# it reads no Gamma draw; a row drawn whole draws its own, as above; a row
+# retained whole has nothing to draw.
+@traceable function _keyed_retained_mvt_rows(keys, position, n, k, nu, location, factor,
+        values, rows, columns, weights)
+    _keyed_row_laws(keys, n, k, location, factor)
+    _keyed_check_dof(nu, n)
+    _keyed_check_retained(n, k, values, rows)
+    fitted = size(values, 1)
+    length(weights) == fitted || throw(DimensionMismatch(
+        "RetainedRows needs one weight per fitted row"))
+    m = length(columns)
+    scales = ones(n)
+    for i in 1:n
+        r = rows[i]
+        if (r == 0) | (m == 0)
+            scales[i] = _keyed_t_scale(random_fold(keys[i], position), k, _keyed_row_value(nu, i))
+        elseif m < k
+            w = weights[r]
+            (w > 0) & (w < Inf) || throw(ArgumentError(
+                "RetainedRows weights of partially retained rows must be finite and positive"))
+            scales[i] = sqrt(w)
+        end
+    end
+    return _keyed_conditional_rows(keys, position, n, k, location, factor, values, rows, columns, scales)
 end
 
 # The given values' definitions. The query supplies each, so their values
@@ -168,9 +239,11 @@ _keyed_position() = 0
 _keyed_retained_values() = zeros(0, 0)
 _keyed_retained_rows() = Int[]
 _keyed_retained_columns() = Int[]
+_keyed_retained_weights() = zeros(0)
 
 const _KEYED_GIVEN = (:_keyed_key, :_keyed_member_keys, :_keyed_position,
-    :_keyed_retained_values, :_keyed_retained_rows, :_keyed_retained_columns)
+    :_keyed_retained_values, :_keyed_retained_rows, :_keyed_retained_columns,
+    :_keyed_retained_weights)
 _keyed_given_head(f::Symbol) = f in _KEYED_GIVEN
 _keyed_given_head(f::GlobalRef) = f.mod === @__MODULE__() && f.name in _KEYED_GIVEN
 _keyed_given_head(f::Expr) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode &&
@@ -186,14 +259,21 @@ _keyed_port(prefix, site::Symbol) = Symbol(prefix, replace(String(site), '.' => 
 # A site the keyed form draws: its authored name, its name in the program,
 # the given value holding its key or keys, how it is keyed (`:site`, one
 # key; `:members`, one per member of its plate; `:rows`, one per row of an
-# `eachrow` block) and whether it retains rows (`RetainedRows`).
-const _KeyedSite = NamedTuple{(:site, :name, :port, :kind, :retained),
-    Tuple{Symbol,Symbol,Symbol,Symbol,Bool}}
+# `eachrow` block), whether it retains rows (`RetainedRows`) and whether its
+# rows are Student-t ones, which retain with their weights.
+const _KeyedSite = NamedTuple{(:site, :name, :port, :kind, :retained, :student),
+    Tuple{Symbol,Symbol,Symbol,Symbol,Bool,Bool}}
 
-# The given values holding a retaining site's `RetainedRows`, in the order
-# the query and the C++ entry take them.
-_keyed_retained_ports(site::Symbol) = (_keyed_port("_rkppl_retained_values_", site),
-    _keyed_port("_rkppl_retained_rows_", site), _keyed_port("_rkppl_retained_columns_", site))
+# The given values holding a retaining site's `RetainedRows` and the functions
+# that define them, in the order the query and the C++ entry take them.
+_keyed_retained_definitions(site::Symbol, student::Bool) = (
+    _keyed_port("_rkppl_retained_values_", site) => :_keyed_retained_values,
+    _keyed_port("_rkppl_retained_rows_", site) => :_keyed_retained_rows,
+    _keyed_port("_rkppl_retained_columns_", site) => :_keyed_retained_columns,
+    (student ? (_keyed_port("_rkppl_retained_weights_", site) => :_keyed_retained_weights,) : ())...)
+_keyed_retained_ports(site::Symbol, student::Bool) =
+    map(first, _keyed_retained_definitions(site, student))
+_keyed_retained_ports(s::_KeyedSite) = _keyed_retained_ports(s.site, s.student)
 
 # A keyed lowering in progress: the generated quantities asked for and the
 # sites that retain rows, by the names `authored_roles` lists, and what
@@ -307,33 +387,37 @@ function _keyed_definition(st, name::Symbol, site::Symbol, key, index)
         "not arrays of $(length(axes)) axes")
 end
 
-# `(location, factor)` of the row law of an `eachrow` block, or a refusal. A
-# broadcast law takes row `i`'s location from `eachrow(M)` and one factor,
-# `Ref(F)`; the helper reads a matrix location row by row.
+# The row law of an `eachrow` block and its arguments, `(location, factor)` of
+# `MvNormalCholesky` or `(nu, location, factor)` of `MvTDistCholesky`, or a
+# refusal. A broadcast law takes row `i`'s location from `eachrow(M)` and one
+# factor, `Ref(F)`; the helper reads a matrix location row by row, and a
+# vector `nu` entry by entry.
 function _keyed_row_arguments(rhs, site)
     dotted = _is_dotted_call(rhs)
     head = (Meta.isexpr(rhs, :call) || dotted) ? first(rhs.args) : nothing
-    head === :MvTDistCholesky && _keyed_refusal(site, "`MvTDistCholesky` rows need a " *
-        "keyed Gamma draw, which the keyed form does not draw yet; it draws " *
-        "`MvNormalCholesky` rows")
-    head === :MvNormalCholesky || _keyed_refusal(site, "$(_keyed_law_name(rhs)) has no " *
-        "ReactiveKernels draw; the keyed form draws `eachrow` blocks of `MvNormalCholesky` rows")
+    head in (:MvNormalCholesky, :MvTDistCholesky) || _keyed_refusal(site,
+        "$(_keyed_law_name(rhs)) has no ReactiveKernels draw; the keyed form draws " *
+        "`eachrow` blocks of `MvNormalCholesky` or `MvTDistCholesky` rows")
+    student = head === :MvTDistCholesky
+    takes = student ? "its degrees of freedom, a location and a factor" : "a location and a factor"
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     any(a -> Meta.isexpr(a, (:parameters, :kw)), args) && _keyed_refusal(site,
-        "`MvNormalCholesky` takes its location and factor by position in the keyed form")
-    length(args) == 2 || _keyed_refusal(site, "`MvNormalCholesky` takes a location and a factor")
-    dotted || return args[1], args[2]
+        "`$head` takes $takes by position in the keyed form")
+    length(args) == (student ? 3 : 2) || _keyed_refusal(site, "`$head` takes $takes")
+    dotted || return student, args
     wrapped(a, f) = Meta.isexpr(a, :call, 2) && a.args[1] === f
-    location, factor = args
+    location, factor = args[end-1:end]
     wrapped(location, :eachrow) || wrapped(location, :Ref) || _keyed_refusal(site,
-        "a broadcast `MvNormalCholesky` row law takes its locations as `eachrow(M)` or `Ref(mu)`")
+        "a broadcast `$head` row law takes its locations as `eachrow(M)` or `Ref(mu)`")
     wrapped(factor, :Ref) || _keyed_refusal(site,
-        "a broadcast `MvNormalCholesky` row law takes one factor, `Ref(F)`")
-    return location.args[2], factor.args[2]
+        "a broadcast `$head` row law takes one factor, `Ref(F)`")
+    nu = Any[wrapped(a, :Ref) ? a.args[2] : a for a in args[1:end-2]]
+    return student, Any[nu..., location.args[2], factor.args[2]]
 end
 
 # The definition drawing the `eachrow` block `st` of the matrix `name`, one
-# key per row in `port`, retaining rows when `retained`.
+# key per row in `port`, retaining rows when `retained`, and whether its rows
+# are Student-t ones.
 function _keyed_rows_definition(st, name::Symbol, site::Symbol, port, retained::Bool)
     body = _unwrap_trivia(st)
     lhs, rhs = body.args[2], body.args[3]
@@ -342,12 +426,13 @@ function _keyed_rows_definition(st, name::Symbol, site::Symbol, port, retained::
     target = lhs.args[2]
     Meta.isexpr(target, :ref, 3) && target.args[1] === name || _keyed_refusal(site,
         "the keyed form draws `eachrow` of a declared matrix `$name[rows, columns]`")
-    location, factor = _keyed_row_arguments(rhs, site)
+    student, law = _keyed_row_arguments(rhs, site)
     lengths = Any[Expr(:call, :length, a) for a in target.args[2:3]]
-    args = Any[port, _KEYED_POSITION, lengths..., location, factor]
-    retained && append!(args, _keyed_retained_ports(site))
-    helper = retained ? :_keyed_retained_mvnormal_rows : :_keyed_mvnormal_rows
-    return Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, helper), args...))
+    args = Any[port, _KEYED_POSITION, lengths..., law...]
+    retained && append!(args, _keyed_retained_ports(site, student))
+    helper = student ? (retained ? :_keyed_retained_mvt_rows : :_keyed_mvt_rows) :
+        (retained ? :_keyed_retained_mvnormal_rows : :_keyed_mvnormal_rows)
+    return Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, helper), args...)), student
 end
 
 # The plates that enclose each statement, outermost first.
@@ -420,22 +505,20 @@ function _keyed_program(request::_KeyedRequest, roles, ast::Expr, source::_DrawS
         kind = slices ? :rows : isempty(loops) ? :site : :members
         port = _keyed_port(kind === :site ? "_rkppl_key_" :
             kind === :members ? "_rkppl_member_keys_" : "_rkppl_row_keys_", site)
-        ports = retained ? (port, _keyed_retained_ports(site)...) : (port,)
-        for p in ports
+        definition, student = slices ?
+            _keyed_rows_definition(s.raw, name, site, port, retained) :
+            (_keyed_definition(s.raw, name, site, port,
+                kind === :members ? first(loops).args[1].args[1] : nothing), false)
+        definitions = (port => kind === :site ? :_keyed_key : :_keyed_member_keys,
+            (retained ? _keyed_retained_definitions(site, student) : ())...)
+        for (p, _) in definitions
             _mentions_symbol(ast, p) && _sfail("keyed draw at `$site`: the internal name " *
                 "$p is already used by the model")
         end
-        replacement[s.raw] = slices ? _keyed_rows_definition(s.raw, name, site, port, retained) :
-            _keyed_definition(s.raw, name, site, port,
-                kind === :members ? first(loops).args[1].args[1] : nothing)
-        push!(request.sites, (; site, name, port, kind, retained))
-        given_value(p, f) = push!(given, Expr(:(=), p, Expr(:call, GlobalRef(@__MODULE__, f))))
-        given_value(port, kind === :site ? :_keyed_key : :_keyed_member_keys)
-        if retained
-            values, rows, columns = _keyed_retained_ports(site)
-            given_value(values, :_keyed_retained_values)
-            given_value(rows, :_keyed_retained_rows)
-            given_value(columns, :_keyed_retained_columns)
+        replacement[s.raw] = definition
+        push!(request.sites, (; site, name, port, kind, retained, student))
+        for (p, f) in definitions
+            push!(given, Expr(:(=), p, Expr(:call, GlobalRef(@__MODULE__, f))))
         end
     end
     _mentions_symbol(ast, _KEYED_POSITION) && _sfail("the keyed form's internal name " *
@@ -467,9 +550,9 @@ end
 
 # The given values of a keyed entry, in the order the query and the C++ entry
 # take them: the sites' keys, each retaining site's `RetainedRows` (values,
-# rows, columns), then the position.
+# rows, columns and a Student-t site's weights), then the position.
 _keyed_have(sites) = (Symbol[s.port for s in sites]...,
-    (p for s in sites if s.retained for p in _keyed_retained_ports(s.site))..., _KEYED_POSITION)
+    (p for s in sites if s.retained for p in _keyed_retained_ports(s))..., _KEYED_POSITION)
 _keyed_have(q::_KeyedDrawQuery) = _keyed_have(q.sites)
 
 """
@@ -480,7 +563,8 @@ The sites a keyed generated query ([`prepare_generated`](@ref) with
 `site => :site` takes one `Int64` key, each `site => :members`, a site
 directly inside one `@plate`, takes a vector of `Int64` keys indexed by the
 plate's index, and each `site => :rows`, an `eachrow` block of
-`MvNormalCholesky` rows, takes a vector of `Int64` keys, one per row.
+`MvNormalCholesky` or `MvTDistCholesky` rows, takes a vector of `Int64` keys,
+one per row.
 `site` is the name `authored_roles` lists.
 """
 keyed_sites(q::_KeyedDrawQuery) = [s.site => s.kind for s in q.sites]
@@ -543,19 +627,33 @@ _keyed_argument(s, key) = throw(ArgumentError("the key of `$(s.site)` is an inte
     ", got $(typeof(key))"))
 
 # A retaining site's `RetainedRows` as the entry takes it: the values, the row
-# map with 0 for a new row, and the retained columns.
+# map with 0 for a new row, the retained columns and a Student-t site's weights.
+# Without weights a Student-t site passes ones, which the program reads for no
+# row: that takes a call that retains no row in part.
 function _keyed_retained_argument(s, r)
     r isa RetainedRows || throw(ArgumentError("the keyed query retains rows of " *
         "`$(s.site)`: give a `RetainedRows`, got $(typeof(r))"))
-    r.weights === nothing || throw(ArgumentError("RetainedRows weights apply only to Student-t rows"))
+    s.student || r.weights === nothing ||
+        throw(ArgumentError("RetainedRows weights apply only to Student-t rows"))
     index(i) = i isa Integer && !(i isa Bool) && i >= 1
     all(i -> ismissing(i) || index(i), r.rows) || throw(ArgumentError(
         "RetainedRows row indices must name fitted rows or be missing"))
     all(index, r.columns) || throw(ArgumentError("RetainedRows column indices are positive integers"))
     r.values isa AbstractMatrix{<:Real} || throw(ArgumentError(
         "RetainedRows values at `$(s.site)` are a real matrix"))
-    return Any[Matrix{Float64}(r.values), Int64[ismissing(i) ? 0 : Int64(i) for i in r.rows],
+    args = Any[Matrix{Float64}(r.values), Int64[ismissing(i) ? 0 : Int64(i) for i in r.rows],
         Vector{Int64}(r.columns)]
+    s.student || return args
+    fitted, width = size(r.values)
+    if r.weights === nothing
+        0 < length(r.columns) < width && !all(ismissing, r.rows) && throw(ArgumentError(
+            "partially retained Student-t rows need fitted variance weights: give " *
+            "`$(s.site)`'s RetainedRows its `weights`"))
+        return push!(args, ones(fitted))
+    end
+    r.weights isa AbstractVector{<:Real} && length(r.weights) == fitted ||
+        throw(DimensionMismatch("RetainedRows needs one weight per fitted row"))
+    return push!(args, Vector{Float64}(r.weights))
 end
 # For draws batched over the columns of `U`: one `RetainedRows` for all, or a
 # vector of them, one per column, each input stacked along a trailing axis.
@@ -565,11 +663,11 @@ function _keyed_retained_argument(s, r::AbstractVector, draws::Integer)
     draws > 0 || throw(ArgumentError("the keyed query stacks RetainedRows at `$(s.site)` " *
         "over at least one column of draws"))
     parts = [_keyed_retained_argument(s, x) for x in r]
-    for k in 1:3
+    for k in eachindex(first(parts))
         allequal(size(p[k]) for p in parts) || throw(DimensionMismatch("the RetainedRows " *
             "at `$(s.site)` of every column of draws have the same sizes"))
     end
-    return Any[stack(p[k] for p in parts) for k in 1:3]
+    return Any[stack(p[k] for p in parts) for k in eachindex(first(parts))]
 end
 _keyed_retained_argument(s, r, draws::Integer) = _keyed_retained_argument(s, r)
 
@@ -590,7 +688,7 @@ function _keyed_arguments(q, keys, retained, draws = nothing)
         r = retained[s.site]
         append!(args, draws === nothing ? _keyed_retained_argument(s, r) :
             _keyed_retained_argument(s, r, draws))
-        draws !== nothing && r isa AbstractVector && append!(varying, _keyed_retained_ports(s.site))
+        draws !== nothing && r isa AbstractVector && append!(varying, _keyed_retained_ports(s))
     end
     return args, varying
 end
@@ -615,7 +713,7 @@ end
 # A keyed query's entry is the cut of its program at the keys and the
 # position (`have`): it takes `unconstrained`, the data and what the data
 # entry prepares, then the keys in `keyed_sites` order, each retaining site's
-# values, rows and columns, and the position.
+# values, rows, columns and Student-t weights, and the position.
 
 _keyed_wants(q::_KeyedDrawQuery) =
     NamedTuple{Tuple(_keyed_port("", _draw_site_name(q.paths, n)) for n in q.want)}(q.want)
@@ -633,7 +731,7 @@ entry_data(q::_KeyedDrawQuery; kwargs...) = entry_data(q.built, q.plan; kwargs..
 # ── JAX ────────────────────────────────────────────────────────────────
 # A keyed query's JAX module is the same cut in Python: `prepare_data` from
 # the raw data, then `generated(unconstrained, <keyed_sites' keys>, <retained
-# values, rows and columns>, position, **prepared)`.
+# values, rows, columns and weights>, position, **prepared)`.
 
 """
     jax_source(q; doc = nothing) -> JAXSource
@@ -643,9 +741,10 @@ with `keyed = true`). `prepare_data(**raw)` prepares the data as for
 `jax_source(built, plan)`. `generated(u, given..., **prepared)` returns a
 dict of the values `q` returns, nested by submodel as `q`'s named tuple is.
 `given` is the keys in [`keyed_sites`](@ref) order, `Int64` scalars or
-vectors, then each retaining site's values, row map (0 for a new row) and
-columns, then the position. The constant `KEYED_SITES` lists the sites and
-their kinds in that order. A plate member site of ragged lengths, such as
+vectors, then each retaining site's values, row map (0 for a new row),
+columns and, for Student-t rows, weights, then the position. The constant
+`KEYED_SITES` lists the sites and their kinds in that order. A plate member
+site of ragged lengths, such as
 `w[i] .~ Normal.(m[i], 1)`, returns its members as the rows of a padded
 matrix, with their lengths under `w_lengths`. The draws are ReactiveKernels'
 counter-based ones, equal to `q`'s to rounding. The module needs JAX's
@@ -701,10 +800,12 @@ function _keyed_jax_entries(q, want)
         "(column-major, from 1) of a `Normal` site is `location + scale * z`, `z` the " *
         "standard normal at counter `j - 1` of `random_fold(key, position)`; each plate " *
         "member and each `eachrow` row draws from its own key, a row as " *
-        "`location + factor * z` with `z` at counters `0:k-1`.",)
+        "`location + factor * z` with `z` at counters `0:k-1`, and a Student-t row with " *
+        "its deviation times `sqrt((nu / 2) / g)`, `g` the Gamma(`nu / 2`, 1) draw at counter `k`.",)
     given = " `given` is the keys of `KEYED_SITES`' sites in order (an `Int64`, or a " *
         "vector of them for a site of kind `members` or `rows`), then each retaining " *
-        "site's values, row map and columns, then the position; `INPUTS` names them."
+        "site's values, row map, columns and Student-t weights, then the position; " *
+        "`INPUTS` names them."
     (functions = (generated = wants,), docs, given,
      constants = (KEYED_SITES = [String(s.site) => String(s.kind) for s in q.sites],))
 end

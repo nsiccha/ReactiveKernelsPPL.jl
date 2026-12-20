@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.105
+
+The keyed generated query draws `eachrow` blocks of Student-t rows,
+`eachrow(b[1:n, 1:k]) .~ MvTDistCholesky(nu, location, F)` or a broadcast law
+`MvTDistCholesky.(nu, eachrow(M), Ref(F))`, natively, in C++ and in JAX. Their
+keys are those of `MvNormalCholesky` rows, one per row. Row `i` is
+`location + sqrt((nu / 2) / g) * F * z`, with `stream = random_fold(keys[i], position)`,
+`z = random_normals(stream, 0, k)` and `g = random_gamma(stream, k, nu / 2)`.
+With `retained = (:b,)`, a row retained in part is drawn from its Gaussian law
+at its fitted variance multiplier, which the call gives as
+`RetainedRows(values, rows, columns; weights)`; it draws no `g`. The C++ and
+JAX entries of such a site take the weights after its columns. The entries of
+`MvNormalCholesky` rows are unchanged. `MvTDist` rows, which give a covariance,
+are refused by name.
+
 ## 0.2.104
 
 When a prediction omits an observation `y`, `bind_data` now infers its rows

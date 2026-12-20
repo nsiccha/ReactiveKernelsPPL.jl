@@ -1844,20 +1844,22 @@ names neither it nor a quantity reading it does not ask.
 
     prepare_generated(bound[, names]; keyed = true, retained = ())
 
-Prepare the keyed form: the generated quantities' `Normal` draws are part of
-the RK graph, drawn with ReactiveKernels' counter-based random numbers, so
-the query batches over posterior draws and translates to C++. Call
+Draw Normal sites and Gaussian or Student-t rows inside the RK graph with
+ReactiveKernels' counter-based random numbers. The query batches over
+posterior draws and translates to C++ and JAX. Call
 `q(u, keys, position)`. `keys` maps each site [`keyed_sites`](@ref) lists to
 an `Int64` key; for a site directly inside one `@plate`, to a vector of
 `Int64` keys indexed by the plate's index, one per member; and for an
-`eachrow` block of `MvNormalCholesky` rows, to a vector of `Int64` keys, one
-per row. `position` is the `Int64` number of the draw. A draw is a pure
-function of its key, the position and its entry: entry `j` (column-major,
+`eachrow` block of `MvNormalCholesky` or `MvTDistCholesky` rows, to a vector
+of `Int64` keys, one per row. `position` is the `Int64` number of the draw.
+For fixed inputs, the key and position determine the draw. Entry `j` (column-major,
 from 1) of a site's value `x ~ Normal(m, s)` or `x .~ Normal.(m, s)` is
 `m + s * z` with `z = random_normal(random_fold(key, position), j - 1)`. Row
 `i` of `eachrow(B[1:n, 1:k]) .~ MvNormalCholesky(m, F)` is `m + F * z` with
 `z = random_normals(random_fold(key_i, position), 0, k)`; a broadcast law
 `MvNormalCholesky.(eachrow(M), Ref(F))` takes row `i`'s location from `M`.
+A row of `MvTDistCholesky(nu, m, F)` is `m + sqrt((nu / 2) / g) * F * z` with
+the same `z` and `g = random_gamma(random_fold(key_i, position), k, nu / 2)`.
 A member's or a row's key draws its member or row alone.
 
 `retained` names `eachrow` sites whose rows each call keeps in part, as
@@ -1869,15 +1871,16 @@ columns, in increasing order, from their Gaussian law given `x_r`:
 retained columns and `_o` the others, `L` is the lower Cholesky factor of
 `F * F'` with the retained columns ordered first, and `z` is the standard
 normals at the counters `0:k-length(columns)-1` of the row's key. A
-`missing` row is drawn whole. The batched call
+`missing` row is drawn whole. For partially retained Student-t rows, supply
+`RetainedRows(values, rows, columns; weights)` with one variance multiplier
+per fitted row. Row `i` scales `z` by `sqrt(weights[rows[i]])` and draws no
+`g`. The batched call
 `q(U, keys, positions; retained)` takes one `RetainedRows` for every draw or
 a vector of them, one per column of `U`.
 
-A site whose law has no keyed draw is refused when the query is prepared, by
-its name and law: any law but `Normal` and `eachrow` blocks of
-`MvNormalCholesky` rows, including Student-t rows, which need a keyed Gamma
-draw. So are sites of nested plates and recurrences. See the docs page
-`generated-quantities`.
+The keyed form supports `Normal` and `eachrow` blocks of `MvNormalCholesky`
+or `MvTDistCholesky` rows. Preparation refuses other laws by site and law,
+and refuses sites in nested plates and recurrences. See the guide `keyed-draws`.
 """
 function prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false,
         keyed::Bool = false, retained = ())
