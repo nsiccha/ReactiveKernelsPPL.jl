@@ -163,7 +163,8 @@ end
         e isa JAXEmissionError || rethrow()
         e.message
     end
-    @test occursin("keyed draw at `v`: the program computes its length at run time", message)
+    @test startswith(message, "keyed draw at `v`: an array whose length depends on data")
+    @test occursin("JAX draws only at a static length", message)
     @test !occursin("`ahead`", message)
     # The other site translates, and the C++ entry draws `v`.
     @test jax_source(prepare_generated(fit, (:ahead,); keyed = true)) isa JAXSource

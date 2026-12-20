@@ -281,28 +281,28 @@ function _keyed_definition(st, name::Symbol, site::Symbol, key, index)
     body = _unwrap_trivia(st)
     lhs, rhs = body.args[2], body.args[3]
     location, scale = _keyed_normal_arguments(rhs, site)
-    position = _KEYED_POSITION
-    helper(f, args...) = Expr(:call, GlobalRef(@__MODULE__, f), args...)
     broadcast = _is_broadcast_sample(body)
-    if index !== nothing
-        Meta.isexpr(lhs, :ref, 2) && lhs.args[1] === name && lhs.args[2] === index ||
+    # A submodel's declared z[1:m, 1:n] becomes z[i][1:m, 1:n] in a
+    # plate. The outer ranges size the draw. Only z[i] is assigned.
+    sized = broadcast && (index === nothing ? Meta.isexpr(lhs, :ref) : _cell_sized_lhs(lhs))
+    target = sized ? lhs.args[1] : lhs
+    drawkey = if index === nothing
+        target === name || _keyed_refusal(site,
+            "the keyed form draws a whole `Normal` event or a declared vector or matrix of them")
+        key
+    else
+        Meta.isexpr(target, :ref, 2) && target.args[1] === name && target.args[2] === index ||
             _keyed_refusal(site, "the keyed form draws `$name[$index]` of a plate's cell, " *
                 "one entry per member")
-        draw = broadcast ? :_keyed_normal_like : :_keyed_normal
-        return Expr(:(=), lhs, helper(draw, Expr(:ref, key, index), position, location, scale))
+        Expr(:ref, key, index)
     end
-    if lhs isa Symbol
-        draw = broadcast ? :_keyed_normal_like : :_keyed_normal
-        return Expr(:(=), lhs, helper(draw, key, position, location, scale))
-    end
-    Meta.isexpr(lhs, :ref) && lhs.args[1] === name && broadcast || _keyed_refusal(site,
-        "the keyed form draws a whole `Normal` event or a declared vector or matrix of them")
+    draw(f, dims...) = Expr(:(=), target, Expr(:call, GlobalRef(@__MODULE__, f),
+        drawkey, _KEYED_POSITION, dims..., location, scale))
+    sized || return draw(broadcast ? :_keyed_normal_like : :_keyed_normal)
     axes = lhs.args[2:end]
     lengths = Any[Expr(:call, :length, a) for a in axes]
-    length(axes) == 1 && return Expr(:(=), name,
-        helper(:_keyed_normal_vector, key, position, lengths[1], location, scale))
-    length(axes) == 2 && return Expr(:(=), name,
-        helper(:_keyed_normal_matrix, key, position, lengths..., location, scale))
+    length(axes) == 1 && return draw(:_keyed_normal_vector, lengths...)
+    length(axes) == 2 && return draw(:_keyed_normal_matrix, lengths...)
     _keyed_refusal(site, "the keyed form draws vectors and matrices of `Normal` entries, " *
         "not arrays of $(length(axes)) axes")
 end
@@ -663,14 +663,15 @@ function ReactiveKernels.jax_source(q::_KeyedDrawQuery; doc = nothing)
             _keyed_jax_module(q, entries, doc)
         catch e
             e isa ReactiveKernels.JAXEmissionError || rethrow()
-            # Name the sites that fail on their own.
+            # Name the sites that fail on their own. Keep the backend's
+            # reason: even a statically sized draw can have an unsupported
+            # output representation.
             failing = [s for s in q.sites if !_keyed_jax_translates(q, s.name)]
             isempty(failing) && rethrow()
             throw(ReactiveKernels.JAXEmissionError("keyed draw at " *
-                join(("`" * string(s.site) * "`" for s in failing), ", ") * ": the program " *
-                "computes its length at run time, and JAX draws only at a static length " *
-                "(an input's length, a literal, or what `prepare_data` computes from the " *
-                "data); `cpp_source(q)` and the native query draw it. " * e.message))
+                join(("`" * string(s.site) * "`" for s in failing), ", ") * ": " * e.message *
+                ". For draws whose length the program computes at run time, use " *
+                "`cpp_source(q)` or the native query. JAX draws only at a static length."))
         end
     end
 end

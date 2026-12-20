@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.94
+
+`prepare_generated(...; keyed = true)` now draws Normal vectors and matrices
+with declared axes inside a single `@plate`, including in a member's submodels.
+Each member keeps its own shape and key. An empty member leaves the other
+members' draws unchanged. If JAX cannot return a site's value, the
+error names the site and gives the backend's reason.
+
 ## 0.2.93
 
 `marginalize` sums out an integer array that a count response reads one element

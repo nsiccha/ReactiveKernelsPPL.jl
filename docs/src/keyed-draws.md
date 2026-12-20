@@ -44,6 +44,12 @@ draw
 `q(U, keys, positions)` takes one column of `U` and one entry of
 `positions` per draw and gives every value an extra trailing axis.
 
+A submodel called once per plate member can declare an array such as
+`z[1:length(x), 1:k] .~ Normal.(0, 1)`. Each member takes one key for
+its whole matrix. The batched result for `z` has one row per member and
+one column per draw. Each entry holds that member's matrix, which can
+have zero rows. The same rule applies to vectors declared with one axis.
+
 ## Rows of a correlated block
 
 An `eachrow` block of `MvNormalCholesky` rows takes one key per row, and
@@ -100,6 +106,10 @@ JAX draws only at static lengths: an input's length, a literal or what
 computes at run time, such as from a parameter, has no JAX translation.
 `jax_source(q)` refuses it and names the site; the native query and
 `cpp_source(q)` still draw it.
+
+JAX can return a vector per member as padded rows with their lengths.
+ReactiveKernels currently cannot return a packed collection of member
+matrices as a JAX output, even when the data determine every shape.
 
 ## C++ and limits
 

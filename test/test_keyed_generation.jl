@@ -34,6 +34,22 @@ const MEMBERS = @rkppl begin
     end
 end
 
+# One plate, with an array declaration inside a member's submodel.
+@rkppl noise(x, k) = begin
+    z[1:length(x), 1:k] .~ Normal.(0, 1)
+    v[1:length(x)] .~ Normal(2, 0.5)
+    return z
+end
+@rkppl member(x, k) = begin
+    group ~ noise(x, k)
+    return group
+end
+const SIZED_MEMBERS = @rkppl begin
+    @plate for i in eachindex(x)
+        members[i] ~ member(x[i], widths[i])
+    end
+end
+
 @rkppl effect(location, scale) = begin
     e ~ Normal(location, scale)
     return 2 * e
@@ -189,6 +205,34 @@ end
     @test length(long[1]) == 4 && isempty(short[1])
     @test long[2] == short[2] == 2.0 .+ random_normals(random_fold(42, 7), 0, 3)
     @test members((4, 3))(Float64[], (; w = [41, 42]), 8).w != long
+end
+
+@testset "keyed declarations keep each member's axes and stream" begin
+    z, v = Symbol("members.group.z"), Symbol("members.group.v")
+    keys = Dict(z => Int64[41, 42], v => Int64[101, 102])
+    positions = Int64[17, 1_000_003, 5]
+    U = zeros(0, length(positions))
+    query(n) = prepare_generated(KeyedFixtures.SIZED_MEMBERS(;
+        x = [zeros(n), zeros(2)], widths = [1, 2]), (z, v); keyed = true)
+    q = query(3)
+    @test keyed_sites(q) == [z => :members, v => :members]
+    draws = q(U, keys, positions).members.group
+    @test size(draws.z) == size(draws.v) == (2, 3)
+    for (j, pos) in pairs(positions)
+        single = q(Float64[], keys, pos).members.group
+        @test draws.z[:, j] == single.z
+        @test draws.v[:, j] == single.v
+        for (i, (m, n)) in enumerate(((3, 1), (2, 2)))
+            expected = random_normals(random_fold(keys[z][i], pos), 0, m * n)
+            @test single.z[i] == reshape(expected, m, n)
+            @test single.v[i] == 2 .+ 0.5 .* random_normals(random_fold(keys[v][i], pos), 0, m)
+        end
+    end
+    empty_first = query(0)(U, keys, positions).members.group
+    @test all(a -> size(a) == (0, 1), empty_first.z[1, :])
+    @test all(isempty, empty_first.v[1, :])
+    @test empty_first.z[2, :] == draws.z[2, :]
+    @test empty_first.v[2, :] == draws.v[2, :]
 end
 
 @testset "a law without a keyed draw is refused by name" begin
