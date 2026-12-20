@@ -85,12 +85,14 @@ const x = [0.5, 1.5, 4.0]
 const y = x .+ 0.25
 
 @testset "an unread draw in a plate is a generated quantity" begin
+    # Use a distinct power-of-two scale for exact seeded comparisons. Normal
+    # uses muladd, which may fuse in only one of the two draw paths.
     with = @rkppl begin
         s ~ Exponential(1)
         @plate for i in eachindex(y)
             mu[i] = s * x[i]
             y[i] ~ Normal(mu[i], 1)
-            yrep[i] ~ Normal(mu[i], 41.5)
+            yrep[i] ~ Normal(mu[i], 32.0)
         end
         total = sum(yrep)
     end
@@ -115,7 +117,7 @@ const y = x .+ 0.25
     # The prepared density program holds nothing of the generated law.
     built = build_kernel(p)
     program = string(ReactiveKernels.code_expr(prepare_query(built, p, :sampler)))
-    @test !occursin("41.5", program)
+    @test !occursin("32.0", program)
     @test !haskey(built.spec.ports, :yrep)
     @test !haskey(built.spec.ports, :total)
     @test_throws "`yrep` is a generated quantity" prepare_query(
@@ -125,7 +127,7 @@ const y = x .+ 0.25
     for (seed, s) in ((3, 0.7), (4, 2.5))
         draw = q((; s), Xoshiro(seed))
         oracle = Xoshiro(seed)
-        yrep = [rand(oracle, Normal(s * xi, 41.5)) for xi in x]
+        yrep = [rand(oracle, Normal(s * xi, 32.0)) for xi in x]
         @test keys(draw) == (:yrep, :total)
         @test draw.yrep == yrep
         @test draw.total == sum(yrep)
@@ -133,7 +135,7 @@ const y = x .+ 0.25
         @test q(u, Xoshiro(seed)) == q(constrain(assign_layout(p), u), Xoshiro(seed))
         r = scored(u, Xoshiro(seed))
         @test r.values == (; total=q(u, Xoshiro(seed)).total)
-        @test r.logdensity ≈ sum(logpdf.(Normal.(s .* x, 41.5), yrep))
+        @test r.logdensity ≈ sum(logpdf.(Normal.(s .* x, 32.0), yrep))
         @test scored((; s, yrep), Xoshiro(seed)).logdensity == 0
     end
     # The caller's stream is not advanced.
@@ -144,7 +146,7 @@ const y = x .+ 0.25
     prior = prepare_prior(p)(Xoshiro(5))
     oracle = Xoshiro(5)
     s = rand(oracle, Exponential(1))
-    @test prior == (; s, yrep = [rand(oracle, Normal(s * xi, 41.5)) for xi in x])
+    @test prior == (; s, yrep = [rand(oracle, Normal(s * xi, 32.0)) for xi in x])
     # An empty plate has empty draws.
     none = prepare_generated(with(; x = Float64[]) | (; y = Float64[]))((; s = 1.0), Xoshiro(1))
     @test none.yrep == Float64[] && none.total == 0
@@ -157,7 +159,7 @@ const y = x .+ 0.25
         @test count("_draw_event", string(ReactiveKernels._program_expression(cell.native))) == 1
         r = query((; s=1.0), Xoshiro(1))
         oracle = Xoshiro(1)
-        law = Normal(1.0, 41.5)
+        law = Normal(1.0, 32.0)
         draws = Float64[rand(oracle, law) for _ in 1:n]
         @test r.values == (; total=sum(draws))
         @test r.logdensity ≈ sum(logpdf.(law, draws))
@@ -759,6 +761,8 @@ end
     @test Set(roles.generated) == Set([Symbol("effect.scale"), Symbol("effect.z"), :effect])
 end
 
+# In the recurrence tests, too, multiplying a standard Normal draw by 1/4
+# is exact whether or not its addition to the current mean fuses.
 @testset "a recurrence follows the same rule and is drawn as the loop it states" begin
     T = 5
     ydata = [0.1, -0.2, 0.3, 0.0, 0.5]
@@ -775,7 +779,7 @@ end
             end
         end
         y .~ Normal.(h, 0.3)
-        yrep .~ Normal.(h, 0.3)
+        yrep .~ Normal.(h, 0.25)
     end
     without = @rkppl begin
         phi ~ Normal(0, 0.5)
@@ -809,7 +813,7 @@ end
     end
     @test Base.invokelatest(prepare_query(build_kernel(p), p, (:h,)), u) ≈ h
     oracle = Xoshiro(1)
-    @test prepare_generated(p)(u, Xoshiro(1)).yrep == [rand(oracle, Normal(mean, 0.3)) for mean in h]
+    @test prepare_generated(p)(u, Xoshiro(1)).yrep == [rand(oracle, Normal(mean, 0.25)) for mean in h]
 
     # With nothing observed the recurrence is drawn with everything else.
     nothing_observed = plan_of(m(; T))
@@ -846,7 +850,7 @@ end
         @scan begin
             h[1] ~ Normal(0, 1)
             for t in 2:T
-                h[t] ~ Normal(phi * h[t - 1], 0.7)
+                h[t] ~ Normal(phi * h[t - 1], 0.25)
             end
         end
         y .~ Normal.(h, 0.3)
@@ -861,7 +865,7 @@ end
     phi = rand(oracle, Normal(0, 0.5))
     h = [rand(oracle, Normal(0, 1))]
     for t in 2:T
-        push!(h, rand(oracle, Normal(phi * h[end], 0.7)))
+        push!(h, rand(oracle, Normal(phi * h[end], 0.25)))
     end
     @test (value.phi, value.h) == (phi, h)
     @test prepare_prior(fitted)(Xoshiro(5)) == (; phi, h)
@@ -878,7 +882,7 @@ end
             end
         end
         y .~ Normal.(level, 0.3)
-        yrep .~ Normal.(level, 0.3)
+        yrep .~ Normal.(level, 0.25)
     end
     observed = plan_of(decay(; T) | (; y = ydata))
     @test coordinates(observed) == [:rate]
@@ -887,7 +891,7 @@ end
     level = [1.0; level]
     oracle = Xoshiro(6)
     @test prepare_generated(observed)((; rate = 0.5), Xoshiro(6)).yrep ==
-        [rand(oracle, Normal(mean, 0.3)) for mean in level]
+        [rand(oracle, Normal(mean, 0.25)) for mean in level]
     unobserved = plan_of(decay(; T))
     @test generated(unobserved) == [:rate, :level, :y, :yrep]
     @test unobserved.draw_source.generated_sites == [:rate, :y, :yrep]
@@ -934,7 +938,7 @@ end
             end
             loc[g] = h
             y[g] .~ Normal.(loc[g], 1)
-            yrep[g] .~ Normal.(loc[g], 0.3)
+            yrep[g] .~ Normal.(loc[g], 0.25)
         end
     end
     # One trajectory per cell, from a parameter draw's seeds and innovations.
@@ -965,7 +969,7 @@ end
     @test Base.invokelatest(prepare_query(build_kernel(p), p, (:loc,)), u) ≈ loc
     oracle = Xoshiro(1)
     @test prepare_generated(p)(u, Xoshiro(1)).yrep ==
-        [[rand(oracle, Normal(mean, 0.3)) for mean in h] for h in loc]
+        [[rand(oracle, Normal(mean, 0.25)) for mean in h] for h in loc]
 
     # With nothing observed each cell draws its recurrence, and the draw
     # holds the sampled values as the fitted layout names them.
@@ -986,7 +990,7 @@ end
             push!(h, phi * h[end] + sigma * innovations[end])
         end
         push!(expected_y, [rand(oracle, Normal(mean, 1)) for mean in h])
-        push!(expected_yrep, [rand(oracle, Normal(mean, 0.3)) for mean in h])
+        push!(expected_yrep, [rand(oracle, Normal(mean, 0.25)) for mean in h])
     end
     @test (value.phi, value.sigma) == (phi, sigma)
     @test value[seed_site] == seeds
@@ -1000,7 +1004,7 @@ end
         sum(logpdf.(Normal(), seeds)) + sum(logpdf.(Normal(), innovations))
     for g in eachindex(lengths)
         expected += sum(logpdf.(Normal.(value.loc[g], 1), expected_y[g]))
-        expected += sum(logpdf.(Normal.(value.loc[g], 0.3), expected_yrep[g]))
+        expected += sum(logpdf.(Normal.(value.loc[g], 0.25), expected_yrep[g]))
     end
     @test r.logdensity ≈ expected
     @test unconstrain(layout, value) ≈ [phi, log(sigma), seeds..., innovations...]
