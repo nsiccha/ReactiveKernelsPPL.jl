@@ -36,7 +36,9 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzym
         u = [-0.35 + 0.15 * (i - 1) for i in 1:built.layout.total]
         fast = prepare_sampler(built, plan, u; backend=automatic,
                                native_forward_batch=true)
-        ordinary = prepare_sampler(built, plan, u; backend)
+        # Opting into batching keeps the ordinary kernel even when explicit
+        # reverse wins. Compare that choice exactly with the same storage.
+        ordinary = prepare_sampler(built, plan, u; backend, nonallocating=false)
         default_mode = prepare_sampler(built, plan, u; backend=automatic)
         requested_reverse = prepare_sampler(built, plan, u; backend,
                                             native_forward_batch=true)
@@ -58,8 +60,10 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzym
                 backend, u; active=:unconstrained, native_forward_batch=true)
             @test reverse_direct isa PreparedADKernel
             @test _is_static_reverse(reverse_direct.backend)
+            reverse_reference = Base.invokelatest(prepare_ad, kernel,
+                backend, u; active=:unconstrained)
             @test Base.invokelatest(ad_value_and_gradient, reverse_direct, u) ==
-                Base.invokelatest(ad_value_and_gradient, ordinary.ad, u)
+                Base.invokelatest(ad_value_and_gradient, reverse_reference, u)
         end
         for point in (u, u .+ 0.6, u .- 1.1)
             before = copy(point)
@@ -72,6 +76,11 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzym
             @test gfast ≈ gordinary rtol = 1e-11 atol = 1e-12
             @test requested_value == reference
             @test requested_gradient == gordinary
+            # Automatic storage can change the last bits of the gradient.
+            default_value, default_gradient = sampler_value_and_gradient!(
+                default_mode, similar(point), point)
+            @test default_value ≈ reference rtol = 1e-12
+            @test default_gradient ≈ gordinary rtol = 1e-11 atol = 1e-12
             @test point == before
             if uses_forward
                 @test fast.ad.basis == basis

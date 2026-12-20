@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.111
+
+`prepare_sampler(...; retain = (:pointwise,))` and other retained presets
+now use reusable buffers by default with reverse-mode Enzyme when both
+programs qualify. `sampler_value_and_gradient!` skips copying retained
+outputs. `sampler_value_gradient_and_retained!` returns independent arrays
+from the same gradient sweep. Pass `nonallocating = false` to prepare
+the ordinary sampler. This requires ReactiveKernels 0.2.186 and MutatingFunctions
+0.1.10 or later.
+
 ## 0.2.110
 
 `entry_kernel(q)` exposes one draw of a keyed generated query as a

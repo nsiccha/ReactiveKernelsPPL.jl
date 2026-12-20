@@ -175,10 +175,16 @@ function ReactiveKernels.ad_value_and_gradient!(::ChangedInCallerGradient, g, u)
     g[1] = 2u[1]
     return (_changed_in_caller(u), g)
 end
+function ReactiveKernels.ad_value_gradient_and_retained!(::ChangedInCallerGradient, g, u)
+    g[1] = 2u[1]
+    return (_changed_in_caller(u), g, (; prior = u[1]))
+end
 function _redefine_and_call(q, u)
     @eval _changed_in_caller(u) = throw(
         ReactiveKernels.ODESolveFailure("test solver", :Unstable, u[1]))
     g = zeros(length(u))
+    # A retained result cannot be returned for a failed point.
+    @test_throws ReactiveKernels.ODESolveFailure sampler_value_gradient_and_retained!(q, g, u)
     value, _ = sampler_value_and_gradient!(q, g, u)
     return (; direct = PPL._sampler_direct(q), density = q(u), value, g)
 end
@@ -187,6 +193,8 @@ end
     q = SamplerQuery(_changed_in_caller, ChangedInCallerGradient(), (; total = 1))
     u = [0.4]
     @test q(u) == u[1]^2
+    @test sampler_value_gradient_and_retained!(q, zeros(1), u) ==
+        (u[1]^2, 2 .* u, (; prior = u[1]))
     result = _redefine_and_call(q, u)
     @test !result.direct
     @test result.density == -Inf
