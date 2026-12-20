@@ -8236,15 +8236,15 @@ function _check_whole_range_reads(st, outputs, scalars, at)
     return nothing
 end
 _whole_range_reads!(out, ex, outputs, scalars) =
-    haskey(outputs, ex) && !_range_from_one(outputs[ex]) ? push!(out, ex) : out
+    haskey(outputs, ex) && !_range_from_one(outputs[ex]) ? push!(out, ex::Symbol) : out
 function _whole_range_reads!(out, ex::Expr, outputs, scalars)
     ex.head in (:quote, :inert, :line) && return out
     args = if Meta.isexpr(ex, :ref, 2) && haskey(outputs, ex.args[1]) && ex.args[2] !== :(:)
         ex.args[2:2]
-    elseif Meta.isexpr(ex, :call) && _base_callee(ex.args[1]) in _RANGE_FREE_READS
+    elseif Meta.isexpr(ex, :call) && _symbol_in(_base_callee(ex.args[1]), _RANGE_FREE_READS)
         filter(a -> _elementwise_range(a, outputs, scalars) === nothing, ex.args[2:end])
     elseif Meta.isexpr(ex, :call) && length(ex.args) in (2, 3) && haskey(outputs, ex.args[2]) &&
-            _base_callee(ex.args[1]) in _RANGE_INDEX_READS &&
+            _symbol_in(_base_callee(ex.args[1]), _RANGE_INDEX_READS) &&
             _range_index_read(ex, outputs[ex.args[2]]) !== nothing
         ex.args[3:end]
     else
@@ -8422,7 +8422,7 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         end
     end
     _check_whole_output_reads(cells, ivar)
-    slice_locals = Dict{Symbol,Any}(c.args[1] => c.args[2] for c in cells
+    slice_locals = Dict{Symbol,Any}(c.args[1]::Symbol => c.args[2] for c in cells
         if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol)
     cells = Any[_mvnormal_plate_cell(_categorical_plate_cell(
             _categorical_logit_plate_cell(c, slice_locals, data), plate_defs, data), data)
@@ -8454,15 +8454,19 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
+    # Earlier closures capture data. Keep that binding fixed so their lookups
+    # and the set operations below keep the Symbol element type.
+    cell_data = data
     if range !== nothing
         parts, cells, columns = _range_columns(cells, ivar, range, extents,
             union(plate_defs, _cell_indexed_names(cells, ivar, data)),
             plate_defs, ranges, line)
         if !isempty(parts)
             append!(out, parts)
-            data = union(data, Set{Symbol}(p.args[1] for p in parts if _symbol_in(p.args[2].args[1], data)))
-            union!(plate_defs, setdiff(columns, data))
-            union!(pidx, setdiff(columns, data))
+            cell_data = union(data, Set{Symbol}(p.args[1]::Symbol for p in parts
+                if _symbol_in(p.args[2].args[1], data)))
+            union!(plate_defs, setdiff(columns, cell_data))
+            union!(pidx, setdiff(columns, cell_data))
         end
     end
     if any(c -> _cell_uses_index_value(c, ivar), cells)
@@ -8474,9 +8478,9 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         push!(pidx, indexname)
         cells = Any[_cell_index_values(c, ivar, indexname) for c in cells]
     end
-    own = setdiff!(_cell_indexed_names(cells, ivar, data), prior_defs)
+    own = setdiff!(_cell_indexed_names(cells, ivar, cell_data), prior_defs)
     for c in cells
-        push!(out, _desugar_cell(c, ivar, rkind, line, data, plate_defs, ctx,
+        push!(out, _desugar_cell(c, ivar, rkind, line, cell_data, plate_defs, ctx,
             params, pidx; own, prior_defs)...)
     end
     return out, ctx, params
@@ -8828,7 +8832,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     pidx = Set{Symbol}()
     indexedlocals = Set{Symbol}()
     function localread(ex)
-        Meta.isexpr(ex, :ref, 2) && ex.args[1] in indexedlocals &&
+        Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], indexedlocals) &&
             ex.args[2] === ivar && return ex.args[1]
         ex isa Expr ? Expr(ex.head, map(localread, ex.args)...) : ex
     end
@@ -8837,7 +8841,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     # after `z[i] ~ Categorical(w)`): its value at `i` is a runtime
     # position, as in Julia. Indexing into a per-index value or a cell local
     # (`t[i][k[i]]`, `p[sel]`) is ordinary Julia inside the retained cell.
-    cell_latents = Set{Symbol}(c.args[2].args[1] for c in cells
+    cell_latents = Set{Symbol}(c.args[2].args[1]::Symbol for c in cells
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
             c.args[2].args[1] isa Symbol && !_symbol_in(c.args[2].args[1], data) &&
             !_symbol_in(c.args[2].args[1], prior_defs) &&
@@ -8884,7 +8888,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             for index in ex.args[2:end]
                 index === ivar && continue
                 if Meta.isexpr(index, :ref, 2) && index.args[2] === ivar
-                    index.args[1] in data || index.args[1] in cell_latents ||
+                    _symbol_in(index.args[1], data) || _symbol_in(index.args[1], cell_latents) ||
                         _sfail("cell gather indexes through `$(index.args[1])`, which is not bound data")
                 elseif _expr_has_sym(index, ivar)
                     _cell_read_error(ex, ivar, own; scanned)
@@ -8928,7 +8932,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         observed_local = _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
-        observation_data = observed_local ? union(data, (lhs.args[1],)) : data
+        observation_data = observed_local ? union(data, (lhs.args[1]::Symbol,)) : data
         latent = Meta.isexpr(lhs, :ref, 2) && !_symbol_in(lhs.args[1], observation_data) &&
             !_symbol_in(lhs.args[1], prior_defs)
         lnames = Set(first.(locals))
@@ -8945,7 +8949,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             # iterator. Retain its read in the cell, including bounds checks;
             # stripping it to a column would broadcast a singleton instead.
             !external && !observed_local && Meta.isexpr(ex, :ref, 2) && ex.args[2] === ivar &&
-                ex.args[1] isa Symbol && ex.args[1] ∉ lnames && return ex
+                ex.args[1] isa Symbol && !_symbol_in(ex.args[1], lnames) && return ex
             # Preserve the link around its selected argument for both undotted
             # and dotted observations. The selected argument still reads
             # precisely this row and keeps its missing-data guard.
@@ -9031,8 +9035,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         # response holds one array per index, each of these supplies that
         # index's value and every other operand is shared by all indices.
         if _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
-                lhs.args[1] isa Symbol && lhs.args[1] in observation_data && lhs.args[2] === ivar
-            broadcasts[lhs.args[1]] = sort!(collect(_cell_index_reads(obj, ivar)))
+                _symbol_in(lhs.args[1], observation_data) && lhs.args[2] === ivar
+            broadcasts[lhs.args[1]::Symbol] = sort!(collect(_cell_index_reads(obj, ivar)))
         end
         response_range = observed_local ? (:eachindex, lhs.args[1]) : rkind
         append!(out, _desugar_cell_sample(Expr(:call, c.args[1], c.args[2], obj),
@@ -9675,7 +9679,8 @@ end
 # The names a value reads through the cell locals it is computed from, and
 # those cell locals.
 function _cell_value_reads(rhs, locals, ivar)
-    reads = _cell_free_syms!(Set{Symbol}(), rhs)
+    reads = Set{Symbol}()
+    _cell_free_syms!(reads, rhs)
     used = Set{Symbol}()
     for (name, ex) in Iterators.reverse(locals)
         _symbol_in(name, reads) || continue
