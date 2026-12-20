@@ -183,10 +183,28 @@ end
     child = deepcopy(twice)
     model(f) = RKPPLModel(main; mod=Provider, bindings=(; helper=f))
     a = check(() -> model(child), (; y=0.7), 2.0; cache, builds)
-    check(() -> model(thrice), (; y=0.7), 3.0; cache, builds)
+    entry = builds.entry
+    @test entry !== nothing && haskey(entry, :definition)
+    b = check(() -> model(thrice), (; y=0.7), 3.0; cache, builds)
+    @test builds.entry === entry
+    @test a.built.spec.graph !== b.built.spec.graph
+    @test a.target([0.2]) != b.target([0.2])
     ReactiveKernels.input_check!(child, :x, isfinite, :x)
     @test_throws ContractValidationError prepare_query(a.built, a.plan, :sampler)
     check(() -> model(child), (; y=0.7), 2.0; cache, builds)
+    @test builds.entry === entry
+end
+
+@testset "a nested bound kernel keeps its anonymous result" begin
+    model = RKPPLModel(quote
+        a ~ Normal(0, 1)
+        mu = 2 * helper(a + 1)
+        y ~ Normal(mu, 1)
+    end; mod=Provider, bindings=(; helper=twice))
+    data = (; y=0.7)
+    plan = bind_data(lower_rkppl(model, data; conditioned=(:y,)), data)
+    names_of(built) = filter(n -> !startswith(String(n), "##"), built.spec.port_order)
+    @test names_of(build_kernel(plan; cache=KernelBuildCache())) == names_of(build_kernel(plan))
 end
 
 # Kernels a model reads either from its module or as captured bindings.

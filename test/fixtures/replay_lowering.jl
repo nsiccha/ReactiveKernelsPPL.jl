@@ -107,6 +107,30 @@ end
     end
 end
 
+@testset "an image replays direct calls to locally bound kernels" begin
+    cache = W.CAPTURED_BUILDS
+    entry = cache.entry
+    @test entry !== nothing && haskey(entry, :definition)
+    data = (; x=[3., 1., 2.], y=[2., 4., 1.])
+    function open_model()
+        plan = W.captured_plan(data)
+        built = build_kernel(plan; cache)
+        @test cache.entry === entry
+        @test ReactiveKernelsPPL._replayed_build(built.spec.graph) !== nothing
+        prepare_query(built, plan, :observations)
+    end
+    original = open_model()
+    old = W.clipped.ports[:z]
+    try
+        W.clipped.ports[:z] = W.clipped.ports[:x]
+        changed = open_model()
+        @test changed([0.5]).y.location ≈ data.x .- 1.5
+        @test original([0.5]).y.location ≈ data.x .- 0.5
+    finally
+        W.clipped.ports[:z] = old
+    end
+end
+
 @testset "package-image constructor binds each fitted child's current graph" begin
     entry = W.BUILDS.entry
     @test entry !== nothing

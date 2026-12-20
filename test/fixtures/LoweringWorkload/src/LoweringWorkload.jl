@@ -48,6 +48,7 @@ const CHILD_REVISION = kernel_revision(clipped)
 adjust(x) = 2x
 center(xs) = sum(xs) / length(xs)
 const BUILDS = KernelBuildCache()
+const CAPTURED_BUILDS = KernelBuildCache()
 const SUBMODEL_BUILDS = KernelBuildCache()
 const INTERVAL_BUILDS = KernelBuildCache()
 function interval_plan(data)
@@ -78,6 +79,19 @@ function child_plan(xs, design)
     bind_data(lower(design; frozen=fit), design)
 end
 
+# Neither the data-only call nor the parameter call needs a global name.
+function captured_plan(data)
+    shift = KernelSpec(:(wrapped(a) = inner(a)); mod=@__MODULE__, bindings=(; inner=clipped))
+    model = RKPPLModel(quote
+        avg = fitted_mean(x)
+        a ~ Normal(0, 1)
+        offset = shift(a)
+        mu = offset .+ (x .- avg)
+        y .~ Normal.(mu, 1)
+    end; mod=@__MODULE__, bindings=(; fitted_mean=DEFINITIONS.fitmean, shift))
+    bind_data(lower_rkppl(model, data; conditioned=(:y,)), data)
+end
+
 # Only the cache and program definitions survive the workload.
 if IN_IMAGE
     let design = (; x=[1., 0.], y=zeros(2))
@@ -86,6 +100,7 @@ if IN_IMAGE
         submodel = bind_data(lower(design, fitted([0., 1., 2.])), design)
         build_kernel(submodel; cache=SUBMODEL_BUILDS)
         build_kernel(child_plan([0., 1., 2.], design); cache=BUILDS)
+        build_kernel(captured_plan(design); cache=CAPTURED_BUILDS)
         data = (; lo=0., hi=1., group=[1, 2], y=[0.1, 0.2])
         build_kernel(interval_plan(data); cache=INTERVAL_BUILDS)
     end
