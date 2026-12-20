@@ -471,9 +471,11 @@ end
         ordinary = with_plate_reverse(false) do
             prepare_sampler(built, bound, u; backend)
         end
-        # Inspect the actual AD preparation, since an eligible plate can still
-        # be declined when the backend checks it at the exemplar.
-        has_rule(q) = occursin("_PlateSumRule", string(typeof(q.ad)))
+        # A generated reverse owns a tape slot. Eligibility alone does not
+        # show whether the backend accepted the rule at the exemplar.
+        has_rule(q) = any(slot isa ReactiveKernels._PlateTapeSlot
+            for cache in ReactiveKernels._ad_owned_storage(q.ad) if cache isa Tuple
+            for slot in cache)
         @test !has_rule(ordinary)
         prefs = Base.get_preferences(Base.PkgId(ReactiveKernels).uuid)
         @test has_rule(sampler) == (get(prefs, "plate_reverse", nothing) != "off")
