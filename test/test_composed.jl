@@ -991,3 +991,86 @@ const _CMP_GATHER_COLS = Dict{Symbol,Any}(
         end
     end
 end
+
+# A computed scalar such as `log(dose)` can fall outside the term kinds
+# supported by a composed predictor even if `eta` is affine in `b`.
+# All readers must share the same value in either response order
+# (snag `an-rkppl-respons-22d5ba41`).
+const _CMP_DS_COVARIATES = (; x = [0.5, 1.0, 1.5, 0.2, 0.9, 2.3],
+    g = [1, 2, 1, 3, 2, 3], dose = 3.0)
+const _CMP_DS_RESPONSES = (; v = [0.6, 1.2, 0.8, 0.4, 1.9, 0.7],
+    y = [0.3, -1.2, 0.8, 0.1, 0.4, -0.2])
+
+# `lower_rkppl` takes column names alone, so the number `dose` binds through
+# the model, as a caller binds it.
+function _cmp_ds_check(prog, q::NamedTuple, want)
+    bound = condition(RKPPLModel(prog, @__MODULE__)();
+        _CMP_DS_COVARIATES..., _CMP_DS_RESPONSES...)
+    built = build_kernel(bound)
+    lay = built.layout
+    u = unconstrain(lay, q)
+    kern = prepare_query(built, bound, :sampler)
+    @test Base.invokelatest(kern, u) ≈ want(q) + logjac(lay, u) rtol = 1e-12
+    prep = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+    grad = similar(u)
+    sampler_value_and_gradient!(prep, grad, u)
+    @test isapprox(grad, _findiff_grad(w -> Base.invokelatest(kern, w), u);
+        rtol = 1e-5, atol = 1e-7)
+    # Every reader reads the one value the graph computes.
+    @test count(r"\beta = ", string(kernel_expr(bound, lay))) == 1
+    return nothing
+end
+
+@testset "composed leaves: a value holding a number computed from data" begin
+    (; x, g, dose) = _CMP_DS_COVARIATES
+    (; v, y) = _CMP_DS_RESPONSES
+    program(parts...) = Expr(:block, (a for p in parts for a in p.args)...)
+    effects(q) = (q.a .+ q.t .* q.z)[g]
+    function curve(q)
+        ke = exp.(effects(q))
+        return log(dose) .- ke .* x .+ log.(1 .- exp.(.-ke .* x))
+    end
+    shared(q) = logpdf(Normal(0, 1), q.a) + logpdf(LogNormal(-1.5, 0.5), q.s)
+    for (label, q, head, eta, mean, spellings, priors) in (
+            # An affine value, scaled.
+            ("affine", (a = 0.4, b = -0.3, s = 0.6),
+                quote
+                    a ~ Normal(0, 1); b ~ Normal(0, 1); s ~ LogNormal(-1.5, 0.5)
+                    eta = log(dose) .+ b .* x
+                end,
+                q -> log(dose) .+ q.b .* x, (q, eta) -> q.a .* eta,
+                (inline = :(begin y .~ Normal.(a .* eta, s) end),
+                    named = :(begin m = a .* eta; y .~ Normal.(m, s) end)),
+                q -> shared(q) + logpdf(Normal(0, 1), q.b)),
+            # The reported pharmacokinetic curve over subject effects.
+            ("curve over a declared array", (a = -0.4, t = 0.6, s = 0.5, z = [0.3, -0.8, 1.1]),
+                quote
+                    a ~ Normal(0, 1); t ~ LogNormal(-1, 0.5); s ~ LogNormal(-1.5, 0.5)
+                    z[1:3] .~ Normal.(0, 1)
+                    th = a .+ t .* z
+                    ke = exp.(th[g])
+                    eta = log(dose) .- ke .* x .+ log.(1 .- exp.(.-ke .* x))
+                end,
+                curve, (q, eta) -> effects(q) .+ exp.(effects(q)) .* exp.(eta) .+ effects(q) .* x,
+                (inline = :(begin
+                        y .~ Normal.(th[g] .+ exp.(th[g]) .* exp.(eta) .+ th[g] .* x, s)
+                    end),
+                    named = :(begin
+                        conc = exp.(eta)
+                        m = th[g] .+ exp.(th[g]) .* conc .+ th[g] .* x
+                        y .~ Normal.(m, s)
+                    end)),
+                q -> shared(q) + logpdf(LogNormal(-1, 0.5), q.t) +
+                    sum(logpdf.(Normal(0, 1), q.z))))
+        of_y(q) = sum(logpdf.(Normal.(mean(q, eta(q)), q.s), y)) + priors(q)
+        of_both(q) = of_y(q) + sum(logpdf.(LogNormal.(eta(q), q.s), v))
+        reader = :(begin v .~ LogNormal.(eta, s) end)
+        for (spelling, location) in pairs(spellings)
+            @testset "$label, $spelling" begin
+                _cmp_ds_check(program(head, location), q, of_y)
+                _cmp_ds_check(program(head, reader, location), q, of_both)
+                _cmp_ds_check(program(head, location, reader), q, of_both)
+            end
+        end
+    end
+end

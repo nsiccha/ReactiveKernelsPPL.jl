@@ -580,3 +580,5 @@ filter_step_bytes(s,obs) = @allocated filter_step(s,obs)
     filter_step_bytes(s,(;y=0.5))
     @test filter_step_bytes(s,(;y=0.5)) < 400*1000
 end
+
+include("filter_capture.jl")

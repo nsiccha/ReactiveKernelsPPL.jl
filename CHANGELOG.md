@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.91
+## 0.2.93
 
 ReactiveKernels 0.2.139 and ReactiveKernelsDistributionKernels 0.1.39 are
 required, and this package pins ReactiveKernels 0.2.139. An environment that
@@ -30,6 +30,34 @@ limits.
 `cpp_source` translates the data entry of a dotted cell latent whose arguments
 broadcast together at an index, such as `v[i] .~ Normal.(mu[i], sd[i])` with
 `sd[i]` a number or a vector. Before, only the sampler entry translated.
+
+## 0.2.92
+
+A response can now use a named value such as `eta` below inside a larger
+expression when `dose` is a number supplied with the data.
+
+```julia
+eta = log(dose) .+ b .* time
+y .~ Normal.(c .* eta, s)
+```
+
+This used to fail with “sub-predictor eta must be affine”. For a curve that
+also reads a declared parameter array, a response using `exp.(eta)` could
+fail if another response read `eta` first. Both response orders now give
+the same density as naming each step separately.
+
+## 0.2.91
+
+`prepare_filter`, `filter_parameter_names` and `filter_parameters` now read
+`bindings` on `RKPPLModel` and `RKPPLSubmodel` (and their scoped `merge`
+rewrites) like `lower_rkppl` does. Captured `@kernel` scan providers,
+`@traceable` helpers, ordinary functions and closures, submodels, modules,
+custom law heads and fixed numerical/array values work in finite-state filters
+without putting names in the model's module; locals, declarations, parameters,
+inputs, observations and data still shadow `bindings`, and built-in law
+spellings keep their built-in lowerings. Filter checkpoints remain data-only,
+normalizing captured references and checking captured numeric/array values on
+`resume_filter`.
 
 ## 0.2.90
 
