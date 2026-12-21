@@ -39,7 +39,7 @@
     @test filter_checkpoint(state) == checkpoint
 end
 
-const filter_event_density = @kernel function filter_event_density(y, loc)
+@kernel function filter_event_density(y, loc)
     return -0.5 * (y-loc)^2 - 0.5log(2pi)
 end
 

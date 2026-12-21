@@ -694,3 +694,14 @@ end
     end
 end
 end
+
+# An SMC coordinate is a record of programs: its bounds and its law. Julia 1.13
+# compares an array literal inside an expression by object identity.
+@testset "a record of programs compares by value" begin
+    same = ReactiveKernelsPPL._same_program
+    record(v) = (; hi = Expr(:call, :f, v), law = (:b => Expr(:call, :g, v), 1))
+    @test same(record([0.1, 0.2]), record([0.1, 0.2]))
+    @test !same(record([0.1, 0.2]), record([0.1, 0.3]))
+    @test !same(record([1.0, 2.0]), record([1, 2]))
+    @test !same((; hi = 1), (; lo = 1))
+end

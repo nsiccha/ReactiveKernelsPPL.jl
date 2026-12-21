@@ -395,7 +395,7 @@ end
 function _keyed_row_arguments(rhs, site)
     dotted = _is_dotted_call(rhs)
     head = (Meta.isexpr(rhs, :call) || dotted) ? first(rhs.args) : nothing
-    head in (:MvNormalCholesky, :MvTDistCholesky) || _keyed_refusal(site,
+    _symbol_in(head, (:MvNormalCholesky, :MvTDistCholesky)) || _keyed_refusal(site,
         "$(_keyed_law_name(rhs)) has no ReactiveKernels draw; the keyed form draws " *
         "`eachrow` blocks of `MvNormalCholesky` or `MvTDistCholesky` rows")
     student = head === :MvTDistCholesky
@@ -496,7 +496,7 @@ function _keyed_program(request::_KeyedRequest, roles, ast::Expr, source::_DrawS
         length(loops) <= 1 || _keyed_refusal(site,
             "the keyed form draws inside one `@plate`, not nested plates")
         lhs = _unwrap_trivia(s.raw).args[2]
-        slices = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
+        slices = Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol))
         retained = site in request.retained
         retained && !slices && throw(ArgumentError(
             "RetainedRows at `$site` needs a generated eachrow declaration"))

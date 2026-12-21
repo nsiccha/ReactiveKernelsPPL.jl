@@ -4131,7 +4131,7 @@ function _static_scan_bound(plan::StructuralPlan, ex, seen::Set{Symbol})
         # Julia's `size(v, k)` is 1 beyond an array's rank.
         return k <= length(sizes) ? sizes[k] : 1
     end
-    f in _SCAN_BOUND_ARITHMETIC || return nothing
+    _symbol_in(f, _SCAN_BOUND_ARITHMETIC) || return nothing
     args = Int[]
     for a in ex.args[2:end]
         v = _static_scan_bound(plan, a, seen)

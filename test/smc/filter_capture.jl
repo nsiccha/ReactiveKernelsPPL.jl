@@ -121,7 +121,7 @@ _capture_kw(x; shift=0.0) = x + shift
     t_large = prepare_filter(frozen_model, large; model_id="cap-frozen", parameters=(; gain=0.6),
         inputs=(:x,), frozen)
     @test t_large.signature == t_bound.signature
-    @test Base.summarysize(t_large) == Base.summarysize(t_bound)
+    @test stored_bytes(t_large) == stored_bytes(t_bound)
 
     bad = RKPPLModel(quote
         loc = provider(x)

@@ -182,7 +182,7 @@ end
     sizes = Int[]
     for t in 5:128
         state = filter_step(state,(;y=[0.1,0.2]);inputs=(;x=[0.2,0.3],index=[t,t]))
-        t in (8,32,128) && push!(sizes,Base.summarysize(state))
+        t in (8,32,128) && push!(sizes,stored_bytes(state))
     end
     @test all(==(first(sizes)),sizes)
 end

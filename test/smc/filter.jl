@@ -1,6 +1,7 @@
 using Test, Random, Distributions, SequentialMonteCarlo, Statistics, Serialization
 using ReactiveKernels, ReactiveKernelsPPL
 
+include("../stored_bytes.jl")
 include("filter_static_arrays.jl")
 include("filter_vector_events.jl")
 
@@ -355,11 +356,11 @@ end
     @test frombound.data==target.data
     @test Set(keys(frombound.data))==Set((:center,:obs_scale))
     @test frombound.data.center≈0.15
-    @test Base.summarysize(frombound)==Base.summarysize(target)
+    @test stored_bytes(frombound)==stored_bytes(target)
     large=model(;gain=0.6,x=zeros(10000),x_fit=fill(0.15,10000),obs_scale=0.5)|(;y=zeros(10000))
     fromlarge=prepare_filter(model,large;model_id="provider",parameters=(;gain=0.6),inputs=(:x,),frozen)
     @test fromlarge.signature==frombound.signature
-    @test Base.summarysize(fromlarge)==Base.summarysize(frombound)
+    @test stored_bytes(fromlarge)==stored_bytes(frombound)
     changed=prepare_filter(model,bound;model_id="provider",parameters=(;gain=0.6),inputs=(:x,),
         frozen,data=(;obs_scale=0.7))
     @test_throws ArgumentError resume_filter(changed,
@@ -407,7 +408,7 @@ end
     end
     large=model(;x=zeros(10000),x_fit=zeros(10000))|(;y=zeros(10000))
     other=prepare_filter(model,large;model_id="design",parameters=pars,inputs=(:x,),frozen)
-    @test Base.summarysize(other)==Base.summarysize(target)
+    @test stored_bytes(other)==stored_bytes(target)
     @test other.signature==target.signature
     @test filter_checkpoint(filter_step(resume_filter(other,roundtrip_filter(filter_checkpoint(s))),
         (;y=0.2);inputs=(;x=0.8)))==filter_checkpoint(filter_step(s,(;y=0.2);inputs=(;x=0.8)))
@@ -479,7 +480,7 @@ count_filter_step(x)=(filter_work[]+=1; x+1.0)
         filter_work[]=0
         s=filter_step(s,(;y=Float64(t-1)))
         if t in (8,64,512)
-            push!(sizes,Base.summarysize(s));push!(checkpoints,bytes_filter(filter_checkpoint(s)))
+            push!(sizes,stored_bytes(s));push!(checkpoints,bytes_filter(filter_checkpoint(s)))
             push!(work,filter_work[])
         end
     end
@@ -495,7 +496,8 @@ count_filter_step(x)=(filter_work[]+=1; x+1.0)
     fresh=initialize_filter(target;rng=Xoshiro(3),particles=8)
     stopped=filter_stream(fresh,records;stop=s->s.time==3)
     @test stopped.time==3
-    @test length(records)==7
+    # Three records were taken: the next one is the fourth.
+    @test peek(records).observation.y==4.0
     @test filter_stream(stopped,records).time==10
     history=@rkppl begin
         @scan begin
