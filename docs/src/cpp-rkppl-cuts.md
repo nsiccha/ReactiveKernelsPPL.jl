@@ -75,3 +75,47 @@ print(only(filter(startswith("def log_density"), lines)))
 
 Its `log_density(u, rho, **prepared)` is
 `prepare_query(built, bound, :sampler; have = (:rho,))(u, rho)`.
+
+## Compose before choosing inputs and outputs
+
+Use [`export_spec`](@ref) when a second kernel needs a value inside the
+model. It returns the full graph with the model's helper functions bound
+as code. Here the model calls a function supplied through `bindings` to
+compute `z`. A second kernel sums the fitted means.
+
+```@example cppcompose
+using ReactiveKernels, ReactiveKernelsPPL
+shift(x) = x .- 0.5
+model = RKPPLModel(quote
+    z = adjust(x)
+    a ~ Normal(0, 1)
+    mu = a .+ z
+    y .~ Normal.(mu, 1)
+end; mod = @__MODULE__, bindings = (; adjust = shift))
+bound = model(; x = [1., 2., 3.]) | (; y = zeros(3))
+built = build_kernel(bound)
+@kernel summarize(mu) = total = sum(mu)
+graph = ReactiveKernels.compose(export_spec(built, bound), summarize)
+cut = ReactiveKernels.extract(graph; have = (:unconstrained, :x), want = :total)
+entry = cpp_entry(cut; types = (Vector{Float64}, Vector{Float64}), name = :sum_means)
+print(ReactiveKernels.cpp_header(entry))
+```
+
+The entry takes the packed parameters and `x`. It recomputes `z` for
+each new `x`. To supply `z` directly, change the inputs on the same graph.
+
+```@example cppcompose
+raw = entry_data(bound; derived = false)
+from_x = prepare(cut)
+from_z = prepare(graph; have = (:unconstrained, :z), want = :total)
+from_x([0.25], raw.x), from_z([0.25], fill(2.0, 3))
+```
+
+Use graph names in `have`. For example, a scalar datum `lo` can have the
+port `_rkppl_value_lo` even though `entry_data` calls it `lo`. Use
+[`bound_value_inputs`](@ref) to map these ports to the caller's names.
+Captured numbers and arrays also keep their input ports.
+
+The two graphs must agree on the types of their shared ports. For example,
+a kernel that reads `a` directly from this model declares `a::Float64`.
+Choose a cut whose operations and input types the C++ translator supports.

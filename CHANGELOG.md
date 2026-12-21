@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.115
+
+`export_spec(built, plan)` returns the full model graph with captured helper
+functions bound as code. Compose it with other kernels before choosing inputs
+and outputs for C++ export. Numerical inputs and intermediate values stay
+available by their graph names.
+
 ## 0.2.114
 
 Build, prepare and call queries, samplers and derivative operators directly
