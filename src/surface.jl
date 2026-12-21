@@ -3842,7 +3842,12 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             if ex.args[1] === :(:) && _data_only(ex, data, detmap)
                 return name_value(resolve(ex))
             end
-            return Expr(:call, ex.args[1], Any[walk(a) for a in ex.args[2:end]]...)
+            # The range in an entry's position in a stepped `@plate` range
+            # (`_ppl_range_position(lo:s:hi, e)`, `last(lo:s:hi)`) is that
+            # plate's indices, not a value: a named definition would bind as
+            # a vector. It stays a range, so the position stays one number.
+            kept = _stepped_range_operands(ex) === nothing ? 1 : 2
+            return Expr(:call, ex.args[1:kept]..., Any[walk(a) for a in ex.args[(kept + 1):end]]...)
         elseif ex.head === :. && length(ex.args) == 2 &&
                 Meta.isexpr(ex.args[2], :tuple)
             return Expr(:., ex.args[1],

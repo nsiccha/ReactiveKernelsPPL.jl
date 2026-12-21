@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.125
+
+One entry of a `@plate` output over a stepped range bounded by data can be
+read outside the plate again, as in 0.2.98. After
+`@plate for j in lo:2:hi; w[j] = s * j; end`, `y .~ Normal.(w[4], 1)`,
+`m = w[t]` and reads through `w[begin]`, `w[end]` and `w[v]` build and bind.
+From 0.2.116 they failed in `bind_data` with "no method matching
+`_ppl_range_position(::Vector{Int64}, ::Int64)`". A range in a law's
+arguments, such as `1:n`, is still read as a value.
+
 ## 0.2.124
 
 An `interval_censored.(D, hi)` response of `-Inf` is the event `(-Inf, hi]`,
