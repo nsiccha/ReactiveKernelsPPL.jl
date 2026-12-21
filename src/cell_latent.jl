@@ -7,14 +7,17 @@
 # argument's entries flattened in that order. The prior, transform and
 # Jacobian are therefore the array prior's, and each cell reads its own block.
 # The shapes must follow from data at binding. They are read from data per
-# index, from scalar parameters, from model values read at an index (as
-# Julia indexes them) and from the dotted arithmetic between them.
+# index, from scalar parameters, from model arrays declared with `1:n` axes,
+# from model values read at an index (as Julia indexes them), from the
+# arithmetic between them (dotted, and Julia's matrix product `*`) and from
+# their concatenations.
 
 struct _CellLatentScope
     data::Set{Symbol}               # data and data-only definitions
     definitions::Dict{Symbol,Any}   # model-level definitions
     scalars::Set{Symbol}            # scalar parameters declared at model level
     numbers::Set{Symbol}            # sampled model values holding numbers
+    arrays::Dict{Symbol,Vector{Any}} # declared model arrays => their `1:n` axes
 end
 
 # The values a cell constructor argument reads that are numbers in every
@@ -247,6 +250,34 @@ function _number_value_names(args, data::Set{Symbol})
                 Meta.isexpr(lhs, :ref) && add!(lhs.args[1])
             end
         end
+    end
+    return out
+end
+
+# Model-level arrays declared with `1:n` axes, which a cell reads whole with
+# those axes, as Julia does: `b[1:K] .~ D.(…)`, `B[1:n, 1:K] .~ D.(…)`,
+# `eachrow(B[1:n, 1:K]) .~ D(…)` (or `eachcol`), `b[1:K] ~ D(…)`, and the
+# `K`×`K` matrix of `L ~ LKJCholesky(K, eta)`. Each maps to its axes as
+# written; the cell's shape walk reads their extents (`_cell_declared_axes`).
+# Arrays over `levels(g)`, `unique(g)`, a data vector or `axes(B, d)` are
+# left out: a cell does not read their shape yet.
+function _declared_array_axes(args)
+    out = Dict{Symbol,Vector{Any}}()
+    for st in args
+        Meta.isexpr(st, :call, 3) && _symbol_in(st.args[1], (:~, :.~)) || continue
+        lhs, rhs = st.args[2], st.args[3]
+        if lhs isa Symbol && _symbol_in(st.args[1], (:~,)) && _is_lkj_cholesky_call(rhs)
+            length(rhs.args) >= 2 && !Meta.isexpr(rhs.args[2], (:parameters, :kw)) || continue
+            K = rhs.args[2]
+            out[lhs] = Any[Expr(:call, :(:), 1, K), Expr(:call, :(:), 1, K)]
+            continue
+        end
+        if Meta.isexpr(lhs, :call, 2) && _symbol_in(lhs.args[1], (:eachrow, :eachcol))
+            lhs = lhs.args[2]
+        end
+        Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2 && lhs.args[1] isa Symbol &&
+            all(_is_literal_range, lhs.args[2:end]) || continue
+        out[lhs.args[1]] = Any[lhs.args[2:end]...]
     end
     return out
 end
@@ -563,7 +594,9 @@ function _cell_latent_shape(ex, cx::_CellShapes, walk::_CellShapeWalk = _CellSha
             getfield(Base, ex) isa Number && return :scalar
         haskey(cx.scope.definitions, ex) && return _cell_named_shape((:definition, ex),
             cx.scope.definitions[ex], cx, walk)
-        return (nothing, "`$ex` is not data, a scalar parameter or a cell value")
+        haskey(cx.scope.arrays, ex) && return _cell_declared_axes(ex, cx.scope.arrays[ex], cx)
+        return (nothing, "`$ex` is not data, a scalar parameter, an array declared " *
+            "with `1:n` axes or a cell value")
     end
     if Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol && ex.args[2] === cx.ivar
         ex.args[1] in cx.scalars && return :scalar
@@ -591,14 +624,73 @@ function _cell_latent_shape(ex, cx::_CellShapes, walk::_CellShapeWalk = _CellSha
         return _cell_broadcast_shape(Any[Meta.isexpr(a, :call, 2) && a.args[1] === :Ref ?
             :scalar : _cell_latent_shape(a, cx, walk) for a in dotted])
     end
+    # `[a; b]` and `[a b]` concatenate as `vcat(a, b)` and `hcat(a, b)` do;
+    # `[a, b]` of numbers is a vector of them.
+    if (Meta.isexpr(ex, :vcat) || Meta.isexpr(ex, :hcat)) && !isempty(ex.args) &&
+            !any(a -> Meta.isexpr(a, (:row, :parameters)), ex.args)
+        return _cell_concat_shape(ex.head, ex.args, cx, walk)
+    end
+    if Meta.isexpr(ex, :vect) && !isempty(ex.args)
+        for a in ex.args
+            s = _cell_latent_shape(a, cx, walk)
+            s isa Tuple && return s
+            s === :scalar || return (nothing, "`$ex` holds arrays, not numbers")
+        end
+        return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_vcat_axes),
+            (:(()) for _ in ex.args)...)
+    end
     if Meta.isexpr(ex, :call) && ex.args[1] isa Symbol
         f = ex.args[1]
+        args = ex.args[2:end]
         f in REDUCTION_FNS && length(ex.args) == 2 && return :scalar
+        f === :* && return _cell_product_shape(args, cx, walk)
+        f in (:vcat, :hcat) && !isempty(args) &&
+            !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), args) &&
+            return _cell_concat_shape(f, args, cx, walk)
         f in _CELL_SCALAR_CALLS && return _cell_call_shape(f,
-            Any[_cell_latent_shape(a, cx, walk) for a in ex.args[2:end]])
+            Any[_cell_latent_shape(a, cx, walk) for a in args])
     end
     return (nothing, "`$ex` computes from sampled values, and its shape is " *
         "not known before sampling")
+end
+
+# The axes of a declared model array read whole: its `1:n` extents, which
+# must come from data (`_declared_array_axes`).
+function _cell_declared_axes(name::Symbol, axes, cx::_CellShapes)
+    extents = Any[_array_axis(name, a, cx.scope.data) for a in axes]
+    for n in extents
+        all(s -> s in cx.scope.data, _value_symbols(n)) || return (nothing,
+            "the declared extent `$(repr(n))` of `$name` is not data")
+    end
+    return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_declared_axes), extents...)
+end
+
+# The shape of an undotted product `a * b * …`. One array beside numbers keeps
+# its axes. Several follow Julia's `*` (`_ppl_cell_product_axes`): a data
+# operand is passed as its value, whose type says whether it is a row vector
+# (`x'`); a sampled operand is passed as its axes, those of an array, since the
+# walk gives no transposed value a shape.
+function _cell_product_shape(args, cx::_CellShapes, walk::_CellShapeWalk)
+    shapes = Any[_cell_latent_shape(a, cx, walk) for a in args]
+    for s in shapes
+        s isa Tuple && return s
+    end
+    count(s -> s !== :scalar, shapes) < 2 && return _cell_call_shape(:*, shapes)
+    operands = Any[s === :scalar ? :(()) : _cell_reads_only_data(a, cx) ? a : s
+        for (a, s) in zip(args, shapes)]
+    return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_product_axes), operands...)
+end
+
+# The shape of `vcat(…)` or `hcat(…)` over its arguments' shapes
+# (`_ppl_cell_vcat_axes`, `_ppl_cell_hcat_axes`).
+function _cell_concat_shape(f::Symbol, args, cx::_CellShapes, walk::_CellShapeWalk)
+    shapes = Any[_cell_latent_shape(a, cx, walk) for a in args]
+    for s in shapes
+        s isa Tuple && return s
+    end
+    helper = f === :vcat ? :_ppl_cell_vcat_axes : :_ppl_cell_hcat_axes
+    return Expr(:call, GlobalRef(@__MODULE__, helper),
+        (s === :scalar ? :(()) : s for s in shapes)...)
 end
 
 # The shape of an undotted scalar call over its arguments' shapes.
@@ -624,7 +716,7 @@ function _cell_read_shape(name::Symbol, idx, cx::_CellShapes, walk::_CellShapeWa
     name in cx.scope.data && return (nothing, "`$name` is indexed by a sampled value")
     checks = _cell_number_checks!(Any[], name, cx, walk, Dict{Symbol,Bool}())
     checks isa Tuple && return checks
-    index = _cell_index_shape(idx, cx, walk)
+    index = _cell_index_shape(idx, cx, walk, name)
     (index isa Tuple || isempty(checks)) && return index
     return Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_number_entries),
         Expr(:tuple, (QuoteNode(c) for c in checks)...), Expr(:tuple, checks...),
@@ -685,12 +777,22 @@ end
 
 # The shape of indexing an array of numbers: a number at scalar indices
 # (the loop index, positions, `end`, integers read per index), otherwise
-# the indices' shapes in order, as Julia's indexing gives.
-function _cell_index_shape(idx, cx::_CellShapes, walk::_CellShapeWalk)
+# the indices' shapes in order, as Julia's indexing gives. A `:` read of an
+# array declared with `1:n` axes has that axis.
+function _cell_index_shape(idx, cx::_CellShapes, walk::_CellShapeWalk,
+        name::Union{Nothing,Symbol} = nothing)
     shapes = Any[]
-    for j in idx
-        j === :(:) && return (nothing, "a `:` read of a model value is not built yet; " *
-            "read its entries by position")
+    declared = name === nothing ? nothing : get(cx.scope.arrays, name, nothing)
+    for (d, j) in enumerate(idx)
+        if j === :(:)
+            declared !== nothing && length(declared) == length(idx) || return (nothing,
+                "a `:` read of a model value is not built yet, except of an array " *
+                "declared with `1:n` axes; read its entries by position")
+            s = _cell_declared_axes(name, declared[d:d], cx)
+            s isa Tuple && return s
+            push!(shapes, s)
+            continue
+        end
         s = j === cx.ivar || j isa Integer || _is_endpoint_position(j) ? :scalar :
             _cell_latent_shape(j, cx, walk)
         s isa Tuple && return s
@@ -1265,8 +1367,103 @@ _ppl_cell_latent_size(offsets::AbstractVector{Int}) = last(offsets)
 # The axes of an earlier array latent of the cell at its position.
 _ppl_cell_latent_axes(dims, pos) = map(Base.OneTo, dims[pos])
 
-# Julia's result shape of an undotted `+`, `-`, `*` or `/` with an array
-# operand: equal shapes for a sum, one array beside numbers for a product.
+# The axes of a model array declared with `1:n` axes, from its extents.
+_ppl_cell_declared_axes(extents::Integer...) = map(n -> Base.OneTo(_ppl_cell_extent(n)), extents)
+
+# Julia's axes of an undotted product `a * b * …` with several array
+# operands, taken left to right as `*` evaluates it. A data operand arrives
+# as its value, so its type says whether it is a row vector (`x'`,
+# `transpose(x)`); a sampled operand arrives as an array's axes; a number as
+# `()`. Numbers scale; `(m, n) * (n,)` is `(m,)`, `(m, n) * (n, p)` is
+# `(m, p)`, `(m,) * (1, p)` is `(m, p)`, a row vector times a matrix is a row
+# vector and times a vector a number. Other operands, and inner extents that
+# differ, fail as Julia's `*` does.
+_ppl_cell_product_axes(operands...) = _cell_product_fold(nothing, operands...)
+
+# A row vector's axes, `(1:1, 1:n)`.
+struct _CellRowAxes{A<:Tuple}
+    axes::A
+end
+
+_cell_product_fold(acc) = _cell_product_result(acc)
+_cell_product_fold(acc, x, rest...) =
+    _cell_product_fold(_cell_product_step(acc, _cell_product_operand(x)), rest...)
+_cell_product_result(::Nothing) = ()
+_cell_product_result(a::Tuple) = a
+_cell_product_result(a::_CellRowAxes) = a.axes
+
+_cell_product_operand(::Tuple{}) = nothing
+_cell_product_operand(::Number) = nothing
+_cell_product_operand(x::Tuple{Vararg{AbstractUnitRange}}) = x
+_cell_product_operand(x::AbstractArray) = axes(x)
+_cell_product_operand(x::Union{LinearAlgebra.Adjoint{<:Any,<:AbstractVector},
+    LinearAlgebra.Transpose{<:Any,<:AbstractVector}}) = _CellRowAxes(axes(x))
+_cell_product_operand(x) = throw(ArgumentError("a cell latent argument multiplies " *
+    "a $(typeof(x)) with `*`; its operands are numbers and arrays"))
+
+function _cell_product_inner(n, m)
+    length(n) == length(m) || throw(DimensionMismatch("a cell latent argument " *
+        "multiplies an array with $(length(n)) columns by one with $(length(m)) rows"))
+    return nothing
+end
+_cell_product_step(acc, ::Nothing) = acc
+_cell_product_step(::Nothing, b) = b
+_cell_product_step(::Nothing, ::Nothing) = nothing
+_cell_product_step(a::NTuple{2,Any}, b::Tuple{Any}) =
+    (_cell_product_inner(a[2], b[1]); (a[1],))
+_cell_product_step(a::NTuple{2,Any}, b::NTuple{2,Any}) =
+    (_cell_product_inner(a[2], b[1]); (a[1], b[2]))
+_cell_product_step(a::NTuple{2,Any}, b::_CellRowAxes) =
+    (_cell_product_inner(a[2], b.axes[1]); (a[1], b.axes[2]))
+_cell_product_step(a::Tuple{Any}, b::NTuple{2,Any}) =
+    (_cell_product_inner(Base.OneTo(1), b[1]); (a[1], b[2]))
+_cell_product_step(a::Tuple{Any}, b::_CellRowAxes) = (a[1], b.axes[2])
+_cell_product_step(a::_CellRowAxes, b::Tuple{Any}) =
+    (_cell_product_inner(a.axes[2], b[1]); nothing)
+_cell_product_step(a::_CellRowAxes, b::NTuple{2,Any}) =
+    (_cell_product_inner(a.axes[2], b[1]); _CellRowAxes((a.axes[1], b[2])))
+_cell_product_step(a, b) = throw(ArgumentError("a cell latent argument multiplies " *
+    "arrays of $(_cell_product_rank(a)) and $(_cell_product_rank(b)) dimensions with " *
+    "`*`, which Julia does not; `*` takes a matrix or row vector on its left and a " *
+    "vector or matrix on its right, or a vector and a one-row matrix"))
+_cell_product_rank(a::Tuple) = length(a) == 1 ? "1 (a vector)" : string(length(a))
+_cell_product_rank(::_CellRowAxes) = "2 (a row vector)"
+
+# Julia's axes of `vcat(…)` and `hcat(…)` (and `[a; b]`, `[a b]`) of numbers
+# and arrays of at most two dimensions, from each operand's axes (`()` for a
+# number). `vcat` of numbers and vectors is a vector of all their entries;
+# with a matrix among them, numbers are 1×1 and vectors one column, the
+# columns must agree and the rows add up. `hcat` is a matrix: the rows must
+# agree and the columns add up.
+_cell_concat_rows(a::Tuple) = isempty(a) ? 1 : length(a[1])
+_cell_concat_cols(a::Tuple) = length(a) == 2 ? length(a[2]) : 1
+function _cell_concat_check(axes)
+    all(a -> length(a) <= 2, axes) || throw(ArgumentError("a cell latent argument " *
+        "concatenates an array of more than two dimensions, which is not built yet"))
+    return nothing
+end
+function _ppl_cell_vcat_axes(axes::Tuple...)
+    _cell_concat_check(axes)
+    rows = sum(_cell_concat_rows, axes)
+    any(a -> length(a) == 2, axes) || return (Base.OneTo(rows),)
+    cols = _cell_concat_cols(first(axes))
+    all(a -> _cell_concat_cols(a) == cols, axes) || throw(DimensionMismatch(
+        "a cell latent argument concatenates vertically arrays with different " *
+        "numbers of columns ($(join(map(_cell_concat_cols, axes), ", ")))"))
+    return (Base.OneTo(rows), Base.OneTo(cols))
+end
+function _ppl_cell_hcat_axes(axes::Tuple...)
+    _cell_concat_check(axes)
+    rows = _cell_concat_rows(first(axes))
+    all(a -> _cell_concat_rows(a) == rows, axes) || throw(DimensionMismatch(
+        "a cell latent argument concatenates horizontally arrays with different " *
+        "numbers of rows ($(join(map(_cell_concat_rows, axes), ", ")))"))
+    return (Base.OneTo(rows), Base.OneTo(sum(_cell_concat_cols, axes)))
+end
+
+# Julia's result shape of an undotted `+`, `-` or `/` with an array operand:
+# equal shapes for a sum, one array beside numbers for a quotient. (`*` of
+# several arrays is a matrix product, `_ppl_cell_product_axes`.)
 function _ppl_cell_latent_call_axes(f::Symbol, axes::Tuple...)
     arrays = filter(!isempty, collect(axes))
     isempty(arrays) && return ()

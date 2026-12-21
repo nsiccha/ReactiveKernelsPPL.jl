@@ -7863,6 +7863,7 @@ function _expand_plates(args, data::Set{Symbol};
     spliced = Dict{Symbol,Tuple{Symbol,Int}}()
     scalar_names = _scalar_parameter_names(args)
     number_names = _number_value_names(args, data)
+    declared_axes = _declared_array_axes(args)
     # Values a `@plate` over a range defines: `ranges` tracks every range
     # output (1-based and offset alike) so out-of-range reads fail naming the
     # range and offset reads shift into position; `extents` tracks every value
@@ -7905,7 +7906,8 @@ function _expand_plates(args, data::Set{Symbol};
             append!(jointsums, slicesums)
             merge!(cell_geometries, geometries)
             latents, arg, sites = _expand_cell_array_latents(arg, taken,
-                _CellLatentScope(plate_data, definitions, scalar_names, number_names))
+                _CellLatentScope(plate_data, definitions, scalar_names, number_names,
+                    declared_axes))
             merge!(cell_latents, sites)
             prelude, arg, priors = _expand_stochastic_cell_scans(arg, taken)
             prelude = vcat(joint, latents, prelude)

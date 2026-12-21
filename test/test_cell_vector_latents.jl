@@ -455,9 +455,8 @@ end
         true
     end
     @test_broken !gap
-    # Not built yet either: a model value read with `:` (its extent is the
-    # declaration's), an earlier plate's outputs, and a definition holding
-    # one array per index (`b .* w` over arrays) read at the index.
+    # A model array declared with `1:n` axes read with `:` has the
+    # declaration's extent there.
     mu = [[10.0, 20.0, 5.0], [7.0, 3.0]]
     near = [0.5, -0.3]
     by_colon = quote
@@ -467,6 +466,22 @@ end
             near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
+    bound = bind_data(lower_rkppl(by_colon, (; mu, near); conditioned = (:near,)), (; mu, near))
+    built = build_kernel(bound)
+    @test built.layout.total == 6 + 2 * 3
+    w = collect(range(-0.6, 0.5; length = 12))
+    q = constrain(built.layout, w)
+    @test length.(q.v) == [3, 3]
+    colon_posterior(x) = (q = constrain(built.layout, x); sum(logpdf.(Normal(), q.B)) +
+        sum(sum(logpdf.(Normal.(q.B[i, :], 0.5), q.v[i])) +
+            logpdf(Normal(sum(q.v[i]), 1.0), near[i]) for i in 1:2))
+    @test _cvl_q(built, bound, :sampler, w) ≈ colon_posterior(w) rtol = 1e-12
+    sampler = prepare_sampler(built, bound, w; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    value, gradient = sampler_value_and_gradient!(sampler, similar(w), w)
+    @test value ≈ colon_posterior(w) rtol = 1e-12
+    @test gradient ≈ _cvl_fd(colon_posterior, w) rtol = 1e-6 atol = 1e-8
+    # Not built yet either: an earlier plate's outputs, and a definition
+    # holding one array per index (`b .* w` over arrays) read at the index.
     by_output = quote
         a ~ Normal(0, 1)
         @plate for j in eachindex(mu)
@@ -477,7 +492,7 @@ end
             near[i] ~ Normal(sum(v[i]), 1.0)
         end
     end
-    for ast in (by_colon, by_output)
+    for ast in (by_output,)
         gap = try
             lower_rkppl(ast, (; mu, near); conditioned = (:near,))
             false

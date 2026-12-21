@@ -179,6 +179,35 @@ const INPLATE_RAGGED = @rkppl begin
         y[i] .~ Normal.(m, sigma)
     end
 end
+# Shapes from model arrays declared with `1:n` axes, Julia's `*` and
+# concatenation: a data matrix per index times a coefficient vector built from
+# a declared array and a scalar (`size(X[i], 1)` entries), a declared array of
+# data extent `K` (`b[1:K]`) read whole, and a sampled array stacked on data.
+const PRODUCT = @rkppl begin
+    b[1:2] .~ Normal.(0.0, 1.0)
+    c ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(X)
+        v[i] .~ Normal.(X[i] * vcat(exp.(b), exp(c)), 1.0)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+const DECLARED = @rkppl begin
+    b[1:K] .~ Normal.(0.0, 1.0)
+    @plate for i in eachindex(X)
+        v[i] .~ Normal.(X[i] * b, 1.0)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+const STACKED = @rkppl begin
+    b[1:2] .~ Normal.(0.0, 1.0)
+    @plate for i in eachindex(x)
+        v[i] .~ Normal.([b; x[i]], 1.0)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
 
 # Data sets of each program: other numbers of indices, other lengths, a
 # simplex of length 1 (no coordinates) and a plate of no indices.
@@ -229,6 +258,13 @@ const DOTTED_CASES = (
     (:inplate_ragged, INPLATE_RAGGED, [(; y = [[1.0, 2.0], [0.5], [1.5, 0.2, 0.3]]),
                                        (; y = [[0.7]]),
                                        (; y = [[1.0], Float64[], [2.0, 3.0]])]),
+    (:product, PRODUCT, [(; X = [[1.0 0.5 -0.2; 0.3 0.1 0.4], zeros(0, 3), [0.2 0.2 0.2]], m = 3),
+                         (; X = [reshape(collect(0.1:0.1:1.2), 4, 3)], m = 1),
+                         (; X = Matrix{Float64}[], m = 0)]),
+    (:declared, DECLARED, [(; K = 3, X = [[1.0 0.5 -0.2; 0.3 0.1 0.4], [0.2 0.2 0.2]], m = 2),
+                           (; K = 2, X = [[0.5 1.0], zeros(0, 2), [1.0 0.0; 0.0 1.0; 0.5 0.5]], m = 3)]),
+    (:stacked, STACKED, [(; x = [[0.1, 0.2], Float64[], [0.3]], m = 3),
+                         (; x = [[0.5, 0.4, 0.3, 0.2]], m = 1)]),
 )
 binding_of(model, data::NamedTuple{(:y,)}) = model() | data
 binding_of(model, d) = model(; (k => v for (k, v) in pairs(d) if k !== :m)...) | (; y = ys(d.m))
@@ -332,8 +368,9 @@ function check_entries(label, model, datasets)
     COMPILER === nothing && (@test_skip "a C++17 compiler is needed to call the entries"; return)
     mktempdir() do dir
         data_handle = compile(dir, "$(label)_data", [first(sources).data])
-        sampler = has_boost(dir) ?
-            compile(dir, "$(label)_lp", [first(sources).sampler]; flags = boost_flags()) : nothing
+        # A sampler with a matrix product includes Eigen.
+        sampler = has_boost(dir) ? compile(dir, "$(label)_lp", [first(sources).sampler];
+            flags = [boost_flags(); "-isystem"; EIGEN]) : nothing
         sampler === nothing && @test_skip "Boost.Math headers are needed to call this sampler"
         try
             data_entry = Libdl.dlsym(data_handle, names.data)
@@ -484,6 +521,21 @@ end
     @test_throws ContractValidationError build_kernel(binding_of(BROADCAST, bad))
     good = binding_of(BROADCAST, (; mu = bad.mu, sd = [[1.0, 2.0], [0.5]], m = 2))
     check_shape_error(good, (; sd = bad.sd))
+end
+
+@testset "C++ data entry: a product whose inner extents differ" begin
+    # The coefficient vector has three entries; matrices of two columns do not
+    # multiply it, at binding or in the data entry (status 1).
+    bad = (; X = [[1.0 0.5; 0.3 0.1]], m = 1)
+    refusal = try
+        build_kernel(binding_of(PRODUCT, bad))
+        ""
+    catch err
+        sprint(showerror, err)
+    end
+    @test occursin("multiplies an array with 2 columns by one with 3 rows", refusal)
+    good = binding_of(PRODUCT, (; X = [[1.0 0.5 0.2; 0.3 0.1 0.4]], m = 1))
+    check_shape_error(good, (; X = bad.X))
 end
 
 @testset "C++ joint cell latents: the checks native binding makes" begin
