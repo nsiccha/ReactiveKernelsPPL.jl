@@ -4,7 +4,7 @@ import Distributions
 import ReactiveKernelsPPL
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
 using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky
-using LogExpFunctions: logistic
+using LogExpFunctions: logistic, logsumexp
 using PrecompileTools: @compile_workload
 
 ReactiveKernelsPPL._predictive_mixture(components::AbstractVector, weights::AbstractVector) =
@@ -74,6 +74,74 @@ ReactiveKernelsPPL._generation_constructor(::Val{:BetaBinomial2}) = _beta_binomi
 ReactiveKernelsPPL._generation_constructor(::Val{:ZeroInflatedPoisson}) = _zero_inflated_poisson
 ReactiveKernelsPPL._generation_constructor(::Val{:ZeroInflatedBinomial}) = _zero_inflated_binomial
 ReactiveKernelsPPL._generation_constructor(::Val{:HurdlePoisson}) = _hurdle_poisson
+
+# Ordinal responses draw their level from the class probabilities their
+# density states (`_ordinal_plate_stmts`). Stage `j` reads
+# `z[j] = disc * (cuts[j] - eta - effects[j])`. A cumulative level `k` has
+# mass `F(z[k]) - F(z[k-1])`, and a stopping-ratio level stops at stage `k`
+# after surviving the stages before it, `F(z[k]) * prod(1 .- F.(z[1:k-1]))`.
+# `structure` is `:cumulative` or `:stopping`; the link is RKPPL's.
+function _ordinal_cdf(link, z)
+    link === ReactiveKernelsPPL.LogitLink && return logistic(z)
+    link === ReactiveKernelsPPL.ProbitLink && return Distributions.cdf(Distributions.Normal(), z)
+    link === ReactiveKernelsPPL.CloglogLink && return -expm1(-exp(z))
+    throw(ArgumentError("an ordinal law's link is LogitLink, ProbitLink or CloglogLink, got $link"))
+end
+function _ordinal_ccdf(link, z)
+    link === ReactiveKernelsPPL.LogitLink && return logistic(-z)
+    link === ReactiveKernelsPPL.ProbitLink && return Distributions.ccdf(Distributions.Normal(), z)
+    link === ReactiveKernelsPPL.CloglogLink && return exp(-exp(z))
+    throw(ArgumentError("an ordinal law's link is LogitLink, ProbitLink or CloglogLink, got $link"))
+end
+
+function _ordinal(structure::Symbol, link, eta, cuts, disc = 1, effects = nothing)
+    # The density is -Inf at these arguments: there is no law to draw from.
+    isfinite(disc) && disc > 0 || throw(DomainError(disc,
+        "an ordinal law's discrimination must be finite and positive"))
+    K = length(cuts) + 1
+    effects === nothing || length(effects) == K - 1 || throw(DimensionMismatch(
+        "an ordinal law has $(K - 1) thresholds and $(length(effects)) threshold effects"))
+    z = [disc * (cuts[j] - eta - (effects === nothing ? 0 : effects[j])) for j in 1:K-1]
+    p = Vector{float(promote_type(eltype(z), typeof(disc)))}(undef, K)
+    if structure === :cumulative
+        effects === nothing || throw(ArgumentError("matrix threshold effects for " *
+            "cumulative responses are not built yet (row cutpoints must remain ordered)"))
+        all(j -> cuts[j] < cuts[j + 1], 1:K-2) || throw(DomainError(cuts,
+            "cumulative cutpoints must increase"))
+        for k in 1:K
+            p[k] = K == 1 ? 1 : k == 1 ? _ordinal_cdf(link, z[1]) :
+                k == K ? _ordinal_ccdf(link, z[K - 1]) :
+                # The complementary tail keeps the mass between two cutpoints
+                # far above `eta`, where both CDFs round to one.
+                z[k - 1] > 0 ? _ordinal_ccdf(link, z[k - 1]) - _ordinal_ccdf(link, z[k]) :
+                _ordinal_cdf(link, z[k]) - _ordinal_cdf(link, z[k - 1])
+        end
+    elseif structure === :stopping
+        survive = one(eltype(p))
+        for k in 1:K-1
+            p[k] = survive * _ordinal_cdf(link, z[k])
+            survive *= _ordinal_ccdf(link, z[k])
+        end
+        p[K] = survive
+    else
+        throw(ArgumentError("an ordinal law's structure is :cumulative or :stopping, got $structure"))
+    end
+    # Increasing arguments give nonnegative differences; rounding can leave
+    # one a few ulps below zero.
+    return Distributions.Categorical(max.(p, 0) ./ sum(max.(p, 0)))
+end
+# Turing.jl's `OrderedLogistic(eta, c)`, the cumulative logit law.
+_ordered_logistic(eta, cuts) = _ordinal(:cumulative, ReactiveKernelsPPL.LogitLink, eta, cuts)
+# `CategoricalLogit(eta_2, …, eta_K)`, or those K - 1 logits as one vector:
+# class 1 is the zero reference.
+function _categorical_logit(nonreference::AbstractVector)
+    logits = vcat(zero(float(eltype(nonreference))), nonreference)
+    return Distributions.Categorical(exp.(logits .- logsumexp(logits)))
+end
+_categorical_logit(etas::Real...) = _categorical_logit(collect(promote(etas...)))
+ReactiveKernelsPPL._generation_constructor(::Val{:Ordinal}) = _ordinal
+ReactiveKernelsPPL._generation_constructor(::Val{:OrderedLogistic}) = _ordered_logistic
+ReactiveKernelsPPL._generation_constructor(::Val{:CategoricalLogit}) = _categorical_logit
 
 # RKPPL's constrained LKJ value is the requested triangular factor matrix.
 struct _FactorLaw{D}

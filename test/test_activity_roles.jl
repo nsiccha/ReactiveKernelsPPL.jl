@@ -1378,6 +1378,131 @@ end
     @test query((; a = a0, y = [0.5, 0.6]), Xoshiro(1)).y == [0.5, 0.6]
 end
 
+# An omitted ordinal or categorical response is a generated quantity like any
+# other (snag `unconditioned-or-922e9bc8`): the structure and link tags of
+# `Ordinal` are spelling, read by name as the fitted surface reads them, and
+# the draw is a class from the probabilities the response's density states.
+@testset "an omitted ordinal or categorical response is drawn from its class probabilities" begin
+    xs = [0.1, 0.5, -0.3]
+    cuts = [-0.8, 0.2, 1.1]
+    effects = [0.1 -0.2 0.3; 0.0 0.4 -0.1; -0.3 0.2 0.0]
+    E = [0.3 -0.5; -1.0 0.2; 0.7 0.1]
+    b0 = 0.6
+    eta = b0 .* xs
+    # The class probabilities of each law, written out: a cumulative level
+    # is the mass between two cutpoints, a stopping-ratio level stops at its
+    # stage after surviving the stages before it.
+    F = (logit = logistic, probit = z -> cdf(Normal(), z), cloglog = z -> 1 - exp(-exp(z)))
+    cumulative(F, eta, c, d = 1.0) = diff([0.0; F.(d .* (c .- eta)); 1.0])
+    function stopping(F, eta, c, d = 1.0, e = zeros(length(c)))
+        stop = F.(d .* (c .- eta .- e))
+        return [[stop[k] * prod(1 .- stop[1:k-1]) for k in eachindex(c)]; prod(1 .- stop)]
+    end
+    softmax0(l) = exp.([0.0; l]) ./ sum(exp.([0.0; l]))
+    rows = collect(eachrow(effects))
+    cases = Any[
+        (:(Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c))), cumulative.(Ref(F.logit), eta, Ref(cuts)), [1, 2, 4]),
+        (:(Ordinal.(Cumulative(), ProbitLink(), b .* x, Ref(c), 1.5)),
+            cumulative.(Ref(F.probit), eta, Ref(cuts), 1.5), [4, 3, 1]),
+        (:(Ordinal.(Cumulative(), CloglogLink(), b .* x, Ref(c))), cumulative.(Ref(F.cloglog), eta, Ref(cuts)), [2, 2, 3]),
+        (:(Ordinal.(StoppingRatio(), LogitLink(), b .* x, Ref(c), 0.7)),
+            stopping.(Ref(F.logit), eta, Ref(cuts), 0.7), [1, 3, 4]),
+        (:(Ordinal.(StoppingRatio(), ProbitLink(), b .* x, Ref(c), 1.0, eachrow(effects))),
+            stopping.(Ref(F.probit), eta, Ref(cuts), 1.0, rows), [2, 4, 1]),
+        (:(OrderedLogistic.(b .* x, Ref(c))), cumulative.(Ref(F.logit), eta, Ref(cuts)), [3, 1, 2]),
+        (:(CategoricalLogit.(b .* x, 0.5 .- b .* x)), softmax0.(collect.(zip(eta, 0.5 .- eta))), [1, 3, 2]),
+        (:(CategoricalLogit.(eachrow(b .* E))), softmax0.(eachrow(b0 .* E)), [2, 1, 3]),
+    ]
+    inputs = (; x = xs, c = cuts, effects, E)
+    for (k, (law, probabilities, ydata)) in enumerate(cases)
+        ast = quote
+            b ~ Normal(0, 1)
+            y .~ $law
+        end
+        expected = Categorical.(probabilities)
+        # Unconditioned, the response is generated, and each element is one
+        # class drawn from its law at the fit's `b`.
+        free = bind_data(lower_rkppl(ast, inputs; mod = @__MODULE__, conditioned = ()), inputs)
+        @test generated(free) == [:b, :y]
+        seed = Xoshiro(100 + k)
+        drawn = prepare_generated(free)((; b = b0), seed)
+        oracle = copy(seed)
+        @test drawn.y == map(d -> rand(oracle, d), expected)
+        @test drawn.y isa Vector{Int}
+        scored = prepare_generated(free; with_logdensity = true)((; b = b0), seed)
+        @test scored.logdensity ≈ sum(logpdf.(expected, scored.values.y))
+        # Conditioned on, the response's density is the log of the same
+        # class probabilities.
+        data = (; inputs..., y = ydata)
+        fit = bind_data(lower_rkppl(ast, data; mod = @__MODULE__, conditioned = (:y,)), data)
+        @test first(density_and_gradient(fit, [b0])) ≈
+            logpdf(Normal(0, 1), b0) + sum(logpdf.(expected, ydata))
+    end
+
+    # The reporter's program: sampled cutpoints, an omitted response, and a
+    # joint prior draw of every site.
+    ast = quote
+        b ~ Normal(0, 2)
+        c ~ Ordered(Normal(0, 1), 3)
+        y .~ Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c))
+    end
+    prior = prepare_prior(bind_data(lower_rkppl(ast, (; x = xs); mod = @__MODULE__), (; x = xs)))
+    draws = prior(Xoshiro(3), 200)
+    @test all(d -> d.y isa Vector{Int} && length(d.y) == 3 && all(in(1:4), d.y), draws)
+    @test all(d -> issorted(d.c), draws)
+    @test sort!(unique(reduce(vcat, [d.y for d in draws]))) == 1:4
+    # The same law in a `@plate` cell, undotted, draws one level per cell.
+    cell = quote
+        b ~ Normal(0, 2)
+        c ~ Ordered(Normal(0, 1), 3)
+        @plate for i in eachindex(x)
+            lo[i] ~ Ordinal(StoppingRatio(), CloglogLink(), b * x[i], c, 1.3)
+        end
+    end
+    cfree = bind_data(lower_rkppl(cell, (; x = xs); mod = @__MODULE__), (; x = xs))
+    @test all(d -> d.lo isa Vector{Int} && all(in(1:4), d.lo), prepare_prior(cfree)(Xoshiro(6), 20))
+    scored = prepare_generated(cfree; with_logdensity = true)((; b = b0, c = cuts), Xoshiro(7))
+    @test scored.logdensity ≈
+        sum(logpdf.(Categorical.(stopping.(Ref(F.cloglog), eta, Ref(cuts), 1.3)), scored.values.lo))
+    # In a `@plate` cell, an omitted interval-censored ordinal response
+    # lowers too. `interval_censored` itself still has no draw: the prior
+    # refuses it by site, and the other sites draw.
+    plate = quote
+        b ~ Normal(0, 2)
+        c ~ Ordered(Normal(0, 1), 3)
+        @plate for i in eachindex(x)
+            lo[i] ~ interval_censored(Ordinal(Cumulative(), ProbitLink(), b * x[i], c), upper[i])
+        end
+    end
+    pdata = (; x = xs, upper = [2, 3, 4])
+    pfree = bind_data(lower_rkppl(plate, pdata; mod = @__MODULE__), pdata)
+    @test generated(pfree) == [:b, :c, :lo]
+    @test_throws "no native draw constructor for `interval_censored`" prepare_prior(pfree)
+    @test prepare_generated(pfree, (:c,))((; b = b0), Xoshiro(4)).c isa Vector{Float64}
+
+    # The tags are read by name in their own positions only. A misspelled
+    # tag reads a name nothing defines, as in Julia.
+    @test_throws "reads `Cumulativ` and `LogitLink`, which neither the model, its inputs nor module" lower_rkppl(quote
+        b ~ Normal(0, 1)
+        y .~ Ordinal.(Cumulativ(), LogitLink(), b .* x, Ref(c))
+    end, (; x = xs, c = cuts); mod = @__MODULE__, conditioned = ())
+    # Arguments for which the density is -Inf have no law to draw from.
+    unordered = (; x = xs, c = [0.5, -0.5, 1.0])
+    bad = bind_data(lower_rkppl(:(begin
+        b ~ Normal(0, 1)
+        y .~ Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c))
+    end), unordered; mod = @__MODULE__, conditioned = ()), unordered)
+    @test_throws "draw at `y`: DomainError" prepare_generated(bad)((; b = b0), Xoshiro(5))
+    @test_throws "cumulative cutpoints must increase" prepare_generated(bad)((; b = b0), Xoshiro(5))
+    # Refused: matrix threshold effects on a cumulative law, as the fitted
+    # surface refuses them (todo `1evqqsq`).
+    effected = bind_data(lower_rkppl(:(begin
+        b ~ Normal(0, 1)
+        y .~ Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c), 1.0, eachrow(effects))
+    end), inputs; mod = @__MODULE__, conditioned = ()), inputs)
+    @test_throws "draw at `y`: matrix threshold effects for cumulative responses are not built yet" prepare_generated(effected)((; b = b0), Xoshiro(8))
+end
+
 # Generated statements leave the program before fitted lowering validates
 # them. A required read with no binding would fail on every draw (strict
 # declarations, decision `05oe96l`, and todo `1p2a0mh`).
