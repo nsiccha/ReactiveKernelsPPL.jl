@@ -79,6 +79,7 @@ export supports_term
 export block_name
 export build_kernel, kernel_expr, KernelBuildCache
 export jax_source
+export flatppl_model, write_flatppl
 export entry_data, entry_kernel, entry_signature, export_spec
 export model_view, RKPPLModelView
 export DesignShape, DesignBlock, design_shape, coefficient_priors
@@ -159,7 +160,7 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 @compat public from_wren, to_wren, rkppl_source, wren_source, TranslationError
 
 include("documentation.jl")
-import ReactiveKernelsDistributionKernels: DistributionKernelSources
+import ReactiveKernelsDistributionKernels: DistributionKernelSources, flatppl_law
 include("capture.jl")
 include("contract.jl")
 include("structural_cache.jl")
@@ -226,6 +227,9 @@ include("jax.jl")
 include("jax_indexed_value.jl")
 include("jax_partition.jl")
 include("cpp.jl")
+# The FlatPPL entries cut the bound program as the C++ entry does.
+include("flatppl.jl")
+include("flatppl_model.jl")
 include("mutating.jl")
 include("translation.jl")
 

@@ -16,6 +16,47 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.135
+
+FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
+
+- `ReactiveKernels.flatppl_source(built, plan; want = :sampler, name = :model)`
+  is the density program. It cuts the entry `want` as `cpp_source` does,
+  binds `entry_data` as the record `bound`, and lets ReactiveKernels translate
+  the graph over the free point `point.unconstrained` in RKPPL's sampler
+  coordinates.
+- `flatppl_model(built, plan; name = :model)` is the model in FlatPPL's own
+  idiom: a prior measure, the observation kernel, its likelihood at the data
+  and `bayesupdate`, evaluated at the sites' constrained values. FlatPPL
+  chooses the transforms. A site with an exact law is a draw from the law its
+  typed record declares, printed from the distribution kernel the lowering
+  evaluates (`ReactiveKernelsDistributionKernels.flatppl_law`). A law with
+  per-element arguments is a function broadcast
+  (`broadcast(p1 -> Exponential(1.0 / (p1)), bound.scale)`), never a dotted
+  call, which the current FlatPPL tools give real support. Half and
+  literal truncations are normalized on their window. A flat site is a value
+  of its domain under `Lebesgue`. Any other site is weighted by its own
+  density (`logweighted`), the term `density_factors` records for it.
+  A site with no FlatPPL form yet is refused with its reason.
+- `write_flatppl(built, plan, destination; program = :density | :generative,
+  want, name, cli)` writes either program as a bundle: `main.flatppl`,
+  `data.json`, `map.json` and `SHA256SUMS`. It needs the JSON package
+  (`ReactiveKernelsPPLJSONExt`).
+
+The compiled entries (`cpp_source`, `entry_kernel`, `flatppl_source`) now
+take a model with a plate over a value computed from the data
+(`@plate for i in eachindex(v)` with `v = rate .- sum(rate) / length(rate)`).
+The data entry counts the plate's cells from the value, so the caller passes
+the data alone. Such a model was refused with "the program cannot compute
+`_rkppl_extent_v` from the data in the graph".
+
+A definition that multiplies gathered rows by a model-level matrix
+(`B = Z[g, :] * M`) now has one row per observation and reads by column
+(`B[:, j]`). It was refused as scalar-valued.
+
+Requires ReactiveKernels 0.2.210 and ReactiveKernelsDistributionKernels
+0.1.41.
+
 ## 0.2.134
 
 A sampler now rejects a trial point where a distribution argument computed
@@ -66,6 +107,7 @@ observation used as an index (`w[y]`) binds too. Binding checked the positions
 such a column holds, and stopped with "AbsentObservationError: `r_fit` is
 absent in this binding". An omitted index now has no positions to check. An
 index the design supplies is checked as before.
+
 
 ## 0.2.130
 
@@ -194,6 +236,7 @@ Extents that Julia would refuse to multiply or concatenate fail when the data
 are bound, with a `DimensionMismatch` that names them. The JAX host and the
 C++ data entry compute the same shapes and refuse the same extents. Arrays declared over `levels(g)` or another data vector still
 fail at lowering with "must follow from data".
+
 
 ## 0.2.120
 

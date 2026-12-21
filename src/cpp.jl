@@ -414,6 +414,34 @@ function _cpp_range_spec(spec, plan::StructuralPlan, ranges)
     ReactiveKernels.compose(spec, _eval_kernel_def(def))
 end
 
+# The program with a definition of each plate extent binding holds
+# (`_bind_plate_extents!`): a retained plate over a value computed from the
+# data (`@plate for i in eachindex(v)`) iterates `1:extent`, a bound column the
+# graph takes as an input. The data entry computes it from the value, as
+# binding does (`length(v)`, `size(v, d)`), so the caller passes the data alone.
+function _cpp_extent_spec(spec, extents)
+    isempty(extents) && return spec
+    ports = getfield(spec, :ports)
+    args = Dict{Symbol,Any}()
+    stmts = Expr[]
+    defined = Symbol[]
+    for (input, it) in extents
+        source = it.args[2]
+        haskey(ports, source) && haskey(ports, input) || continue
+        args[source] = ReactiveKernels.valtype(ports[source])
+        T = ReactiveKernels.valtype(ports[input])
+        n = length(it.args) == 2 ? :(length($source)) : :(size($source, $(it.args[3])))
+        push!(stmts, :($input::$T = $n))
+        push!(defined, input)
+    end
+    isempty(stmts) && return spec
+    push!(stmts, :(return $(first(defined))))
+    def = Expr(:(=), Expr(:call, :_ppl_cpp_plate_extents,
+            (:($n::$(args[n])) for n in sort!(collect(keys(args))))...),
+        Expr(:block, stmts...))
+    ReactiveKernels.compose(spec, _eval_kernel_def(def))
+end
+
 # A selection's value ports, with the name each takes in an output record.
 _cpp_want(w::Symbol) = get(WORKFLOW_WANTS, w, w)
 _cpp_wants(w::Symbol) = [_cpp_want(w) => w]
@@ -534,7 +562,8 @@ function _entry_split(built, plan, what)
     # A function the model captured (`bindings`) is no input: every entry,
     # the data entry included, translates its calls with the function the
     # definition bound, as a module's function translates.
-    spec = _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges)
+    spec = _cpp_extent_spec(
+        _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges), b.extents)
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
     base_have = Tuple(first(p) for p in inputs)
     # A binding-derived value the graph cannot compute from the data (the

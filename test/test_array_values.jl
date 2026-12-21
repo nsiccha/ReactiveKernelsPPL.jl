@@ -266,6 +266,52 @@ end
         findfirst(==(Symbol("Z.1.2")), names)
 end
 
+@testset "array values: gathered rows times a model-level matrix" begin
+    # `B = Z[g, :] * M` has one row per observation, as `Z[g, :] * M[:, j]`
+    # has one entry: its columns are the same values. Before, the shape test
+    # knew only the vector product and refused `B` as "scalar-valued".
+    whole = @rkppl begin
+        L ~ LKJCholesky(3, 2.0)
+        sd[1:3] .~ Exponential.(1.0)
+        Z[levels(g), 1:3] .~ Normal.(0, 1)
+        M = (sd .* L)'
+        a ~ Normal(0, 1)
+        sigma ~ Exponential(1)
+        B = Z[g, :] * M
+        mu = a .+ B[:, 1] .+ B[:, 2] .* x .+ B[:, 3] .* x2
+        y .~ Normal.(mu, sigma)
+    end
+    columns = @rkppl begin
+        L ~ LKJCholesky(3, 2.0)
+        sd[1:3] .~ Exponential.(1.0)
+        Z[levels(g), 1:3] .~ Normal.(0, 1)
+        M = (sd .* L)'
+        a ~ Normal(0, 1)
+        sigma ~ Exponential(1)
+        mu = a .+ Z[g, :] * M[:, 1] .+ (Z[g, :] * M[:, 2]) .* x .+
+            (Z[g, :] * M[:, 3]) .* x2
+        y .~ Normal.(mu, sigma)
+    end
+    y, x, g = _av_y(), _av_x(), _av_g()
+    x2 = cos.(eachindex(x))
+    bound = whole(; x, x2, g) | (; y)
+    built = build_kernel(bound)
+    reference = columns(; x, x2, g) | (; y)
+    reference_built = build_kernel(reference)
+    @test coordinate_names(built.layout) == coordinate_names(reference_built.layout)
+    u = _av_point(built.layout.total)
+    for node in (:likelihood, :prior, :log_jacobian)
+        @test _av_node(built, bound, node, u) ≈ _av_node(reference_built, reference, node, u)
+    end
+    nt = constrain(built.layout, u)
+    codes = [findfirst(==(v), ["a", "b", "c"]) for v in g]
+    B = nt.Z[codes, :] * (nt.sd .* nt.L)'
+    lik = sum(logpdf.(Normal.(nt.a .+ B[:, 1] .+ B[:, 2] .* x .+ B[:, 3] .* x2,
+        nt.sigma), y))
+    @test _av_node(built, bound, :likelihood, u) ≈ lik
+    _check_gradient(built.spec, bound, u)
+end
+
 # Model-module helpers for whole-value calls over arrays (`group_sums`
 # needs one value per group: a model-level call over the whole array).
 module ArrayRowsModels
@@ -529,8 +575,9 @@ end
         y .~ Normal.(mu, 1.0)
     end), (:y, :x); conditioned = (:y, :x)); true)
     # A data matrix whose columns do not match the array: Julia's
-    # DimensionMismatch, reported when the data is bound.
-    @test_throws "incompatible dimensions for matrix multiplication" bindm(:(begin
+    # DimensionMismatch, reported when the data is bound. Julia 1.10 words
+    # it "second dimension of A, 3, does not match length of x, 2".
+    @test_throws r"incompatible dimensions for matrix multiplication|does not match length of x" bindm(:(begin
         w[1:2] .~ Normal.(0, 1)
         a ~ Normal(0, 1)
         mu = a .+ B * w

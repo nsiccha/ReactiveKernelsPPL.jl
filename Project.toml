@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.134"
+version = "0.2.135"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -14,6 +14,7 @@ ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
@@ -24,6 +25,7 @@ DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
@@ -36,6 +38,7 @@ WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
 ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
 ReactiveKernelsPPLDistributionsExt = "Distributions"
 ReactiveKernelsPPLEnzymeExt = "Enzyme"
+ReactiveKernelsPPLJSONExt = "JSON"
 ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", "EnzymeCore", "ReactiveKernels", "MutatingFunctions"]
 ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
@@ -56,8 +59,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "55e400e393224a7df6f4c8a6e10137b802c43c58"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "55e400e393224a7df6f4c8a6e10137b802c43c58", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -68,6 +71,7 @@ DataAPI = "1"
 DifferentiationInterface = "0.7"
 Distributions = "0.25"
 Enzyme = "0.13"
+JSON = "0.21, 1"
 LogExpFunctions = "0.3.6, 1.0.2"
 LogDensityProblems = "2"
 MutatingFunctions = "0.1.10"
@@ -141,8 +145,16 @@ PrecompileTools = "1.2"
 # selectors rebuild without evaluating generated Julia code.
 # From 0.2.200 (0.1.40 below) a distribution argument can be checked as a
 # trial: `_checked_trial_distribution_parameter`, `DistributionParameterFailure`.
-ReactiveKernels = "0.2.200"
-# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
-ReactiveKernelsDistributionKernels = "0.1.40"
+# From 0.2.202 `flatppl_source` translates a plan and `_flatppl_function_call`
+# lets RKPPL translate its own helpers (the FlatPPL entries); 0.2.204 keeps
+# packed matrices column-major and selects matrix rows in a plate; from
+# 0.2.207 it runs a cut's checks on every input and lists only the inputs
+# the cut reads in `src.inputs`; from 0.2.210 it translates a called kernel's
+# argument checks (a density term's `let`).
+ReactiveKernels = "0.2.210"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
+# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, the version
+# beside ReactiveKernels 0.2.204.
+ReactiveKernelsDistributionKernels = "0.1.41"
 SpecialFunctions = "2"
 julia = "1.10"

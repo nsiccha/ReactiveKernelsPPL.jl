@@ -5270,10 +5270,11 @@ function _is_vector_valued(ex, plan::StructuralPlan)
         fn isa _SourceRef && return false  # undotted module call: model-level
         if fn === :* && length(ex.args) == 3 &&
                 _observation_matrix_gather(ex.args[2], plan) &&
-                _model_vector_value(ex.args[3], plan)
+                _model_array_operand(ex.args[3], plan)
             # A gathered N×K array times a model-level K-vector is an
-            # observation vector, although neither operand is a vector
-            # column on its own.
+            # observation vector, and times a K×m matrix one row per
+            # observation (`B = Z[g, :] * M`, read as `B[:, j]`), although
+            # neither operand is a vector column on its own.
             return true
         end
         _symbol_in(fn, REDUCTION_FNS) && return false
@@ -5351,6 +5352,11 @@ end
 function _observation_matrix_gather(ex, plan)
     return _is_row_gather(plan, ex)
 end
+
+# A model-level array the gathered rows multiply: a vector as above, or a
+# declared or computed matrix (`M = (sd .* L)'`).
+_model_array_operand(ex, plan) = _model_vector_value(ex, plan) ||
+    ex isa Symbol && (_is_array_param(plan, ex) || _is_array_assignment(plan, ex))
 
 function _model_vector_value(ex, plan)
     if ex isa Symbol

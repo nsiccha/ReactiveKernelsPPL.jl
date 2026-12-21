@@ -91,6 +91,31 @@ end
     @test_throws r"computes nothing from its data" cpp_source(build_kernel(alone), alone; want = :data)
 end
 
+@testset "cpp_source of a built @rkppl program: a plate over a value computed from data" begin
+    # Binding counts the cells of a plate over a data-only value
+    # (`_bind_plate_extents!`); the data entry counts them from the value, so
+    # the caller passes the data alone. Before, every entry refused the
+    # program: "cannot compute `_rkppl_extent_rc` from the data in the graph".
+    m = @rkppl begin
+        rc = rate .- sum(rate) / length(rate)
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(rc)
+            mu[i] = a + 0.5 * rc[i]
+        end
+        y .~ Normal.(mu, s)
+    end
+    bound = m(; rate = [1.0, 2.0, 4.5, 3.0]) | (; y = [0.1, -0.2, 0.4, 0.3])
+    built = build_kernel(bound)
+    data = entry_data(bound)
+    @test data.rate == [1.0, 2.0, 4.5, 3.0]
+    for u in ([0.0, 0.0], [0.3, -0.4])
+        @test prepare(entry_kernel(built, bound))(u, data) ≈
+            prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    end
+    @test occursin("rk_rate_data", cpp_header(built, bound))
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind

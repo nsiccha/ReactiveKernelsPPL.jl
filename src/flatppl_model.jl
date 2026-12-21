@@ -1,0 +1,531 @@
+# FlatPPL: the bound model as one program in FlatPPL's idiom (a prior measure,
+# the observation kernel, its likelihood at the data and the Bayes update).
+# Each site takes the first form that states it: a draw from the exact law its
+# typed record declares (with the distribution kernel RKPPL's lowering calls
+# for it), or a value of its domain weighted by its own density in
+# constrained values (`Lebesgue`, `logweighted`). ReactiveKernels translates
+# the deterministic values and densities, each cut from the graph with the
+# sites given (`have`). FlatPPL owns the sites' transforms.
+
+# A site with no FlatPPL form yet. `improper` marks a density no
+# normalized law states.
+struct _FlatPPLNoDraw <: Exception
+    site::Symbol
+    improper::Bool
+    reason::String
+end
+Base.showerror(io::IO, e::_FlatPPLNoDraw) = print(io, "[flatppl] `", e.site, "`: ",
+    e.reason, e.improper ? " has no normalized FlatPPL law" : "", " has no FlatPPL form yet; " *
+        "the model's packed log density is `flatppl_source`")
+
+_no_draw(site, reason; improper = false) = throw(_FlatPPLNoDraw(site, improper, reason))
+
+# A law to print: the kernel object RKPPL's lowering evaluates, its arguments
+# in that kernel's positional order (literals, site names or graph values),
+# and whether it is observed under the data name `response`.
+struct _FlatPPLSite
+    name::Symbol
+    kernel::Any
+    args::Vector{Any}
+    response::Union{Nothing,Symbol}
+    # The normalized window a declared support truncates the law to, as
+    # `(lo, hi)`, or `nothing`.
+    window::Union{Nothing,Tuple{Float64,Float64}}
+end
+
+# FlatPPL source text, so that the lowering's argument conversions
+# (`_prior_endpoint`) apply to a translated value as they do to graph code.
+struct _FlatPPLText
+    text::String
+end
+_gamma_rate(v::_FlatPPLText) = _FlatPPLText("(1.0 / $(v.text))")
+_flatppl_text(v::_FlatPPLText) = v.text
+
+"""
+    flatppl_model(built, plan; name = :model)
+
+The bound `plan` as a core FlatPPL program in the language's own idiom:
+the prior measure `Pi_prior`, the observation kernel `K_model`, its
+likelihood `L` at the data, `Pi_post = bayesupdate(L, Pi_prior)`, and
+`outputs` its log density at `point`, a record of the sites' constrained
+values. FlatPPL chooses the transforms. `built` is the
+[`build_kernel`](@ref) output for `plan`.
+
+Each site takes the first of these that states it:
+
+1. A draw `x ~ L(args...)` from the exact law its typed record declares,
+   printed from the distribution kernel RKPPL's lowering evaluates
+   (`ReactiveKernelsDistributionKernels.flatppl_law`). Half and literal
+   truncations normalize the law on their window.
+2. A value of its domain, `x = elementof(domain)`: under `Lebesgue(domain)`
+   for a flat law, else weighted by the site's own density in constrained
+   values (`logweighted`), the term RKPPL records for it
+   ([`density_factors`](@ref)).
+
+A law argument or density that is neither a literal, a site nor bound data
+is the graph value ReactiveKernels translates, cut with the sites it reads
+given. A part of the prior that reads an earlier part is a kernel of every
+earlier site (`jointchain`).
+
+Returns `(; code, data, meta)` like [`flatppl_source`](@ref
+ReactiveKernels.flatppl_source), with `meta.program = "generative"`,
+`meta.sites` (each point field's RKPPL site) and `meta.point` (each field's
+FlatPPL domain). A site with no FlatPPL form yet is refused with its reason.
+"""
+flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
+    flatppl_model(built, _bound_plan(m); kwargs...)
+function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :model)
+    built = _entry_build(built, plan, "flatppl_model")
+    sites = _flatppl_sites(plan)
+    # The arguments' cuts read each site's value, never a view of its packed
+    # coordinates (an affine coefficient block, a correlation factor's raw
+    # coordinates): build, cut and query a program with every coordinate
+    # block unviewed, as a charted program does. The scope covers each
+    # query too, whose check regenerates the program it was built from
+    # (`_check_built_program`).
+    unviewed = Tuple(e.name for e in (built.layout::LayoutTable).entries)
+    return _with_unviewed_coordinates(unviewed) do
+        _flatppl_model(build_kernel(plan), plan, sites, name)
+    end
+end
+
+function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
+    latent = Symbol[s.name for s in sites if s.response === nothing]
+    layout = built.layout::LayoutTable
+    # Example values give the translated cuts their input types: data as
+    # bound, and the sites' constrained values at the origin.
+    data = entry_data(built, plan)
+    values = isempty(latent) ? (;) : let r = Base.invokelatest(
+            prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
+        NamedTuple{Tuple(latent)}(map(v -> v isa AbstractArray ? collect(v) : v,
+            r isa Tuple ? r : (r,)))
+    end
+    var = Dict{Symbol,String}(s.name => "s$(i)_" * _flatppl_identifier(s.name)
+        for (i, s) in enumerate(sites))
+    fields = Pair{String,String}[]
+    record = Dict{String,Any}()
+    inputs = Dict{String,String}()
+    function bound!(input::Symbol, value)
+        for (field, held) in inputs
+            held == String(input) && return "bound.$field"
+        end
+        field = _flatppl_field(input, length(fields) + 1)
+        domain, v = _flatppl_data(input, value)
+        push!(fields, field => domain)
+        record[field] = v
+        inputs[field] = String(input)
+        return "bound.$field"
+    end
+    function constant!(field::String, value::Float64)
+        haskey(record, field) && throw(ContractValidationError(
+            "[flatppl] constant $field reuses a data field name"))
+        push!(fields, field => "reals")
+        record[field] = value
+    end
+    definitions = String[]
+    reads = Dict{Symbol,Set{Symbol}}(s.name => Set{Symbol}() for s in sites)
+    laws = Dict{Symbol,String}()
+    elementwise = Dict{Symbol,Bool}()
+    terms = Dict{Symbol,Tuple{String,Vector{Symbol}}}()
+    # The program that records each site's own density (`density_factors`),
+    # built when a site needs its term.
+    recorded = _DensitySite[]
+    densities = Ref{Any}(nothing)
+    for (i, s) in enumerate(sites)
+        # A site with constant density is a value of its domain (step 2).
+        s.kernel === :lebesgue && (elementwise[s.name] = false; continue)
+        # A site with no exact law is a value of its domain weighted by its
+        # own density in constrained values (step 2), cut from the recorded
+        # program with every site given.
+        if s.kernel === :term
+            densities[] === nothing &&
+                (densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout))
+            found = [d for d in recorded if d.kind === :prior && d.site === s.name]
+            length(found) == 1 || _no_draw(s.name,
+                "a density the lowering records in $(length(found)) parts")
+            text, used, dims = _flatppl_value!(definitions, densities[], plan, only(found).total,
+                latent, values, data, var, bound!, constant!, "t$(i)")
+            isempty(dims) || _no_draw(s.name, "a density term that is not one number")
+            others = [n for n in latent if n in used && n !== s.name]
+            fn = "term$(i)_" * _flatppl_identifier(s.name)
+            push!(definitions, "$fn($(join([var[s.name]; [var[o] for o in others]], ", "))) = $text")
+            terms[s.name] = (fn, others)
+            union!(reads[s.name], others)
+            elementwise[s.name] = false
+            continue
+        end
+        # Each argument's source, and whether it holds one value per element.
+        args = map(enumerate(s.args)) do (k, a)
+            a isa Real && return _FlatPPLText(_flatppl_number(a)), false
+            # Per-coefficient literals (a block whose priors differ by
+            # coefficient) are bound as data, one value per element.
+            a isa AbstractVector{Float64} &&
+                return _FlatPPLText(bound!(Symbol(s.name, :_law_argument_, k), a)), true
+            a isa Symbol || _no_draw(s.name, "a law argument written as `$a`")
+            if a in latent
+                push!(reads[s.name], a)
+                return _FlatPPLText(var[a]), values[a] isa AbstractArray
+            end
+            haskey(data, a) && return _FlatPPLText(bound!(a, data[a])), data[a] isa AbstractArray
+            text, used, dims = _flatppl_value!(definitions, built, plan, a, latent,
+                values, data, var, bound!, constant!, "v$(i)_$(k)")
+            union!(reads[s.name], used)
+            return _FlatPPLText(text), !isempty(dims)
+        end
+        kernel, converted = _flatppl_endpoint(s.kernel, first.(args))
+        # A law with per-element arguments is broadcast; one with scalar
+        # arguments is repeated over the site's shape (`iid`).
+        elementwise[s.name] = any(last, args)
+        laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
+            s.window, elementwise[s.name])
+    end
+    order = _flatppl_draw_order(sites, reads)
+    observed = [s for s in sites if s.response !== nothing]
+    isempty(observed) && throw(ContractValidationError(
+        "[flatppl] the model observes no response; a generative program needs data"))
+    isempty(latent) && throw(ContractValidationError(
+        "[flatppl] the model samples no site; a generative program needs one"))
+    domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n) for n in latent)
+    statements = String[]
+    for s in order
+        if s.kernel === :lebesgue
+            push!(statements, "$(var[s.name]) = elementof($(domains[s.name]))")
+            continue
+        end
+        law = laws[s.name]
+        if !elementwise[s.name]
+            # A law with scalar arguments repeats over the site's shape, or
+            # over an observed response's data.
+            dims = s.response === nothing ? _flatppl_site_dims(layout, s.name) :
+                collect(size(data[s.response]))
+            if !isempty(dims)
+                law = "iid($law, $(length(dims) == 1 ? only(dims) : "[" * join(dims, ", ") * "]"))"
+            end
+        end
+        push!(statements, "$(var[s.name]) ~ $law")
+    end
+    prior = _flatppl_prior_measure(
+        [s for s in order if s.response === nothing], reads, var, domains, terms)
+    fieldsof(names) = join(("$(var[n]) = $(var[n])" for n in names), ", ")
+    responses = fieldsof(s.name for s in observed)
+    given = join(("$(var[s.name]) = $(bound!(s.response, data[s.response]))"
+        for s in observed), ", ")
+    point = Pair{String,String}[var[n] => domains[n] for n in latent]
+    declared = isempty(fields) ? "" :
+        "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n"
+    code = """
+        flatppl_compat = "0.1"
+        $(declared)
+        $(join(definitions, "\n"))
+
+        $(join(statements, "\n"))
+
+        $(join(prior.statements, "\n"))
+        K_model = kernelof(record($responses), $(fieldsof(latent)))
+        L = likelihoodof(K_model, record($given))
+        Pi_post = bayesupdate(L, Pi_prior)
+        point = elementof(cartprod($(_flatppl_record(point))))
+        inputs = point
+        outputs = logdensityof(Pi_post, point)
+        """
+    meta = (; format = "RKPPL-FlatPPL-1", program = "generative",
+        rkppl = string(pkgversion(@__MODULE__)),
+        sites = Dict(var[n] => string(n) for n in latent),
+        point = Dict(point), inputs,
+        observations = [var[s.name] for s in observed],
+        correlation_factors = String[])
+    return (; code, data = record, meta)
+end
+
+# A law from the shared table, truncated and normalized to a declared support
+# window. A law with per-element arguments is a function broadcast over them,
+# not a dotted call: with the pinned FlatPPL tools a dotted positive law's free
+# chart maps to the wrong domain, while the function form keeps the support.
+_flatppl_site_law(kernel, args, window, broadcast) =
+    broadcast ? _flatppl_broadcast_law(kernel, args, window) :
+        _flatppl_window(flatppl_law(kernel, args), window)
+function _flatppl_broadcast_law(kernel, args, window)
+    params = Tuple("p$j" for j in eachindex(args))
+    law = _flatppl_window(flatppl_law(kernel, params), window)
+    # FlatPPL writes a one-argument function without parentheses.
+    head = length(params) == 1 ? only(params) : "(" * join(params, ", ") * ")"
+    return "broadcast($head -> $law, $(join(args, ", ")))"
+end
+_flatppl_window(law, ::Nothing) = law
+_flatppl_window(law, (lo, hi)) =
+    "normalize(truncate($law, interval($(_flatppl_bound(lo)), $(_flatppl_bound(hi)))))"
+_flatppl_bound(x) = x == Inf ? "inf" : x == -Inf ? "-inf" : _flatppl_number(x)
+
+_flatppl_identifier(name::Symbol) = replace(String(name), r"[^A-Za-z0-9_]" => "_")
+_flatppl_number(x::Integer) = string(x)
+_flatppl_number(x::Real) = (isfinite(x) || throw(ContractValidationError(
+    "[flatppl] a law argument is not finite: $x")); repr(Float64(x)))
+
+# The kernel and argument order the lowering uses for a prior family
+# (`_prior_endpoint`). A response's law already names its kernel.
+_flatppl_endpoint(family::Symbol, args) = let (ep, a) = _prior_endpoint(family, args)
+    getglobal(PPLGeneratedModels, ep), collect(a)
+end
+_flatppl_endpoint(kernel, args) = (kernel, args)
+
+# One graph value a law reads, translated with the sites it reads given.
+# Returns the call's source and the sites it reads.
+function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values,
+        data, var, bound!, constant!, fname)
+    entry, _, _ = _cpp_entry_plan(built, plan, value, (), Tuple(latent))
+    # Every input of the cut takes an example in its own type, so RK runs the
+    # cut's checks; the call binds only the inputs RK lists as read
+    # (`src.inputs`). The packed point is given as the origin, where `values`
+    # were taken.
+    examples = Dict{Symbol,Any}()
+    for v in entry.have
+        port = v.name
+        examples[port] = port === :unconstrained ? zeros(built.layout.total) :
+            port in latent ? values[port] :
+            haskey(data, port) ? data[port] : throw(ContractValidationError(
+                "[flatppl] `$value` reads `$port`, which is neither a site nor data"))
+    end
+    src = ReactiveKernels.flatppl_source(entry, examples; name = Symbol(fname))
+    used = Set{Symbol}()
+    bindings = Dict{Symbol,String}()
+    for port in src.inputs
+        port === :unconstrained && throw(ContractValidationError(
+            "[flatppl] `$value` reads the packed point although every site is given"))
+        if port in latent
+            push!(used, port)
+            bindings[port] = var[port]
+        else
+            bindings[port] = bound!(port, data[port])
+        end
+    end
+    # RK reads each constant as the `bound` field of its own name.
+    for (constant, c) in src.constants
+        constant!(constant, c)
+    end
+    push!(definitions, src.text)
+    return src(bindings), used, src.dims
+end
+
+# Draws in an order where every law reads only earlier sites. A law reading
+# its own site, directly or through others (a centered recurrence), states no
+# draw.
+# The prior measure `Pi_prior` in FlatPPL's idiom, from the sites in draw
+# order. Its first part joins the sites that read none of the others' values
+# but draws: constant densities (`Lebesgue`), density terms
+# (`logweighted(term, Lebesgue(domain))`) and the draws (`lawof`). Each later
+# part adds, as a kernel of every earlier field (`jointchain`), the draws that
+# read an earlier part, then the terms that do. `terms` holds each term
+# site's function and the other sites it reads.
+function _flatppl_prior_measure(latent, reads, var, domain, terms)
+    kind(s) = s.kernel === :lebesgue ? :lebesgue : haskey(terms, s.name) ? :term : :draw
+    kinds = Dict(s.name => kind(s) for s in latent)
+    placed = Set{Symbol}()
+    levels = Vector{Vector{Symbol}}()
+    pending = [s.name for s in latent]
+    while !isempty(pending)
+        level = Symbol[]
+        # Draws relate among themselves (`lawof`, `kernelof`); a term reads
+        # earlier parts only.
+        grown = true
+        while grown
+            grown = false
+            for n in pending
+                n in level && continue
+                ok = kinds[n] === :draw ?
+                    reads[n] ⊆ union(placed, filter(m -> kinds[m] === :draw, level)) :
+                    reads[n] ⊆ placed
+                ok && (push!(level, n); grown = true)
+            end
+        end
+        isempty(level) && _no_draw(first(pending), "a law that reads a later site")
+        push!(levels, level)
+        union!(placed, level)
+        filter!(n -> !(n in level), pending)
+    end
+    field(n) = "$(var[n]) = $(var[n])"
+    weighted(n, args) = "$(var[n]) = logweighted($(first(terms[n])), Lebesgue($(domain[n]))" *
+        join((", " * var[a] for a in args)) * ")"
+    first_level = levels[1]
+    flat = [n for n in first_level if kinds[n] === :lebesgue]
+    term = [n for n in first_level if kinds[n] === :term]
+    drawn = [n for n in first_level if kinds[n] === :draw]
+    parts = String[]
+    isempty(flat) || push!(parts,
+        "Lebesgue(cartprod($(join(("$(var[n]) = $(domain[n])" for n in flat), ", "))))")
+    isempty(term) || push!(parts, "joint($(join((weighted(n, ()) for n in term), ", ")))")
+    isempty(drawn) || push!(parts, "lawof(record($(join(map(field, drawn), ", "))))")
+    statements = String["Pi_1 = $(length(parts) == 1 ? only(parts) : "joint(" * join(parts, ", ") * ")")"]
+    earlier = copy(first_level)
+    step = 1
+    for level in levels[2:end]
+        any(n -> kinds[n] === :lebesgue, level) &&
+            _no_draw(first(level), "a constant density after a draw")
+        drawn = [n for n in level if kinds[n] === :draw]
+        term = [n for n in level if kinds[n] === :term]
+        if !isempty(drawn)
+            step += 1
+            push!(statements, "K_$step = kernelof(record($(join(map(field, drawn), ", "))), " *
+                "$(join(map(field, earlier), ", ")))")
+            push!(statements, "Pi_$step = jointchain(Pi_$(step - 1), K_$step)")
+            append!(earlier, drawn)
+        end
+        if !isempty(term)
+            step += 1
+            push!(statements, "K_$step($(join((var[n] for n in earlier), ", "))) = " *
+                "joint($(join((weighted(n, last(terms[n])) for n in term), ", ")))")
+            push!(statements, "Pi_$step = jointchain(Pi_$(step - 1), K_$step)")
+            append!(earlier, term)
+        end
+    end
+    push!(statements, "Pi_prior = Pi_$step")
+    return (; statements)
+end
+
+function _flatppl_draw_order(sites, reads)
+    order = _FlatPPLSite[]
+    placed = Set{Symbol}()
+    pending = collect(sites)
+    while !isempty(pending)
+        i = findfirst(s -> reads[s.name] ⊆ placed, pending)
+        i === nothing && _no_draw(first(pending).name,
+            "a law that reads its own site through `$(join(sort!(collect(setdiff(
+                reads[first(pending).name], placed))), "`, `"))`")
+        s = popat!(pending, i)
+        push!(order, s)
+        push!(placed, s.name)
+    end
+    return order
+end
+
+function _flatppl_layout_entry(layout::LayoutTable, name::Symbol)
+    i = findfirst(e -> e.name === name, layout.entries)
+    i === nothing && throw(ContractValidationError(
+        "[flatppl] site `$name` has no sampler coordinates"))
+    return layout.entries[i]
+end
+
+# A coefficient block is a vector of its width; other entries state dims.
+_flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
+    e.kind === :coefficient ? [e.size] : e.dims
+end
+
+function _flatppl_site_domain(layout, name)
+    e = _flatppl_layout_entry(layout, name)
+    base = e.transform === :identity ? "reals" :
+        e.transform === :exp ? "interval(0.0, inf)" :
+        e.transform === :floored && e.lo isa Real ? "interval($(_flatppl_number(e.lo)), inf)" :
+        e.transform === :logistic ? "interval(0.0, 1.0)" :
+        e.transform === :interval && e.lo isa Real && e.hi isa Real ?
+            "interval($(_flatppl_number(e.lo)), $(_flatppl_number(e.hi)))" :
+        _no_draw(name, "the support of a `$(e.transform)` coordinate block")
+    dims = _flatppl_site_dims(layout, name)
+    isempty(dims) && return base
+    return length(dims) == 1 ? "cartpow($base, $(only(dims)))" :
+        "cartpow($base, [$(join(dims, ", "))])"
+end
+
+# The typed law records of `plan` as draws, or the first site that has none.
+function _flatppl_sites(plan::StructuralPlan)
+    for (field, what) in (
+            (:plate_parameters, "a plate latent"), (:scans, "a recurrence"),
+            (:vector_parameters, "a constrained vector"),
+            (:external_observations, "a law from a caller's constructor"),
+            (:cell_latents, "a cell latent"), (:cell_geometries, "a cell latent"),
+            (:matrices, "a design-matrix term"))
+        isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
+    end
+    isempty(plan.factors) || _no_draw(_flatppl_first_name(plan.factors),
+        "a density on a definition"; improper = true)
+    isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
+        "a marginalized integer"; improper = true)
+    sites = _FlatPPLSite[]
+    for p in plan.parameters
+        p.name in plan.conditioned && _no_draw(p.name, "a conditioned parameter")
+        push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
+    end
+    for a in plan.array_parameters
+        push!(sites, _flatppl_prior_site(a, a.args, a.support_override))
+    end
+    for pred in plan.predictors
+        pred = _legacy_predictor(pred)
+        shape = _bound_design_shape(plan, pred)
+        shape.width == 0 && continue
+        push!(sites, _flatppl_coefficient_site(pred, shape, plan))
+    end
+    for r in plan.responses
+        push!(sites, _flatppl_response_site(r, plan))
+    end
+    return sites
+end
+
+_flatppl_first_name(x::AbstractDict) = first(keys(x))
+_flatppl_first_name(x) = let r = first(x)
+    hasproperty(r, :name) ? r.name : hasproperty(r, :predictor) ? r.predictor : :model
+end
+
+function _flatppl_prior_site(p, args, support)
+    # A flat law is constant density on the site's domain (step 2); its
+    # support comes from the site's coordinate transform.
+    p.family === :flat && (support === nothing || support === :positive) &&
+        return _FlatPPLSite(p.name, :lebesgue, Any[], nothing, nothing)
+    # A site whose law the table cannot state exactly takes its own density
+    # (step 2): a flat law on a window, a law chosen by a condition, a
+    # restriction that keeps its mass, a truncation with computed bounds and a
+    # family outside the table.
+    term = _FlatPPLSite(p.name, :term, Any[], nothing, nothing)
+    (p.family === :flat || p.family === :branch) && return term
+    support isa Tuple && support[1] in (:restricted, :restricted_half) && return term
+    # A half law at a literal-zero location and a truncation with literal
+    # bounds normalize the law on a fixed window.
+    window = support === nothing ? nothing :
+        support === :positive ? (0.0, Inf) :
+        support isa Tuple && support[1] === :truncated && length(support) == 3 &&
+            support[2] isa Real && support[3] isa Real ?
+            (Float64(support[2]), Float64(support[3])) : return term
+    haskey(_PRIOR_ENDPOINTS, p.family) || return term
+    return _FlatPPLSite(p.name, p.family, Any[args...], nothing, window)
+end
+
+# A predictor's coefficient block (`<predictor>_coef`) with its population
+# priors, one per coefficient (`coefficient_prior_specs`): one law over the
+# block, its arguments shared or given per coefficient.
+function _flatppl_coefficient_site(pred::PredictorSpec, shape, plan::StructuralPlan)
+    name = block_name(pred.name)
+    specs = coefficient_prior_specs(shape, plan.population_priors)
+    family = first(specs).family
+    all(s -> s.family === family, specs) ||
+        _no_draw(name, "coefficients with priors of several families")
+    family === :flat && return _FlatPPLSite(name, :lebesgue, Any[], nothing, nothing)
+    # Uniform coefficients split the block into interval runs.
+    family === :uniform && _no_draw(name, "uniform coefficients")
+    haskey(_PRIOR_ENDPOINTS, family) || _no_draw(name, "a `$family` coefficient law")
+    lanes = [_population_endpoint_args(s) for s in specs]
+    args = Any[_flatppl_lane(name, [l[k] for l in lanes]) for k in eachindex(first(lanes))]
+    return _FlatPPLSite(name, family, args, nothing, nothing)
+end
+
+# One law argument over a block's coefficients: one value for all, or one
+# literal per coefficient.
+function _flatppl_lane(name, values)
+    all(isequal(first(values)), values) && return first(values)
+    all(v -> v isa Real, values) && return Float64[v for v in values]
+    _no_draw(name, "coefficient priors whose arguments differ and are not all literals")
+end
+
+function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
+    law = _location_scale_law(r.family)
+    law === nothing && _no_draw(r.response, "a `$(r.family)` observation")
+    law.ports == (:location, :scale) ||
+        _no_draw(r.response, "an observation law with ports $(law.ports)")
+    r.link === IdentityLink || _no_draw(r.response, "a linked location ($(r.link))")
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    (r.trials === nothing && r.range === nothing && r.thresholds === nothing &&
+        isempty(r.extra_predictors) && r.mixture_family === nothing &&
+        isempty(r.extra_responses)) || _no_draw(r.response, "a structured observation")
+    r.scale isa Union{Symbol,Real} || _no_draw(r.response, "a predicted scale")
+    kernel = getglobal(law.binding.mod, law.binding.name)
+    return _FlatPPLSite(r.response, kernel, Any[_location_node(r, plan), r.scale],
+        r.response, nothing)
+end
