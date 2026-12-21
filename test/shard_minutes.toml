@@ -128,6 +128,7 @@
 "test_sampler_numerical_failure.jl" = 0.7
 "test_truncated_invalid_parameters.jl" = 2.0
 "test_sampler_direct_calls.jl" = 3.6
+"test_trial_parameter_rejection.jl" = 6.0
 "test_model_view.jl" = 0.6
 "test_emitted_names.jl" = 10.1
 "test_native_generator_capture.jl" = 1.5

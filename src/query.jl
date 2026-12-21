@@ -809,14 +809,19 @@ target's support (`ReactiveKernels.NumericalFailure`): an ODE its solver cannot
 integrate there (`ReactiveKernels.ODESolveFailure`), or an `MvNormal` or
 `MvTDist` covariance or Cholesky factor that does not factor in floating point
 there (`ReactiveKernels.FactorizationFailure`: a pivot that is not positive,
-a non-finite entry, or a factor's nonpositive diagonal). The value is `-Inf`
+a non-finite entry, or a factor's nonpositive diagonal), or a positive or
+nonnegative argument of a Distributions law, computed from `u`, that is `NaN`,
+`-Inf` or a zero the law does not allow
+(`ReactiveKernels.DistributionParameterFailure`). The value is `-Inf`
 and the gradient is filled with `NaN`, as Stan rejects such a proposal. Every
-other exception propagates, including an asymmetric covariance or a factor
-that is not lower triangular. The query evaluates the next point as usual
+other exception propagates, including an asymmetric covariance, a factor
+that is not lower triangular, a finite negative argument and an invalid one
+that does not depend on `u`. The query evaluates the next point as usual
 afterwards. A query whose program cannot reach such a failure (no ODE solve,
-no multivariate normal or Student-t law, and nothing but the packages' own
-code and the caller's data: no helper function or law of the caller's) skips
-the exception handler on every call; [`prepare_sampler`](@ref) decides that.
+no multivariate normal or Student-t law, no such argument computed from `u`,
+and nothing but the packages' own code and the caller's data: no helper
+function or law of the caller's) skips the exception handler on every call;
+[`prepare_sampler`](@ref) decides that.
 
 A query is an immutable value: its kernel, gradient and layout travel with it,
 so a caller holding the query in a local variable or an immutable field passes

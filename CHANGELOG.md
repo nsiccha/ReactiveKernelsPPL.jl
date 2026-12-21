@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.134
+
+A sampler now rejects a trial point where a distribution argument computed
+from that point is NaN or negative infinity, or zero where the argument must
+be strictly positive: the log density is `-Inf` and the gradient `NaN`, as
+for other `ReactiveKernels.NumericalFailure`s. For example, the shape
+`exp(a) / (1 + exp(a))` of `y ~ BetaBinomial(5, alpha, b)` lies strictly
+between 0 and 1, but evaluates to `NaN` at `a = 800` and to zero at
+`a = -800`; both points stopped the sampler with a `DomainError` before. The
+prepared density query throws `ReactiveKernels.DistributionParameterFailure`
+there. Every other failed check still throws a `DomainError`: a finite
+negative argument, an invalid argument that does not depend on the trial
+point (bound data, a literal), an invalid trial count, and a direct
+`sampling_distribution_graph` construction. A nonnegative argument such as a
+Poisson rate may still be zero. A program whose arguments depend on no
+sampled value keeps its checks and sampler unchanged. Emitted code rejects
+the same trials: the `jax_source` density returns `-inf`, a `cpp_source`
+entry returns status 12, and the JavaScript density throws an error named
+`DistributionParameterFailure`. Requires ReactiveKernels 0.2.200 and
+ReactiveKernelsDistributionKernels 0.1.40.
+
 ## 0.2.133
 
 Rebuilding a printed density kernel with function ports such as `typeof(M.f)`

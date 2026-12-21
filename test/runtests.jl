@@ -160,6 +160,7 @@ const _PPL_TEST_FILES = (
     "test_gradient_backends.jl",
     "test_truncated_invalid_parameters.jl",
     "test_sampler_direct_calls.jl",
+    "test_trial_parameter_rejection.jl",
     "test_model_view.jl",
     "test_emitted_names.jl",
     "test_native_generator_capture.jl",

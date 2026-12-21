@@ -410,18 +410,21 @@ end
 end
 
 # The check's premise: in ReactiveKernels, ReactiveKernelsPPL and
-# ReactiveKernelsDistributionKernels two kinds of code throw a
+# ReactiveKernelsDistributionKernels three kinds of code throw a
 # `NumericalFailure`: the ODE entries in `_ODE_FUNCTIONS` (`ODESolveFailure`),
-# and this package's multivariate laws (`FactorizationFailure`, built in
-# `mv_slices.jl`), whose functions `_fallible_entries` reads from their code. A
-# new failure type, a new place that throws one or a new ODE entry fails here,
-# until the check knows it.
+# the trial check in `_TRIAL_CHECK_FUNCTIONS` (`DistributionParameterFailure`,
+# decision ReactiveKernels:snag.evaluate-the-pub-0812f0b1
+# 2026-12-21T17-21-35-222-10lkpsv), and this package's multivariate laws
+# (`FactorizationFailure`, built in `mv_slices.jl`), whose functions
+# `_fallible_entries` reads from their code. A new failure type, a new place
+# that throws one or a new ODE entry fails here, until the check knows it.
 _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir(dir)
                                 for f in files if endswith(f, ".jl")] : String[]
 
-@testset "only the ODE entries and the multivariate laws throw a numerical failure" begin
+@testset "only the ODE entries, the trial check and the multivariate laws throw a numerical failure" begin
     @test Set(ReactiveKernels.InteractiveUtils.subtypes(ReactiveKernels.NumericalFailure)) ==
-          Set([ReactiveKernels.ODESolveFailure, ReactiveKernels.FactorizationFailure])
+          Set([ReactiveKernels.ODESolveFailure, ReactiveKernels.FactorizationFailure,
+               ReactiveKernels.DistributionParameterFailure])
     rk = pkgdir(ReactiveKernels)
     ppl_files = vcat(_jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "src")),
                      _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
@@ -456,6 +459,22 @@ _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir
     end
     @test Set(Symbol.(first.(splitext.(basename.(filter(f -> occursin("/ext/", f), ode_files)))))) ==
           Set(PPL._ODE_EXTENSIONS)
+    # One function throws a `DistributionParameterFailure`: the trial check.
+    trial = r"throw\(\s*(ReactiveKernels\.)?DistributionParameterFailure\("
+    throwing = filter(f -> occursin(trial, read(f, String)), files)
+    @test basename.(throwing) == ["distribution_kernel_sources.jl"]
+    source = read(only(throwing), String)
+    sites = [m.offset for m in eachmatch(trial, source)]
+    definitions = [(m.offset, Symbol(m.captures[1])) for m in
+                   eachmatch(r"^(?:@traceable\s+)?function\s+(\w+)\("m, source)]
+    enclosing = [last(definitions[findlast(d -> first(d) < site, definitions)]) for site in sites]
+    @test Set(enclosing) == Set(nameof.(PPL._TRIAL_CHECK_FUNCTIONS))
+    for f in PPL._TRIAL_CHECK_FUNCTIONS
+        @test PPL._numerical_failure_possible((f,))
+        @test PPL._numerical_failure_possible(Tuple{typeof(f)})
+        @test PPL._numerical_failure_possible(GlobalRef(parentmodule(f), nameof(f)))
+    end
+    @test !PPL._numerical_failure_possible(PPL._PARAMETER_CHECK)
 end
 
 # What reaches a factorization check is read from this package's code: the

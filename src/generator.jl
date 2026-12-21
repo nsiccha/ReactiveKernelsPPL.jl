@@ -881,7 +881,10 @@ end
 function _finish_kernel_expr(plan, def)
     def = _elide_named_location_aliases(plan, def)
     def = _pointwise_arithmetic_plates(plan, def)
-    _name_plate_cells(def, _location_value_aliases(plan, def))
+    def = _name_plate_cells(def, _location_value_aliases(plan, def))
+    # A distribution argument computed from the trial point is checked as a
+    # trial (`trial_parameters.jl`).
+    _trial_parameter_checks(plan, def)
 end
 
 # Factor and conditional queries record the separate density events and
