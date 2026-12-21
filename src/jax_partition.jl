@@ -73,13 +73,22 @@ end
 
 """
     jax_source(built, plan, observations; by, partitioned = (), global_factors,
-               unit_factors, expected_layout, values = (), doc = nothing, float_type = Float64)
+               unit_factors, expected_layout, partition_only = false,
+               values = (), doc = nothing, float_type = Float64)
 
 Export one model module and the numeric ownership data for this binding.
 `global_factors` and each integer label's selection in `unit_factors` must
 select disjoint atomic events of the same density catalogue. The observation
 keys and `partitioned` have the meaning they have in [`prepare_partition`](@ref).
 An explicitly named unit may own no observations or factors.
+
+By default the module also exports the full model. Set `partition_only = true`
+to translate just the requested observations and the prior and log-Jacobian
+sites with at least one selected entry. A parameter whose prior is omitted
+keeps its packed coordinates and can still be read by any selected event.
+Each retained site must translate as a whole. Re-export if the set of
+retained sites changes. In this mode a nonempty `values` also requests
+`constrain` with all parameters and those values.
 
 Write `out.source` as usual. Pass `out.partition_data` alongside the matching
 model data. In Python, `q = prepare_partition(prepare_data(**raw), partition_data)`
@@ -92,17 +101,18 @@ in the supplied index order. Indices are zero-based and local rows follow `q["la
 """
 function ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan, observations;
         by, partitioned = (), global_factors::FactorSelection, unit_factors,
-        expected_layout::LayoutTable, values = (), doc = nothing, float_type = Float64)
+        expected_layout::LayoutTable, partition_only::Bool = false,
+        values = (), doc = nothing, float_type = Float64)
     ReactiveKernels._translate_in_latest_world(NamedTuple) do
         ReactiveKernels._jax_with_float_type(float_type) do
             _jax_partition_module(built, plan, observations; by, partitioned,
-                global_factors, unit_factors, expected_layout, values, doc, float_type)
+                global_factors, unit_factors, expected_layout, partition_only, values, doc, float_type)
         end
     end
 end
 
 function _jax_partition_module(built, plan, observations; by, partitioned,
-        global_factors, unit_factors, expected_layout, values, doc, float_type)
+        global_factors, unit_factors, expected_layout, partition_only, values, doc, float_type)
     ownership = _jax_partition_ownership(built, plan, observations, by, partitioned,
         global_factors, unit_factors, expected_layout)
     plan = ownership.source_plan
@@ -115,10 +125,20 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
         _register_packed_check!(_callee_kernel_def(def, callees), built.layout)
     end
     obs = _observation_plates(built, plan, ownership.names)
-    ports = Symbol[[obs[n] for n in ownership.names]; [something(s.plate, s.total) for s in sites]]
+    ports = Symbol[obs[n] for n in ownership.names]
+    owners = Vector{Int}[v for v in ownership.observation_owners]
+    # Keep a partial plate intact. Its ownership vector still indexes the
+    # original rows, including unassigned rows and rows owned by other units.
+    for i in eachindex(sites, ownership.event_owners)
+        assigned = ownership.event_owners[i]
+        partition_only && all(iszero, assigned) && continue
+        site = sites[i]
+        push!(ports, something(site.plate, site.total))
+        push!(owners, assigned)
+    end
     events = (; (Symbol(:rk_event_, i) => p for (i, p) in enumerate(ports))...)
     base = _jax_module_of(merge(built, (; spec)), plan;
-        values, doc, float_type, events)::ReactiveKernels.JAXSource
+        values, doc, float_type, events, partition_only)::ReactiveKernels.JAXSource
     event_tuple = "(" * join(string.(keys(events)), ", ") * (isempty(events) ? ")" : ",)")
     indices = Vector{Int}
     values_type = Vector{float_type}
@@ -145,8 +165,7 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
             ["score" => float_type])], base.prepared)
     discrete = get(global_factors.catalogue.plan.frozen.values, :_ppl_discrete, nothing)
     state = discrete === nothing ? (;) : (; discrete)
-    partition_data = (; ownership.labels, owners = vcat(ownership.observation_owners,
-        ownership.event_owners), state...)
+    partition_data = (; ownership.labels, owners, state...)
     (; source, partition_data)
 end
 

@@ -1,6 +1,17 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
+function _partition_reference(f, u)
+    h = 1e-5
+    g = map(eachindex(u)) do i
+        a, b = copy(u), copy(u)
+        a[i] += h
+        b[i] -= h
+        (f(a) - f(b)) / (2h)
+    end
+    (f(u), g)
+end
+
 @testset "partitioned JAX sampler and owned atomic events" begin
     model = @rkppl begin
         location ~ Normal(0.3, 1.7)
@@ -51,20 +62,10 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
         global_query = prepare_query(original, plan, shared)
         local_queries = Dict(k => prepare_query(original, plan, s) for (k, s) in units)
         sampler = prepare_query(original, plan, :sampler)
-        function native(f, u)
-            h = 1e-5
-            g = map(eachindex(u)) do i
-                a, b = copy(u), copy(u)
-                a[i] += h
-                b[i] -= h
-                (f(a) - f(b)) / (2h)
-            end
-            (f(u), g)
-        end
         batch_labels = [99, 21, 42, -5, 10, 21]
         points = [collect(range(-0.2, 0.3; length = original.layout.total)) .+ j / 20
             for j in eachindex(batch_labels)]
-        expected = [native(u -> local_queries[k](u) + (k in labels ? obs(u, k) : 0.0), p)
+        expected = [_partition_reference(u -> local_queries[k](u) + (k in labels ? obs(u, k) : 0.0), p)
             for (p, k) in zip(points, batch_labels)]
         mktempdir() do dir
             write(joinpath(dir, "model.py"), out.source)
@@ -75,8 +76,8 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
                 points = np.array($(_rk_py(points)))
                 labels = np.array($(_rk_py(batch_labels)))
                 expected = $(_rk_py_input(Tuple(expected)))
-                global_reference = $(_rk_py_input(native(global_query, first(points))))
-                full_reference = $(_rk_py_input(native(sampler, first(points))))
+                global_reference = $(_rk_py_input(_partition_reference(global_query, first(points))))
+                full_reference = $(_rk_py_input(_partition_reference(sampler, first(points))))
                 """)
             # The runtime check every emitted module uses, for hand-written events,
             # with the imports an emitted module gives it: Python before 3.14
@@ -89,5 +90,128 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
         end
     else
         @test_skip "set RK_JAX_PYTHON to run partition parity"
+    end
+end
+
+module PartitionFieldTest
+using ReactiveKernels, ReactiveKernelsPPL
+
+# The joint prior has no JAX translation. Its geometry does.
+struct Field{T}
+    baseline::T
+end
+@kernel positive(u, shape, baseline) = begin
+    return exp.(u)
+end
+@kernel inverse(x, shape, baseline) = begin
+    return log.(x)
+end
+@kernel jacobian(u, shape, baseline) = begin
+    return sum(u)
+end
+ReactiveKernelsPPL.sampling_geometry(::Type{Field}, args, shape) =
+    ParameterGeometry(shape, :(length($(args[1]))); support = :lower_bounded,
+        constrain = positive, unconstrain = inverse, logjac = jacobian)
+function ReactiveKernelsPPL.sampling_logdensity(d::Field, x)
+    score = 0.0
+    previous = 0.0
+    for i in eachindex(x)
+        delta = log(x[i]) - d.baseline[i]
+        score -= (delta - previous)^2 / 2 + log(x[i])
+        previous = delta
+    end
+    score
+end
+
+const model = @rkppl begin
+    field[1:length(baseline)] ~ Field(baseline)
+    location ~ Normal(0.3, 1.7)
+    z[1:length(baseline)] .~ Normal.(location, 0.9)
+    mu = field[group] .+ z[group]
+    y .~ Normal.(mu, 0.7)
+end
+
+function fixture(n)
+    raw = (; baseline = collect(range(-0.2, 0.2; length = n)),
+        group = repeat([1, 2, 1], n), y = repeat([0.4, -0.1, 0.7], n))
+    plan = model(; raw.baseline, raw.group) | (; raw.y)
+    built = build_kernel(plan)
+    catalogue = density_factors(built, plan)
+    shared = select_factors(catalogue, [f for f in catalogue
+        if f.site == :location || (f.site == :field && f.kind == :log_jacobian)])
+    units = Dict(k => select_factors(catalogue; site = :z, entries = i)
+        for (i, k) in enumerate([10, 21]))
+    empty = select_factors(catalogue, [])
+    units[99] = empty
+    kwargs = (; by = :y => repeat([10, 21, 10], n), global_factors = shared,
+        unit_factors = units, expected_layout = built.layout)
+    (; raw, plan, built, catalogue, shared, units, empty, kwargs)
+end
+end
+
+@testset "partition-only JAX export keeps a field without its joint prior" begin
+    fx = PartitionFieldTest.fixture(3)
+    (; built, plan, catalogue, kwargs, empty) = fx
+    only_options = (; kwargs..., partition_only = true)
+    out = jax_source(built, plan, :y; only_options...)
+    @test out.partition_data.labels == [10, 21, 99]
+    @test [2, 3, 0] in out.partition_data.owners
+    @test all(v -> any(!iszero, v), out.partition_data.owners)
+    scores = ["log_density", "log_likelihood", "log_prior", "log_jacobian"]
+    @test isdisjoint([f.name for f in out.source.functions], [scores; "constrain"])
+    named = jax_source(built, plan, :y; only_options..., values = (:mu,))
+    @test "constrain" in [f.name for f in named.source.functions]
+    @test isdisjoint([f.name for f in named.source.functions], scores)
+
+    prior = select_factors(catalogue; site = :field, kind = :prior)
+    @test length(prior) == 1
+    @test_throws ReactiveKernels.JAXEmissionError jax_source(built, plan, :y; kwargs...)
+    @test_throws ReactiveKernels.JAXEmissionError jax_source(built, plan, :y;
+        only_options..., global_factors = prior)
+    @test_throws ReactiveKernels.JAXEmissionError jax_source(built, plan, :y;
+        only_options..., unit_factors = Dict(10 => prior))
+    @test_throws ContractValidationError jax_source(built, plan, :y;
+        only_options..., global_factors = fx.units[10])
+    more = PartitionFieldTest.fixture(17)
+    @test_throws ContractValidationError jax_source(built, plan, :y;
+        only_options..., expected_layout = more.built.layout)
+    larger = jax_source(more.built, more.plan, :y; more.kwargs..., partition_only = true)
+    @test larger.source.text == out.source.text
+    blank = jax_source(built, plan, (); by = (), global_factors = empty,
+        unit_factors = Dict(99 => empty), expected_layout = built.layout, partition_only = true)
+    @test isempty(blank.partition_data.owners)
+
+    if rk_jax_available()
+        p = collect(range(-0.2, 0.3; length = built.layout.total))
+        @test isfinite(prepare_query(built, plan, :sampler)(p))
+        obs = prepare_partition(built, plan, :y; by = kwargs.by)
+        shared = prepare_query(built, plan, fx.shared)
+        labels = [21, 99, 10, 21]
+        expected = map(labels) do k
+            q = prepare_query(built, plan, fx.units[k])
+            _partition_reference(u -> q(u) + (k == 99 ? 0.0 : obs(u, k)), p)
+        end
+        mktempdir() do dir
+            write(joinpath(dir, "selected.py"), out.source)
+            write(joinpath(dir, "named.py"), named.source)
+            write(joinpath(dir, "blank.py"), blank.source)
+            write(joinpath(dir, "inputs.py"), """
+                import numpy as np
+                raw = $(_rk_py_input(fx.raw))
+                ownership = $(_rk_py_input(out.partition_data))
+                more = $(_rk_py_input(more.raw))
+                larger = $(_rk_py_input(larger.partition_data))
+                blank = $(_rk_py_input(blank.partition_data))
+                point = $(_rk_py_input(p))
+                labels = $(_rk_py_input(labels))
+                expected = $(_rk_py_input(Tuple(expected)))
+                shared = $(_rk_py_input(_partition_reference(shared, p)))
+                """)
+            cp(joinpath(@__DIR__, "jax_partition_only.py"), joinpath(dir, "run.py"))
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "run.py"))`;
+                stdout = stdout, stderr = stderr))
+        end
+    else
+        @test_skip "set RK_JAX_PYTHON to run partition-only parity"
     end
 end

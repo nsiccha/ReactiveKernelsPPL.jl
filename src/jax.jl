@@ -169,7 +169,7 @@ ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...
 
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false, runtime_checks = :raise,
-                        cut = (), entries = nothing)
+                        cut = (), entries = nothing, partition_only = false)
     # `cut` names the values a cut's caller gives (`jax_source`'s and
     # `cpp_source`'s `have`); `entries`, the functions, their docs and
     # constants of a module other than the density's (the keyed generated
@@ -224,12 +224,23 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     # the call's own value under `return` there (`_jax_value_paths`).
     paths = _jax_value_paths([get(built.layout.name_paths, name, (name,)) for name in returned])
     constrained = _scope_namedtuple(Any[(p, n) for (p, n) in zip(paths, returned)])
-    functions = chart === nothing ?
+    functions = if partition_only
+        # RK needs at least one output even when both selections and the
+        # observation list are empty. The packed input needs no model recipes.
+        if !isempty(values)
+            (; constrain = constrained, events...)
+        elseif isempty(events)
+            (; rk_packed = :unconstrained)
+        else
+            events
+        end
+    elseif chart === nothing
         (log_density = workflow_wants(:sampler),
          log_prior = workflow_wants(:prior),
          log_likelihood = workflow_wants(:likelihood),
          log_jacobian = workflow_wants(:log_jacobian),
-         constrain = constrained, events...) :
+         constrain = constrained, events...)
+    else
         (log_density = chart.wants.log_density,
          log_prior = chart.wants.log_prior,
          log_likelihood = chart.wants.log_likelihood,
@@ -239,6 +250,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
          (chart.wants.from_model === nothing ? (;) :
           (; from_model = chart.wants.from_model))...,
          endpoints = chart.wants.endpoints)
+    end
     readout === nothing || (functions = merge(functions, (; structure_values = readout.want)))
     # The layout's data-derived positions and axis lengths (`_layout_reads`):
     # `prepare_data` returns them, and `dimension`/`parameters` read them, so
@@ -374,7 +386,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
                    keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
                    function_docs, float_type, plate_layout, runtime_checks,
                    source_regions = _jax_submodel_regions(built, plan),
-                   rejecting = entries === nothing ?
+                   rejecting = entries === nothing && !partition_only ?
                        (:log_density, :log_prior, :log_likelihood, :log_jacobian) : ())
     end
     src = _jax_with_layout(src, built.layout, aliases)

@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.119
+
+`jax_source(built, plan, observations; partition_only = true, ...)` exports
+the partition targets without translating full-model scores or unselected
+prior and log-Jacobian sites. Observations can still read the transformed
+parameters. Pass a nonempty `values` to include `constrain` in this mode.
+The default export still includes the full model.
+
 ## 0.2.118
 
 `jax_source` now exports `lkj_chol_constrain(u, K)` inside an ordinary
