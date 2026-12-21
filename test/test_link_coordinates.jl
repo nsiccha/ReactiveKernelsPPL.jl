@@ -131,31 +131,6 @@ end
 include(pkgdir(DK, "test", "prepared_program_calls.jl"))
 using .PreparedProgramCalls: calls_of, decides_representable, exponential_calls
 
-# The same decision where the non-allocating program states it by the test's
-# recorded body, `abs(log_scale) <= log(floatmax(Float64))`, instead of a call
-# of the test. ReactiveKernels 1c73171e2 gives the work a plate's rows share
-# the step rule, which writes a recorded helper out. The Student-t plate still
-# kept the call at bed6f155e (0.1.381) and no longer does at 0.2.22; which
-# commit between them changed that is not known. The shared reader knows only
-# the call (ReactiveKernels snag `decides-represen-ba1e3f20`).
-function written_decisions(prepared)
-    found = Int[]
-    calls(ex, f, n) = ex isa Expr && ex.head === :call && length(ex.args) == n + 1 &&
-        ReactiveKernels._rw_resolve(first(ex.args), ReactiveKernels) === f
-    function visit(ex, depth)
-        ex isa ReactiveKernels._PlateProgram && return visit(ex.ast, depth)
-        ex isa Expr || return
-        ex.head in (:quote, :inert, :meta, :line) && return
-        calls(ex, <=, 2) && calls(ex.args[2], abs, 1) && calls(ex.args[3], log, 1) &&
-            calls(ex.args[3].args[2], floatmax, 1) && push!(found, depth)
-        foreach(a -> visit(a, depth + (ex.head in (:for, :while))),
-            PreparedProgramCalls.read_parts(ex))
-    end
-    visit(code_expr(prepared), 0)
-    found
-end
-decisions(prepared) = vcat(decides_representable(prepared), written_decisions(prepared))
-
 # One scale for every row, written through `exp`, reaches the law as its log
 # scale. Whatever the spelling and the law, the rows share one reciprocal
 # scale: the prepared program takes its exponential outside every loop and
@@ -209,7 +184,7 @@ decisions(prepared) = vcat(decides_representable(prepared), written_decisions(pr
             # exponential or selects.
             taken = exponential_calls(sampler.kernel)
             @test !isempty(taken) && all(==((0, 1)), taken)
-            decided = decisions(sampler.kernel)
+            decided = decides_representable(sampler.kernel)
             @test !isempty(decided) && all(==(0), decided)
             @test isempty(calls_of(DK._scaled_residual, sampler.kernel))
             for point in (u, zero(u), -2 .* u)
@@ -225,7 +200,7 @@ decisions(prepared) = vcat(decides_representable(prepared), written_decisions(pr
     sampler, literal, u = samplers(regression(:LogNormal, :(exp(ls))), exp.(y))
     taken = exponential_calls(sampler.kernel)
     @test !isempty(taken) && all(==((0, 1)), taken)
-    decided = decisions(sampler.kernel)
+    decided = decides_representable(sampler.kernel)
     @test !isempty(decided) && all(==(0), decided)
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
@@ -240,7 +215,7 @@ decisions(prepared) = vcat(decides_representable(prepared), written_decisions(pr
         y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
     end)
     @test all(c -> first(c) > 0, exponential_calls(sampler.kernel))
-    @test all(>(0), decisions(sampler.kernel))
+    @test all(>(0), decides_representable(sampler.kernel))
     @test first(sampler_value_and_gradient!(sampler, similar(u), u)) ≈
         first(sampler_value_and_gradient!(literal, similar(u), u)) rtol = 1e-13
 end
