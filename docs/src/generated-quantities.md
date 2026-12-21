@@ -139,22 +139,14 @@ recurrence a draw supplies all of its arrays or none.
 An omitted response is drawn from the law its density states: the
 location-scale laws, `Poisson`, `NegativeBinomial`, `NegativeBinomial2`,
 `BetaBinomial2`, `ZeroInflatedPoisson`, `ZeroInflatedBinomial`,
-`HurdlePoisson`, `InverseGaussian`, `VonMises`, `CircularVonMises` and the
-fused heads such as `PoissonLog` and `BernoulliLogit`. `truncated` draws
-from the truncated law, `censored` gives the clamped value and `weighted`
-draws from the unweighted law. A `restricted(...)` whose mass is a constant
-draws from the truncated law too. One whose mass moves with a sampled value
-is a likelihood term, so what it reads is fitted.
-
-An ordinal or categorical response is drawn as a level from the class
-probabilities its density states: `Ordinal` with either structure, any of
-its three links, a discrimination and stopping-ratio threshold effects,
-`OrderedLogistic`, and `CategoricalLogit` with one logit per non-reference
-class or `eachrow` of them. As in a fitted response, the structure and link
-of `Ordinal.(Cumulative(), LogitLink(), eta, Ref(c))` are its spelling and
-need no binding in the model module. Cumulative cutpoints that do not
-increase, or a discrimination that is not positive, give the response no
-law, and its draw fails with the site's name.
+`HurdlePoisson`, `InverseGaussian`, `VonMises`, `CircularVonMises`,
+`Ordinal`, `OrderedLogistic`, `CategoricalLogit` and the fused heads such as
+`PoissonLog` and `BernoulliLogit`. The model module need not define an
+`Ordinal` law's structure and link. `truncated` draws from the truncated
+law, `censored` gives the clamped value and `weighted` draws from the
+unweighted law. A `restricted(...)` whose mass is a constant draws from the
+truncated law too. One whose mass moves with a sampled value is a likelihood
+term, so what it reads is fitted.
 
 ## Independent streams for plate members
 
@@ -299,9 +291,9 @@ q(Xoshiro(7), 4)
 
 - A site whose law has no draw lowers, and the draw that asks for it fails
   with the site's name: an improper `Flat()` or `ICAR` law, and a
-  `Multinomial`, `MixtureModel` or `interval_censored` response. A draw that supplies the
-  site's value does not ask, and neither does `prepare_generated(bound, names)`
-  when `names` read nothing of it.
+  `Multinomial`, `MixtureModel` or `interval_censored` response. A draw that
+  supplies the site's value does not ask, and neither does
+  `prepare_generated(bound, names)` when `names` read nothing of it.
 - A scale, length or branch can depend on the draw. If the draw fails,
   `prepare_generated` reports the quantity's name and Julia's error message.
 - The JAX and C++ sources of a binding hold the fitted program. They draw no
