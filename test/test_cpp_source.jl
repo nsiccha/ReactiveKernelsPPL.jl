@@ -2076,3 +2076,40 @@ end
         end
     end
 end
+
+# An interval response of `-Inf` is the event `(-Inf, hi]`, open below (snag
+# rkppl-interval-c-ba649f70). Rows open below, closed, open above and certain.
+const CPP_OPEN_BELOW = @rkppl begin
+    a ~ Normal(0, 2); s ~ Exponential(1.0)
+    y .~ interval_censored.(Normal.(a, s), hi)
+end
+
+@testset "cpp_source of an interval response open below" begin
+    hi, y = [0.5, 2.0, Inf, Inf, 1.0, 0.8], [-Inf, 0.9, -Inf, 1.4, -Inf, 0.2]
+    plan = CPP_OPEN_BELOW(; hi) | (; y)
+    built = build_kernel(plan)
+    query = prepare_query(built, plan, :sampler)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entry"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "open_below.cpp"), joinpath(dir, "open_below." * Libdl.dlext)
+            write(file, cpp_source(built, plan; name = :open_below_lp))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                entry = Libdl.dlsym(handle, :open_below_lp)
+                for u in ([-0.3, 0.4], [0.5, -0.2])
+                    value = Ref(NaN)
+                    @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                        Ptr{Cdouble}, Int64, Ref{Cdouble}), u, length(u), hi, length(hi),
+                        y, length(y), value) == 0
+                    @test value[] ≈ query(u) rtol = 1e-13
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end

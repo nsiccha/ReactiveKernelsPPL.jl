@@ -143,10 +143,13 @@ function _evidence_cell(::Val{:censored}, base, y, lo, hi, cdf, ccdf, discrete;
     return result
 end
 
+# The observation is the interval's lower end, read at run time like a data
+# bound: a `-Inf` observation is the event `(-Inf, hi]`, open below, and an
+# `Inf` upper end the right-censored event `(y, Inf)`. With both, the row is
+# certain (`0.0`).
 function _evidence_cell(::Val{:interval_censored}, base, y, lo, hi, cdf, ccdf, discrete;
         logcdf=b -> _evidence_logtail(cdf(b)), logccdf=b -> _evidence_logtail(ccdf(b)))
-    # An `Inf` upper end is the right-censored event `(y, Inf)`.
-    mass = _evidence_open_logmass(logcdf, logccdf, nothing,
+    mass = _evidence_open_logmass(logcdf, logccdf, y,
         _evidence_at(y, discrete), hi, _evidence_at(hi, discrete))
     return :($y < $hi ? $mass : -Inf)
 end

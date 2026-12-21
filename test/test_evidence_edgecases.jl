@@ -123,3 +123,83 @@ const _INF_BOUND_HI = [Inf, Inf, 2.0, 2.0, Inf, 1.5]
     data = Dict(:y => [0.1, 0.2], :lo => Inf)
     @test_throws "must be finite or -Inf" bind_data(lower_rkppl(expr, data; conditioned = (:y,)), data)
 end
+
+# An interval response of `-Inf` is the event `(-Inf, hi]`, open below: its
+# mass is the CDF at `hi`, and with an `Inf` upper end as well the row is
+# certain (snag rkppl-interval-c-ba649f70: a classed response whose lowest
+# class is open below, beside closed classes and a top class open above).
+@testset "a -Inf interval response is open below" begin
+    open_below(d, y, hi) = y == -Inf ? (hi == Inf ? 0.0 : EvidenceD.logcdf(d, hi)) :
+        log(EvidenceD.cdf(d, hi) - EvidenceD.cdf(d, y))
+    normal(q) = EvidenceD.Normal(q.a, q.s)
+    poisson(q) = EvidenceD.Poisson(exp(q.a))
+    mixture(q) = EvidenceD.MixtureModel([EvidenceD.Normal(q.a, q.s), EvidenceD.Normal(-1.0, 0.7)], [0.3, 0.7])
+    # The sampler density includes the log-Jacobian `log(s)` of `s = exp(u)`.
+    prior(q) = hasproperty(q, :s) ?
+        EvidenceD.logpdf(EvidenceD.Normal(0, 2), q.a) +
+            EvidenceD.logpdf(EvidenceD.Exponential(1.0), q.s) + log(q.s) :
+        EvidenceD.logpdf(EvidenceD.Normal(0, 1), q.a)
+    nq, pq = (a = 0.7, s = 0.6), (a = 0.4,)
+    np = (:(a ~ Normal(0, 2)), :(s ~ Exponential(1.0)))
+    pp = (:(a ~ Normal(0, 1)),)
+    his = [0.5, 2.0, Inf, Inf, 1.0, 0.8]
+    cases = (
+        # Rows open below, closed rows, an open-above row and a certain row.
+        (np, :(interval_censored.(Normal.(a, s), hi)),
+            Dict(:y => [-Inf, 0.9, -Inf, 1.4, -Inf, 0.2], :hi => his), nq, normal, his),
+        # A literal upper end.
+        (np, :(interval_censored.(Normal.(a, s), 1.5)),
+            Dict(:y => [-Inf, 0.9, -Inf]), nq, normal, fill(1.5, 3)),
+        # A discrete endpoint never converts the infinity to an integer.
+        (pp, :(interval_censored.(Poisson.(exp.(a .+ 0 .* x)), hi)),
+            Dict(:y => [-Inf, 1.0, -Inf, 3.0, -Inf, 0.0], :hi => [2.0, Inf, Inf, 4.0, 0.0, 3.0],
+                :x => zeros(6)), pq, poisson, [2.0, Inf, Inf, 4.0, 0.0, 3.0]),
+        # Mixture components take the same mass.
+        (np, :(interval_censored.(MixtureModel.(vcat.(Normal.(a, s), Normal.(-1.0, 0.7)), Ref([0.3, 0.7])), hi)),
+            Dict(:y => [-Inf, 0.9, -Inf, 1.4, -Inf, 0.2], :hi => his), nq, mixture, his),
+    )
+    @testset "$law" for (priors, law, data, q, dist, uppers) in cases
+        expr = Expr(:block, priors..., :(y .~ $law))
+        bound, built, k, u = _evidence_query(expr, data, q)
+        ll = sum(open_below(dist(q), y, uppers[i]) for (i, y) in enumerate(data[:y]))
+        @test isfinite(ll)
+        Base.invokelatest() do
+            @test k(u) ≈ prior(q) + ll atol = 1e-10
+            sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+            value, g = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ prior(q) + ll atol = 1e-10
+            fd = [(k(u .+ 1e-6 .* (1:length(u) .== j)) - k(u .- 1e-6 .* (1:length(u) .== j))) / 2e-6
+                  for j in eachindex(u)]
+            @test all(isfinite, g)
+            @test g ≈ fd rtol = 1e-5 atol = 1e-6
+        end
+    end
+    # The reporter's model, as written.
+    plan = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        y .~ interval_censored.(Normal.(a, s), hi)
+    end, (:y, :hi); conditioned = (:y, :hi))
+    bound = bind_data(plan, Dict{Symbol,AbstractVector}(:y => [-Inf, 1.0], :hi => [0.5, 2.0]))
+    built = build_kernel(bound)
+    u = unconstrain(built.layout, (a = 0.3, s = 0.8))
+    d = EvidenceD.Normal(0.3, 0.8)
+    @test Base.invokelatest(prepare_query(built, bound, :sampler), u) ≈
+        EvidenceD.logpdf(EvidenceD.Normal(), 0.3) + EvidenceD.logpdf(EvidenceD.Exponential(1), 0.8) +
+        log(0.8) + EvidenceD.logcdf(d, 0.5) + log(EvidenceD.cdf(d, 2.0) - EvidenceD.cdf(d, 1.0)) atol = 1e-10
+    # refused: `-Inf` is the only infinity an interval response takes (its open
+    # lower end); `Inf` and NaN are no lower end, and `-Inf` is no clamp atom or
+    # truncated count.
+    expr = quote a ~ Normal(0, 1); y .~ interval_censored.(Normal.(a, 1.0), hi) end
+    for y in ([Inf, 0.1], [NaN, 0.1])
+        data = Dict(:y => y, :hi => [2.0, 2.0])
+        @test_throws "finite numerics or -Inf" bind_data(lower_rkppl(expr, data; conditioned = (:y,)), data)
+    end
+    for (law, data) in ((:(censored.(Normal.(a, 1.0), -1.0, 2.0)), Dict(:y => [-Inf, 1.0])),
+            (:(censored.(Normal.(a, 1.0), lo, 2.0)), Dict(:y => [-Inf, 1.0], :lo => [-Inf, -1.0])),
+            (:(truncated.(Poisson.(exp.(a)), 0, 5)), Dict(:y => [-Inf, 1.0])))
+        expr = Expr(:block, :(a ~ Normal(0, 1)), :(y .~ $law))
+        @test_throws "evidence observations must be finite numerics" bind_data(
+            lower_rkppl(expr, data; conditioned = (:y,)), data)
+    end
+end

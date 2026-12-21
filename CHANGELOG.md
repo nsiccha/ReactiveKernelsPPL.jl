@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.124
+
+An `interval_censored.(D, hi)` response of `-Inf` is the event `(-Inf, hi]`,
+open below, with mass `CDF(hi)`; with an `Inf` upper end as well, the row
+contributes `0`. Binding refused every infinite interval response before, so
+a classed response could not hold its lowest class (open below) beside closed
+classes and its top class (open above) in one vector. Each row selects its
+one-sided mass lazily, as a `-Inf` data bound does, so neither the value nor
+the Enzyme gradient reads the infinite end, and a discrete law never converts
+it to an integer. This holds for every univariate response family and for
+mixtures. `Inf` and `NaN` interval responses stay refused, as does a `-Inf`
+`censored` observation or `truncated` count.
+
 ## 0.2.123
 
 An unconditioned ordinal or categorical response is an ordinary generated

@@ -286,6 +286,8 @@ ordinary definitions (scalar or per observation). For
 `:interval_censored` the response itself is the lower endpoint, so `lower`
 must be `nothing` and `upper` is required. The interval is open below:
 the cell is `log(CDF(upper) - CDF(response))` for `(response, upper]`.
+A response of `-Inf` is the event `(-Inf, upper]` with mass `CDF(upper)`,
+and an `upper` of `Inf` the event `(response, Inf)`.
 `:censored` is the clamp law (`Y = clamp(X)`): rows at a bound take the
 CDF mass (`yv ≤ lower` / `yv ≥ upper`), never the density.
 """
@@ -8260,8 +8262,16 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
             (r.evidence.kind === :truncated && _evidence_discrete(r.family))
         # Interval endpoints need not lie in the underlying support. A clamp
         # atom can likewise lie outside that support, or between integers.
-        eltype(col) <: Real && all(isfinite, col) ||
-            _fail(r.label, "evidence observations must be finite numerics")
+        # An interval response is its lower end, and `-Inf` there is no
+        # lower end (`(-Inf, upper]`).
+        if r.evidence.kind === :interval_censored
+            eltype(col) <: Real && all(y -> isfinite(y) || y == -Inf, col) ||
+                _fail(r.label, "interval evidence observations must be finite " *
+                    "numerics or -Inf (open below)")
+        else
+            eltype(col) <: Real && all(isfinite, col) ||
+                _fail(r.label, "evidence observations must be finite numerics")
+        end
         _int_count_family(r.family) &&
             _check_int_counts(r.label, col, "evidence observations")
         return nothing
@@ -9166,8 +9176,10 @@ function _validate_evidence_data(r::LikelihoodSpec, plan::StructuralPlan)
         resp = _response_slot_column(plan, r, r.response, "response")
         # An absent response has no endpoints to check; the bound still validates.
         _supplied(resp) || return nothing
-        all(isfinite, resp) ||
-            _fail(r.label, "interval evidence requires finite response values")
+        # The response is the lower end: `-Inf` is no lower end (`(-Inf, hi]`).
+        all(y -> isfinite(y) || y == -Inf, resp) ||
+            _fail(r.label, "interval evidence requires response values that are " *
+                "finite numerics or -Inf (open below)")
         (hi === nothing || all(resp .< hi)) ||
             _fail(r.label, "interval evidence requires response < upper every row")
         return nothing

@@ -141,6 +141,9 @@ const _JAX_LIMIT = [isodd(i) ? -Inf : 1.0 for i in 1:_JAX_N]
 const _JAX_LOWER = [i % 3 == 0 ? -Inf : -6.0 for i in 1:_JAX_N]
 const _JAX_UPPER = [i % 4 == 0 ? Inf : 9.0 for i in 1:_JAX_N]
 const _JAX_INTERVAL = [isodd(i) ? Inf : y + 0.5 for (i, y) in enumerate(_JAX_Y)]
+# An interval response of `-Inf` is open below, `(-Inf, hi]`; with an `Inf`
+# upper end as well (odd rows) the row is certain.
+const _JAX_OPEN_BELOW = [i % 3 == 0 ? -Inf : y for (i, y) in enumerate(_JAX_Y)]
 
 # Two monotonic predictors of a factor with `levels` levels; two levels give
 # one increment, a one-entry simplex with no coordinates.
@@ -252,7 +255,8 @@ const _JAX_CASES = (
         a ~ Normal(0, 1); e ~ Normal(0, 1)
         y .~ HurdlePoisson.(exp.(a .+ 0.2 .* x), logistic.(e .+ 0.1 .* x))
     end))(; x = _JAX_X) | (; y = _JAX_HURDLE),
-    # Evidence bounds read as data, `-Inf`/`Inf` on rows without a bound.
+    # Evidence bounds read as data, `-Inf`/`Inf` on rows without a bound,
+    # and interval responses of `-Inf` (open below).
     infinite_limits = () -> (@rkppl(begin
         a ~ Normal(0, 5); b ~ Normal(0, 2); s ~ Exponential(1.0)
         mu = a .+ b .* x
@@ -261,7 +265,7 @@ const _JAX_CASES = (
         w .~ interval_censored.(Normal.(mu, s), hi)
     end))(; x = _JAX_X, lo = _JAX_LIMIT, lower = _JAX_LOWER, upper = _JAX_UPPER,
            hi = _JAX_INTERVAL) | (; y = max.(_JAX_Y, _JAX_LIMIT),
-           t = clamp.(_JAX_Y, -5.9, 8.9), w = _JAX_Y),
+           t = clamp.(_JAX_Y, -5.9, 8.9), w = _JAX_OPEN_BELOW),
     # An LKJ Cholesky factor (a loop whose branch arms differ in value type),
     # and multivariate normal slices with their runtime factor checks.
     lkj = () -> (@rkppl(begin
