@@ -9388,22 +9388,22 @@ _plate_lane_value(lane, k) = lane[k]
 # Missing-observation guards wrap a whole cell body. Interpret that branch
 # lazily, sharing the cell's locals with its selected block; its other arm
 # may contain an invalid data index and must not be evaluated.
-function _eval_plate_cell(ex, cell, read, label)
+function _eval_plate_cell(ex, cell, read, label; applied = nothing)
     if Meta.isexpr(ex, :block)
         value = nothing
         for st in ex.args
             st isa LineNumberNode && continue
-            value = _eval_plate_cell(st, cell, read, label)
+            value = _eval_plate_cell(st, cell, read, label; applied)
         end
         return value
     elseif Meta.isexpr(ex, :if)
-        arm = _eval_value_expr(ex.args[1], read, label) ? 2 : 3
+        arm = _eval_value_expr(ex.args[1], read, label; applied) ? 2 : 3
         return arm <= length(ex.args) ?
-            _eval_plate_cell(ex.args[arm], cell, read, label) : nothing
+            _eval_plate_cell(ex.args[arm], cell, read, label; applied) : nothing
     elseif Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
-        return cell[ex.args[1]] = _eval_value_expr(ex.args[2], read, label)
+        return cell[ex.args[1]] = _eval_value_expr(ex.args[2], read, label; applied)
     end
-    return _eval_value_expr(ex, read, label)
+    return _eval_value_expr(ex, read, label; applied)
 end
 
 # A block a call takes (a nested plate's cell, a `@scan`'s step): the
@@ -9424,7 +9424,7 @@ end
 
 # A data-only plate column at binding: the cell, once per index, over the
 # zipped inputs (`plate(lanes...) do args...; cell; end`).
-function _eval_plate_column(ex, lookup, label)
+function _eval_plate_column(ex, lookup, label; applied = nothing)
     # A nested plate can have no subjects at one endpoint, or no endpoints.
     # Evaluate its authored graph with typed data inputs. The interpreter
     # below cannot infer the element type of an empty cell from its AST.
@@ -9435,10 +9435,10 @@ function _eval_plate_column(ex, lookup, label)
     if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
-        return spec((lookup(name) for name in names)...)
+        return _call_value(applied, spec, Any[lookup(name) for name in names])
     end
     call, lam = ex.args
-    lanes = Any[_eval_value_expr(a, lookup, label) for a in call.args[2:end]]
+    lanes = Any[_eval_value_expr(a, lookup, label; applied) for a in call.args[2:end]]
     zipped = filter(l -> !(l isa Base.RefValue), lanes)
     isempty(zipped) && throw(ContractValidationError(
         "[bind] $label: a plate column needs a per-index input"))
@@ -9465,7 +9465,7 @@ function _eval_plate_column(ex, lookup, label)
             cell[f] = _plate_lane_value(lane, k)
         end
         read(nm) = haskey(cell, nm) ? cell[nm] : lookup(nm)
-        _eval_plate_cell(lam.args[2], cell, read, label)
+        _eval_plate_cell(lam.args[2], cell, read, label; applied)
     end for k in 1:n]
 end
 
@@ -10615,6 +10615,7 @@ function _materialize_module_data!(plan::StructuralPlan,
     merge!(memo, pairs(frozen))
     lookup = _definition_lookup(plan, columns, exprs, vector_defs, memo)
     absent = _absent_definition_sources(plan, columns; supplied = keys(frozen))
+    read = isempty(absent) ? Set{Symbol}() : _read_definitions(plan, columns, frozen)
     # A private observation-argument producer asks its missing-value guard
     # for the selected rows before evaluating its own expression. Materialize
     # the range's data definitions first, independently of their names.
@@ -10628,7 +10629,7 @@ function _materialize_module_data!(plan::StructuralPlan,
             haskey(frozen, nm) ? frozen[nm] :
             source === nothing ? lookup(nm) :
                 _absent_definition_value(nm, source, exprs, vector_defs, plan,
-                    columns; frozen)
+                    columns; frozen, unread = nm ∉ read)
         catch e
             e isa ContractValidationError && rethrow()
             _plate_range_bounds_error(plan, columns, memo, nm, e)
@@ -10795,13 +10796,80 @@ _definition_read_orders(plan::StructuralPlan, supplied::Tuple = ()) =
         Dict(nm => visit!(Symbol[], Set{Symbol}(), nm) for nm in keys(exprs))
     end
 
+# Calls of a definition's evaluation (`_eval_value_expr`).
+_call_value(::Nothing, @nospecialize(f), pos::Vector{Any}, kws = ()) = f(pos...; kws...)
+
+# The calls of an absent definition's evaluation. Their arguments come from
+# stand-ins (ones), which a function may reject although it takes every value
+# the binding would supply: `log(w - 1.2)` at `w = 1`. The program reads the
+# result's type and shape alone, so a rejected call has the type Julia infers
+# for it and the shape its arguments give it (`_stand_in_result`). An index
+# or a length that does not fit is an error of the shapes themselves, and
+# stays one, as does reading a value that has no stand-in. `unread`: nothing
+# reads the definition, so any shape will do.
+struct _StandInCalls
+    unread::Bool
+end
+function _call_value(applied::_StandInCalls, @nospecialize(f), pos::Vector{Any}, kws = ())
+    return try
+        f(pos...; kws...)
+    catch e
+        e isa InterruptException && rethrow()
+        applied.unread || !(e isa Union{BoundsError,DimensionMismatch,
+            AbsentObservationError}) || rethrow()
+        v = _stand_in_result(f, pos, kws, applied.unread)
+        v === nothing && rethrow()
+        v
+    end
+end
+
+# A value of the type and shape `f(pos...; kws...)` returns, found without
+# its value: `nothing` where they are not known.
+function _stand_in_result(@nospecialize(f), pos::Vector{Any}, kws, unread::Bool)
+    dotted = f isa Base.BroadcastFunction ? (f.f, pos) :
+        f === broadcast ? (first(pos), pos[2:end]) : nothing
+    if dotted !== nothing && isempty(kws)
+        g, operands = dotted
+        bc = Broadcast.instantiate(Broadcast.Broadcasted(g,
+            Tuple(Any[Broadcast.broadcastable(x) for x in operands])))
+        cell = _stand_in_of(Broadcast.combine_eltypes(bc.f, bc.args), unread)
+        (cell === nothing || isempty(axes(bc))) && return cell
+        bc isa Broadcast.Broadcasted{Broadcast.Style{Tuple}} &&
+            return ntuple(_ -> cell, length(bc))
+        return fill(cell, map(length, axes(bc)))
+    end
+    types = map(Core.Typeof, pos)
+    T = isempty(kws) ? Base.promote_op(f, types...) :
+        Base.promote_op(Core.kwcall, typeof((; kws...)), Core.Typeof(f), types...)
+    return _stand_in_of(T, unread)
+end
+# An array's type does not tell its size.
+function _stand_in_of(@nospecialize(T::Type), unread::Bool)
+    T = nonmissingtype(T)
+    isconcretetype(T) || return nothing
+    T <: Number && return one(T)
+    return unread && T <: Array ? T(undef, ntuple(_ -> 0, ndims(T))) : nothing
+end
+
+# The definitions some value of this binding reads: not those only frozen
+# definitions read, or only a derived response the binding leaves absent.
+function _read_definitions(plan::StructuralPlan, columns::AbstractDict, frozen::NamedTuple)
+    given = Set{Symbol}(keys(frozen))
+    for y in _derived_response_names(plan)
+        get(columns, y, nothing) isa _Absent && push!(given, y)
+    end
+    return _live_names(plan, given, Set{Symbol}())
+end
+
 # An absent definition's stand-in. Its type and shape are those the
 # definition computes from values of the absent observation's type and
 # shape (ones): the program reads only those. The values themselves are
 # discarded, and no query binds this input. A frozen definition reads as
-# its value.
+# its value. The program declares an `unread` definition too, so it binds
+# with its type where that is known.
 function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs,
-        plan::StructuralPlan, columns::AbstractDict; frozen::NamedTuple = (;))
+        plan::StructuralPlan, columns::AbstractDict; frozen::NamedTuple = (;),
+        unread::Bool = false)
     function surrogate(v::_AbsentArray)
         v.elements === nothing && return ones(eltype(v), v.dims)
         out = Array{eltype(v)}(undef, v.dims)
@@ -10814,16 +10882,25 @@ function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs
     surrogate(v) = v
     memo = Dict{Symbol,Any}(pairs(frozen))
     calls = Dict{Any,Any}()
+    applied = _StandInCalls(unread)
     function lookup(s::Symbol)
         haskey(memo, s) && return memo[s]
         haskey(columns, s) && return surrogate(columns[s])
         haskey(exprs, s) || throw(ContractValidationError(
             "[bind] data definition reads $s, which is not bound data"))
-        return memo[s] = _eval_value_expr(exprs[s], lookup, s; calls)
+        return memo[s] = _eval_value_expr(exprs[s], lookup, s; calls, applied)
     end
     v = try
         lookup(nm)
     catch e
+        e isa InterruptException && rethrow()
+        if unread
+            # Its type in the binding being rebound, as for an omitted source
+            # of an absent derived response (`_absent_derived_responses!`).
+            old = get(plan.columns, nm, nothing)
+            old === nothing || return _frozen_input_stub(source, _frozen_input_info(old))
+            return nm in vector_defs ? _absent_like(source, Float64, (0,)) : nothing
+        end
         throw(ContractValidationError("[bind] data definition $nm reads " *
             "`$source`, which this binding leaves absent, and its value's " *
             "type and shape cannot be determined without `$source`'s values: " *
@@ -10900,7 +10977,10 @@ end
 # Plain-Julia evaluation of a resolved definition expression (functions as
 # values): module calls through their `GlobalRef`s, built-in vocabulary
 # heads through the generated-model scope — the bindings the kernel uses.
-function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
+# `applied` makes the calls (`_call_value`): an absent definition's evaluation
+# passes one (`_StandInCalls`).
+function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing,
+        applied = nothing)
     # An array is a value lowering already folded (a literal concentration
     # in `length([1.0, 1.0])`); like any Julia constant it evaluates to itself.
     ex isa Union{Number,String,Char,AbstractArray} && return ex
@@ -10911,8 +10991,8 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     ex isa Symbol && return lookup(ex)
     ex isa Expr || throw(ContractValidationError(
         "[bind] $label: unsupported literal $(repr(ex))"))
-    _is_plate_column_expr(ex) && return _eval_plate_column(ex, lookup, label)
-    ev(a) = _eval_value_expr(a, lookup, label; calls, kernels)
+    _is_plate_column_expr(ex) && return _eval_plate_column(ex, lookup, label; applied)
+    ev(a) = _eval_value_expr(a, lookup, label; calls, kernels, applied)
     h = ex.head
     cached = h === :call && calls !== nothing &&
         ex.args[1] isa Union{_SourceRef,ReactiveKernels.KernelSpec}
@@ -10922,9 +11002,11 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         # `n ^ -1` is `inv(n)` for an integer `n`, where `^(n, -1)` throws.
         f = _eval_callee(ex.args[1], label)
         p = Val(ex.args[3])
-        ex.args[1] === Symbol(".^") || return Base.literal_pow(f, ev(ex.args[2]), p)
+        ex.args[1] === Symbol(".^") ||
+            return _call_value(applied, Base.literal_pow, Any[f, ev(ex.args[2]), p])
         g = _eval_callee(:^, label)
-        return broadcast(x -> Base.literal_pow(g, x, p), ev(ex.args[2]))
+        return _call_value(applied, broadcast,
+            Any[x -> Base.literal_pow(g, x, p), ev(ex.args[2])])
     elseif h === :call
         f = _eval_callee(ex.args[1], label)
         pos = Any[]
@@ -10953,13 +11035,13 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
             !isempty(pos) && (f = kernels(f))
         # Binding enters the latest world once. Runtime query inputs
         # evaluate the same expression in their own caller's world.
-        v = f(pos...; kws...)
+        v = _call_value(applied, f, pos, kws)
         cached && (calls[ex] = v)
         return v
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         f = _eval_callee(ex.args[1], label)
-        return broadcast(f, (ev(a) for a in ex.args[2].args)...)
+        return _call_value(applied, broadcast, Any[f, (ev(a) for a in ex.args[2].args)...])
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
         # Geometry hooks return authored AST, before model lowering rewrites
         # property reads to calls. Preserve Julia's getproperty dispatch here
@@ -10968,8 +11050,8 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === :ref
         a = ev(ex.args[1])
         n = length(ex.args) - 1
-        return getindex(a, (ev(_endpoints_of(i, a, d, n))
-            for (d, i) in enumerate(ex.args[2:end]))...)
+        return _call_value(applied, getindex, Any[a, (ev(_endpoints_of(i, a, d, n))
+            for (d, i) in enumerate(ex.args[2:end]))...])
     elseif h === :vect
         return Base.vect((ev(a) for a in ex.args)...)
     elseif h === :tuple
@@ -10985,7 +11067,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
     elseif h === :||
         return ev(ex.args[1]) || ev(ex.args[2])
     elseif h === :block
-        return _eval_value_block(ex, lookup, label; calls, kernels)
+        return _eval_value_block(ex, lookup, label; calls, kernels, applied)
     elseif h === :curly
         return _eval_type_application(ex, ev)
     elseif h === Symbol("'") && length(ex.args) == 1
@@ -11002,12 +11084,14 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         source = Expr(:->, Expr(:tuple, names..., ports...), body)
         scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
         make = ReactiveKernels._constructor_source(source, scope)
-        return make(map(lookup, names)..., map(n -> inputs[n], ports)...)
+        return _call_value(applied, make,
+            Any[map(lookup, names)..., map(n -> inputs[n], ports)...])
     elseif h === :-> && length(ex.args) == 2
         # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
         # arguments, and every other name as the definition does.
         params = _lambda_parameters(ex.args[1])
-        params === nothing || return _eval_lambda(params, ex.args[2], lookup, label, kernels)
+        params === nothing ||
+            return _eval_lambda(params, ex.args[2], lookup, label, kernels, applied)
     end
     throw(ContractValidationError(
         "[bind] $label: unsupported expression head $h in a data definition"))
@@ -11017,13 +11101,13 @@ _lambda_parameters(p::Symbol) = (p,)
 _lambda_parameters(p) = Meta.isexpr(p, :tuple) && all(a -> a isa Symbol, p.args) ?
     Tuple(p.args) : nothing
 
-function _eval_lambda(params, body, lookup, label, kernels)
+function _eval_lambda(params, body, lookup, label, kernels, applied)
     return function (xs...)
         # Julia's own error for a call with the wrong number of arguments.
         length(xs) == length(params) || throw(MethodError(_eval_lambda, xs))
         inner(n::Symbol) = (i = findfirst(==(n), params); i === nothing ? lookup(n) : xs[i])
         # No call cache: the same call reads other arguments on every entry.
-        return _eval_value_expr(body, inner, label; kernels)
+        return _eval_value_expr(body, inner, label; kernels, applied)
     end
 end
 
@@ -11046,7 +11130,7 @@ end
 # definition's names; the last statement is the arm's value. A call that
 # reads a local is not the same value in another definition, so calls here
 # are not shared through `calls`.
-function _eval_value_block(ex::Expr, lookup, label; calls, kernels)
+function _eval_value_block(ex::Expr, lookup, label; calls, kernels, applied)
     locals = Dict{Symbol,Any}()
     scoped(s::Symbol) = haskey(locals, s) ? locals[s] : lookup(s)
     any(st -> Meta.isexpr(st, :(=)), ex.args) && (calls = nothing)
@@ -11055,9 +11139,9 @@ function _eval_value_block(ex::Expr, lookup, label; calls, kernels)
         st isa LineNumberNode && continue
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
             value = locals[st.args[1]] =
-                _eval_value_expr(st.args[2], scoped, label; calls, kernels)
+                _eval_value_expr(st.args[2], scoped, label; calls, kernels, applied)
         else
-            value = _eval_value_expr(st, scoped, label; calls, kernels)
+            value = _eval_value_expr(st, scoped, label; calls, kernels, applied)
         end
     end
     return value
@@ -11090,7 +11174,7 @@ function _eval_callee(fn, label)
         isdefined(PPLGeneratedModels, op) || throw(ContractValidationError(
             "[bind] $label: unknown operator $fn"))
         g = getglobal(PPLGeneratedModels, op)
-        return (args...) -> broadcast(g, args...)
+        return Base.BroadcastFunction(g)
     end
     # The generated scope binds `logistic` to the distribution kernel; the
     # value vocabulary's `logistic` is the inverse-logit math function.
@@ -11271,7 +11355,9 @@ binds it as data or RK preparation folds it (a whole value a
 parameter-dependent call reads, supplied to preparation as a HAVE value).
 A data input that only frozen definitions read may be left out: binding binds
 it absent with the type and size `frozen` records, so the program is the one
-a binding with that input generates, and nothing reads it. Supplying a frozen
+a binding with that input generates, and nothing reads it. A definition only
+frozen ones read (`lx = log.(x_fit .- c)` below a frozen `mean(lx)`) is absent
+too, whatever its expression makes of the input. Supplying a frozen
 definition as data is refused, as for any definition. A rebinding keeps its
 plan's frozen values unless `frozen` replaces them; `frozen = nothing`
 evaluates every definition again.
