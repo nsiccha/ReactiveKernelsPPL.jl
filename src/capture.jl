@@ -123,6 +123,59 @@ function _capture_arguments(plan)
     return NamedTuple{Tuple(names)}(Tuple(Any[src.bindings[n] for n in names]))
 end
 
+# Native queries take an ordinary captured function through a private port.
+# An exported program (`jax_source`, `cpp_source`) translates its calls with
+# the function the definition bound instead, so the export takes no Julia
+# function. Keep the other ports (including captured arrays and numbers) as
+# runtime data.
+function _capture_callees(plan)
+    args = _capture_arguments(plan)
+    isempty(args) && return args
+    names = Set{Symbol}(n for (n, v) in pairs(args) if v isa Function)
+    # A callable object need not be a subtype of Function. Only take an
+    # object used as a callee here, never a record read for its data.
+    function visit(ex)
+        ex isa Expr && ex.head !== :quote || return
+        if (ex.head === :call || _is_dotted_call(ex)) && first(ex.args) isa _CapturedRef
+            push!(names, first(ex.args).name)
+        end
+        foreach(visit, ex.args)
+    end
+    length(names) == length(args) || visit(plan.draw_source.model)
+    return (; (n => v for (n, v) in pairs(args) if n in names)...)
+end
+
+# An exported graph that calls a captured helper needs its lexical binding
+# there. Construct that graph with the private names bound in its own scope.
+# Leave the caller's native graph and its signature intact.
+function _callee_kernel_def(def, callees)
+    isempty(callees) && return _eval_kernel_def(def)
+    sig, body = def.args
+    args = filter(sig.args[2:end]) do arg
+        !any(n -> haskey(callees, n), _bound_target_names(arg))
+    end
+    bound = Expr(:(=), Expr(:call, first(sig.args), args...), body)
+    KernelSpec(_declare_alternative_producers(bound); mod = PPLGeneratedModels, bindings = callees)
+end
+
+# The model's graph for an export that binds `callees`. `supplied` names the
+# inputs the export takes instead of computing them (`jax_source`'s
+# `prepare_data` results): a recipe whose outputs are all supplied never runs
+# there. A model that calls the helpers only in such recipes keeps its built
+# graph. A C++ data entry computes every data-only definition from the graph,
+# so `cpp_source` supplies none.
+function _callee_model_spec(built, plan, callees; supplied = ())
+    spec = built.spec
+    isempty(callees) && return spec
+    ports = Set(spec.ports[n] for n in keys(callees) if haskey(spec.ports, n))
+    isempty(ports) && return spec
+    given = Set(spec.ports[n] for n in supplied if haskey(spec.ports, n))
+    any(r -> any(in(ports), r.inputs) && !all(in(given), r.outputs),
+        spec.graph.recipes) || return spec
+    def = _kernel_expr(plan, built.layout; validated = true)
+    _register_packed_check!(_callee_kernel_def(def, callees), built.layout)
+end
+
 # Interpolate child kernels and endpoint owners so RK can splice their graphs.
 # An ordinary callable is a port, so changing its captures can reuse the source.
 function _capture_reads(x; draw = false, inputs = nothing)

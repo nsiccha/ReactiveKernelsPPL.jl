@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.112
+
+`cpp_source`, `cpp_entry`, `entry_kernel` and `entry_data` accept a model
+that calls a function it gets through `bindings`, such as a `compile_helper`
+result or a package's own function. The entries translate those calls as they
+translate a module's function, so no entry takes the function as an input,
+the data entry included. Before, every entry refused such a model with
+`unsupported aggregate ABI type`.
+
 ## 0.2.111
 
 `prepare_sampler(...; retain = (:pointwise,))` and other retained presets

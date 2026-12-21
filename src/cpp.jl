@@ -33,7 +33,9 @@ run-time inputs, so one source serves every data set of the program.
 The entry takes `unconstrained`, the packed unconstrained parameters in the
 order of `coordinate_names(built.layout)`, then the model's data by the names
 the model reads them, in sorted order; the declarations
-`ReactiveKernels.cpp_header` returns name them. Lengths and extents stay
+`ReactiveKernels.cpp_header` returns name them. A function the model gets
+through `bindings` is no input: its calls translate as a module's function
+does. Lengths and extents stay
 run-time values: a declared array `b[1:K]` reads `K` from its argument, and the
 length of `unconstrained` must be the layout's total for that data, else the
 entry returns status 2, the length error, as native evaluation throws.
@@ -213,7 +215,7 @@ end
 function _entry_bound_record(plan::StructuralPlan, derived)
     derived === false || derived === :binding || throw(ArgumentError(
         "[cpp] `derived` is true, false or :binding; got $(repr(derived))"))
-    inputs, computed = _cpp_boundary(plan, filter(!=(:_ppl_discrete), _query_have(plan)))
+    inputs, computed = _cpp_boundary(plan, filter(!=(:_ppl_discrete), _cpp_base(plan)))
     derived === false && empty!(computed)
     raw = [p for p in inputs if first(p) !== :unconstrained]
     bound = _query_bound(plan)
@@ -330,6 +332,11 @@ function _entry_fields(inputs, entry_have, given)
     [get(labels, port, port) => port for port in entry_have
      if port !== :unconstrained && !(port in given)]
 end
+
+# The sampler boundary of the entries: the query's (`_query_have`) without the
+# functions the model captured (`_capture_callees`), which no entry takes.
+_cpp_base(plan, callees = _capture_callees(plan)) = isempty(callees) ? _query_have(plan) :
+    filter(n -> !haskey(callees, n), _query_have(plan))
 
 # The entries' boundary, from the sampler boundary `base`. `inputs` pairs each
 # input port with the name the caller passes it by: a scalar datum `s` reaches
@@ -490,14 +497,18 @@ function _entry_split(built, plan, what)
     isbound(plan) || throw(ContractValidationError(
         "[cpp] $what requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
-    inputs, keep, b = _cpp_boundary(plan, _query_have(plan))
+    callees = _capture_callees(plan)
+    inputs, keep, b = _cpp_boundary(plan, _cpp_base(plan, callees))
     bound = _query_bound(plan)
     # A binding-derived value the C ABI does not carry (a dotted cell latent's
     # blocks, a vector of ranges) is no output of the data entry: the sampler
     # computes it from the prepared values it reads, as RK's split does for
     # every value it does not prepare (`cpp_data_split`).
     filter!(d -> _cpp_publishes(bound[d]), keep)
-    spec = _cpp_range_spec(built.spec, plan, b.ranges)
+    # A function the model captured (`bindings`) is no input: every entry,
+    # the data entry included, translates its calls with the function the
+    # definition bound, as a module's function translates.
+    spec = _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges)
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
     base_have = Tuple(first(p) for p in inputs)
     # A binding-derived value the graph cannot compute from the data (the
