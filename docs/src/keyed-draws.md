@@ -183,9 +183,12 @@ computes at run time, such as from a parameter, has no JAX translation.
 `jax_source(q)` refuses it and names the site; the native query and
 `cpp_source(q)` still draw it.
 
-JAX can return a vector per member as padded rows with their lengths.
-ReactiveKernels currently cannot return a packed collection of member
-matrices as a JAX output, even when the data determine every shape.
+For a vector per member, JAX returns padded rows and a separate array of
+lengths. For a matrix per member, the site's result is a pair
+`(values, shapes)`. Each row of `shapes` gives the member's row and column
+counts, including zero dimensions. Outside the JIT-compiled function, read
+`m, n = map(int, shapes[i])` and reshape the valid part of its padded row
+in column-major order with `values[i, :m*n].reshape((m, n), order="F")`.
 
 ## C++ and limits
 
