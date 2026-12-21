@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.130"
+version = "0.2.131"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -56,8 +56,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "84da33ad2062fac98fe54ec768a8c9384a84356f", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "0395b5195d49ce12b690a06ea8848a9cf05d1a6e"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "0395b5195d49ce12b690a06ea8848a9cf05d1a6e", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -137,9 +137,10 @@ PrecompileTools = "1.2"
 # a censored or interval-censored response with bound limits could stop with
 # "`prepared standard.logcdf` not defined".
 # Reverse AD can retain outputs on a NonAllocatingKernel from 0.2.186.
-ReactiveKernels = "0.2.186"
-# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
-# 0.1.39 is the version beside ReactiveKernels 0.2.186.
+# From 0.2.191 printed kernels with typeof(M.f) ports and literal Symbol
+# selectors rebuild without evaluating generated Julia code.
+ReactiveKernels = "0.2.191"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
 ReactiveKernelsDistributionKernels = "0.1.39"
 SpecialFunctions = "2"
 julia = "1.10"

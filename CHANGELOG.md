@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.131
+
+Rebuilding a printed density kernel with function ports such as `typeof(M.f)`
+or literal `Symbol` arguments to graph selectors no longer evaluates generated
+Julia code. This requires ReactiveKernels 0.2.191 or later. The package, tests
+and documentation pin ReactiveKernels 0.2.199 and ReactiveKernelsDistributionKernels
+0.1.39 at commit `0395b519`, which also keeps model construction free of
+invalidation when a package extends `Symbol` equality on Julia 1.10.
+
 ## 0.2.130
 
 A named definition may multiply a matrix the model computes by a `@plate`
