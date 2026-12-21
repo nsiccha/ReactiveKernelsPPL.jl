@@ -277,3 +277,77 @@ end
         false
     end
 end
+
+@testset "flat response gathered through a plate index" begin
+    scalar = quote
+        a ~ Normal(0, 1)
+        @plate for s in eachindex(rows)
+            y[rows[s]] ~ Normal(a + x[s], 1)
+        end
+    end
+    joint = quote
+        a ~ Normal(0, 1)
+        @plate for s in eachindex(rows)
+            y[rows[s]] ~ MvNormal(a .+ x[s], S[s])
+        end
+    end
+    u = [0.25]
+    for (body, rows) in ((scalar, [3, 1, 3]), (joint, [[3, 1], Int[], [3, 3]]))
+        y = [0.3, NaN, -0.5]
+        x = body === scalar ? [-1.0, 0.5, 0.0] : [[0.4, 0.2], Float64[], [-0.5, 0.1]]
+        data = body === scalar ? (; y, rows, x) :
+            (; y, rows, x, S = [Matrix{Float64}(I, length(r), length(r)) for r in rows])
+        saved = deepcopy(data)
+        plan = lower_rkppl(body, data; conditioned = (:y,))
+        bound = bind_data(plan, data)
+        built = build_kernel(bound)
+        scores = [body === scalar ? logpdf(Normal(only(u) + x[s], 1), y[rows[s]]) :
+            logpdf(MvNormal(only(u) .+ x[s], data.S[s]), y[rows[s]]) for s in eachindex(rows)]
+        @test _cmv_q(built, bound, :pointwise, u).y ≈ scores
+        @test _cmv_q(built, bound, :likelihood, u) ≈ sum(scores)
+        sampler = prepare_sampler(built, bound, u; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ logpdf(Normal(), only(u)) + sum(scores)
+        @test only(gradient) ≈ -only(u) +
+            sum(sum(y[rows[s]] .- only(u) .- x[s]) for s in eachindex(rows))
+        @test isequal(saved, data)
+        grown = map(v -> v === y ? v : vcat(v, v), data)
+        larger = build_kernel(bind_data(plan, grown))
+        @test _cmv_structure(built.spec) == _cmv_structure(larger.spec)
+        @test built.program == larger.program
+        absent = bind_data(plan, Base.structdiff(data, (; y)))
+        @test _cmv_q(build_kernel(absent), absent, :prior, u) ≈ logpdf(Normal(), only(u))
+        if body === scalar
+            @test predictive_targets(built, absent).y.dims == (length(rows),)
+            @test prepare_predictive(built, absent)(u, Xoshiro(17)).y ==
+                prepare_predictive(built, bound)(u, Xoshiro(17)).y
+            masked = bind_data(plan, (; data..., y = [missing, 0.1, y[3]]))
+            @test _cmv_q(build_kernel(masked), masked, :pointwise, u).y ≈
+                [scores[1], 0.0, scores[3]]
+        end
+    end
+    # Positions outside the iterator must stay unread, even if invalid.
+    partial = quote
+        a ~ Normal(0, 1)
+        @plate for s in 2:3
+            y[rows[s]] ~ Normal(a + x[s], 1)
+        end
+    end
+    data = (; y = [0.2, 0.4], rows = [0, 2, 1, 3], x = [NaN, 0.5, 1.0, NaN])
+    plan = lower_rkppl(partial, data; conditioned = (:y,))
+    bound = bind_data(plan, data)
+    @test _cmv_q(build_kernel(bound), bound, :pointwise, u).y ≈
+        logpdf.(Normal.(only(u) .+ data.x[2:3], 1), data.y[[2, 1]])
+    @test_throws ContractValidationError bind_data(plan, (; data..., rows = [1, 0, 2]))
+end
+
+@testset "one statement owns the gathered response" begin
+    body = quote
+        a ~ Normal(0, 1)
+        @plate for s in eachindex(rows)
+            y[rows[s]] ~ Normal(a, 1)
+            y[rows[s]] ~ Normal(a, 1)
+        end
+    end
+    @test_throws "y is already observed" lower_rkppl(body, (:rows, :y); conditioned = (:y,))
+end

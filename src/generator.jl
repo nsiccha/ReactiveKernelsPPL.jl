@@ -7564,7 +7564,11 @@ function _scan_reconstruction_statements(plan::StructuralPlan,
             push!(stmts, :($nm::Float64 = $val))
         end
         m = s.lo - 1
-        if T == m
+        # Deterministic recurrences (including marginalized filters) keep
+        # the same runtime loop at the seed boundary. An empty iteration
+        # reads no transition. A stochastic scan can lack an innovation
+        # block altogether when only seeds are present.
+        if T == m && !isempty(innov)
             for a in s.states
                 seeds = [_scan_init_name(a, k) for k in 1:m]
                 push!(stmts, :($a = [$(seeds...)]))

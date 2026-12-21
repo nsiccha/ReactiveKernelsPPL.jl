@@ -2822,7 +2822,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     plate_data_locals = _PlateDataLocals()
     sample, factors, det, plate_ctx, plate_specs, scans, joints, cell_broadcasts,
         cell_priors, cell_latents, cell_geometries =
-        _partition_statements(ast, data; array_entries, mod, plate_data_locals)
+        _partition_statements(ast, data; array_entries, mod, plate_data_locals, observation_names)
     sample, factors = _vector_density_factors(sample, factors, det, data,
         plate_specs, scans, intersect(observing, data))
     # A vector factor conditioned by name enters `likelihood`, as a
@@ -3072,8 +3072,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         shape = get(detshape, nm, nothing)
         shape in (:scalar, :matrix, :array) || continue
         rhs = detmap[nm]
-        !isempty(_value_symbols(rhs)) && _data_only(rhs, data, detmap) &&
-            (detshape[nm] = :vector)
+        _data_only(rhs, data, detmap) && (detshape[nm] = :vector)
     end
     canonmap = Dict{Symbol,Any}()
     for nm in _det_topo_order(det, detmap)
@@ -3800,6 +3799,9 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             ((_is_dotted_operator_call(value) || _is_dotted_call(value)) &&
                 !isempty(_value_symbols(value)))
         computed && _data_only(value, data, detmap) || return ex
+        return name_value(value)
+    end
+    function name_value(value)
         return get!(names, value) do
             k = length(names) + 1
             nm = Symbol(:_rkppl_index_, k)
@@ -3813,13 +3815,33 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             nm
         end
     end
+    function data_slice(ex)
+        Meta.isexpr(ex, :ref) && length(ex.args) > 2 && _symbol_in(ex.args[1], data) ||
+            return false
+        indices = ex.args[2:end]
+        return any(_is_slice_position, indices) &&
+            all(i -> i isa Int || _is_endpoint_position(i) || _is_slice_position(i), indices)
+    end
+    has_slice(ex) = ex isa Expr && (data_slice(ex) || any(has_slice, ex.args))
     function walk(ex)
         ex isa Expr || return ex
         _is_plate_column_expr(ex) && return ex
-        if ex.head === :ref
-            return Expr(:ref, walk(ex.args[1]),
-                (index_name(walk(a)) for a in ex.args[2:end])...)
+        # A slice is a single bind-time value. In a conditional, name
+        # the whole expression so only the selected branch is indexed.
+        if data_slice(ex) || (ex.head === :if && has_slice(ex) &&
+                _data_only(ex, data, detmap))
+            return name_value(resolve(Expr(:call, GlobalRef(Base, :identity), ex)))
+        elseif ex.head === :ref
+            base, indices = ex.args[1], ex.args[2:end]
+            return Expr(:ref, walk(base),
+                (index_name(Meta.isexpr(a, :call) && _is_colon_head(a.args[1]) ?
+                    a : walk(a)) for a in indices)...)
         elseif ex.head === :call
+            # A range used as a value broadcasts just like its named
+            # definition. An index range above belongs to its reference.
+            if ex.args[1] === :(:) && _data_only(ex, data, detmap)
+                return name_value(resolve(ex))
+            end
             return Expr(:call, ex.args[1], Any[walk(a) for a in ex.args[2:end]]...)
         elseif ex.head === :. && length(ex.args) == 2 &&
                 Meta.isexpr(ex.args[2], :tuple)
@@ -4688,10 +4710,8 @@ function _reject_unknown_calls(where, rhs; composed_maps::Bool = false)
                 "$where calls `$fn`, which lowers only under `~`/`.~`, " *
                 "not as a value")
             fn === :(:) && _sfail("$where reads the range " *
-                "`$(sprint(Base.show_unquoted, rhs))`, which in Julia broadcasts as " *
-                "the vector of its entries; RKPPL does not read a range in a law " *
-                "argument yet: define it first, as `r = " *
-                "$(sprint(Base.show_unquoted, rhs))`, and read `r`")
+                "`$(sprint(Base.show_unquoted, rhs))` outside the supported " *
+                "data-only range arguments")
             _sfail("$where calls `$fn`, which is neither a built-in " *
                    "value function nor defined in the model module — " *
                    "define the function there (or import it) before " *
@@ -6407,7 +6427,7 @@ function _refuse_authored_plate_do(ex, mod::Module, where)
 end
 
 function _partition_statements(ast::Expr, data::Set{Symbol};
-        plate_data_locals = _PlateDataLocals(),
+        plate_data_locals = _PlateDataLocals(), observation_names = Dict{Symbol,Symbol}(),
         array_entries::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
     sample = SampleStmt[]
     factors = SampleStmt[]
@@ -6431,7 +6451,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     cell_geometries = Dict{Symbol,CellGeometry}()
     args, plate_ctx, plate_params = _expand_plates(ast.args, data;
         broadcasts = cell_broadcasts, array_entries, cell_priors, cell_latents,
-        cell_geometries, mod, plate_data_locals)
+        cell_geometries, mod, plate_data_locals, observation_names)
     joint_declarations = _joint_factor_declarations(args, data)
     # Defined names, collected before lowering so the checks below admit
     # forward references. The scan never throws — the main loop below owns
@@ -6452,11 +6472,11 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
             definitions[st.args[1]] = st.args[2]
         end
     end
-    # Definitions a response may observe: those reading only data (a
-    # literal-only definition is not built yet as a response).
+    # Observing a definition requires every read to be data. Literal
+    # values satisfy this condition without reading any inputs.
     reads_data_alone = _data_only_over(data, definitions)
     response_defs = Set{Symbol}(name for (name, rhs) in definitions
-        if !isempty(_value_symbols(rhs)) && reads_data_alone(rhs))
+        if reads_data_alone(rhs))
     for arg in args
         if arg isa LineNumberNode
             line = arg.line
@@ -6653,6 +6673,17 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
             push!(det, lhs => st.args[2])
         else
             _reject_statement(st)
+        end
+    end
+    # Generated selections have distinct internal columns. The public
+    # observation still has one owner, as required by pointwise queries.
+    if !isempty(observation_names)
+        observed = Set{Symbol}()
+        for st in sample
+            name = get(observation_names, st.lhs, st.lhs)
+            name in values(observation_names) || continue
+            name in observed && _sfail("$name is already observed (one response per column)")
+            push!(observed, name)
         end
     end
     return sample, factors, det, plate_ctx, plate_params, scans, joints, cell_broadcasts,
@@ -7802,7 +7833,7 @@ end
 # plate context: `(lhs, line, bare-symbols)` per spliced statement for
 # the post-analysis whole-vector check.
 function _expand_plates(args, data::Set{Symbol};
-        plate_data_locals = _PlateDataLocals(),
+        plate_data_locals = _PlateDataLocals(), observation_names = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         array_entries::Set{Symbol} = Set{Symbol}(),
         cell_priors::Vector{Symbol} = Symbol[],
@@ -7895,7 +7926,7 @@ function _expand_plates(args, data::Set{Symbol};
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
                 names = value_names, scalars = scalar_names,
                 range = isempty(outputs) ? nothing : range, extents, ranges, prior_defs,
-                data_locals)
+                data_locals, observation_names)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
@@ -8385,7 +8416,7 @@ function _scope_plate_locals(st::Expr, plate_locals::Set{Symbol}, taken::Set{Sym
 end
 
 function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Main,
-        data_locals = Dict{Symbol,Symbol}(),
+        data_locals = Dict{Symbol,Symbol}(), observation_names = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
@@ -8452,13 +8483,13 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs, data_locals)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -8827,7 +8858,7 @@ end
 # Partial observation loops compute their arguments inside retained RK cells.
 # Slicing a fully computed vector would evaluate arithmetic in unselected cells.
 function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod::Module = Main,
-        data_locals = Dict{Symbol,Symbol}(),
+        data_locals = Dict{Symbol,Symbol}(), observation_names = Dict{Symbol,Symbol}(),
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         prior_defs::Set{Symbol} = Set{Symbol}(),
@@ -8839,7 +8870,15 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     params = Tuple{Symbol,Any,Union{Nothing,UnitRange{Int},Symbol,Expr},Int}[]
     pidx = Set{Symbol}()
     indexedlocals = Set{Symbol}()
+    packed_rows = Set{Symbol}()
     function localread(ex)
+        # A collected or sampled row matrix has one row per iteration.
+        # Its first axis is packed even for offset and stepped iterators.
+        if Meta.isexpr(ex, :ref, 3) && _symbol_in(ex.args[1], packed_rows) &&
+                ex.args[2] === ivar && rkind[1] === :coloncall && !_range_from_one(rkind[2])
+            return Expr(:ref, ex.args[1], _range_position(rkind[2], ivar; cell = true),
+                localread(ex.args[3]))
+        end
         Meta.isexpr(ex, :ref, 2) && _symbol_in(ex.args[1], indexedlocals) &&
             ex.args[2] === ivar && return ex.args[1]
         ex isa Expr ? Expr(ex.head, map(localread, ex.args)...) : ex
@@ -8915,6 +8954,12 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         read === nothing || _cell_read_error(read, ivar, own; scanned)
         if Meta.isexpr(c, :(=), 2)
             lhs, rhs = c.args
+            if Meta.isexpr(lhs, :ref, 3) && lhs.args[1] isa Symbol && lhs.args[2] === ivar
+                _cell_row!(out, values, lhs, locals, localread(rhs))
+                push!(packed_rows, lhs.args[1])
+                push!(plate_defs, lhs.args[1])
+                continue
+            end
             col = lhs isa Symbol ? lhs :
                 Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === ivar ? lhs.args[1] : nothing
             col isa Symbol || _sfail("selected plate assignments bind a local or an indexed scalar column")
@@ -8931,13 +8976,35 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         (_is_sample(c) || _is_broadcast_sample(c)) ||
             _sfail("cells hold `~` observations and `=` assignments only")
         lhs = c.args[2]
+        if _is_sample(c) && Meta.isexpr(lhs, :ref, 3) && _mv_head(c.args[3]) !== nothing &&
+                !_symbol_in(lhs.args[1], data)
+            _desugar_multivariate_cell!(out, values, localread(c), locals, ivar, rkind)
+            push!(packed_rows, lhs.args[1])
+            continue
+        end
+        # Gather the response at the authored indices, once per cell.
+        # The resulting column is already in plate order, including
+        # repeated positions. Expose scores under the original data name.
+        gathered = Meta.isexpr(lhs, :ref, 2) && _symbol_in(lhs.args[1], data) &&
+            Meta.isexpr(lhs.args[2], :ref, 2) && lhs.args[2].args[2] === ivar &&
+            _symbol_in(lhs.args[2].args[1], data)
+        if gathered
+            # The selection owns its presence mask just like y[rows]
+            # at model level (_read_only_by_selection).
+            selected = _cell_scan_fresh!(union(names, plate_defs),
+                Symbol(_OBSERVED_GATHER_PREFIX, lhs.args[1]))
+            observation_names[selected] = lhs.args[1]
+            _cell_value!(out, values, selected, locals, lhs)
+            push!(plate_defs, selected)
+            lhs = Expr(:ref, selected, ivar)
+        end
         # A data-only indexed local can itself be the observed value. Its
         # column is packed in this iterator's order, so later observation
         # reads use positions, while its arguments are still evaluated at the
         # authored indices. Sampled local definitions keep their prior/factor
         # role. Use the cell's scoped read analysis (including nested lambdas)
         # rather than treating a nested plate's binder as an input name.
-        observed_local = _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
+        observed_local = gathered || _is_broadcast_sample(c) && Meta.isexpr(lhs, :ref, 2) &&
             _symbol_in(lhs.args[1], indexedlocals) && lhs.args[2] === ivar &&
             issubset(first(_cell_value_reads(lhs.args[1], locals, ivar)), data)
         observation_data = observed_local ? union(data, (lhs.args[1]::Symbol,)) : data
@@ -9047,7 +9114,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             broadcasts[lhs.args[1]::Symbol] = sort!(collect(_cell_index_reads(obj, ivar)))
         end
         response_range = observed_local ? (:eachindex, lhs.args[1]) : rkind
-        append!(out, _desugar_cell_sample(Expr(:call, c.args[1], c.args[2], obj),
+        append!(out, _desugar_cell_sample(Expr(:call, c.args[1], lhs, obj),
             ivar, response_range, line, observation_data, plate_defs, ctx, params, pidx;
             prior_defs))
     end
@@ -9361,6 +9428,33 @@ _has_crossed_cell_index(ex) = ex isa Expr &&
     ((ex.head === :ref && count(a -> a isa Expr && a.head === :ref,
         ex.args[2:end]) > 1) || any(_has_crossed_cell_index, ex.args))
 
+function _cell_row!(out, values, lc, locals, rhs)
+    (; data, ivar, axis, indices) = values
+    # One vector per cell, assembled along runtime axes. Keeping
+    # the row intact also lets a partition select its producer cell.
+    col = lc.args[1]
+    _symbol_in(col, data) && _sfail("cell assignment `$(repr(lc)) = ...` " *
+        "redefines bound data")
+    width_axis = lc.args[3]
+    Meta.isexpr(width_axis, :call, 3) && width_axis.args[1] === :(:) &&
+        width_axis.args[2] == 1 || _sfail("cell `$(repr(lc))`: a row output " *
+            "states its complete one-based axis as `$col[$ivar, 1:K] = ...`")
+    K = width_axis.args[3]
+    rowv = Symbol(:_rkppl_rowv_, col)
+    _cell_value!(out, values, rowv, locals, rhs)
+    # The row count of a level plate is its axis's length. The axis
+    # is `DataAPI.levels(g)` (rkppl-use §10) whatever the model
+    # module binds, so this generated call names it directly: a bare
+    # `levels` would resolve against that module, as an authored
+    # value call does (`_resolve_extent_levels` likewise).
+    value = Expr(:call, GlobalRef(ReactiveKernels, :_stack_rows), rowv, K,
+        Expr(:call, GlobalRef(Base, :length),
+            axis === nothing ? indices :
+                Expr(:call, GlobalRef(DataAPI, :levels), axis)))
+    push!(out, Expr(:(=), col, value))
+    return nothing
+end
+
 # A per-index plate with array-valued cells. Every cell means one
 # iteration of the Julia loop: cell locals (`F = sd[s[i], :] .* L[s[i]]`)
 # may be arrays, and each per-index column a cell defines (`r1[i] = …`,
@@ -9404,28 +9498,7 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             _cell_value!(out, values, col, locals, rhs; output = true)
         elseif lc isa Expr && lc.head === :ref && length(lc.args) == 3 &&
                 lc.args[1] isa Symbol && lc.args[2] === ivar
-            # One vector per cell, assembled along runtime axes. Keeping
-            # the row intact also lets a partition select its producer cell.
-            col = lc.args[1]
-            _symbol_in(col, data) && _sfail("cell assignment `$(repr(lc)) = ...` " *
-                "redefines bound data")
-            width_axis = lc.args[3]
-            Meta.isexpr(width_axis, :call, 3) && width_axis.args[1] === :(:) &&
-                width_axis.args[2] == 1 || _sfail("cell `$(repr(c))`: a row output " *
-                    "states its complete one-based axis as `$col[$ivar, 1:K] = ...`")
-            K = width_axis.args[3]
-            rowv = Symbol(:_rkppl_rowv_, col)
-            _cell_value!(out, values, rowv, locals, rhs)
-            # The row count of a level plate is its axis's length. The axis
-            # is `DataAPI.levels(g)` (rkppl-use §10) whatever the model
-            # module binds, so this generated call names it directly: a bare
-            # `levels` would resolve against that module, as an authored
-            # value call does (`_resolve_extent_levels` likewise).
-            value = Expr(:call, GlobalRef(ReactiveKernels, :_stack_rows), rowv, K,
-                Expr(:call, GlobalRef(Base, :length),
-                    axis === nothing ? indices :
-                        Expr(:call, GlobalRef(DataAPI, :levels), axis)))
-            push!(out, Expr(:(=), col, value))
+            _cell_row!(out, values, lc, locals, rhs)
         elseif lc isa Expr && lc.head === :ref
             _sfail("cell `$(repr(c))`: a per-index output is a value " *
                 "(`$(lc.args[1])[$ivar] = ...`) or a row " *
@@ -9442,7 +9515,9 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
             _desugar_multivariate_cell!(out, values, c, locals, ivar, rkind)
             continue
         end
-        if axis !== nothing
+        # Keep constructor checks inside the cell. Stripping the loop
+        # index first would apply a scalar check to the entire column.
+        if axis !== nothing || any(n -> _expr_has_sym(c.args[3], n), union(lnames, plate_defs))
             obj = c.args[3]
             if _expr_has_sym(obj, ivar) || any(nm -> _expr_has_sym(obj, nm), lnames) ||
                     _retained_cell_expr(obj, ivar, Set{Symbol}())
@@ -9466,8 +9541,10 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                         push!(args, checked)
                     elseif _expr_has_sym(arg, ivar) || any(nm -> _expr_has_sym(arg, nm), lnames) ||
                             _retained_cell_expr(arg, ivar, Set{Symbol}())
-                        nm = Symbol(:_rkppl_level_, c.args[2].args[1], :_arg_, i)
+                        nm = axis === nothing ? ReactiveKernels._kernel_gensym(:_rkppl_cell_arg) :
+                            Symbol(:_rkppl_level_, c.args[2].args[1], :_arg_, i)
                         _cell_value!(out, values, nm, locals, arg)
+                        push!(plate_defs, nm)
                         push!(args, nm)
                     else
                         push!(args, arg)
@@ -9475,12 +9552,11 @@ function _desugar_array_plate(cells, ivar::Symbol, rkind, line, data,
                 end
                 c = Expr(:call, :~, c.args[2], Expr(:call, obj.args[1], args...))
             end
-            append!(out, _desugar_levels_cell(c, ivar, axis, data))
-            continue
+            if axis !== nothing
+                append!(out, _desugar_levels_cell(c, ivar, axis, data))
+                continue
+            end
         end
-        any(nm -> _expr_has_sym(c.args[3], nm), lnames) && _sfail("cell " *
-            "`$(repr(c))` reads a cell local of an array plate; define a " *
-            "per-index column (`eta[$ivar] = ...`) and observe it")
         append!(out, _desugar_cell_sample(c, ivar, rkind, line, data,
             plate_defs, ctx, params, pidx; prior_defs))
     end
@@ -15268,6 +15344,12 @@ function _whole_arithmetic_calls(ex; matrices::Union{Nothing,AbstractSet{Symbol}
     ex.head === :ref && !isempty(ex.args) && return Expr(:ref,
         _whole_arithmetic_calls(ex.args[1]; matrices, rows), ex.args[2:end]...)
     args = Any[_whole_arithmetic_calls(a; matrices, rows) for a in ex.args]
+    # Keep unary minus on a broadcast visible to _canonical_expr. On a
+    # vector it acts entry by entry, so it can fuse with the surrounding
+    # calls. A whole-array call here would materialize the intermediate.
+    if Meta.isexpr(ex, :call, 2) && args[1] === :- && _is_dotted_call(args[2])
+        return Expr(:call, :-, args[2])
+    end
     if ex.head === :call && !isempty(args) &&
             _symbol_in(args[1], _WHOLE_ARITHMETIC_OPERATORS) &&
             !(args[1] === :* && length(args) == 3 &&
@@ -18343,9 +18425,9 @@ function _data_read_in_definition(pname, core)
     end
     slice = any(i -> _is_slice_position(i) || Meta.isexpr(i, :call) && i.args[1] === :(:),
         core.args[2:end])
-    slice && _sfail("predictor $pname reads `$read`, a slice of data `$base`, " *
-        "which RKPPL does not read in a law yet (Julia's value is that slice); " *
-        "bind it as data under its own name, `r = $read` in the data, and read `r`")
+    slice && _sfail("predictor $pname reads an unsupported data slice `$read`. " *
+        "A matrix slice in a law takes literal positions, ranges or entire axes, " *
+        "as in `$base[2:end, 1]` or `$base[1, :]`")
     _sfail("predictor $pname reads `$read`, an entry of data `$base`, which " *
         "RKPPL does not read in a law argument yet (Julia's value is that " *
         "entry); define it first, as `r = $read`, and read `r`")
@@ -20378,6 +20460,9 @@ end
 # coefficient discipline and types the node (vocabulary and Julia-shape
 # screens ran at the definition pre-pass).
 function _lower_vector_assignment(nm, rhs, coefuse)
+    # A literal response is a zero-input expression. Preserve the number
+    # until binding, where all scalar responses become one observation.
+    rhs isa Real && (rhs = Expr(:call, GlobalRef(Base, :identity), rhs))
     rhs isa Expr || rhs isa Symbol ||
         _sfail("derived column $nm must be an expression or column alias, " *
                "got $(repr(rhs))")

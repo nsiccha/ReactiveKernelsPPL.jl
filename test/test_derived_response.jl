@@ -57,15 +57,50 @@ end
     @test bound.n_obs == 6
 end
 
+@testset "literal definitions as responses" begin
+    u = [0.25]
+    for (rhs, expected) in ((2.0, [2.0]), (:π, [Float64(π)]), (:([1.0, 2.0]), [1.0, 2.0]))
+        body = quote
+            a ~ Normal(0, 1)
+            t = $rhs
+            t .~ Normal.(a, 1)
+        end
+        plan = lower_rkppl(body, ())
+        bound = bind_data(plan, (;))
+        built = build_kernel(bound)
+        scores = logpdf.(Normal(only(u), 1), expected)
+        @test bound.n_obs == length(expected)
+        @test Base.invokelatest(prepare_query(built, bound, :pointwise), u).t ≈ scores
+        sampler = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+        value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test value ≈ logpdf(Normal(), only(u)) + sum(scores)
+        @test only(gradient) ≈ -only(u) + sum(expected .- only(u))
+    end
+    # An undotted density factor contributes one score when conditioned.
+    plain = lower_rkppl(quote
+        a ~ Normal(0, 1)
+        t = 2.0
+        t ~ Normal(a, 1)
+    end, (); conditioned = (:t,))
+    bound = bind_data(plain, (;))
+    q = prepare_query(build_kernel(bound), bound, :pointwise)
+    @test Base.invokelatest(q, u).t ≈ logpdf(Normal(only(u), 1), 2.0)
+
+    # Decision 0ydpxx9: the right side must fit the observed value. A
+    # multirow predictor cannot turn one number into several observations.
+    plan = lower_rkppl(quote
+        b1 ~ Normal(0, 1)
+        b2 ~ Normal(0, 1)
+        s ~ Exponential(1)
+        t = 2.0
+        mu = b1 .+ b2 .* x
+        t .~ Normal.(mu, s)
+    end, (:x,))
+    @test_throws "larger than its left side" bind_data(plan, (; x = _DR_X))
+end
+
 @testset "derived response fail-closed battery" begin
     cases = (
-        ("scalar definition",
-            quote
-                t = 2.0
-                mu = b1 .+ b2 .* x
-                t .~ Normal.(mu, s)
-            end,
-            "t is a scalar definition"),
         ("second observation",
             quote
                 ly = log.(earn)
@@ -105,25 +140,15 @@ end
             "Write `ly .~ Normal.(0, 1)` for one draw per element"),
     )
     for (label, prog, msg) in cases
-        if label == "scalar definition"
-            # capability: literal-only scalar data values as derived observations (P10a 0dejlw1; todo `1qlbn5b`).
-            declarations = quote
-                b1 ~ Normal(0, 1)
-                b2 ~ Normal(0, 1)
-                s ~ Exponential(1)
-            end
-            @test_broken (lower_rkppl(Expr(:block, declarations.args..., prog.args...), (:earn, :x, :g); conditioned = (:earn, :x, :g)); true)
-        else
-            err = try
-                lower_rkppl(prog, (:earn, :x, :g); conditioned = (:earn, :x, :g))
-                nothing
-            catch e
-                e
-            end
-            # refused: duplicate/ambiguous observed LHS or parameter-dependent observed value (single assignment; data-only observation contract, P3/P9).
-            @test err isa SurfaceLoweringError
-            @test occursin(msg, sprint(showerror, err))
+        err = try
+            lower_rkppl(prog, (:earn, :x, :g); conditioned = (:earn, :x, :g))
+            nothing
+        catch e
+            e
         end
+        # refused: duplicate/ambiguous observed LHS or parameter-dependent observed value (single assignment; data-only observation contract, P3/P9).
+        @test err isa SurfaceLoweringError
+        @test occursin(msg, sprint(showerror, err))
     end
 end
 
@@ -209,8 +234,7 @@ end
 # call's result, an elementwise use of one, or a reduction. `bind_data`
 # evaluates the definition once and validates its value as the response,
 # exactly like the same value bound as data under that name; a number is one
-# observation (snag rkppl-derived-re-e4466bad). A literal-only definition
-# (`t = 2.0`) remains the separate capability case in the battery above.
+# observation (snag rkppl-derived-re-e4466bad).
 module _DRCells
 flatten_cells(cells) = reduce(vcat, cells; init = Float64[])
 const calls = Ref(0)
