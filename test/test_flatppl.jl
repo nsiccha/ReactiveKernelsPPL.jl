@@ -202,16 +202,52 @@ end
     @test occursin("Pi_prior = Pi_2", out.code)
 end
 
-@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
+@testset "flatppl_model: a plate latent is a vector site" begin
+    # One number per plate index: a law with shared arguments repeats over the
+    # plate (`iid`), one with an argument per index is a function broadcast.
     plate = @rkppl begin
         s ~ Exponential(1)
         @plate for i in eachindex(y)
             e[i] ~ Normal(0, s)
         end
-        y .~ Normal.(e, 1.0)
+        @plate for k in eachindex(r)
+            w[k] ~ Exponential(r[k])
+        end
+        y .~ Normal.(e .* w[g], 1.0)
     end
-    bound = plate() | (; y = [0.1, 0.2])
+    bound = plate(; r = [1.0, 0.75], g = [1, 2, 2]) | (; y = [0.1, 0.2, -0.3])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin("$(var["e"]) ~ iid(Normal(0, $(var["s"])), 3)", out.code)
+    @test occursin(Regex("$(var["w"]) ~ broadcast\\(p1 -> Exponential\\(1\\.0 / \\(p1\\)\\), bound\\.\\w+\\)"), out.code)
+    @test out.meta.point[var["e"]] == "cartpow(reals, 3)"
+    @test out.meta.point[var["w"]] == "cartpow(interval(0.0, inf), 2)"
+end
+
+@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
+    # A recurrence reads its own earlier values: no draw states it yet.
+    walk = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
     @test_throws "has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    # Observations without a draw are one likelihood term; while
+    # ReactiveKernels does not translate it, the response is refused with
+    # ReactiveKernels' reason.
+    counts = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Poisson.(exp.(a .+ x))
+    end
+    bound = counts(; x = [-0.5, 0.5]) | (; y = [1, 2])
+    @test_throws r"`y`: a likelihood ReactiveKernels does not translate yet \(.+\) has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

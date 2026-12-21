@@ -37,7 +37,13 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   literal truncations are normalized on their window. A flat site is a value
   of its domain under `Lebesgue`. Any other site is weighted by its own
   density (`logweighted`), the term `density_factors` records for it.
-  A site with no FlatPPL form yet is refused with its reason.
+  A plate latent (one number per index) and a dotted cell latent (the array
+  packing every index's values) are vector sites drawn elementwise.
+  Observations that have no draw (a law outside the location-scale table, a
+  link, per-index data in a plate) are one likelihood term weighting a point
+  mass the likelihood observes; while ReactiveKernels does not translate that
+  term, the response is refused with its reason. A site with no FlatPPL form
+  yet is refused with its reason.
 - `write_flatppl(built, plan, destination; program = :density | :generative,
   want, name, cli)` writes either program as a bundle: `main.flatppl`,
   `data.json`, `map.json` and `SHA256SUMS`. It needs the JSON package

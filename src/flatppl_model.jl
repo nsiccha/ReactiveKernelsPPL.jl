@@ -62,6 +62,12 @@ Each site takes the first of these that states it:
    values (`logweighted`), the term RKPPL records for it
    ([`density_factors`](@ref)).
 
+A plate latent and a dotted cell latent are vector sites drawn elementwise.
+An observed response is a draw from its location-scale law; when one has no
+draw (another law, a link, per-index data in a plate), the observations are
+one term, the likelihood the lowering states weighting a point mass the
+likelihood observes (`likelihoodof(functionof(logweighted(…, Dirac(0)), …), 0)`).
+
 A law argument or density that is neither a literal, a site nor bound data
 is the graph value ReactiveKernels translates, cut with the sites it reads
 given. A part of the prior that reads an earlier part is a kernel of every
@@ -76,7 +82,7 @@ flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
     flatppl_model(built, _bound_plan(m); kwargs...)
 function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :model)
     built = _entry_build(built, plan, "flatppl_model")
-    sites = _flatppl_sites(plan)
+    sites, observed_term = _flatppl_sites(plan)
     # The arguments' cuts read each site's value, never a view of its packed
     # coordinates (an affine coefficient block, a correlation factor's raw
     # coordinates): build, cut and query a program with every coordinate
@@ -85,11 +91,11 @@ function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :
     # (`_check_built_program`).
     unviewed = Tuple(e.name for e in (built.layout::LayoutTable).entries)
     return _with_unviewed_coordinates(unviewed) do
-        _flatppl_model(build_kernel(plan), plan, sites, name)
+        _flatppl_model(build_kernel(plan), plan, sites, observed_term, name)
     end
 end
 
-function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
+function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool, name::Symbol)
     latent = Symbol[s.name for s in sites if s.response === nothing]
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
@@ -143,8 +149,13 @@ function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
             found = [d for d in recorded if d.kind === :prior && d.site === s.name]
             length(found) == 1 || _no_draw(s.name,
                 "a density the lowering records in $(length(found)) parts")
-            text, used, dims = _flatppl_value!(definitions, densities[], plan, only(found).total,
-                latent, values, data, var, bound!, constant!, "t$(i)")
+            text, used, dims = try
+                _flatppl_value!(definitions, densities[], plan, only(found).total,
+                    latent, values, data, var, bound!, constant!, "t$(i)")
+            catch e
+                e isa ArgumentError || rethrow()
+                _no_draw(s.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
+            end
             isempty(dims) || _no_draw(s.name, "a density term that is not one number")
             others = [n for n in latent if n in used && n !== s.name]
             fn = "term$(i)_" * _flatppl_identifier(s.name)
@@ -181,10 +192,29 @@ function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
     end
     order = _flatppl_draw_order(sites, reads)
     observed = [s for s in sites if s.response !== nothing]
-    isempty(observed) && throw(ContractValidationError(
+    observed_term || !isempty(observed) || throw(ContractValidationError(
         "[flatppl] the model observes no response; a generative program needs data"))
     isempty(latent) && throw(ContractValidationError(
         "[flatppl] the model samples no site; a generative program needs one"))
+    # Observations without a draw are one density term: the likelihood the
+    # lowering states, translated with every site given, weighting a point
+    # mass at zero that the likelihood observes (FlatPPL's idiom for a
+    # likelihood stated by its log density).
+    likelihood = if observed_term
+        text, _, dims = try
+            _flatppl_value!(definitions, built, plan, :likelihood, latent,
+                values, data, var, bound!, constant!, "lik")
+        catch e
+            # ReactiveKernels names what its translation does not cover yet.
+            e isa ArgumentError || rethrow()
+            _no_draw(first(plan.responses).response,
+                "a likelihood ReactiveKernels does not translate yet ($(e.msg))")
+        end
+        isempty(dims) || throw(ContractValidationError(
+            "[flatppl] the likelihood is not one number"))
+        "L = likelihoodof(functionof(logweighted($text, Dirac(0)), " *
+            "$(join(("$(var[n]) = $(var[n])" for n in latent), ", "))), 0)"
+    end
     domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n) for n in latent)
     statements = String[]
     for s in order
@@ -210,6 +240,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
     responses = fieldsof(s.name for s in observed)
     given = join(("$(var[s.name]) = $(bound!(s.response, data[s.response]))"
         for s in observed), ", ")
+    observation = observed_term ? likelihood :
+        "K_model = kernelof(record($responses), $(fieldsof(latent)))\n" *
+        "L = likelihoodof(K_model, record($given))"
     point = Pair{String,String}[var[n] => domains[n] for n in latent]
     declared = isempty(fields) ? "" :
         "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n"
@@ -221,8 +254,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
         $(join(statements, "\n"))
 
         $(join(prior.statements, "\n"))
-        K_model = kernelof(record($responses), $(fieldsof(latent)))
-        L = likelihoodof(K_model, record($given))
+        $(observation)
         Pi_post = bayesupdate(L, Pi_prior)
         point = elementof(cartprod($(_flatppl_record(point))))
         inputs = point
@@ -232,7 +264,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, name::Symbol)
         rkppl = string(pkgversion(@__MODULE__)),
         sites = Dict(var[n] => string(n) for n in latent),
         point = Dict(point), inputs,
-        observations = [var[s.name] for s in observed],
+        observations = observed_term ?
+            [f for (f, input) in inputs if any(r -> String(r.response) == input, plan.responses)] :
+            [var[s.name] for s in observed],
         correlation_factors = String[])
     return (; code, data = record, meta)
 end
@@ -404,9 +438,10 @@ function _flatppl_layout_entry(layout::LayoutTable, name::Symbol)
     return layout.entries[i]
 end
 
-# A coefficient block is a vector of its width; other entries state dims.
+# A coefficient block and a plate latent (one number per index) are vectors
+# of their size; other entries state dims.
 _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
-    e.kind === :coefficient ? [e.size] : e.dims
+    e.kind in (:coefficient, :plate) ? [e.size] : e.dims
 end
 
 function _flatppl_site_domain(layout, name)
@@ -425,12 +460,16 @@ function _flatppl_site_domain(layout, name)
 end
 
 # The typed law records of `plan` as draws, or the first site that has none.
+# A plate latent is a vector site whose law reads one argument value per
+# index, and a dotted cell latent (`v[i] .~ D.(…)`) the array parameter
+# packing every index's values; both are drawn elementwise. Returns the sites
+# and whether the observations are one density term (`_flatppl_observed`).
 function _flatppl_sites(plan::StructuralPlan)
     for (field, what) in (
-            (:plate_parameters, "a plate latent"), (:scans, "a recurrence"),
+            (:scans, "a recurrence"),
             (:vector_parameters, "a constrained vector"),
             (:external_observations, "a law from a caller's constructor"),
-            (:cell_latents, "a cell latent"), (:cell_geometries, "a cell latent"),
+            (:cell_geometries, "a cell latent with its own geometry"),
             (:matrices, "a design-matrix term"))
         isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
     end
@@ -446,16 +485,34 @@ function _flatppl_sites(plan::StructuralPlan)
     for a in plan.array_parameters
         push!(sites, _flatppl_prior_site(a, a.args, a.support_override))
     end
+    for p in plan.plate_parameters
+        push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
+    end
     for pred in plan.predictors
         pred = _legacy_predictor(pred)
         shape = _bound_design_shape(plan, pred)
         shape.width == 0 && continue
         push!(sites, _flatppl_coefficient_site(pred, shape, plan))
     end
+    responses = _FlatPPLSite[]
     for r in plan.responses
-        push!(sites, _flatppl_response_site(r, plan))
+        site = _flatppl_observed(r, plan)
+        site === nothing && return sites, true
+        push!(responses, site)
     end
-    return sites
+    return append!(sites, responses), false
+end
+
+# An observed response drawn from its law, or `nothing` when the response has
+# no draw (a law outside the location-scale table, a link, structured or
+# weighted evidence, per-index data in a plate): the model's observations are
+# then one density term, the likelihood RKPPL's lowering states.
+_flatppl_observed(r, plan) = try
+    haskey(plan.cell_broadcasts, r.response) && return nothing
+    _flatppl_response_site(r, plan)
+catch e
+    e isa _FlatPPLNoDraw || rethrow()
+    nothing
 end
 
 _flatppl_first_name(x::AbstractDict) = first(keys(x))
