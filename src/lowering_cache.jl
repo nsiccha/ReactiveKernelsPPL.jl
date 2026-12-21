@@ -1,3 +1,11 @@
+# The world the running task executes in: its compiled code sees the methods
+# defined up to this world and no later ones.
+@static if isdefined(Base, :tls_world_age)
+    _caller_world() = Base.tls_world_age()
+else
+    _caller_world() = ccall(:jl_get_tls_world_age, UInt, ())
+end
+
 # The lowering cache sits after submodel expansion and all inspection of the current
 # inputs. Its key describes the actual arguments to the structural pass.
 # In particular a computed row partition is evaluated even on a hit.

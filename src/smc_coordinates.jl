@@ -88,7 +88,7 @@ end
 function _smc_likelihood_terms(built, binding, u0)
     _check_built_program(built, binding)
     pointwise_kernel = _prepare_wants(built, binding, :pointwise; exemplars=(u0,))
-    pointwise = Base.invokelatest(pointwise_kernel, u0)
+    pointwise = pointwise_kernel(u0)
     # Pointwise values supply shapes only. Read support comes from the
     # compiler below, never from numerical derivatives or density values.
     body = built.program.args[2].args
@@ -117,9 +117,9 @@ function _smc_likelihood_terms(built, binding, u0)
         have = (have..., _PARTITION_PORT, _PLAN_PORT)
         partition_spec, partition_want = _partition_query_spec(local_build, binding,
             names, keys_by_name; locality=:error)
-        planner = Base.invokelatest(_prepare_cached_partition, binding,
+        planner = _prepare_cached_partition(binding,
             partition_spec; have, want=partition_want, bound=(; bindings...))
-        rowplan = Base.invokelatest(planner, u0, true, nothing)
+        rowplan = planner(u0, true, nothing)
         spec, partition_want = _partition_query_spec(local_build, binding,
             names, keys_by_name; locality=:error, plan_type=typeof(rowplan))
         push!(bindings, _PARTITION_PORT => true, _PLAN_PORT => rowplan)
@@ -157,9 +157,9 @@ function _smc_scalar_reads(terms)
 end
 
 function _smc_read_support(terms, u0)
-    kernel = Base.invokelatest(_prepare_cached, terms.binding, terms.spec; have=terms.have,
+    kernel = _prepare_cached(terms.binding, terms.spec; have=terms.have,
         want=terms.want, bound=terms.bound, exemplars=(u0,))
-    read = Base.invokelatest(partition_footprint, kernel, u0).unconstrained
+    read = partition_footprint(kernel, u0).unconstrained
     read === :whole ? collect(1:length(u0)) : Vector{Int}(read)
 end
 
@@ -197,9 +197,8 @@ function _smc_selected_kernel(terms, indices, u0)
         (name for name in terms.have if name !== :unconstrained)...)
     slots = _compact_cell_slots(length(u0), indices)
     bound = merge(terms.bound, (; _ppl_smc_slots=slots))
-    kernel = Base.invokelatest(_prepare_cached, terms.binding, spec; have, want=terms.want, bound,
+    return _prepare_cached(terms.binding, spec; have, want=terms.want, bound,
         exemplars=(Vector{Float64}(u0[indices]),))
-    ReactiveKernels._kernel_latest_prepared(kernel)
 end
 
 # Reuse the public authored coordinate inventory, including Cartesian/cell

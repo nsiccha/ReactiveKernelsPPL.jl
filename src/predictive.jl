@@ -704,9 +704,9 @@ function _predictive_draw_laws(value, targets, rng; position = nothing)
     return _predictive_entries(value, targets; rng)
 end
 predictive_laws(q::PredictiveQuery, u::AbstractVector) =
-    predictive_laws(Base.invokelatest(q.kernel, u), q.targets)
+    predictive_laws(q.kernel(u), q.targets)
 predictive_laws(q::PredictiveQuery, u::AbstractVector, discrete::NamedTuple) =
-    predictive_laws(Base.invokelatest(q.kernel, u, discrete), q.targets)
+    predictive_laws(q.kernel(u, discrete), q.targets)
 
 # Draw `k` of a vectorized cut's value: every leaf at position `k` of its
 # trailing axis.
@@ -778,9 +778,9 @@ stream.
 predictive_draws(value::NamedTuple, targets::NamedTuple, rng; position = nothing) =
     _draws(rng, _predictive_draw_laws(value, targets, rng; position), targets)
 (q::PredictiveQuery)(u::AbstractVector, rng) =
-    predictive_draws(Base.invokelatest(q.kernel, u), q.targets, rng)
+    predictive_draws(q.kernel(u), q.targets, rng)
 (q::PredictiveQuery)(u::AbstractVector, discrete::NamedTuple, rng) =
-    predictive_draws(Base.invokelatest(q.kernel, u, discrete), q.targets, rng)
+    predictive_draws(q.kernel(u, discrete), q.targets, rng)
 
 _draws(rng, laws::NamedTuple, targets::NamedTuple) =
     NamedTuple{keys(laws)}(map(k -> _draw(rng, laws[k], targets[k].eltype), keys(laws)))
@@ -801,10 +801,10 @@ predictive_draws!(out::NamedTuple, value::NamedTuple, targets::NamedTuple, rng;
         position = nothing) =
     _draws!(rng, out, _predictive_draw_laws(value, targets, rng; position))
 predictive_draws!(out::NamedTuple, q::PredictiveQuery, u::AbstractVector, rng) =
-    predictive_draws!(out, Base.invokelatest(q.kernel, u), q.targets, rng)
+    predictive_draws!(out, q.kernel(u), q.targets, rng)
 predictive_draws!(out::NamedTuple, q::PredictiveQuery, u::AbstractVector,
         discrete::NamedTuple, rng) =
-    predictive_draws!(out, Base.invokelatest(q.kernel, u, discrete), q.targets, rng)
+    predictive_draws!(out, q.kernel(u, discrete), q.targets, rng)
 
 function _draws!(rng, out::NamedTuple, laws::NamedTuple)
     for k in keys(laws)

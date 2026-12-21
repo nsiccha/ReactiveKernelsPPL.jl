@@ -25,7 +25,7 @@ end
 _draw_block(block::PPL.GibbsArrayBlock, rng, position, values) =
     PPL._draw_array_block(block, rng, position, values)
 function _draw_block(block, rng, position, values)
-    conditional = Base.invokelatest(block.kernel, position, values)
+    conditional = block.kernel(position, values)
     weights = PPL._gibbs_weights(conditional.logweights)
     draw = conditional.states[PPL._integer_draw_index(rng, weights)]
     for (path, value) in zip(block.paths, draw)
@@ -42,7 +42,7 @@ function PPL.initialize_gibbs(rng::AbstractRNG, problem::PPL.GibbsProblem,
     length(position) == problem.layout.total || throw(DimensionMismatch(
         "Gibbs position has the wrong dimension"))
     PPL._check_integer_parameters(problem.layout, values)
-    isfinite(Base.invokelatest(problem.joint, position, values)) || throw(ArgumentError(
+    isfinite(problem.joint(position, values)) || throw(ArgumentError(
         "Gibbs initial position and integer state must have finite joint density"))
     warmup >= 0 || throw(ArgumentError("warmup must be nonnegative"))
     owned_rng = copy(rng)

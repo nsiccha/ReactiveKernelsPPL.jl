@@ -71,7 +71,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     for arity in (1,2)
         fx = build_example(arity)
         q = prepare_query(fx.built,fx.bound,:sampler)
-        println("arity=",arity," log density=",Base.invokelatest(q,fx.u))
+        println("arity=",arity," log density=",q(fx.u))
     end
 end
 end

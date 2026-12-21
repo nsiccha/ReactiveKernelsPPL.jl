@@ -177,7 +177,7 @@ function _centering_kernel(built, plan, endpoints::Tuple; on_error)
         # Samplers also evaluate column views of their position matrices.
         # Keep the graph's AbstractVector input contract instead of narrowing
         # this callable to the construction exemplar's concrete storage type.
-        Base.invokelatest(_prepare_cached, plan, spec; have, want = output,
+        _prepare_cached(plan, spec; have, want = output,
             bound, on_error)
     end
 end
@@ -287,7 +287,7 @@ function _centering_records(built, plan::StructuralPlan, cells::NamedTuple;
             end
             value = get!(values, node) do
                 full = prepare_query(built, plan, (node,); on_error, exemplars = (exemplar,))
-                Base.invokelatest(full, exemplar)
+                full(exemplar)
             end
             if !(value isa Real || _centering_shape_matches(value, shape, element_shapes))
                 expected = element_shapes === nothing ? "shape $shape" :
@@ -348,8 +348,8 @@ function _centering_chains(built, plan, layout, entries, exemplar, selected,
     state_entries = Symbol[]
     for x in names
         frames = Tuple(_chain_name(x, r) for r in _CHAIN_ROLES)
-        coef = Base.invokelatest(prepare_query(built, plan, (frames[1],); on_error,
-            exemplars = (exemplar,)), exemplar)
+        coef = prepare_query(built, plan, (frames[1],); on_error,
+            exemplars = (exemplar,))(exemplar)
         lengths = coef isa AbstractVector{<:Real} ? [length(coef)] : length.(coef)
         seed = Symbol(:_rkppl_scan_, x, :_seed_, x, :_1)
         draw = Symbol(:_rkppl_scan_, x, :_draw_, x)

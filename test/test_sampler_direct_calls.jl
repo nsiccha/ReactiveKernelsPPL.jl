@@ -2,14 +2,8 @@ module SamplerDirectCallTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
 using DifferentiationInterface: AutoEnzyme
 
-# `q(u)` and `sampler_value_and_gradient!(q, g, u)` enter the prepared kernel
-# and gradient directly when the caller runs in the latest world:
-# no `Base.invokelatest` and no boxed value. A
-# caller in an older world cannot see what the build or the caller itself
-# defined after it started, so it keeps the `invokelatest` path; the direct
-# path must never be taken there. Both answer `-Inf` (gradient `NaN`) at a
-# `ReactiveKernels.NumericalFailure`.
-
+# Density and gradient run in the caller's Julia world. A numerical failure
+# still yields -Inf and a NaN gradient.
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 const PPL = ReactiveKernelsPPL
 
@@ -35,14 +29,13 @@ const GROUPS = @rkppl begin
     end
 end
 
-# Measured from the latest world, which is never older than the query.
 _measure(f::F) where {F} = (f(); f(); @allocated f())
 _density_allocations(q, u) = _measure(() -> q(u))
 _kernel_allocations(q, u) = _measure(() -> q.kernel(u))
 _gradient_allocations(q, g, u) = _measure(() -> sampler_value_and_gradient!(q, g, u))
 _ad_allocations(q, g, u) = _measure(() -> ad_value_and_gradient!(q.ad, g, u))
 
-@testset "sampler calls from the latest world allocate nothing of their own" begin
+@testset "sampler calls allocate nothing of their own" begin
     cases = (
         RATE(; n = 12) | (; k = 5),
         NONCENTRED(; J = 4, sigma = [1.5, 0.8, 2.0, 1.1]) | (; y = [0.4, -1.2, 2.3, 0.1]),
@@ -56,12 +49,12 @@ _ad_allocations(q, g, u) = _measure(() -> ad_value_and_gradient!(q.ad, g, u))
         g = zeros(n)
         value, returned = sampler_value_and_gradient!(q, g, u)
         @test returned === g
-        @test (value, g) == Base.invokelatest(ad_value_and_gradient!, q.ad, zeros(n), u)
-        @test q(u) == value == Base.invokelatest(q.kernel, u)
-        @test Base.invokelatest(_density_allocations, q, u) == 0
-        @test Base.invokelatest(_kernel_allocations, q, u) == 0
-        @test Base.invokelatest(_gradient_allocations, q, g, u) == 0
-        @test Base.invokelatest(_ad_allocations, q, g, u) == 0
+        @test (value, g) == ad_value_and_gradient!(q.ad, zeros(n), u)
+        @test q(u) == value == q.kernel(u)
+        @test _density_allocations(q, u) == 0
+        @test _kernel_allocations(q, u) == 0
+        @test _gradient_allocations(q, g, u) == 0
+        @test _ad_allocations(q, g, u) == 0
     end
 end
 
@@ -78,20 +71,26 @@ function _caller_evaluated(u, failing)
     end))
     plan = model() | (; y = [0.3, -0.1, 0.5])
     built = build_kernel(plan)
+    @test PPL._caller_world() < Base.get_world_counter()
+    return Base.invokelatest(_exercise_fresh, built, plan, u, failing)
+end
+
+function _exercise_fresh(built, plan, u, failing)
     q = prepare_sampler(built, plan, u; backend = BACKEND)
-    older = !PPL._sampler_direct(q)
     g = zeros(1)
     value, _ = sampler_value_and_gradient!(q, g, u)
     gradient = copy(g)
     failed_value, _ = sampler_value_and_gradient!(q, g, failing)
-    return (; q, older, density = q(u), value, gradient, failed_density = q(failing),
-            failed_value, failed_gradient = copy(g))
+    failed_gradient = copy(g)
+    @test _density_allocations(q, u) <= _kernel_allocations(q, u)
+    @test _gradient_allocations(q, g, u) <= _ad_allocations(q, g, u)
+    return (; density = q(u), value, gradient, failed_density = q(failing),
+            failed_value, failed_gradient)
 end
 
-@testset "a caller that evaluated code first calls through the latest world" begin
+@testset "a caller that installed a helper enters once before preparation" begin
     u, failing = [0.4], [2.0]
     r = _caller_evaluated(u, failing)
-    @test r.older
     y = [0.3, -0.1, 0.5]
     mu = u[1]
     expected = -mu^2 / 2 - log(2pi) / 2 + sum(-(y .- 2mu) .^ 2 ./ 2 .- log(2pi) / 2)
@@ -100,18 +99,10 @@ end
     @test r.gradient ≈ [-mu + sum(2 .* (y .- 2mu))]
     @test r.failed_density == -Inf
     @test r.failed_value == -Inf && all(isnan, r.failed_gradient)
-    # From the latest world the same query enters directly and allocates
-    # nothing of its own. This gradient allocates, so compare with it.
-    @test r.q(u) == r.density
-    @test Base.invokelatest(_density_allocations, r.q, u) <=
-          Base.invokelatest(_kernel_allocations, r.q, u)
-    g = zeros(1)
-    @test Base.invokelatest(_gradient_allocations, r.q, g, u) <=
-          Base.invokelatest(_ad_allocations, r.q, g, u)
 end
 
 # A kernel and gradient whose value type inference cannot see: the public calls
-# still return a `Float64` value, as the barrier path's `value` field made them.
+# still return a `Float64` value.
 struct HiddenValueGradient end
 function ReactiveKernels.ad_value_and_gradient!(::HiddenValueGradient, g, u)
     g[1] = 2u[1]
@@ -127,8 +118,8 @@ _hidden_value_density(u) = Base.inferencebarrier(u[1]^2)
         (typeof(q), Vector{Float64}, Vector{Float64})) == [Tuple{Float64,Vector{Float64}}]
     @test q(u) == 0.4^2
     @test sampler_value_and_gradient!(q, g, u) == (0.4^2, [0.8])
-    @test Base.invokelatest(_gradient_allocations, q, g, u) <=
-          Base.invokelatest(_ad_allocations, q, g, u)
+    @test _gradient_allocations(q, g, u) <=
+          _ad_allocations(q, g, u)
 end
 
 # Hiding the whole pair also hides the layout of its unboxed Float64 field.
@@ -142,12 +133,12 @@ end
 @testset "an uninferred pair adds no value box" begin
     q = SamplerQuery(_hidden_value_density, HiddenPairGradient(), (; total = 1))
     u, g = [0.4], zeros(1)
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, u)
+    value, returned = sampler_value_and_gradient!(q, g, u)
     @test value === 0.4^2
     @test returned === g
     @test g == [0.8]
-    @test Base.invokelatest(_gradient_allocations, q, g, u) <=
-          Base.invokelatest(_ad_allocations, q, g, u)
+    @test _gradient_allocations(q, g, u) <=
+          _ad_allocations(q, g, u)
 end
 
 # The value field on the old barrier path converted other real types. Keep
@@ -161,14 +152,13 @@ end
 @testset "the direct gradient preserves value conversion" begin
     q = SamplerQuery(_hidden_value_density, Float32ValueGradient(), (; total = 1))
     u, g = [0.4], zeros(1)
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, u)
+    value, returned = sampler_value_and_gradient!(q, g, u)
     @test value === Float64(Float32(u[1]^2))
     @test returned === g
     @test g == [0.8]
 end
 
-# A caller may still be in the preparation world after redefining a helper.
-# It must see the latest method just as the original public barrier did.
+# Redefining a helper does not change the world of the running function.
 _changed_in_caller(u) = u[1]^2
 struct ChangedInCallerGradient end
 function ReactiveKernels.ad_value_and_gradient!(::ChangedInCallerGradient, g, u)
@@ -179,39 +169,40 @@ function ReactiveKernels.ad_value_gradient_and_retained!(::ChangedInCallerGradie
     g[1] = 2u[1]
     return (_changed_in_caller(u), g, (; prior = u[1]))
 end
+function _call_both(q, u)
+    g = zeros(length(u))
+    value, _ = sampler_value_and_gradient!(q, g, u)
+    return (; density = q(u), value, g)
+end
 function _redefine_and_call(q, u)
     @eval _changed_in_caller(u) = throw(
         ReactiveKernels.ODESolveFailure("test solver", :Unstable, u[1]))
-    g = zeros(length(u))
-    # A retained result cannot be returned for a failed point.
-    @test_throws ReactiveKernels.ODESolveFailure sampler_value_gradient_and_retained!(q, g, u)
-    value, _ = sampler_value_and_gradient!(q, g, u)
-    return (; direct = PPL._sampler_direct(q), density = q(u), value, g)
+    current = _call_both(q, u)
+    @test sampler_value_gradient_and_retained!(q, zeros(1), u) ==
+        (u[1]^2, 2 .* u, (; prior = u[1]))
+    later = Base.invokelatest() do
+        # A retained result cannot be returned for a failed point.
+        @test_throws ReactiveKernels.ODESolveFailure sampler_value_gradient_and_retained!(q, zeros(1), u)
+        _call_both(q, u)
+    end
+    return current, later
 end
 
-@testset "a still-running caller sees a post-preparation redefinition" begin
+@testset "method redefinition takes effect when the caller enters its world" begin
     q = SamplerQuery(_changed_in_caller, ChangedInCallerGradient(), (; total = 1))
     u = [0.4]
     @test q(u) == u[1]^2
     @test sampler_value_gradient_and_retained!(q, zeros(1), u) ==
         (u[1]^2, 2 .* u, (; prior = u[1]))
-    result = _redefine_and_call(q, u)
-    @test !result.direct
-    @test result.density == -Inf
-    @test result.value == -Inf
-    @test all(isnan, result.g)
+    current, later = _redefine_and_call(q, u)
+    @test current.density == current.value == u[1]^2
+    @test current.g == 2 .* u
+    @test later.density == later.value == -Inf
+    @test all(isnan, later.g)
 end
 
-# Folds over a generator inside a plate cell and inside a scan step, built,
-# prepared and called in one function. That function is older than the latest
-# world exactly when methods were defined after it started, and then calls
-# through the latest world. Whether the build defines any is ReactiveKernels'
-# choice, and it has changed: up to 0.1.682 these sums were closures; 0.1.683
-# ran a single-clause generator sum as a loop and defined none; on 0.2.5 the
-# plate-cell build defines methods again and the scan-step build does not. So
-# the function also evaluates a method of its own first (`define = true`),
-# which makes it older whatever the build does. The query answers the same
-# either way.
+# Exercise generators both with and without an unrelated definition that
+# advances the world between entering the function and building the model.
 const GENERATOR_CELL = @rkppl begin
     b ~ Normal(0, 1)
     @plate for j in eachindex(y)
@@ -232,15 +223,13 @@ const GENERATOR_STEP = @rkppl begin
 end
 
 function _built_and_called(plan, u, define)
-    started = Base.get_world_counter()
     define && Core.eval(Module(gensym(:DefinedFirst)), :(defined_first() = nothing))
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, u; backend = BACKEND)
-    moved = Base.get_world_counter() > started
-    older = !PPL._sampler_direct(q)
+    define && @test PPL._caller_world() < Base.get_world_counter()
     g = zeros(length(u))
     value, _ = sampler_value_and_gradient!(q, g, u)
-    return (; q, moved, older, density = q(u), value, gradient = copy(g))
+    return (; q, density = q(u), value, gradient = copy(g))
 end
 
 @testset "generator folds built, prepared and called in one function" begin
@@ -267,10 +256,7 @@ end
                 lp = -log(r) - log(0.3) - log(2pi) / 2 - (u[1] / 0.3)^2 / 2 + u[1]  # LogNormal(0, 0.3) at r = exp(u), with its Jacobian u
                 lp + sum(-(ystep .- p) .^ 2 ./ 2 .- log(2pi) / 2)
             end)), define in (false, true)
-        # Each call starts in the latest world, as a call from top level does.
-        r = Base.invokelatest(_built_and_called, plan, u, define)
-        @test r.older == r.moved
-        define && @test r.older
+        r = _built_and_called(plan, u, define)
         @test r.density ≈ expected(u)
         @test r.value ≈ expected(u)
         step_size = 1e-6
@@ -293,13 +279,15 @@ end
     plan = REDEFINED() | (; y = [0.3, -0.1, 0.5])
     built = build_kernel(plan)
     q = prepare_sampler(built, plan, [0.4]; backend = BACKEND)
-    @test isfinite(Base.invokelatest(q, [2.0]))
+    @test isfinite(q([2.0]))
     @eval _redefined_location(m) = m > 1.5 ?
         throw(ReactiveKernels.ODESolveFailure("test solver", :Unstable, m)) : 2m
-    @test Base.invokelatest(q, [2.0]) == -Inf
-    value, g = Base.invokelatest(sampler_value_and_gradient!, q, zeros(1), [2.0])
-    @test value == -Inf && all(isnan, g)
-    @test isfinite(Base.invokelatest(q, [0.4]))
+    Base.invokelatest() do
+        result = _call_both(q, [2.0])
+        @test result.density == result.value == -Inf
+        @test all(isnan, result.g)
+        @test isfinite(q([0.4]))
+    end
 end
 
 
@@ -499,7 +487,7 @@ end
 end
 
 # An immutable query: its kernel travels with it, and what it changes lives in
-# a cell its copies share. The older-world barrier crosses with that cell.
+# a cell its copies share.
 @testset "an immutable query with a shared cell" begin
     plan = NONCENTRED(; J = 4, sigma = [1.5, 0.8, 2.0, 1.1]) | (; y = [0.4, -1.2, 2.3, 0.1])
     q = _prepared(plan)
@@ -516,22 +504,20 @@ end
     fallible = PPL._sampler_query(q.kernel, q.ad, q.layout, nothing, true)
     @test fallible isa PPL._FallibleSampler
     @test fallible(u) == q(u)
-    @test Base.invokelatest(_density_allocations, fallible, u) == 0
-    @test Base.invokelatest(_gradient_allocations, fallible, g, u) == 0
-    # A caller in an older world crosses the barrier with the cell: the density
-    # boxes its value, and the gradient allocates nothing of its own.
+    @test _density_allocations(fallible, u) == 0
+    @test _gradient_allocations(fallible, g, u) == 0
+    # Keep the existing allocation limits after an unrelated definition.
     function _older_calls(q, u, g)
         @eval _older_world_marker() = nothing
-        direct = PPL._sampler_direct(q)
-        return (; direct, density = q(u), gradient = sampler_value_and_gradient!(q, g, u)[1],
+        @test PPL._caller_world() < Base.get_world_counter()
+        return (; density = q(u), gradient = sampler_value_and_gradient!(q, g, u)[1],
                 density_bytes = @allocated(q(u)),
                 gradient_bytes = @allocated(sampler_value_and_gradient!(q, g, u)))
     end
     r = _older_calls(q, u, g)
-    @test !r.direct
     @test r.density == q(u) && r.gradient == q(u)
     @test r.density_bytes <= 16
-    @test r.gradient_bytes <= Base.invokelatest(_ad_allocations, q, g, u)
+    @test r.gradient_bytes <= _ad_allocations(q, g, u)
 end
 
 end

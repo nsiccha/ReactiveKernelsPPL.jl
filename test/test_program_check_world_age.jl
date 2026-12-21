@@ -2,19 +2,10 @@ module PPLProgramCheckWorldAgeTests
 using ReactiveKernels, ReactiveKernelsPPL, Enzyme, Test
 using DifferentiationInterface: AutoEnzyme
 
-# Every preparation first checks that the binding generates the program its
-# build was made from (`_check_built_program`). Generating it reads the
-# model's own bindings, such as a helper function, and a caller that
-# evaluates a model and prepares it in one function is older than those.
-# Julia 1.12 and later print "WARNING: Detected access to binding
-# `….location` in a world prior to its definition world" for such a read and
-# announce an error in later versions; under `--depwarn=error`, `isdefined`
-# already answers `false` there, so such a read takes the binding for absent.
-# `prepare_query` printed it: the check generated the program in the caller's
-# world, and `kernel_expr` ran its finishing passes there. `build_kernel`
-# generates it behind `Base.invokelatest`, and so do the check, `kernel_expr`
-# and `density_factors` now, and `prepare_sampler`'s replay of a cached build.
-
+# Julia 1.12 and later diagnose reading a binding in a world before its
+# definition. Under --depwarn=error, isdefined can already answer false.
+# Construction, program checks and inspection must see a freshly installed
+# binding even before the caller enters the helper method's world.
 const BACKDATED = "in a world prior to its definition world"
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 
@@ -60,26 +51,34 @@ end
 backdated_seen(control) = VERSION < v"1.12" ||
     occursin(BACKDATED, control.text) || control.result isa UndefVarError
 
-# Every preparation runs in this function's world, older than its models.
-function older_world_preparations(good)
+# The failure scan inspects globals against the current method table.
+# Reading this new binding in the caller's world warns or falsely rejects it.
+function inspect_new_binding()
+    scope = Module(gensym(:FreshAlias))
+    Core.eval(scope, :(const transform = exp))
+    ref = GlobalRef(scope, :transform)
+    stderr_text(() -> ReactiveKernelsPPL._numerical_failure_witness(ref))
+end
+
+function older_world_checks()
     control = backdated_control()
+    alias = inspect_new_binding()
     a, b, c, d, e = (caller_evaluated(1.0) for _ in 1:5)
     other = caller_evaluated(2.0)
-    query = stderr_text(() -> prepare_query(a.built, a.plan, :sampler))
-    sampler = stderr_text(() -> prepare_sampler(b.built, b.plan, good; backend = BACKEND))
+    checked = stderr_text(() -> ReactiveKernelsPPL._check_built_program(a.built, a.plan))
     factors = stderr_text(() -> density_factors(c.built, c.plan))
     # A binding that generates another program is still refused.
     refused = stderr_text(() -> refusal(() -> prepare_query(d.built, other.plan, :sampler)))
-    # The generator itself, which the check and `model_view` call.
     program = stderr_text(() -> kernel_expr(e.plan, e.built.layout))
-    return (; control, query, sampler, factors, refused, program)
+    return (; control, alias, a, b, checked, factors, refused, program)
 end
 
-@testset "an older-world caller prepares without reading the model's bindings in its world" begin
+@testset "an older-world caller inspects freshly installed bindings" begin
     good, failing = [0.4], [2.0]
-    r = older_world_preparations(good)
+    r = older_world_checks()
     @test backdated_seen(r.control)
-    for step in (:query, :sampler, :factors, :refused, :program)
+    @test r.alias.result === nothing
+    for step in (:alias, :checked, :factors, :refused, :program)
         @test !occursin(BACKDATED, getproperty(r, step).text)
     end
     @test r.refused.result isa ContractValidationError
@@ -89,39 +88,37 @@ end
     y = [0.3, -0.1, 0.5]
     density = -0.5 * (good[1]^2 + sum(abs2, y .- 2good[1])) - 2log(2π)
     gradient = -good[1] + 2sum(y .- 2good[1])
-    @test Base.invokelatest(r.query.result, good) ≈ density
-    q = r.sampler.result
-    g = zeros(1)
-    @test Base.invokelatest(q, good) ≈ density
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, good)
-    @test value ≈ density && returned ≈ [gradient]
-    # A numerical failure is outside the support, as before.
-    @test Base.invokelatest(q, failing) == -Inf
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, failing)
-    @test value == -Inf && all(isnan, returned)
+    Base.invokelatest() do
+        query = stderr_text(() -> prepare_query(r.a.built, r.a.plan, :sampler))
+        sampler = stderr_text(() -> prepare_sampler(r.b.built, r.b.plan, good; backend = BACKEND))
+        @test !occursin(BACKDATED, query.text)
+        @test !occursin(BACKDATED, sampler.text)
+        @test query.result(good) ≈ density
+        q = sampler.result
+        g = zeros(1)
+        @test q(good) ≈ density
+        value, returned = sampler_value_and_gradient!(q, g, good)
+        @test value ≈ density && returned ≈ [gradient]
+        @test q(failing) == -Inf
+        value, returned = sampler_value_and_gradient!(q, g, failing)
+        @test value == -Inf && all(isnan, returned)
+    end
     @test [f.site for f in select_factors(r.factors.result)] == [:mu]
     @test ReactiveKernelsPPL._same_program(ReactiveKernelsPPL._program_identity(r.program.result),
         caller_evaluated(1.0).built.program)
 end
 
-# A sampler of a build from a `KernelBuildCache` prepares on the cache's private
-# build, which `prepare_sampler` replays (`_replayed_sampler_spec`). The replay
-# resolves the program's call of the caller's helper in the model's module, and
-# ran in the caller's world: `test_rebinding_preparation.jl`'s cached build
-# that calls other functions printed the warning for `adjustment`. Julia prints
-# it by default and under `--depwarn=yes`, which `Pkg.test` passes, so this
-# testset checks the printed text. Under `--depwarn=error` the read throws
-# instead, and the replay still returned a build whose sampler gave the same
-# values: this testset passes there with or without the barrier.
+# A cached build's private replay resolves the model's helper binding.
+# Exercise that construction step in the older world. Julia warns once per
+# binding under --depwarn=yes, so capture stderr from construction onward.
 const CACHED_SOURCE = quote
     a ~ Normal(0, 1)
     mu = adjustment(a)
     y ~ Normal(mu, 1)
 end
 
-# One binding of a cached build calling `adjustment(a) = a + shift`, from its
-# lowering to its sampler's density and gradient at each of `points`, all in
-# this function's world, older than the model's module.
+# The compiled callable already exists, but preparing its program also
+# reads the new global binding `adjustment` on Julia 1.12 and later.
 function older_world_cached_sampler(shift, cache, points)
     mod = Module(gensym(:CachedSamplerWorldAge))
     Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))
@@ -129,23 +126,27 @@ function older_world_cached_sampler(shift, cache, points)
     stderr_text() do
         plan = bind_data(lower_rkppl(CACHED_SOURCE, data; mod, conditioned = (:y,)), data)
         built = build_kernel(plan; cache)
-        q = prepare_sampler(built, plan, [0.5]; backend = BACKEND)
-        evaluations = map(points) do a
-            value, gradient = sampler_value_and_gradient!(q, zeros(1), [a])
-            (; a, density = q([a]), value, gradient)
+        replayed = ReactiveKernelsPPL._sampler_build(built, plan).spec
+        evaluations = Base.invokelatest() do
+            q = prepare_sampler(built, plan, [0.5]; backend = BACKEND)
+            map(points) do a
+                value, gradient = sampler_value_and_gradient!(q, zeros(1), [a])
+                (; a, density = q([a]), value, gradient)
+            end
         end
-        (; plan, built, evaluations)
+        (; plan, built, replayed, evaluations)
     end
 end
 
-@testset "an older-world caller prepares a cached build's sampler on its private build" begin
+@testset "a cached build replays before the caller enters the helper's world" begin
     @test backdated_seen(backdated_control())
     cache = KernelBuildCache()
     for shift in (1.0, 4.0, 1.0)
         r = older_world_cached_sampler(shift, cache, (0.5, -1.25))
         @test !occursin(BACKDATED, r.text)
-        (; plan, built, evaluations) = r.result
+        (; plan, built, replayed, evaluations) = r.result
         shared = ReactiveKernelsPPL._sampler_build(built, plan).spec
+        @test replayed === shared
         @test shared === cache.shared.spec && shared !== built.spec
         for e in evaluations
             expected = -log(2π) - (e.a^2 + (e.a + shift)^2) / 2

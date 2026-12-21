@@ -9423,7 +9423,7 @@ function _eval_plate_column(ex, lookup, label)
     if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
-        return Base.invokelatest(spec, (lookup(name) for name in names)...)
+        return spec((lookup(name) for name in names)...)
     end
     call, lam = ex.args
     lanes = Any[_eval_value_expr(a, lookup, label) for a in call.args[2:end]]
@@ -9439,7 +9439,7 @@ function _eval_plate_column(ex, lookup, label)
         # evaluating an otherwise inactive cell just to obtain an exemplar.
         names = sort!(collect(_plate_column_reads(ex)))
         spec = _plate_column_kernel(ex, names)
-        return Base.invokelatest(spec, (lookup(name) for name in names)...)
+        return spec((lookup(name) for name in names)...)
     end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin
@@ -10910,9 +10910,9 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         # `n ^ -1` is `inv(n)` for an integer `n`, where `^(n, -1)` throws.
         f = _eval_callee(ex.args[1], label)
         p = Val(ex.args[3])
-        ex.args[1] === Symbol(".^") || return Base.invokelatest(Base.literal_pow, f, ev(ex.args[2]), p)
+        ex.args[1] === Symbol(".^") || return Base.literal_pow(f, ev(ex.args[2]), p)
         g = _eval_callee(:^, label)
-        return Base.invokelatest(broadcast, x -> Base.literal_pow(g, x, p), ev(ex.args[2]))
+        return broadcast(x -> Base.literal_pow(g, x, p), ev(ex.args[2]))
     elseif h === :call
         f = _eval_callee(ex.args[1], label)
         pos = Any[]
@@ -10939,20 +10939,20 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         # it once, where the caller keeps it (`spec(args...)` prepares anew).
         kernels !== nothing && f isa ReactiveKernels.KernelSpec && isempty(kws) &&
             !isempty(pos) && (f = kernels(f))
-        # `invokelatest`: the model module's functions may postdate the
-        # caller's world (bind_data is callable from any world).
-        v = Base.invokelatest(f, pos...; kws...)
+        # Binding enters the latest world once. Runtime query inputs
+        # evaluate the same expression in their own caller's world.
+        v = f(pos...; kws...)
         cached && (calls[ex] = v)
         return v
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         f = _eval_callee(ex.args[1], label)
-        return Base.invokelatest(broadcast, f, (ev(a) for a in ex.args[2].args)...)
+        return broadcast(f, (ev(a) for a in ex.args[2].args)...)
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
         # Geometry hooks return authored AST, before model lowering rewrites
         # property reads to calls. Preserve Julia's getproperty dispatch here
         # too; the quoted property name is not a bound-data dependency.
-        return Base.invokelatest(getproperty, ev(ex.args[1]), ex.args[2].value)
+        return getproperty(ev(ex.args[1]), ex.args[2].value)
     elseif h === :ref
         a = ev(ex.args[1])
         n = length(ex.args) - 1
@@ -10990,7 +10990,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing)
         source = Expr(:->, Expr(:tuple, names..., ports...), body)
         scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
         make = ReactiveKernels._constructor_source(source, scope)
-        return Base.invokelatest(make, map(lookup, names)..., map(n -> inputs[n], ports)...)
+        return make(map(lookup, names)..., map(n -> inputs[n], ports)...)
     elseif h === :-> && length(ex.args) == 2
         # An anonymous function (`map(x -> x ^ 2, v)`): its body reads its
         # arguments, and every other name as the definition does.

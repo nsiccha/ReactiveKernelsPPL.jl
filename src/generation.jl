@@ -1780,7 +1780,7 @@ the explicit stream. Pass a draw to `unconstrain(target_layout, draw)` for
 replay on a compatible design. Each stochastic dependency is evaluated once.
 Draws use the binding's frozen definitions as in [`prepare_generated`](@ref).
 """
-prepare_prior(plan::StructuralPlan) = Base.invokelatest(_prepare_draw, plan, Val(:prior))
+prepare_prior(plan::StructuralPlan) = _prepare_draw(plan, Val(:prior))
 prepare_prior(bound::RKPPLBoundModel) = prepare_prior(bind_data(bound))
 
 # `retained` is the keyed form's alone. Defined above `prepare_generated`'s
@@ -1885,14 +1885,14 @@ and refuses sites in nested plates and recurrences. See the guide `keyed-draws`.
 function prepare_generated(plan::StructuralPlan; with_logdensity::Bool = false,
         keyed::Bool = false, retained = ())
     _keyed_only(keyed, retained)
-    keyed ? Base.invokelatest(_prepare_keyed, plan, nothing, with_logdensity, retained) :
-    Base.invokelatest(_prepare_draw, plan, Val(:generated); with_logdensity)
+    keyed ? _prepare_keyed(plan, nothing, with_logdensity, retained) :
+    _prepare_draw(plan, Val(:generated); with_logdensity)
 end
 function prepare_generated(plan::StructuralPlan, names; with_logdensity::Bool = false,
         keyed::Bool = false, retained = ())
     _keyed_only(keyed, retained)
-    keyed ? Base.invokelatest(_prepare_keyed, plan, collect(Symbol, names), with_logdensity, retained) :
-    Base.invokelatest(_prepare_draw, plan, Val(:generated); selection = collect(Symbol, names), with_logdensity)
+    keyed ? _prepare_keyed(plan, collect(Symbol, names), with_logdensity, retained) :
+    _prepare_draw(plan, Val(:generated); selection = collect(Symbol, names), with_logdensity)
 end
 prepare_generated(bound::RKPPLBoundModel; with_logdensity::Bool = false, keyed::Bool = false,
     retained = ()) = prepare_generated(bind_data(bound); with_logdensity, keyed, retained)
@@ -1904,11 +1904,11 @@ _draw_values(q, flat) = isempty(q.paths) ? flat :
     _scope_namedtuple(Any[(get(q.paths, name, (name,)), value) for (name, value) in pairs(flat)])
 
 _prior_draw(q, rng) = _draw_values(q, q.program(rng, q.inputs))
-(q::_NativeDrawQuery{:prior})(rng) = Base.invokelatest(_prior_draw, q, copy(rng))
+(q::_NativeDrawQuery{:prior})(rng) = _prior_draw(q, copy(rng))
 function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
     count >= 0 || throw(ArgumentError("draw count must be nonnegative"))
     stream = copy(rng)
-    return Base.invokelatest(map, _ -> _prior_draw(q, stream), 1:count)
+    return map(_ -> _prior_draw(q, stream), 1:count)
 end
 (q::_NativeDrawQuery{:generated})(u::AbstractVector, rng; member_rng = nothing) =
     q(constrain(q.layout, u), rng; member_rng)
@@ -1923,7 +1923,7 @@ function (q::_NativeDrawQuery{:generated,Scored})(draw::NamedTuple, rng; member_
         "RetainedRows must name a generated sampled site, not a fitted value or definition"))
     isempty(given) && return _generated_draw(q, draw, (;), rng, member_rng)
     variant = lock(q.lock) do
-        get!(() -> Base.invokelatest(_prepare_draw, q.plan, Val(:generated); given, partial,
+        get!(() -> _prepare_draw(q.plan, Val(:generated); given, partial,
             selection = q.selection, with_logdensity = Scored), q.variants, (given, partial))
     end
     return _generated_draw(variant, draw, values, rng, member_rng)
@@ -1931,8 +1931,10 @@ end
 _generated_result(q, result) = _draw_values(q, result)
 _generated_result(q::_NativeDrawQuery{:generated,true}, result) =
     (; values = _draw_values(q, result.values), result.logdensity)
-_generated_draw(q, draw, given, rng, member_rng) = _generated_result(q, Base.invokelatest(q.program,
-    copy(rng), q.inputs, merge(_flat_draw_values(q.layout, draw), given), member_rng))
+function _generated_draw(q, draw, given, rng, member_rng)
+    values = merge(_flat_draw_values(q.layout, draw), given)
+    return _generated_result(q, q.program(copy(rng), q.inputs, values, member_rng))
+end
 
 function _authored_outputs(plan::StructuralPlan, query)
     src = plan.draw_source

@@ -226,8 +226,11 @@ end
         @test cache.entry !== nothing
         entry === nothing || @test cache.entry === entry
         entry = cache.entry
-        target = prepare_query(built, plan, :sampler)
-        @test Base.invokelatest(target, [0.5]) ≈ -log(2pi) - (0.5^2 + (0.5+shift)^2)/2
+        # This iteration installed the binding that preparation reads.
+        density = Base.invokelatest() do
+            prepare_query(built, plan, :sampler)([0.5])
+        end
+        @test density ≈ -log(2pi) - (0.5^2 + (0.5+shift)^2)/2
     end
 end
 
@@ -256,12 +259,14 @@ end
         @test (cache.entry === entry) == replayed
         entry = cache.entry
         @test built.program == build_kernel(plan).program
-        query = prepare_sampler(built, plan, [0.0]; backend)
-        for u in (0.0, 0.7)
-            mu = loc + shift + 2u - 2
-            v, g = sampler_value_and_gradient!(query, zeros(1), [u])
-            @test v ≈ -log(2pi) - (u^2 + mu^2) / 2
-            @test only(g) ≈ -u - 2mu
+        Base.invokelatest() do
+            query = prepare_sampler(built, plan, [0.0]; backend)
+            for u in (0.0, 0.7)
+                mu = loc + shift + 2u - 2
+                v, g = sampler_value_and_gradient!(query, zeros(1), [u])
+                @test v ≈ -log(2pi) - (u^2 + mu^2) / 2
+                @test only(g) ≈ -u - 2mu
+            end
         end
     end
 end
@@ -501,9 +506,11 @@ end
         built = build_kernel(plan; cache)
         @test cache.entry !== nothing
         push!(entries, cache.entry)
-        query = prepare_query(built, plan, :sampler)
         a = 0.3
-        @test Base.invokelatest(query, [a]) ≈ -log(2pi) - (a^2 + (data.y - 2f(a))^2)/2
+        density = Base.invokelatest() do
+            prepare_query(built, plan, :sampler)([a])
+        end
+        @test density ≈ -log(2pi) - (a^2 + (data.y - 2f(a))^2)/2
     end
     @test entries[1] === entries[2]
 end

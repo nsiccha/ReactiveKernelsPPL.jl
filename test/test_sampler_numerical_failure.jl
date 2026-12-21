@@ -180,9 +180,9 @@ end
         end
         # Outside a sampler target the failure is raised.
         density = prepare_query(built, plan, :sampler)
-        @test isfinite(Base.invokelatest(density, good))
+        @test isfinite(density(good))
         for u in failing
-            @test_throws ReactiveKernels.FactorizationFailure Base.invokelatest(density, u)
+            @test_throws ReactiveKernels.FactorizationFailure density(u)
         end
     end
 end
@@ -203,7 +203,7 @@ end
             raw = Tuple(getproperty(inputs, Symbol(name)) for name in names)
             jax_density(u) = rk_jax_evaluate(source, "log_density", (u, raw...);
                                              prepare = :arguments).value
-            native = Base.invokelatest(prepare_query(built, plan, :sampler), good)
+            native = prepare_query(built, plan, :sampler)(good)
             @test jax_density(good) ≈ native rtol = 1e-10
             for u in failing
                 @test jax_density(u) == -Inf

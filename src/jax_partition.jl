@@ -117,7 +117,7 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
     obs = _observation_plates(built, plan, ownership.names)
     ports = Symbol[[obs[n] for n in ownership.names]; [something(s.plate, s.total) for s in sites]]
     events = (; (Symbol(:rk_event_, i) => p for (i, p) in enumerate(ports))...)
-    base = Base.invokelatest(_jax_module_of, merge(built, (; spec)), plan;
+    base = _jax_module_of(merge(built, (; spec)), plan;
         values, doc, float_type, events)::ReactiveKernels.JAXSource
     event_tuple = "(" * join(string.(keys(events)), ", ") * (isempty(events) ? ")" : ",)")
     indices = Vector{Int}

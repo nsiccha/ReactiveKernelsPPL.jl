@@ -89,9 +89,7 @@ computation in the graph reads a function with no C++ translation.
 """
 ReactiveKernels.cpp_source(built::NamedTuple, plan::StructuralPlan; want = :sampler,
                            name = :kernel, runtime = :portable, gradient = (), have = ()) =
-    # In the latest world, as `ReactiveKernels.cpp_source` translates: a
-    # program built in the caller's own function call has methods its world
-    # does not see.
+    # Translation can inspect bindings just installed by the caller.
     ReactiveKernels._translate_in_latest_world(String) do
         _cpp_source_of(built, plan, want, name, runtime, gradient, have)
     end
@@ -202,10 +200,8 @@ function entry_data(built::NamedTuple, plan::StructuralPlan;
         "[cpp] entry_data requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     derived === true || return _entry_bound_record(plan, derived)
-    ReactiveKernels._translate_in_latest_world(NamedTuple) do
-        _, split, inputs = _entry_split(built, plan, "entry_data")
-        _entry_split_record(split, plan, inputs)
-    end
+    _, split, inputs = _entry_split(built, plan, "entry_data")
+    _entry_split_record(split, plan, inputs)::NamedTuple
 end
 
 # What the binding holds: the data alone (`derived = false`), or also what
@@ -246,7 +242,7 @@ function _entry_split_record(split, plan::StructuralPlan, inputs)
     if split.data !== nothing && any(p -> !haskey(bound, p), prepared)
         raw_values = Tuple(bound[first(p)] for p in raw)
         df = ReactiveKernels.prepare(split.data)
-        values = Base.invokelatest(df, raw_values...)
+        values = df(raw_values...)
         vals = length(prepared) == 1 ? (values,) : values
         for (p, v) in zip(prepared, vals)
             haskey(bound, p) || (computed[p] = v)
@@ -261,7 +257,7 @@ end
 # untyped caller-supplied `have` cuts to obtain their C-ABI types.
 _folded_values(built, plan, names) = isempty(names) ? () : let
     q = prepare_query(built, plan, Tuple(names))
-    value = Base.invokelatest(q, zeros(built.layout.total))
+    value = q(zeros(built.layout.total))
     length(names) == 1 ? (value,) : value
 end
 
@@ -311,19 +307,17 @@ end
 
 # Keyed draws use the same cut, keeping each datum as a separate argument.
 function _entry_kernel(built, plan, want, have, record)
-    ReactiveKernels._translate_in_latest_world(ReactiveKernels.KernelSpec) do
-        _, split, inputs = _entry_split(built, plan, "entry_kernel")
-        record !== nothing && haskey(getfield(split.varying, :ports), record) &&
-            throw(ContractValidationError(
-                "[cpp] the program has a value `$record`, the name of the data record's input; " *
-                "name the record another way with `record`"))
-        given = _entry_given(split.varying, inputs, split.prepared, want, have)
-        spec, entry_have, wants, _ = _entry_selection(plan, split, inputs, want, given)
-        k = want === :data ? spec :
-            ReactiveKernels.extract(spec; have = entry_have, want = Tuple(first.(wants)))
-        record === nothing && return k
-        ReactiveKernels.record_input(k, record => _entry_fields(inputs, entry_have, given))
-    end
+    _, split, inputs = _entry_split(built, plan, "entry_kernel")
+    record !== nothing && haskey(getfield(split.varying, :ports), record) &&
+        throw(ContractValidationError(
+            "[cpp] the program has a value `$record`, the name of the data record's input; " *
+            "name the record another way with `record`"))
+    given = _entry_given(split.varying, inputs, split.prepared, want, have)
+    spec, entry_have, wants, _ = _entry_selection(plan, split, inputs, want, given)
+    k = want === :data ? spec :
+        ReactiveKernels.extract(spec; have = entry_have, want = Tuple(first.(wants)))
+    record === nothing && return k
+    ReactiveKernels.record_input(k, record => _entry_fields(inputs, entry_have, given))::ReactiveKernels.KernelSpec
 end
 
 # Map entry_data names to graph ports. Prepared values keep their own names.

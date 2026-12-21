@@ -787,12 +787,12 @@ _fresh(x::Tuple) = map(_fresh, x)
 """The callable a data-only definition's call of `spec` runs: `prepare(spec)`,
 prepared once per lowering (`spec(args...)` prepares on every call)."""
 function _prepared_kernel(plan::StructuralPlan, spec::ReactiveKernels.KernelSpec)
-    _structural_enabled() || return Base.invokelatest(ReactiveKernels.prepare, spec)
+    _structural_enabled() || return ReactiveKernels.prepare(spec)
     cache = _structural_cache(plan)
     key = (:prepared_kernel, spec)
     hit = lock(() -> get(cache.entries, key, _UNCACHED), cache.lock)
     hit === _UNCACHED || return hit
-    prepared = Base.invokelatest(ReactiveKernels.prepare, spec)
+    prepared = ReactiveKernels.prepare(spec)
     lock(() -> (cache.entries[key] = prepared), cache.lock)
     return prepared
 end

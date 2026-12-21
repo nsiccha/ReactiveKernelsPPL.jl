@@ -54,15 +54,18 @@ function exercise(lower; head = :basis, submodel = false, input = DATA,
     @test isbound(bound)
     built = build_kernel(bound)
     @test built.layout.total == 1
-    @test kernel_expr(bound, built.layout) ==
-        Base.invokelatest(kernel_expr, bound, built.layout)
-    density = prepare_query(built, bound, :sampler)
-    for intercept in (-0.3, 0.0, 0.6)
-        location = (parametric ? 3 : 1) .* intercept .+ 2 .* data.x
-        expected = logpdf(Normal(), intercept) +
-            sum(logpdf.(Normal.(location, 1.0), data.y))
-        # Query execution has its own documented generated-code boundary.
-        @test Base.invokelatest(density, [intercept]) ≈ expected
+    expr = kernel_expr(bound, built.layout)
+    # The caller installed plain_basis at runtime. Enter its world once,
+    # after checking construction and inspection in the original world.
+    Base.invokelatest() do
+        @test expr == kernel_expr(bound, built.layout)
+        density = prepare_query(built, bound, :sampler)
+        for intercept in (-0.3, 0.0, 0.6)
+            location = (parametric ? 3 : 1) .* intercept .+ 2 .* data.x
+            expected = logpdf(Normal(), intercept) +
+                sum(logpdf.(Normal.(location, 1.0), data.y))
+            @test density([intercept]) ≈ expected
+        end
     end
     @test data == input
 end
@@ -126,7 +129,7 @@ end
     # reuses the code compiled for the first (snag `compiled-reader-be3cadbb`).
     @test typeof(reused) === typeof(direct)
     for u in ([-0.3], [0.0], [0.6])
-        @test Base.invokelatest(reused, u) == Base.invokelatest(direct, u)
+        @test reused(u) == direct(u)
     end
 end
 
@@ -160,8 +163,8 @@ end
         v = intercept .+ DATA.x
         location = sum(v) > 0 ? v : -v
         expected = logpdf(Normal(), intercept) + sum(logpdf.(Normal.(location, 1.0), DATA.y))
-        @test Base.invokelatest(queries[2], [intercept]) ≈ expected
-        @test Base.invokelatest(queries[1], [intercept]) == Base.invokelatest(queries[2], [intercept])
+        @test queries[2]([intercept]) ≈ expected
+        @test queries[1]([intercept]) == queries[2]([intercept])
     end
 end
 
@@ -227,11 +230,11 @@ end
     first_plan = lower()
     built = build_kernel(first_plan)
     u = collect(range(-0.4, 0.5; length = built.layout.total))
-    expected = Base.invokelatest(prepare_query(built, first_plan, :sampler), u)
+    expected = prepare_query(built, first_plan, :sampler)(u)
     @test isfinite(expected)
     for _ in 1:4
         density = prepare_query(built, lower(), :sampler)
-        @test Base.invokelatest(density, u) == expected
+        @test density(u) == expected
     end
 end
 
@@ -305,13 +308,16 @@ end
         built = build_kernel(first_plan)
         @test built.layout.total == total
         u = [0.1i - 0.4 for i in 1:total]
-        @test Base.invokelatest(prepare_query(built, first_plan, :prior), u) ≈ prior(u)
-        # Only the first coordinate is transformed: `s`, or `z` above its bound.
-        @test Base.invokelatest(prepare_query(built, first_plan, :log_jacobian), u) ≈ u[1]
-        for _ in 1:2
-            other = lower()
-            own = Base.invokelatest(prepare_query(build_kernel(other), other, :prior), u)
-            @test Base.invokelatest(prepare_query(built, other, :prior), u) == own
+        # Each lowering defines block_size and lower_of in its own module.
+        others = [lower() for _ in 1:2]
+        Base.invokelatest() do
+            @test prepare_query(built, first_plan, :prior)(u) ≈ prior(u)
+            # Only the first coordinate is transformed.
+            @test prepare_query(built, first_plan, :log_jacobian)(u) ≈ u[1]
+            for other in others
+                own = prepare_query(build_kernel(other), other, :prior)(u)
+                @test prepare_query(built, other, :prior)(u) == own
+            end
         end
     end
 end
@@ -370,9 +376,9 @@ end
         lp
     end
     for u in ([0.2, -0.3, 0.4, 0.1], [-0.6, 0.5, -0.2, 0.7])
-        @test Base.invokelatest(one.query, u) == Base.invokelatest(two.query, u)
-        @test Base.invokelatest(one.query, u) ≈ density(u, 1.5)
-        @test Base.invokelatest(other.query, u) ≈ density(u, 2.5)
+        @test one.query(u) == two.query(u)
+        @test one.query(u) ≈ density(u, 1.5)
+        @test other.query(u) ≈ density(u, 2.5)
     end
 
     # What lowering itself names reaches the split nodes' types too: a selected
@@ -396,8 +402,8 @@ end
         d = log1p(exp(z[data.g[k]]) * data.w[k])
         lp += logpdf(Normal(d + cos(data.x[k]), exp(d) + exp(u[1])), data.y[k])
     end
-    @test Base.invokelatest(one.query, u) ≈ lp
-    @test Base.invokelatest(two.query, u) == Base.invokelatest(one.query, u)
+    @test one.query(u) ≈ lp
+    @test two.query(u) == one.query(u)
 end
 
 @testset "a submodel called twice keeps two sets of generated names" begin
@@ -432,7 +438,7 @@ end
         d = log1p(exp(b) * v[k]^2)
         expected += logpdf(Normal(d + cos(v[k]), exp(d) + 1.0), o[k])
     end
-    @test Base.invokelatest(query, u) ≈ expected
+    @test query(u) ≈ expected
 end
 
 # A model call (`model(; data) | (; y)`) lowers through `_lower_model`, not
@@ -552,7 +558,7 @@ end
     end
     @test typeof(builds[1].query) === typeof(builds[2].query)
     u = collect(range(-0.3, 0.4; length = builds[1].built.layout.total))
-    @test isequal(Base.invokelatest(builds[1].query, u), Base.invokelatest(builds[2].query, u))
+    @test isequal(builds[1].query(u), builds[2].query(u))
 end
 
 # The same through a law kernel every build shares, which calls a child kernel

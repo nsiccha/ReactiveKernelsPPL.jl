@@ -38,9 +38,7 @@ function PPL.point_estimate(source::Union{PPL.StructuralPlan,PPL._PlanSource},
         query = PPL.prepare_query_ad(prepare_ad, built, plan, weights, backend, u0;
             progress = __progress__)
         Treebars.@progress "optimize"
-        # Cross the generated program's world-age barrier before the solver
-        # makes any value-only calls.
-        solution = Base.invokelatest(_minimize, query, u0, solver, options, __progress__)
+        solution = _minimize(query, u0, solver, options, __progress__)
         estimate = PPL.constrain(layout, Optim.minimizer(solution), PPL._discrete_args(discrete)...)
         (; estimate, logobjective = -Optim.minimum(solution), solution)
     end

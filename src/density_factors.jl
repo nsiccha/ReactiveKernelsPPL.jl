@@ -346,8 +346,8 @@ function Base.iterate(c::DensityFactors, state = (1, 1))
     nothing
 end
 
-# Generating and evaluating the program read the model's own bindings, which
-# can be newer than the caller: in the latest world, as `build_kernel` does.
+# Construct the catalogue's graph in the same world as `build_kernel`.
+# Its source may name a binding the inspecting caller just installed.
 _density_factor_spec(plan, layout, sites) =
     Base.invokelatest(_density_factor_spec_latest, plan, layout, sites)
 
@@ -413,7 +413,7 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
     wanted = unique(vcat([s.total for s in sites],
         [s.plate for s in sites if s.plate !== nothing]))
     if !isempty(wanted)
-        prepared = Base.invokelatest(_prepare_cached, plan, spec; have = _query_have(plan),
+        prepared = _prepare_cached(plan, spec; have = _query_have(plan),
             want = Tuple(wanted), bound = binding)
         p = prepared.plan
         old = p.graph
@@ -679,10 +679,10 @@ function _density_selection_spec(built, plan, selection; locality, on_error, u0,
     elseif !isempty(plates)
         planner_spec = _density_structure_spec(c, plan, (), plates, false, locality,
             nothing, false)
-        planner = Base.invokelatest(_prepare_cached_partition, plan, planner_spec;
+        planner = _prepare_cached_partition(plan, planner_spec;
             have = (have..., _DENSITY_LABEL, _DENSITY_PLAN), want = _DENSITY_PARTITION,
             bound = (; bindings...), on_error)
-        plan_value = Base.invokelatest(planner, u0, true, nothing)
+        plan_value = planner(u0, true, nothing)
         # The final graph types its plan port: ordinary native AD sees the
         # exact prepared structure, and evaluation performs no membership scan.
         rowplan = typeof(plan_value)
@@ -708,7 +708,7 @@ function _density_kernel(c::DensityFactors, plan, spec, have, want, bound, on_er
     key = (objectid(spec), have, want, on_error, typeof(args))
     lock(c.structure_lock) do
         get!(c.kernels, key) do
-            kernel = Base.invokelatest(_prepare_cached, plan, spec; have, want, bound,
+            kernel = _prepare_cached(plan, spec; have, want, bound,
                 on_error, exemplars = args)
             (; kernel, planner = Ref{Any}(nothing))
         end
@@ -721,10 +721,10 @@ function _density_context(c::DensityFactors, shared, q, args::Tuple)
     q.plan_index === nothing && return q.context
     planner = lock(c.structure_lock) do
         shared.planner[] === nothing && (shared.planner[] =
-            Base.invokelatest(ReactiveKernels.partition_plan_kernel, shared.kernel))
+            ReactiveKernels.partition_plan_kernel(shared.kernel))
         shared.planner[]
     end
-    plan_value = Base.invokelatest(planner, args...)
+    plan_value = planner(args...)
     Base.setindex(q.context, plan_value, q.plan_index)
 end
 
@@ -734,7 +734,7 @@ function prepare_query(built, plan::StructuralPlan, selection::FactorSelection;
     plan = _factor_integer_plan(built, plan, selection.catalogue)
     exemplar = _factor_exemplar(selection.catalogue, u0)
     q = _density_selection_spec(built, plan, selection; locality, on_error, u0 = exemplar)
-    Base.invokelatest(_prepare_cached, plan, q.spec; have = q.have, want = q.want, bound = q.bound, on_error)
+    _prepare_cached(plan, q.spec; have = q.have, want = q.want, bound = q.bound, on_error)
 end
 
 # Support and row planning read exemplars, never retain or mutate a caller's
@@ -794,12 +794,12 @@ function factor_support(c::DensityFactors, factor::DensityFactor; u0 = nothing)
                 (plate_cell(c.spec, s.plate; index, name, locality = :error),
                     (c.have..., index), name)
             end
-            q = Base.invokelatest(_prepare_cached, c.plan, spec; have, want, bound = c.binding)
-            Base.invokelatest(ReactiveKernels.partition_footprint_kernel, q)
+            q = _prepare_cached(c.plan, spec; have, want, bound = c.binding)
+            ReactiveKernels.partition_footprint_kernel(q)
         end
     end
     args = retained_plate ? (exemplar, factor.entry - s.offset) : (exemplar,)
-    footprint = Base.invokelatest(kernel, args...).unconstrained
+    footprint = kernel(args...).unconstrained
     footprint === :whole ? collect(1:c.built.layout.total) : footprint
 end
 
@@ -869,7 +869,7 @@ function _prepare_factor_query_ad(prepare_operator, built, plan, selection, back
         program = _factor_query_program(built, plan, selection, backend, u0;
             on_error, locality, coordinates)
         Treebars.@progress "prepare its derivative"
-        prepared = Base.invokelatest(prepare_operator, program.kernel, backend,
+        prepared = prepare_operator(program.kernel, backend,
             Base.front(exemplars)..., program.args...; active = program.active,
             _progress_keyword(__progress__)...)
         _factor_query_ad(prepared, built.layout, program)
@@ -915,7 +915,7 @@ function _factor_query_program(built, plan, selection, backend, u0;
         return (; kernel = shared.kernel, args = (Base.front(point)..., context...),
             active = :_ppl_cell_active, selected, context, plan_index = q.plan_index)
     end
-    kernel = Base.invokelatest(_prepare_cached, plan, q.spec; have = q.have, want = q.want,
+    kernel = _prepare_cached(plan, q.spec; have = q.have, want = q.want,
         bound = q.bound, on_error)
     return (; kernel, args = (u0,), active = :unconstrained, selected = nothing)
 end
@@ -937,10 +937,6 @@ function _compact_factor_query_ad(prepared, layout, program)
     return FactorQueryAD(prepared, layout, program.selected, context)
 end
 
-# Mutable, as the other query types are (`SamplerQuery`): `Base.invokelatest`
-# passes each argument as a boxed reference, so an immutable query was copied to
-# the heap with its prepared operator on every call (9 KB and 12× the direct
-# call's time for a three-coordinate factor). A mutable query crosses uncopied.
 """
     FactorQueryAD
 
@@ -967,7 +963,7 @@ for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
         :ad_third, :ad_third!, :ad_gradient_hvp_and_third,
         :ad_gradient_hvp_and_third!)
     @eval ReactiveKernels.$verb(q::FactorQueryAD, args...) =
-        Base.invokelatest(_factor_ad_call, ReactiveKernels.$verb, q, args...)
+        _factor_ad_call(ReactiveKernels.$verb, q, args...)
 end
 function _factor_ad_call(verb::F, q::FactorQueryAD, args::Vararg{Any,N}) where {F,N}
     N >= 2 || throw(ArgumentError("a compact factor derivative takes base, active last"))

@@ -88,12 +88,11 @@ function Base.show(io::IO, f::WarmupFit)
         " chains, ", f.completion.n_samples, " draws)")
 end
 
-# The prepared graph may have been built in the same function as the fit.
-# Cross the world-age boundary once per chain, keeping its actual draw axis.
+# Vectorize once and keep each chain's actual draw axis.
 function _chain_values(finish, f::WarmupFit, query)
-    reader = Base.invokelatest(ReactiveKernels.vectorize, query; batched = :unconstrained)
+    reader = ReactiveKernels.vectorize(query; batched = :unconstrained)
     return map(f.results) do chain
-        batch = Base.invokelatest(reader, chain.posterior_position)
+        batch = reader(chain.posterior_position)
         (; chain.chain_index, values = finish(batch, chain.n_samples))
     end
 end

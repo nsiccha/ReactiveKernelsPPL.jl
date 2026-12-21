@@ -48,7 +48,7 @@ function _check_julia_shapes(bound::StructuralPlan)
     names = _collect_binders!(union(src.inputs, keys(env)), src.model)
     outer = _ShapeLookup(env, bound)
     try
-        Base.invokelatest(_shape_walk!, env, src.model.args, outer, src.mod, names)
+        _shape_walk!(env, src.model.args, outer, src.mod, names)
     catch e
         e isa _ShapeRefusal || rethrow()
         throw(ContractValidationError("[bind] " * e.msg))
@@ -1311,15 +1311,15 @@ function _shape_child_call(ex, cell::_ShapeCellLookup{_ShapeLookup})
     child = try
         lock(data.lock) do
             data.child_cache === nothing && (data.child_cache = ReactiveKernels.BindingCache())
-            Base.invokelatest(prepare, spec; bound, binding_cache = data.child_cache)
+            prepare(spec; bound, binding_cache = data.child_cache)
         end
     catch e
         e isa ReactiveKernels.PlanningError || rethrow()
         # If this cut cannot be prepared, still check the author's call
         # with its original arguments and ordinary Julia diagnostics.
-        return Some(Base.invokelatest(spec, values...))
+        return Some(spec(values...))
     end
-    return Some(Base.invokelatest(child, live...))
+    return Some(child(live...))
 end
 
 function _shape_eval_resolved(resolved, syms, st, line, lookup,

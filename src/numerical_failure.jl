@@ -230,8 +230,9 @@ function _numerical_failure_possible(@nospecialize(kernels...))
     return witness !== nothing
 end
 
-# In the latest world: a build defines the closures and globals its program
-# reads just before it is prepared, often within the caller's own function.
+# Inspect bindings in the same world as the method table and the scan's
+# cache keys. A caller can install a helper or add a method during a scan's
+# lifetime (see test_sampler_numerical_failure.jl).
 _numerical_failure_witness(@nospecialize(kernels...)) =
     Base.invokelatest(_latest_failure_witness, kernels...)
 
