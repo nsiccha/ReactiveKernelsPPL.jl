@@ -852,17 +852,20 @@ end
 """
     lkj_chol_constrain(u, K) -> Matrix
 
-Host-side LKJ Cholesky-factor transform: Stan's partial-correlation
-C-vine (user direction — follow Stan where possible; the
-hyperspherical form survives as `lkj_chol_constrain_hyperspherical`).
+Compute the lower LKJ Cholesky factor using Stan's partial-correlation
+C-vine. The hyperspherical form is available as
+`lkj_chol_constrain_hyperspherical`.
 Packed column-block order `for j in 2:K, i in 1:(j-1)` (Stan's
 unconstrained order): `z[i,j] = tanh(u)`, upper factor
 `w[i,j] = z[i,j]*d[i-1,j]` and `w[j,j] = d[j-1,j]`, where the running
 product is accumulated as `logd[i,j] = logd[i-1,j] - logcosh(u[i,j])`,
 starting at zero, with `d = exp(logd)` and `L = w'`. This preserves row
-remainders even when `tanh(u)` rounds to ±1. The in-graph twins carry the
-identical left-associated sum, so host and graph agree bit-for-bit.
-K=1 constrains `[]` to `[1.0]`.
+remainders even when `tanh(u)` rounds to ±1. The native graph uses the
+same left-associated sum. For K=1, `Float64[]` gives `[1.0;;]`.
+
+Inside a ReactiveKernels kernel, `jax_source` translates the same call on
+a dense vector of `K * (K - 1) ÷ 2` partials. For example, use
+`lkj_chol_constrain(u, length(channels))` to take K from an input shape.
 """
 function lkj_chol_constrain(u::AbstractVector{<:Real}, K::Int)
     K >= 1 || throw(ContractValidationError(

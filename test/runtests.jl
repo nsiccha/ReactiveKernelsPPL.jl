@@ -21,6 +21,7 @@ const _PPL_TEST_FILES = (
     "test_cell_dirichlet.jl",
     "test_cell_lkj.jl",
     "test_jax_cell_lkj.jl",
+    "test_jax_lkj_chol_constrain.jl",
     "test_cell_lkj_slices.jl",
     "test_data_definition_cuts.jl",
     "test_alias_runtime_inputs.jl",

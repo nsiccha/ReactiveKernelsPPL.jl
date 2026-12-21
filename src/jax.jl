@@ -1841,14 +1841,57 @@ ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "j
 # factor entries, keeping the prior and Jacobian in log space even when a
 # representable coordinate's factor diagonal underflows. The triangular
 # coordinates come from the shape; one cumulative sum handles every row.
-const _JAX_LKJ_ROWS = """
+function _jax_lkj_rows(ctx)
+    RK = ReactiveKernels
+    logcosh = RK._jax_helper!(ctx, "_rk_logcosh", RK._JAX_PRELUDE["_rk_logcosh"])
+    scatter = ctx.host === nothing ? "grid = grid.at[row, col].set(u)" : "grid[row, col] = u"
+    RK._jax_helper!(ctx, "_ppl_lkj_rows", """
 def _ppl_lkj_rows(u, K):
     row, col = np.tril_indices(K, -1)
-    grid = jnp.zeros((K, K - 1), dtype=u.dtype).at[row, col].set(u)
+    grid = jnp.zeros((K, K - 1), dtype=u.dtype)
+    $scatter
     remainders = jnp.cumsum(jnp.concatenate([jnp.zeros((K, 1), dtype=u.dtype),
-                                             -_rk_logcosh(grid)], axis=1), axis=1)
+                                             -$logcosh(grid)], axis=1), axis=1)
     return remainders[:, -1], jnp.pad(jnp.exp(remainders[:, :-1]) * jnp.tanh(grid), ((0, 0), (0, 1)))
-"""
+""")
+end
+
+# A compact vector determines the matrix shape even when the caller passes
+# K as a traced integer. Check the caller's K through RK so conditional calls
+# keep their guards. Unlike a model, this call needs both row results at once.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::typeof(lkj_chol_constrain), args::Vector{ReactiveKernels._PyVal})
+    RK = ReactiveKernels
+    length(args) == 2 && isempty(args[1].extent) &&
+        args[1].T isa Type && args[1].T <: AbstractVector{<:Real} && args[2].T === Int ||
+        return RK._jax_traceable_or_lowered(ctx, f, args)
+    u, K = args
+    u = RK._jax_bind!(ctx, :partials, u)
+    n = RK._jax_call(ctx, length, [u])
+    dim = RK._jax_helper!(ctx, "_ppl_lkj_dim", """
+def _ppl_lkj_dim(n):
+    from math import isqrt
+    return (1 + isqrt(1 + 8 * n)) // 2
+""")
+    width = RK._jax_bind!(ctx, :width, RK._PyVal(dim * "(" * n.code * ")", Int, true))
+    k = width.code
+    valid = RK._PyVal("((" * k * " == " * RK._py_atom(K.code) * ") & (" *
+        k * " * (" * k * " - 1) // 2 == " * n.code * "))", Bool, K.static)
+    msg = RK._PyVal(repr("LKJ margin count must be positive and match the packed length"),
+                    ContractValidationError)
+    RK._jax_call(ctx, RK._runtime_check, [valid, msg])
+    rows = _jax_lkj_rows(ctx)
+    dtype = ctx.host === nothing ? RK._jax_dtype(Float64) : RK._host_dtype(Float64)
+    factor = RK._jax_helper!(ctx, "_ppl_lkj_chol_constrain", """
+def _ppl_lkj_chol_constrain(u, K):
+    # An untaken branch may be traced with a non-triangular input. Only
+    # scatter complete rows. The length check guards every active call.
+    u = jnp.asarray(u, dtype=$dtype)[:K * (K - 1) // 2]
+    diagonal, lower = $rows(u, K)
+    return lower + jnp.diag(jnp.exp(diagonal))
+""")
+    RK._PyVal(factor * "(" * u.code * ", " * k * ")", Matrix{Float64})
+end
 
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         f::Union{typeof(_ppl_lkj_lower),typeof(_ppl_lkj_upper),typeof(_ppl_lkj_logdiagonal)},
@@ -1856,8 +1899,7 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     K = args[end - 1]
     (ctx.host !== nothing || !K.static) &&
         return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
-    ReactiveKernels._jax_helper!(ctx, "_rk_logcosh", ReactiveKernels._JAX_PRELUDE["_rk_logcosh"])
-    rows = ReactiveKernels._jax_helper!(ctx, "_ppl_lkj_rows", _JAX_LKJ_ROWS)
+    rows = _jax_lkj_rows(ctx)
     if f === _ppl_lkj_logdiagonal
         expr = rows * "(" * args[1].code * ", " * K.code * ")[0]"
         return ReactiveKernels._PyVal(expr, Vector{Float64})
