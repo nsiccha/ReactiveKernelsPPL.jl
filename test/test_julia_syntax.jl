@@ -364,6 +364,7 @@ end
     @test ReactiveKernelsPPL._julia_surface_forms(:(@. -x)) == :(.-x)
     for (form, dotted) in (
             (:(w .* exp.((-).(eta))), :(w .* exp.(.-eta))),
+            (:(exp.(-sin.(eta))), :(exp.(.-sin.(eta)))),
             (:((-).(expm1.((-).(exp.(eta))))), :(.-expm1.(.-exp.(eta)))),
             (:((+).(exp.(eta), v, z)), :(exp.(eta) .+ v .+ z)),
             (:((/).(eta, (+).(1.0, exp.(eta)))), :(eta ./ (1.0 .+ exp.(eta)))),
@@ -420,7 +421,8 @@ end
     # Inf * 0 = NaN there (BRM snag `saturated-expone-1cd0597f`).
     data = (; n = 2, idx = [1, 2], baseline = [-10.0, 0.0], y = [0.0, 0.4], noise = [0.05, 0.2])
     for negated in (:((-).(exp.(shift .+ baseline .+ field[idx]))),
-                    :(.-exp.(shift .+ baseline .+ field[idx]))), named in (false, true)
+                    :(.-exp.(shift .+ baseline .+ field[idx])),
+                    :(-exp.(shift .+ baseline .+ field[idx]))), named in (false, true)
         ast = Expr(:block, :(shift ~ Normal(0, 1)), :(field[1:n] .~ Normal.(0, 1)),
             (named ? (:(prediction = exp.($negated)), :(y .~ Normal.(prediction, noise))) :
                 (:(y .~ Normal.(exp.($negated), noise)),))...)
@@ -814,29 +816,22 @@ end
     end
 end
 
-@testset "a refusal names Julia's spelling in a law" begin
+@testset "ranges, matrix slices and loop bounds in a law" begin
     refusal(ast) = try
         bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
         nothing
     catch e
         sprint(showerror, e)
     end
-    # refused: valid Julia that RKPPL does not lower in this place; the
-    # message names the spelling that does (0qvzfus).
-    message = refusal(quote y .~ Normal.(1:3, s) end)
-    @test message !== nothing && occursin("r = 1:3", message)
-    # A slice of data, in a definition or in the law: the message names
-    # binding it as data, which has Julia's value.
-    for ast in (quote loc = M[1, :]; y .~ Normal.(loc, s) end, quote y .~ Normal.(M[1, :], s) end)
-        message = refusal(ast)
-        @test message !== nothing && occursin("r = M[1, :]` in the data", message)
+    for (ast, loc) in (
+            (quote y .~ Normal.(1:3, s) end, 1:3),
+            (quote loc = M[1, :]; y .~ Normal.(loc, s) end, DATA.M[1, :]),
+            (quote y .~ Normal.(M[1, :], s) end, DATA.M[1, :]))
+        bound = bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)
+        built = build_kernel(bound)
+        @test prepare_query(built, bound, :likelihood)(Float64[]) ≈
+            sum(nl.(DATA.y, loc, DATA.s))
     end
-    data = merge(DATA, (; r = DATA.M[1, :]))
-    bound = bind_data(lower_rkppl(quote y .~ Normal.(r, s) end, data;
-        conditioned = (:y,), mod = @__MODULE__), data)
-    built = build_kernel(bound)
-    @test prepare_query(built, bound, :likelihood)(Float64[]) ≈
-        sum(nl.(DATA.y, DATA.M[1, :], DATA.s))
     # A top-level scan's bound expression is Julia's value of it before the
     # loop, as a named length is (test_scan_bound_expressions.jl).
     message = refusal(quote

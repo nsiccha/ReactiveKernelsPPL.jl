@@ -312,3 +312,52 @@ _lr_matrix_oracle(sel) = (nt, d) ->
         @test occursin("2:5", sprint(showerror, err))
     end
 end
+
+@testset "matrix slices and ranges in law arguments" begin
+    inline(read) = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .+ $read, 1.0)
+    end
+    named(read) = Expr(:block, :(r = $read), inline(:r).args...)
+    M = reshape(sin.(1:70), 10, 7)
+    data = (; M, n = 7, y = cos.(1:7))
+    for (read, r) in ((:(M[4:10, 1]), M[4:10, 1]), (:(M[1, :]), M[1, :]),
+            (:(M[4:end, end - 1]), M[4:end, end - 1]),
+            (:(M[end, end:-1:1]), M[end, end:-1:1]),
+            (:(1:7), 1:7), (:(1:n), 1:7), (:(7:-1:1), 7:-1:1))
+        m = _lr_check(inline(read), named(read), (nt, d) ->
+            logpdf(Normal(), nt.a) + sum(logpdf.(Normal.(nt.a .+ r, 1), d.y)); data)
+        @test any(==(r), values(m.plan.columns))
+    end
+    for (read, r) in ((:(M[2:4, :]), M[2:4, :]), (:(M[1, 1:0]), M[1, 1:0]))
+        y = zero(r)
+        m = _lr_build(inline(read), (; M, y))
+        @test _lr_value(m, :likelihood, [0.2]) ≈
+            sum(logpdf.(Normal.(0.2 .+ r, 1), y))
+    end
+    for read in (:(M[4:9, 1]), :(M[5:11, 1]), :(M[1, 2:8]), :(M[0, :]), :(1:6))
+        # Julia bounds and assignment broadcast checks apply at binding.
+        plan = lower_rkppl(inline(read), keys(data); conditioned = (:y,))
+        @test_throws ContractValidationError bind_data(plan, data)
+    end
+    for form in (inline, named)
+        body = form(:(firstrow ? M[1, :] : M[20, :]))
+        m = _lr_build(body, (; data..., firstrow = true))
+        @test _lr_value(m, :likelihood, [0.2]) ≈
+            sum(logpdf.(Normal.(0.2 .+ M[1, :], 1), data.y))
+        @test_throws ContractValidationError bind_data(m.plan, (; data..., firstrow = false))
+    end
+    for read in (:(M[1, :]), :(1:n))
+        programs = map((3, 21)) do n
+            m = _lr_build(inline(read), (; M = ones(2, n), n, y = zeros(n)))
+            @test _lr_value(m, :likelihood, [0.2]) ≈
+                sum(logpdf.(Normal.(0.2 .+ (read == :(1:n) ? (1:n) : ones(n)), 1), zeros(n)))
+            absent = bind_data(m.plan, (; M = ones(2, n), n))
+            @test predictive_targets(m.built, absent).y.dims == (n,)
+            @test prepare_query(m.built, absent, :observations)([0.2]).y.location ≈
+                0.2 .+ (read == :(1:n) ? (1:n) : ones(n))
+            m.built.program
+        end
+        @test allequal(programs)
+    end
+end

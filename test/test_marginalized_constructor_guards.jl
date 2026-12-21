@@ -37,6 +37,7 @@ end
 
 @testset "marginalized constructors check results, including array reductions" begin
     programs = Any[]
+    shared = nothing
     for n in (1, 2, 7)
         weights = [0.1, 0.2]
         a, sd, noise, shift = sum(weights), 0.4, 0.6, 0.25
@@ -44,6 +45,8 @@ end
         plan = marginalize(MODEL(; T=n, weights, sd, noise), :x) | (; y)
         built = build_kernel(plan)
         push!(programs, built.program)
+        @test any(r -> r.kind === :scan, recipe_inventory(built.spec))
+        isnothing(shared) && (shared = built)
         mean, derivative = zeros(n), zeros(n)
         covariance = zeros(n, n)
         mean[1], covariance[1, 1] = a, 1
@@ -57,18 +60,16 @@ end
         end
         S = Symmetric(covariance + noise^2 * I)
         expected = logpdf(Normal(), shift) + logpdf(MvNormal(mean, S), y)
-        sampler = prepare_sampler(built, plan, [shift];
+        # Exercise a single build across the seed boundary in addition to
+        # comparing the programs emitted independently at each length.
+        sampler = prepare_sampler(shared, plan, [shift];
             backend=DI.AutoEnzyme(; mode=Enzyme.Reverse))
         value, gradient = sampler_value_and_gradient!(sampler, [0.0], [shift])
         @test value ≈ expected rtol=1e-10
         @test only(gradient) ≈ -shift + dot(derivative, S \ (y - mean)) rtol=1e-9
         @test weights == [0.1, 0.2]
     end
-    @test programs[2] == programs[3]
-    # Existing seed-only emission removes the scan when T equals the seed
-    # count (_scan_reconstruction_statements). Keep that source-reuse gap
-    # visible; growing a live transition must retain exactly one program.
-    @test_broken programs[1] == programs[2]
+    @test allequal(programs)
 end
 
 @testset "marginalization does not erase numerical constructor guards" begin

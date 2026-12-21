@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.115
+
+A response can be defined by a literal. For example, `t = 2.0` followed
+by `t .~ Normal.(a, s)` scores one observation. A law can use a range
+such as `1:n` or a slice of a data matrix such as `M[1, :]` or
+`M[4:end, 1]` directly in its arguments.
+
+In a `@plate`, `y[rows[s]] ~ Normal(mu[s], sd)` can select a scalar from
+a flat response vector. A vector of positions can select a joint event
+for `MvNormal`. Each selection keeps its order and repeated positions.
+A cell can observe a value computed from its local variables, a row
+output or a multivariate row draw. A scalar prior can read a cell local
+or an indexed output such as `m[i] = a * sum(X[i, :])`.
+
+For numeric vectors, `exp.(-exp.(eta))` now has the same finite Enzyme
+Reverse gradient as `exp.(.-exp.(eta))` when the inner exponential
+overflows. This works inline and in a named definition.
+
+One build of a marginalized linear Gaussian `@scan` serves both seed-only
+and longer series with a runtime length. A seed-only series evaluates no
+transition.
+
 ## 0.2.114
 
 Build, prepare and call queries, samplers and derivative operators directly
