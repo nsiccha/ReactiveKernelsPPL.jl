@@ -33,6 +33,10 @@ function exercise(kind, n)
     original = deepcopy(data)
     bound = bind_data(lower_rkppl(model, data; mod, conditioned=(:y,)), data)
     built = build_kernel(bound)
+    return Base.invokelatest(exercise_queries, kind, n, data, original, bound, built)
+end
+
+function exercise_queries(kind, n, data, original, bound, built)
     names = coordinate_names(built.layout)
     shared = findall(name -> startswith(string(name), "a."), names)
     locals = findall(name -> startswith(string(name), "z."), names)
@@ -40,9 +44,6 @@ function exercise(kind, n)
     u[shared] = [0.2, -0.4]
     u[locals] = [-0.1, 0.3]
 
-    # Stay in this function's entry world after creating the helper methods.
-    # Each public constructor must cover its own preparation-time calls;
-    # wrapping this exercise in invokelatest would conceal that boundary.
     q = if kind === :cell
         prepare_cell_query(built, bound, :y;
             partitioned=:z, u0=u, locality=:error)

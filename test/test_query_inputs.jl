@@ -8,9 +8,7 @@ import Distributions
 # Everything a binding computes from `x` is evaluated again per call; what a
 # call cannot check or reproduce is refused, naming why.
 
-_qi(q, args...) = Base.invokelatest(q, args...)
-_rebound(built, plan, want, u) =
-    Base.invokelatest(Base.invokelatest(prepare_query, built, plan, want), u)
+_rebound(built, plan, want, u) = prepare_query(built, plan, want)(u)
 
 # A design: the model's inputs are bound and its response `y` is conditioned
 # on without a value, so the sites `y` reads are parameters, as in a fit. A
@@ -61,8 +59,8 @@ end
     for _ in 1:5
         xx = rand(n)
         expected = _rebound(built, _design(QI_SCAN; n, x = xx), (:background,), u)
-        @test _qi(q, u, xx) == expected
-        @test _qi(both, u, xx) ==
+        @test q(u, xx) == expected
+        @test both(u, xx) ==
             _rebound(built, _design(QI_SCAN; n, x = xx), (:background, :state), u)
     end
     @test occursin("q(u, x)", sprint(show, q))
@@ -88,10 +86,10 @@ end
         built = build_kernel(design)
         u = [0.25]
         q = prepare_query(built, design, (:background,); inputs = (:x,))
-        @test _qi(q, u, x1) == _rebound(built, _design(model; x = x1), (:background,), u)
-        @test _qi(q, u, x1) == 0.25 .+ 2 .* x1
+        @test q(u, x1) == _rebound(built, _design(model; x = x1), (:background,), u)
+        @test q(u, x1) == 0.25 .+ 2 .* x1
         # The binding's own values reproduce the bound query.
-        @test _qi(q, u, x0) == _rebound(built, design, (:background,), u)
+        @test q(u, x0) == _rebound(built, design, (:background,), u)
     end
 end
 
@@ -107,10 +105,10 @@ end
     built = build_kernel(design)
     u = [-0.5]
     q = prepare_query(built, design, (:background,); inputs = (:s, :x))
-    @test _qi(q, u, 3.0, x1) ==
+    @test q(u, 3.0, x1) ==
         _rebound(built, _design(QI_SCALAR; x = x1, s = 3.0), (:background,), u)
     qs = prepare_query(built, design, (:background,); inputs = (:s,))
-    @test _qi(qs, u, 3.0) == -0.5 .+ 3.0 .* x0
+    @test qs(u, 3.0) == -0.5 .+ 3.0 .* x0
 end
 
 @testset "presets take runtime inputs; observations stay bound" begin
@@ -122,15 +120,15 @@ end
     observed(xx) = QI_DEFINED(; x = xx) | (; y = yv)
     for preset in (:likelihood, :pointwise, :observations, :sampler)
         q = prepare_query(built, design, preset; inputs = (:x,))
-        @test _qi(q, u, x1) == _rebound(built, observed(x1), preset, u)
+        @test q(u, x1) == _rebound(built, observed(x1), preset, u)
     end
     # The likelihood observes the bound `y` at the call's `x`.
     q = prepare_query(built, design, :likelihood; inputs = (:x,))
-    @test _qi(q, u, x1) ≈
+    @test q(u, x1) ≈
         sum(Distributions.logpdf.(Distributions.Normal.(0.75 .+ 2 .* x1, 1.0), yv))
     # Exemplars of the parameter vector cover the inputs from the binding.
     q = prepare_query(built, design, :likelihood; inputs = (:x,), exemplars = (u,))
-    @test _qi(q, u, x1) == _rebound(built, observed(x1), :likelihood, u)
+    @test q(u, x1) == _rebound(built, observed(x1), :likelihood, u)
 end
 
 const QI_MATRIX = @rkppl begin
@@ -146,8 +144,8 @@ end
     built = build_kernel(design)
     u = [0.2, -0.3]
     q = prepare_query(built, design, (:mu,); inputs = (:x,))
-    @test _qi(q, u, x1) == _rebound(built, _design(QI_MATRIX; x = x1), (:mu,), u)
-    @test _qi(q, u, x1) ≈ 0.2 .- 0.3 .* x1
+    @test q(u, x1) == _rebound(built, _design(QI_MATRIX; x = x1), (:mu,), u)
+    @test q(u, x1) ≈ 0.2 .- 0.3 .* x1
 end
 
 const QI_COUNTED = @rkppl begin
@@ -164,14 +162,14 @@ end
     u = [0.0]
     q = prepare_query(built, design, (:background,); inputs = (:x,))
     # Floating-point values may change ...
-    @test _qi(q, u, [0.2, 0.8, 0.3]) == 1 .* [0.2, 0.8, 0.3]
+    @test q(u, [0.2, 0.8, 0.3]) == 1 .* [0.2, 0.8, 0.3]
     # ... but an integer binding computes from them may not: it may index,
     # count or size the program the preparation holds.
-    @test _mismatch(() -> _qi(q, u, [0.9, 0.8, 0.3]), "`k`")
+    @test _mismatch(() -> q(u, [0.9, 0.8, 0.3]), "`k`")
     # The program and its extents are the binding's: type and size stay.
-    @test _mismatch(() -> _qi(q, u, [0.1, 0.2]), "size")
-    @test _mismatch(() -> _qi(q, u, Float32[0.1, 0.2, 0.3]), "type")
-    @test _mismatch(() -> _qi(q, u), "1 runtime input")
+    @test _mismatch(() -> q(u, [0.1, 0.2]), "size")
+    @test _mismatch(() -> q(u, Float32[0.1, 0.2, 0.3]), "type")
+    @test _mismatch(() -> q(u), "1 runtime input")
 end
 
 const QI_FACTOR = @rkppl begin
@@ -217,7 +215,7 @@ end
     # A value pinned in the call is data, not an observation.
     pinned = QI_PINNED(; x = x0, y = rand(5)) | (; seen = 0.5)
     qp = prepare_query(build_kernel(pinned), pinned, (:background,); inputs = (:y,))
-    @test _qi(qp, [0.0], rand(5)) == 2 .* x0
+    @test qp([0.0], rand(5)) == 2 .* x0
     # Integer data index, count and size the program; binding checks them.
     scan = _design(QI_SCAN; n = 4, x = rand(4))
     @test _refused(() -> prepare_query(build_kernel(scan), scan, (:background,);
@@ -227,7 +225,24 @@ end
     @test _refused(() -> prepare_query(build_kernel(factor), factor, (:mu,);
         inputs = (:g,)), "level codes")
     q = prepare_query(build_kernel(factor), factor, (:mu,); inputs = (:x,))
-    @test length(_qi(q, zeros(2), [1.0, 2.0, 3.0])) == 3
+    @test length(q(zeros(2), [1.0, 2.0, 3.0])) == 3
+end
+
+# A new method installed after binding must not leak into the running
+# caller's check of the binding, or into the per-call evaluation of w.
+function _changed_input_helper()
+    x = [0.1, 0.2]
+    plan = _design(QI_DEFINED; x)
+    built = build_kernel(plan)
+    @eval dbl(v::Vector{Float64}) = 3 .* v
+    q = prepare_query(built, plan, (:background,); inputs = (:x,))
+    xx = reverse(x)
+    @test q([0.25], xx) == 0.25 .+ 2 .* xx
+    @test Base.invokelatest(dbl, xx) == 3 .* xx
+end
+
+@testset "runtime inputs use the preparing caller's methods" begin
+    _changed_input_helper()
 end
 
 end # module

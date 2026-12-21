@@ -17,8 +17,7 @@ _float64_point_sum(u::AbstractVector{Float64}) = sum(u)
 _backend_number_type(::ReactiveKernels.DifferentiationInterface.AutoEnzyme) = nothing
 function _backend_number_type(backend)
     try
-        Base.invokelatest(ReactiveKernels.DifferentiationInterface.gradient,
-            _float64_point_sum, backend, [1.0])
+        ReactiveKernels.DifferentiationInterface.gradient(_float64_point_sum, backend, [1.0])
     catch err
         err isa InterruptException && rethrow()
         if err isa MethodError && err.f === _float64_point_sum

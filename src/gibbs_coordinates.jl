@@ -295,12 +295,12 @@ ReactiveKernels.code_expr(p::_PlannedBlockKernel) = ReactiveKernels.code_expr(p.
 # value), the element's index and the plan. A plan holds no value of the
 # coordinates, so the exemplar point serves every element.
 function _planned_block_kernel(kernel, span, exemplars)
-    prepared = ReactiveKernels._kernel_latest_prepared(kernel)
-    planner = Base.invokelatest(ReactiveKernels.partition_plan_kernel, prepared)
+    planner = ReactiveKernels.partition_plan_kernel(kernel)
     pool = ReactiveKernels._PartitionPlanPool()
     leading = Base.front(Base.front(exemplars))
-    plans = Any[ReactiveKernels._intern_partition_plan(pool, Base.invokelatest(planner,
-        leading..., first(span) + j - 1, last(exemplars), j, nothing)) for j in eachindex(span)]
+    plans = Any[ReactiveKernels._intern_partition_plan(pool,
+        planner(leading..., first(span) + j - 1, last(exemplars), j, nothing))
+        for j in eachindex(span)]
     types = unique!(DataType[typeof(plan) for plan in plans])
     length(types) == 1 || throw(ArgumentError(
         "coordinate conditional: the partition plans have several types: $(join(types, ", "))"))
@@ -353,7 +353,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         "coordinate conditional position has the wrong dimension"))
 
     sites = _DensitySite[]
-    def = Base.invokelatest(_density_kernel_expr, plan, layout, sites)
+    def = _density_kernel_expr(plan, layout, sites)
     statements = Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return]
     terms = Any[]
     for name in (:prior, :likelihood, :log_jacobian)
@@ -400,13 +400,13 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
         (isempty(readers.ranges) ? () : (:(_ppl_cg_measured = $measured),))...,
         :(return posterior))))
     _register_packed_check!(whole_spec, layout)
-    whole(want) = Base.invokelatest(_prepare_cached, plan, whole_spec;
+    whole(want) = _prepare_cached(plan, whole_spec;
         have=_query_have(plan), want, bound, exemplars=(u,), on_error)
 
     blocks = NamedTuple[]
     spans = UnitRange{Int}[]
     if readers.recognized && !isempty(readers.ranges)
-        values = Base.invokelatest(whole(:_ppl_cg_measured), u)
+        values = whole(:_ppl_cg_measured)(u)
         r = 2length(readers.ranges)
         spans = UnitRange{Int}[Int(values[2i - 1]):Int(values[2i]) for i in eachindex(readers.ranges)]
         plate_length = Dict(first(how) => Int(values[r + c]) for (c, how) in enumerate(candidates))
@@ -459,7 +459,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
     _register_packed_check!(spec, layout)
     have = (_query_have(plan)..., ports..., :_ppl_cg_index, :_ppl_cg_previous)
     exemplars = (u, (Float64[] for _ in nodes)..., 1, 0.0)
-    cut(want) = Base.invokelatest(_prepare_cached, plan, spec;
+    cut(want) = _prepare_cached(plan, spec;
         have, want, bound, exemplars, on_error)
     conditional = cut(:_ppl_cg_density)
     # A program without such a product has nothing to cache or to bring along.
@@ -518,7 +518,7 @@ function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::Abstrac
                     index, name=last(names), locality=:error, plan=only(planned))
             end
             indexed = isempty(names) ? () : (index,)
-            kernel = Base.invokelatest(_prepare_cached, plan, cellspec;
+            kernel = _prepare_cached(plan, cellspec;
                 have=(have..., indexed..., planned...), want=(block.partial, names...),
                 bound, exemplars=(exemplars..., (1 for _ in indexed)...,
                     (nothing for _ in planned)...), on_error)

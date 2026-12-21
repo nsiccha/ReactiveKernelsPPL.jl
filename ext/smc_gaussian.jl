@@ -46,7 +46,7 @@ function _compact_reference(backend, dimension, reference::SMCReference{<:Compac
     r = SMCReference(reference.location, reference.scale)
     kernel = prepare(_compact_normal_reference; want=:density)
     arguments = (r.location, r.scale.diagonal, r.scale.vectors, r.scale.values)
-    ad = Base.invokelatest(PPL._prepare_sampler_ad, kernel, backend, copy(r.location), arguments...; active=:u)
+    ad = PPL._prepare_sampler_ad(kernel, backend, copy(r.location), arguments...; active=:u)
     ReferenceTarget(r, kernel, ad, arguments, _reference_sd(r.scale))
 end
 

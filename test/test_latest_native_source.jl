@@ -13,9 +13,8 @@ using Test
 _sources_world_free(kernel) = all(f -> !(f isa ReactiveKernels._KernelSource) ||
                                        f.native === nothing, kernel.callables)
 
-# The GLM rule and half-prior helpers are created when their package loads.
-# A model created later may be called from an older world, so check both the
-# public latest-world sampler and raw queries with their documented barrier.
+# Only model objects are new. All helper methods were defined at package
+# load, so the sampler and raw queries can both run in the caller's world.
 function _latest_source_fresh_model()
     mod = Module(gensym(:LatestSource))
     Core.eval(mod, :(using ReactiveKernelsPPL, Distributions))
@@ -53,7 +52,7 @@ function _latest_source_fresh_model()
     raw = prepare_query(built, plan, :sampler)
     q = prepare_sampler(built, plan, u;
         backend = AutoEnzyme(; mode = Enzyme.Reverse))
-    value = Base.invokelatest(raw, u)
+    value = raw(u)
     @test q(u) ≈ value
     likelihood = Base.invokelatest(prepare_query(built, plan, :likelihood), u)
     @test likelihood isa Float64
@@ -69,18 +68,13 @@ function _latest_source_fresh_model()
     for i in eachindex(u)
         step = zeros(length(u))
         step[i] = h
-        finite = (Base.invokelatest(raw, u .+ step) -
-                  Base.invokelatest(raw, u .- step)) / (2h)
+        finite = (raw(u .+ step) -
+                  raw(u .- step)) / (2h)
         @test gradient[i] ≈ finite rtol = 1e-5 atol = 1e-6
     end
 
-    # The public sampler promises a latest-world entry, including operations
-    # inlined into a source body under the Normal observation plate. A bare
-    # raw query still uses its documented invokelatest call boundary. Those
-    # operations' sources run in the generated body itself (ReactiveKernels'
-    # inline statement) or through their compiled companions, so no source
-    # in the table depends on the caller's world; the sampler's entry is the
-    # latest-world boundary, checked below.
+    # Inlined operations under the Normal plate and their compiled
+    # companions must also be callable in the original world.
     nested = Core.eval(mod, :nested_endpoint)
     nested_plan = nested(; sigma = [1.0, 1.3, 0.7]) | (; y = [0.2, -0.3, 0.4])
     nested_built = build_kernel(nested_plan)
@@ -89,21 +83,19 @@ function _latest_source_fresh_model()
     @test _sources_world_free(nested_raw)
     nested_q = prepare_sampler(nested_built, nested_plan, nested_u;
         backend = AutoEnzyme(; mode = Enzyme.Reverse))
-    @test Base.invokelatest(nested_raw, nested_u) ≈ nested_q(nested_u)
+    @test nested_raw(nested_u) ≈ nested_q(nested_u)
     nested_g = similar(nested_u)
     nested_value, _ = sampler_value_and_gradient!(nested_q, nested_g, nested_u)
-    @test nested_value ≈ Base.invokelatest(nested_raw, nested_u)
+    @test nested_value ≈ nested_raw(nested_u)
     for i in eachindex(nested_u)
         step = zeros(length(nested_u))
         step[i] = 1e-5
-        finite = (Base.invokelatest(nested_raw, nested_u .+ step) -
-                  Base.invokelatest(nested_raw, nested_u .- step)) / 2e-5
+        finite = (nested_raw(nested_u .+ step) -
+                  nested_raw(nested_u .- step)) / 2e-5
         @test nested_g[i] ≈ finite rtol = 1e-5 atol = 1e-6
     end
 
-    # Cutting an endpoint's retained arm graph must preserve the same caller
-    # guarantee as its original inline body. Exercise the public barrier from
-    # this older world after preparation caches the data-only log-gamma terms.
+    # Check the retained arm after caching the data-only log-gamma terms.
     # Select ordinary reverse explicitly: the baseline's default batched
     # forward path hits an Enzyme LLVM duplicate-name error for this model.
     guarded = Core.eval(mod, :guarded_endpoint)
@@ -113,15 +105,15 @@ function _latest_source_fresh_model()
     guarded_raw = prepare_query(guarded_built, guarded_plan, :sampler)
     guarded_q = prepare_sampler(guarded_built, guarded_plan, guarded_u;
         backend = AutoEnzyme(; mode = Enzyme.Reverse), native_forward_batch = false)
-    @test guarded_q(guarded_u) ≈ Base.invokelatest(guarded_raw, guarded_u)
+    @test guarded_q(guarded_u) ≈ guarded_raw(guarded_u)
     guarded_g = similar(guarded_u)
     guarded_value, _ = sampler_value_and_gradient!(guarded_q, guarded_g, guarded_u)
-    @test guarded_value ≈ Base.invokelatest(guarded_raw, guarded_u)
+    @test guarded_value ≈ guarded_raw(guarded_u)
     for i in eachindex(guarded_u)
         step = zeros(length(guarded_u))
         step[i] = 1e-5
-        finite = (Base.invokelatest(guarded_raw, guarded_u .+ step) -
-                  Base.invokelatest(guarded_raw, guarded_u .- step)) / 2e-5
+        finite = (guarded_raw(guarded_u .+ step) -
+                  guarded_raw(guarded_u .- step)) / 2e-5
         @test guarded_g[i] ≈ finite rtol = 1e-5 atol = 1e-6
     end
     nothing

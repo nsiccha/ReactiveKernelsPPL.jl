@@ -112,8 +112,8 @@ function _prepare_shared_compact_ad(prepare_operator, built, plan, observations,
     point = (base0, active0, slots, 1, _cell_shared_values(shared)...)
     kernel = if parts === nothing
         have = _compact_overlay!(spec, plan)
-        Base.invokelatest(_prepare_cached, plan, spec; have, want, bound = _query_bound(plan), on_error,
-                          exemplars = point)
+        _prepare_cached(plan, spec; have, want, bound = _query_bound(plan), on_error,
+            exemplars = point)
     else
         # A selection holds only local coordinates. A prefix reading every shared
         # coordinate leaves the residual only those, and rows are plain slots.
@@ -121,10 +121,9 @@ function _prepare_shared_compact_ad(prepare_operator, built, plan, observations,
         # for a local partition.
         whole_footprint = length(shared.cache.positions) == count(ismissing, last(only(rule)))
         residual = _conditional_cell_plan(_compact_partition_plan(parts.residual; whole_footprint))
-        Base.invokelatest(prepare, residual;
-                         exemplars = point, on_error)
+        prepare(residual; exemplars = point, on_error)
     end
-    prepared = Base.invokelatest(prepare_operator, kernel, backend, exemplars...,
+    prepared = prepare_operator(kernel, backend, exemplars...,
         point...; active = :_ppl_cell_active)
     CompactCellAD(prepared, built.layout, names, selected, slots, shared)
 end
@@ -156,13 +155,13 @@ function prepare_cell_pullback(owner::Union{CellFactors,CompactCellAD,CellFactor
     shared === nothing && throw(ContractValidationError(
         "[query] prepare cell pullbacks from an owner with partitioned coordinates"))
     base = Vector{Float64}(u0)
-    values = Base.invokelatest(_refresh_cell_shared!, shared, base)
+    values = _refresh_cell_shared!(shared, base)
     shadows = map(v -> ReactiveKernels._ad_zero_cotangent(
         ReactiveKernels._ad_active_point_component(v)), values)
     prepared = if _cell_has_prefix(shared)
         seed = _partition_frontier_seed(map(ReactiveKernels._ad_active_value, shadows))
         c = shared.cache
-        Base.invokelatest(prepare_ad_pullback, c.kernel, backend, seed,
+        prepare_ad_pullback(c.kernel, backend, seed,
             base, c.point, c.slots; active = :_ppl_cell_active)
     else
         nothing
@@ -206,7 +205,7 @@ function cell_pullback!(visit::F, gradient::AbstractVector{Float64}, p::CellPull
     length(gradient) == length(u) == length(p.base) || throw(DimensionMismatch(
         "cell pullback point and gradient must match the packed layout"))
     copyto!(p.base, u)
-    values = Base.invokelatest(_refresh_cell_shared!, p.shared, p.base)
+    values = _refresh_cell_shared!(p.shared, p.base)
     point = map(ReactiveKernels._ad_active_point_component, values)
     if !ReactiveKernels._ad_tangent_matches(point, p.shadows)
         p.shadows = map(ReactiveKernels._ad_zero_cotangent, point)
@@ -221,7 +220,7 @@ function cell_pullback!(visit::F, gradient::AbstractVector{Float64}, p::CellPull
         if p.prepared !== nothing
             c = p.shared.cache
             seed = _partition_frontier_seed(map(ReactiveKernels._ad_active_value, p.shadows))
-            propagated = Base.invokelatest(ad_pullback, p.prepared, seed,
+            propagated = ad_pullback(p.prepared, seed,
                 p.base, c.point, c.slots)
             for (j, i) in enumerate(c.positions)
                 p.gradient[i] += propagated[j]
@@ -249,8 +248,6 @@ end
 _cell_ad_values(shared, u) = _refresh_cell_shared!(shared, u)
 _cell_ad_values(shared, p::CellPullback) = _cell_shared_values(shared)
 
-# Mutable, so an accumulation crosses `invokelatest` as a reference rather
-# than a copy of its prepared operator and query (`CellFactorAD`).
 mutable struct CellAccumulator{P,Q,S}
     const prepared::P
     const query::Q
@@ -275,7 +272,7 @@ function prepare_cell_accumulator(q::Union{CompactCellAD,CellFactorAD}, backend,
     q.shared === nothing && throw(ContractValidationError(
         "[query] a cell accumulator requires a query prepared with partitioned coordinates"))
     _check_cell_local_selection(q.shared, q.selected)
-    values = Base.invokelatest(_refresh_cell_shared!, q.shared, u0)
+    values = _refresh_cell_shared!(q.shared, u0)
     active0 = u0[q.selected]
     outer = q isa CellFactorAD && q.outer
     sums = outer ? (sums0 === nothing ? copy(q.exemplar_sums) : Vector{Float64}(sums0)) : Float64[]
@@ -285,8 +282,7 @@ function prepare_cell_accumulator(q::Union{CompactCellAD,CellFactorAD}, backend,
     pair = outer && !_cell_single_active(q)
     local_ports = pair ? (:_ppl_cell_sums, :_ppl_cell_active) : (:_ppl_cell_active,)
     directional = pair ? local_ports : only(local_ports)
-    prepared = Base.invokelatest(ReactiveKernels.prepare_ad_accumulator,
-        q.prepared.kernel, backend, u0, tail..., values...;
+    prepared = ReactiveKernels.prepare_ad_accumulator(q.prepared.kernel, backend, u0, tail..., values...;
         active = (:_ppl_cell_base, local_ports..., _cell_frontier_names(q.shared)...),
         directional, order)
     shadow = pair ? (zero(sums), zero(active0)) : zero(active0)
@@ -310,7 +306,7 @@ accumulated into the pass's gradient. Sum entries are returned for the caller's
 chain rule; sum inputs remain independent, exactly as for factor AD.
 """
 accumulate_cell!(p::CellPullback, q::CellAccumulator, direction, weight, args...) =
-    Base.invokelatest(_accumulate_cell!, p, q, direction, weight, args...)
+    _accumulate_cell!(p, q, direction, weight, args...)
 
 function _accumulate_cell!(p, a::CellAccumulator{P,Q}, direction, weight,
         active, indices, cell) where {P,Q<:CompactCellAD}

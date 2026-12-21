@@ -295,8 +295,8 @@ end
     u = [0.1 * sin(k) for k in 1:built.layout.total]
     q = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND, nonallocating = false)
     qna = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND, nonallocating = true)
-    ordinary = Base.invokelatest(_na_density_bytes, q, u)
-    reused = Base.invokelatest(_na_density_bytes, qna, u)
+    ordinary = _na_density_bytes(q, u)
+    reused = _na_density_bytes(qna, u)
     # The ordinary density allocates the product (one 60-element vector; the
     # location and likelihood plates fuse into the total); the non-allocating
     # one reuses its buffer and keeps no observation-length vector.
@@ -310,9 +310,8 @@ end
     # trajectory after its initial values, a ranged gather into a group plate,
     # a coefficient vector of scalar parameters, an interval transform's
     # log-Jacobian, the simplex and ordered transforms, and an `MvNormal`
-    # covariance's factor and solve. The density is measured on the kernel:
-    # the query's own call returns its value through a world-age barrier
-    # (`SamplerQuery`), which boxes the number it returns. The `MvNormal`
+    # covariance's factor and solve. Measure both the prepared kernel and
+    # the public sampler call in the same world. The `MvNormal`
     # destinations are RKPPL's own `apply!!` methods (`src/mutating.jl`);
     # ordered, simplex and simplex slices decompose from their `@kernel` and
     # `@traceable` sources into RK's own steps (`vcat`, `cumsum`, `hcat`,
@@ -325,8 +324,9 @@ end
             u = [0.1 * sin(k) for k in 1:built.layout.total]
             q = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND,
                 warm = true, nonallocating = true)
-            @test Base.invokelatest(_na_density_bytes, q.kernel, u) == 0
-            @test Base.invokelatest(_na_gradient_bytes, q, zeros(length(u)), u) == 0
+            @test _na_density_bytes(q.kernel, u) == 0
+            @test _na_density_bytes(q, u) == 0
+            @test _na_gradient_bytes(q, zeros(length(u)), u) == 0
         end
     end
 end
@@ -362,7 +362,7 @@ end
         nonallocating = false)
     for nonallocating in (:auto, true)
         q = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND, nonallocating)
-        Base.invokelatest(_na_covariance_calls, q, ordinary, u, u .+ 0.1)
+        _na_covariance_calls(q, ordinary, u, u .+ 0.1)
     end
 end
 
@@ -402,7 +402,7 @@ end
             @test v == reference
             @test g1 ≈ g2 rtol = 1e-12
         end
-        Base.invokelatest(_na_density_bytes, q.kernel, u)
+        _na_density_bytes(q.kernel, u)
     end
     @test bytes[2] <= bytes[1]
 end
@@ -425,9 +425,9 @@ end
                 @test sampler_value_and_gradient!(q, g, u)[1] ==
                     sampler_value_and_gradient!(ordinary, go, u)[1]
                 @test g ≈ go rtol = 1e-12
-                (Base.invokelatest(_na_density_bytes, q.kernel, u),
-                 Base.invokelatest(_na_gradient_bytes, q, g, u),
-                 Base.invokelatest(_na_density_bytes, ordinary.kernel, u))
+                (_na_density_bytes(q.kernel, u),
+                 _na_gradient_bytes(q, g, u),
+                 _na_density_bytes(ordinary.kernel, u))
             end
             println("NONALLOCATING_ALLOC_BYTES\tsimplex slices $label (density, gradient, ordinary density) at G = 3, 24\t", bytes)
             @test bytes[1][1] == bytes[2][1]
@@ -601,7 +601,7 @@ end
         @test previous.pointwise.y ≈ -0.5 .* (y.^2 .+ log(2pi))
         saved = copy(previous.pointwise.y)
         for x in (v, u, v)
-            @test Base.invokelatest(_na_gradient_bytes, q, g, x) == 0
+            @test _na_gradient_bytes(q, g, x) == 0
             @test only(g) ≈ 3 - 3 * only(x)
         end
         next_value, _, later = sampler_value_gradient_and_retained!(q, g, v)

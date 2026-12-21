@@ -349,7 +349,7 @@ end
 # integer state and the `given` values.
 function _prepare_wants_inputs(built, plan::StructuralPlan, want, inputs;
         on_error = nothing, exemplars = nothing, given = (), extra = (;))
-    derived = Base.invokelatest(_derived_inputs, built, plan, Any[x for x in inputs])
+    derived = _derived_inputs(built, plan, Any[x for x in inputs])
     inputs = Symbol[x for x in inputs]
     runtime = (derived.ports..., derived.passed...)
     state = _has_integer_parameters(plan) ? (:_ppl_discrete,) : ()
@@ -362,7 +362,7 @@ function _prepare_wants_inputs(built, plan::StructuralPlan, want, inputs;
         (plan.columns[p] for p in derived.ports)...,
         (derived.templates[nm] for nm in derived.passed)...)
     kernel = _absent_refusal(plan, built.spec, have, want) do
-        Base.invokelatest(_prepare_cached, plan, built.spec; have,
+        _prepare_cached(plan, built.spec; have,
             want, bound, on_error, exemplars = examples)
     end
     return _InputQuery(kernel, _has_integer_parameters(plan) &&

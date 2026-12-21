@@ -74,7 +74,7 @@ function authored_values(built, plan::StructuralPlan;
         # prepare a port that is present must reach the caller.
         haskey(built.spec.ports, name) && !haskey(WORKFLOW_WANTS, name) || continue
         q = prepare_query(built, plan, (name,))
-        shape = _authored_shape(Base.invokelatest(q, u, args...))
+        shape = _authored_shape(q(u, args...))
         shape === nothing && continue
         reads = ReactiveKernels.partition_footprint(q, u, args...).unconstrained
         push!(records, (; name, shape,

@@ -122,9 +122,7 @@ Base.getindex(v::FactorReadVector, i::Int) = (push!(v.reads, i); v.values[i])
                 -1 + (residual / values.scale)^2, -residual / values.scale^2]
             @test gradient ≈ analytic
         end
-        # The world-age barrier passes the query by reference: it copies
-        # nothing per call beyond the boxed result (an immutable query was
-        # copied whole with its prepared operator, about 9 KB per call).
+        # Forwarding must not copy the prepared operator on each call.
         active = u[support]
         direct() = ReactiveKernels.ad_value_and_gradient(compact.prepared, u, active,
             compact.context...)

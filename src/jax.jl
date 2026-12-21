@@ -155,9 +155,7 @@ translates it needs no `Base.invokelatest`.
 ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
                            float_type = Float64, plate_layout = nothing, cells = nothing,
                            structure::Bool = false, runtime_checks = :raise, have = ()) =
-    # In the latest world, as `ReactiveKernels.jax_source` translates: a
-    # program built in the caller's own function call has methods its world
-    # does not see.
+    # Translation can inspect bindings just installed by the caller.
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
         ReactiveKernels._jax_with_float_type(float_type) do
             _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure,

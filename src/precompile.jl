@@ -25,7 +25,7 @@ function _construction_workload()
         columns)
     built = build_kernel(plan)
     kernel = prepare_query(built, plan, :sampler)
-    Base.invokelatest(kernel, zeros(built.layout.total))
+    kernel(zeros(built.layout.total))
     # The same model through the `@rkppl` surface: called with keyword data,
     # then conditioned with `|`. Binding and lowering take their own entry
     # points there (`condition`, `_lower_model_latest`).

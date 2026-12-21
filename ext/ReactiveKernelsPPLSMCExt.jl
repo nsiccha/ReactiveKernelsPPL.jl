@@ -185,7 +185,7 @@ function _reference(target, reference)
         prepare(_structured_normal_reference; want=:density),
             (r.location, scale, first(logabsdet(scale)))
     end
-    ad = Base.invokelatest(PPL._prepare_sampler_ad, kernel, target.backend,
+    ad = PPL._prepare_sampler_ad(kernel, target.backend,
         copy(r.location), arguments...; active=:u)
     return ReferenceTarget(r, kernel, ad, arguments, _reference_sd(r.scale))
 end
@@ -206,9 +206,8 @@ function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVect
     frame = (; model_id=String(model_id), layout=_layout(built.layout))
     _compatible(previous.frame, frame)
     u = Vector{Float64}(u0)
-    kernel = ReactiveKernels._kernel_latest_prepared(
-        prepare_query(built, binding, :likelihood; exemplars=(u,)))
-    ad = Base.invokelatest(PPL._prepare_sampler_ad, kernel, backend, u; active=:unconstrained, warm)
+    kernel = prepare_query(built, binding, :likelihood; exemplars=(u,))
+    ad = PPL._prepare_sampler_ad(kernel, backend, u; active=:unconstrained, warm)
     query = SamplerQuery(kernel, ad, built.layout)
     carried = carry_smc(SMCTarget(query, backend, frame), previous.reference;
         calibration_id=previous.calibration_id)
@@ -238,10 +237,9 @@ function _gradient(t::PreparedSMCTarget, g, u)
     copyto!(g, gradient)
     return value
 end
-_density(t::ReferenceTarget, u) = Base.invokelatest(t.kernel, u, t.arguments...)::Float64
+_density(t::ReferenceTarget, u) = t.kernel(u, t.arguments...)::Float64
 _gradient(t::SMCTarget, g, u) = first(sampler_value_and_gradient!(t.query, g, u))
-_gradient(t::ReferenceTarget, g, u) = first(Base.invokelatest(ad_value_and_gradient!,
-    t.ad, g, u, t.arguments...))
+_gradient(t::ReferenceTarget, g, u) = first(ad_value_and_gradient!(t.ad, g, u, t.arguments...))
 _density(t::SMCWindowTarget, u) = _density(t.prior, u) + t.query(u)
 function _gradient(t::SMCWindowTarget, g, u)
     value = first(sampler_value_and_gradient!(t.query, g, u))

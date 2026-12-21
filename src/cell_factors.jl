@@ -69,7 +69,7 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
                     flatten)
             end
         else
-            Base.invokelatest(ReactiveKernels._cell_factor_graph, parts.residual,
+            ReactiveKernels._cell_factor_graph(parts.residual,
                 spec.ports, spec.port_order; on_error, locality, flatten)
         end
         # Factoring exposes new expressions inside cells. Reintroduce the original
@@ -110,7 +110,7 @@ function prepare_cell_factors(built, plan::StructuralPlan, observation::Symbol;
         factors = factor_graph(false)
     end
     reductions = map(innermost) do s
-        kernel = Base.invokelatest(_prepare_cached, plan, factors.spec; have = rowhave,
+        kernel = _prepare_cached(plan, factors.spec; have = rowhave,
             want = s.positions, bound = factor_bound, on_error)
         (; s..., rows = kernel)
     end
@@ -168,7 +168,7 @@ cell_reductions(f::CellFactors) = Tuple(r.name for r in f.reductions)
 
 "The row labels of reduction `j` in `cell`, in summand-position order."
 reduction_rows(f::CellFactors, j::Integer, cell::Integer) =
-    Base.invokelatest(f.reductions[j].rows, cell)
+    f.reductions[j].rows(cell)
 
 function _cell_factor_spec(f::CellFactors, factor)
     RK = ReactiveKernels
@@ -219,7 +219,7 @@ so a recording vector can observe the reads made by that evaluation.
 Recording observes only the executed path. For a structural footprint,
 including both arms of retained branches, prepare
 `fp = ReactiveKernels.partition_footprint_kernel(q.kernel)` once and call
-`Base.invokelatest(fp, args...).unconstrained` with the same arguments as `q`.
+`fp(args...).unconstrained` with the same arguments as `q`.
 The result is sorted unique packed indices, or `:whole`; the latter means
 `collect(eachindex(u))`. Structural footprints may be conservative, as for
 `prepare_cell_query`. The outer footprint treats the supplied sums as
@@ -248,12 +248,12 @@ function prepare_cell_factor_query(f::CellFactors, factor)
     bound = _cell_factor_bound(f)
     args = (f.exemplar, (outer ? (zeros(length(f.reductions)), 1) : (1, 1))...,
             _cell_shared_values(f.shared)...)
-    residual = Base.invokelatest(_prepare_cached, f.plan, spec; have, want, bound, on_error = f.on_error,
-                                 exemplars = args)
+    residual = _prepare_cached(f.plan, spec; have, want, bound, on_error = f.on_error,
+        exemplars = args)
     kernel = if _cell_has_prefix(f.shared)
         full = ReactiveKernels._cell_factor_full_spec(spec, f.shared.prefix_plan)
-        Base.invokelatest(_prepare_cached, f.plan, full; have = (base_have..., tail...), want,
-                         bound, on_error = f.on_error)
+        _prepare_cached(f.plan, full; have = (base_have..., tail...), want,
+            bound, on_error = f.on_error)
     else
         residual
     end
@@ -261,9 +261,6 @@ function prepare_cell_factor_query(f::CellFactors, factor)
                     Dict{DataType,Any}(), f.on_error)
 end
 
-# Mutable, so a call crosses the `invokelatest` barrier as a reference: an
-# immutable query holding its prepared kernels inline was copied to the heap on
-# every call (`SamplerQuery`, query.jl).
 "Scalar outer or summand query; construct with [`prepare_cell_factor_query`](@ref)."
 mutable struct CellFactorQuery{K,R,S,A,E}
     const kernel::K
@@ -282,7 +279,7 @@ end
 @inline _cell_factor_residual(q::CellFactorQuery{<:Any,<:Any,<:Any,A}, args::A) where {A} =
     q.residual
 _cell_factor_residual(q::CellFactorQuery, args) = get!(q.specializations, typeof(args)) do
-    Base.invokelatest(prepare, q.residual.plan; exemplars = args, on_error = q.on_error)
+    prepare(q.residual.plan; exemplars = args, on_error = q.on_error)
 end
 
 function _check_cell_factor_args(q::CellFactorQuery, a)
@@ -296,17 +293,10 @@ function _check_cell_factor_args(q::CellFactorQuery, a)
 end
 function (q::CellFactorQuery)(u::AbstractVector{Float64}, a, b)
     _check_cell_factor_args(q, a)
-    Base.invokelatest(_refresh_cell_shared!, q.shared, u)
-    # Keep the latest-world refresh, but read its stored values through the
-    # concrete cache type. Splatting invokelatest's Any result boxes the
-    # prepared callable repeatedly, even when the shared tuple is empty.
-    args = (u, a, b, _cell_shared_values(q.shared)...)
-    Base.invokelatest(_cell_factor_value, q, args...)::Float64
+    shared = _refresh_cell_shared!(q.shared, u)
+    args = (u, a, b, shared...)
+    _cell_factor_residual(q, args)(args...)::Float64
 end
-# The residual is read from the query inside the latest world: passed through
-# `invokelatest` itself, the prepared kernel was copied into a box per call.
-_cell_factor_value(q::CellFactorQuery, args::Vararg{Any,N}) where {N} =
-    _cell_factor_residual(q, args)(args...)
 (q::CellFactorQuery)(u::AbstractVector{<:Real}, a, b) = q(Vector{Float64}(u), a, b)
 
 """
@@ -336,7 +326,7 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
     _check_gradient_backend(:prepare_cell_factor_ad, backend)
     _check_compact_cell_indices(base0, indices0, indices0, f.layout.total)
     _check_cell_local_selection(f.shared, indices0)
-    shared_values = Base.invokelatest(_refresh_cell_shared!, f.shared, base0)
+    shared_values = _refresh_cell_shared!(f.shared, base0)
     spec, want = _cell_factor_spec(f, factor)
     _compact_overlay!(spec, f.plan)
     outer = factor === :outer
@@ -345,12 +335,12 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
     active0 = base0[indices0]
     sums0 = if outer && !isempty(f.reductions)
         query_have = _query_have(f.plan)
-        sumkernel = Base.invokelatest(_prepare_cached, f.plan, f.spec;
+        sumkernel = _prepare_cached(f.plan, f.spec;
             have = (query_have..., _CELL_PORT, _cell_frontier_names(f.shared)...),
             want = Tuple(r.value for r in f.reductions),
             bound = _cell_factor_bound(f), on_error = f.on_error,
             exemplars = (base0, cell0, shared_values...))
-        values = Base.invokelatest(sumkernel, base0, cell0, shared_values...)
+        values = sumkernel(base0, cell0, shared_values...)
         # A prepared kernel unwraps one WANT to a scalar. Collecting that
         # scalar would produce a zero-dimensional array, not the promised
         # one-element active sum vector.
@@ -367,8 +357,8 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
         (:_ppl_cell_base, :_ppl_cell_active, :_ppl_cell_slots,
          _query_bound_names(f.plan)..., _CELL_PORT, :_ppl_cell_term,
          _cell_frontier_names(f.shared)...)
-    kernel = Base.invokelatest(_prepare_cached, f.plan, spec; have, want, bound = _cell_factor_bound(f),
-                              on_error = f.on_error, exemplars = (point..., shared_values...))
+    kernel = _prepare_cached(f.plan, spec; have, want, bound = _cell_factor_bound(f),
+        on_error = f.on_error, exemplars = (point..., shared_values...))
     active = outer ? (:_ppl_cell_sums, :_ppl_cell_active) : :_ppl_cell_active
     # An outer factor with no reductions differentiates its one active vector.
     # Its sum operand is empty and unread; as a member of a tuple point it needs
@@ -376,7 +366,7 @@ function prepare_cell_factor_ad(prepare_operator, f::CellFactors, factor,
     # activity analysis refuses once a large cell is not inlined.
     single = outer && isempty(f.reductions)
     tangents = single ? map(_cell_no_sums, exemplars) : exemplars
-    prepared = Base.invokelatest(prepare_operator, kernel, backend, tangents...,
+    prepared = prepare_operator(kernel, backend, tangents...,
         point..., shared_values...; active = single ? :_ppl_cell_active : active)
     CellFactorAD(prepared, f.layout, selected, slots, outer, length(f.reductions), f.shared, sums0)
 end
@@ -395,9 +385,6 @@ _cell_with_sums(x::Tuple, empty) = map(v -> _cell_with_sums(v, empty), x)
 _cell_with_sums(x::AbstractVector{<:Real}, empty) = (empty, x)
 _cell_single_active(q) = q.outer && q.nsums == 0
 
-# Mutable for the same reason as `CellFactorQuery`: each derivative call crosses
-# `invokelatest`, which copied an immutable operator (2.7 KB for a small term)
-# into several boxes per call.
 mutable struct CellFactorAD{P,L,S}
     const prepared::P
     const layout::L
@@ -416,7 +403,7 @@ for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
         :ad_third, :ad_third!, :ad_gradient_hvp_and_third,
         :ad_gradient_hvp_and_third!)
     @eval ReactiveKernels.$verb(q::CellFactorAD, args...) =
-        Base.invokelatest(_cell_factor_ad_call, ReactiveKernels.$verb, q, args...)
+        _cell_factor_ad_call(ReactiveKernels.$verb, q, args...)
 end
 
 # `verb::F` specializes the forwarded call: an unspecialized `verb` dispatched it

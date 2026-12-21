@@ -129,7 +129,7 @@ function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
     shapes = [Any[] for _ in 1:K]
     for k in 1:(K - 1)
         values[k] = _window_output_kernel(builds[k], plans[k], outputs, k; on_error)
-        out = _window_outputs(Base.invokelatest(values[k], exemplars[k]), length(pairs))
+        out = _window_outputs(values[k](exemplars[k]), length(pairs))
         for (p, (output, input)) in enumerate(pairs)
             o = out[p]
             (o isa Real || (o isa AbstractArray && eltype(o) <: Real)) ||
@@ -191,7 +191,7 @@ function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
             coordinates[slots[k][i]].window == k)
         events = _window_dropped_events(builds[k], plans[k], exemplars[k], slots[k], own, k)
         isempty(events.factors) && continue
-        dropped[k] = only(Base.invokelatest(prepare_query_ad, _prepare_sampler_ad, builds[k], plans[k],
+        dropped[k] = only(prepare_query_ad(_prepare_sampler_ad, builds[k], plans[k],
             [events], backend, exemplars[k]; on_error))
     end
 
@@ -199,7 +199,7 @@ function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
     pullbacks = Any[nothing for _ in 1:K]
     for k in 1:(K - 1)
         isempty(fed[k + 1]) && continue
-        prepared = Base.invokelatest(prepare_ad_pullback, values[k], backend,
+        prepared = prepare_ad_pullback(values[k], backend,
             _window_cotangent(_window_seed(shapes[k])), exemplars[k]; active = :unconstrained)
         pullbacks[k] = QueryAD(prepared, layouts[k])
     end
@@ -358,7 +358,7 @@ function _window_forward!(w::JoinedWindows, x::AbstractVector{<:Real})
             slot == 0 || (u[i] = x[slot])
         end
         if !isempty(w.fed[k])
-            out = _window_outputs(Base.invokelatest(w.values[k - 1], w.points[k - 1]),
+            out = _window_outputs(w.values[k - 1](w.points[k - 1]),
                 length(w.boundary))
             for (m, (i, p, j)) in enumerate(w.fed[k])
                 e = w.fed_entries[k][m]

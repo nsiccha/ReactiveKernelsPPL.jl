@@ -34,7 +34,7 @@ function with_cell_batch(visit::F,
     shared === nothing && throw(ContractValidationError(
         "[query] with_cell_batch requires an owner prepared with partitioned coordinates"))
     base = Vector{Float64}(u)
-    Base.invokelatest(_refresh_cell_shared!, shared, base)
+    _refresh_cell_shared!(shared, base)
     batch = CellBatch(shared, base, shared.generation, true)
     try
         result = visit(batch)
@@ -57,7 +57,7 @@ end
 const _CellValuePass = Union{CellBatch,CellPullback}
 function (q::CellQuery)(p::_CellValuePass, cell)
     _check_cell_pass(p, q.shared)
-    Base.invokelatest(_cell_batch_density, q, p.base, cell)::Float64
+    _cell_batch_density(q, p.base, cell)::Float64
 end
 function _cell_batch_density(q::CellQuery, u, cell)
     q.prefix === nothing && return _cell_density_uncached(q, u, cell)
@@ -69,7 +69,7 @@ function (q::CellFactorQuery)(p::_CellValuePass, a, b)
     _check_cell_pass(p, q.shared)
     _check_cell_factor_args(q, a)
     args = (p.base, a, b, _cell_shared_values(q.shared)...)
-    Base.invokelatest(_cell_factor_residual(q, args), args...)::Float64
+    _cell_factor_residual(q, args)(args...)::Float64
 end
 
 struct _CellFootprint{Q,K,P,S,A}
@@ -114,18 +114,18 @@ function ReactiveKernels.partition_footprint_kernel(q::Union{CellQuery,CellFacto
     original = q isa CellQuery && q.prefix !== nothing ? q.prefix.residual_plan : residual.plan
     plan = _conditional_cell_plan(original)
     args = _cell_query_args(q)
-    kernel = Base.invokelatest(prepare, plan; exemplars = args)
+    kernel = prepare(plan; exemplars = args)
     selection = :unconstrained => ReactiveKernels._FootprintSelection(q.shared.local_positions)
-    footprint = Base.invokelatest(ReactiveKernels._partition_footprint_kernel, kernel, selection)
+    footprint = ReactiveKernels._partition_footprint_kernel(kernel, selection)
     _CellFootprint(q, footprint, plan, selection, Dict{DataType,Any}(), typeof(args))
 end
 function (fp::_CellFootprint)(u::AbstractVector{Float64}, args...)
-    Base.invokelatest(_cell_footprint, fp, u, args...)
+    _cell_footprint(fp, u, args...)
 end
 (fp::_CellFootprint)(u::AbstractVector{<:Real}, args...) = fp(Vector{Float64}(u), args...)
 function (fp::_CellFootprint)(p::_CellValuePass, args...)
     _check_cell_pass(p, fp.query.shared)
-    Base.invokelatest(_cell_footprint_at, fp, (p.base, args..., _cell_shared_values(fp.query.shared)...))
+    _cell_footprint_at(fp, (p.base, args..., _cell_shared_values(fp.query.shared)...))
 end
 function _cell_footprint(fp::_CellFootprint, u, args...)
     q = fp.query
@@ -138,9 +138,9 @@ function _cell_footprint_at(fp::_CellFootprint{<:Any,<:Any,<:Any,<:Any,A}, point
         fp.kernel
     else
         get!(fp.specializations, typeof(point)) do
-            prepared = Base.invokelatest(prepare, fp.plan; exemplars = point)
-            Base.invokelatest(ReactiveKernels._partition_footprint_kernel, prepared, fp.selection)
+            prepared = prepare(fp.plan; exemplars = point)
+            ReactiveKernels._partition_footprint_kernel(prepared, fp.selection)
         end
     end
-    Base.invokelatest(kernel, point...)
+    kernel(point...)
 end

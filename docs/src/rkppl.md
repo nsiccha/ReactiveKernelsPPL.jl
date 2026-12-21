@@ -46,6 +46,28 @@ value, gradient = LogDensityProblems.logdensity_and_gradient(target, u)
 (; value, gradient)
 ```
 
+You can build, prepare and call a query or sampler directly inside the
+same function. Define helper methods before entering that function.
+If the caller itself defines a helper with `Core.eval` or `@eval`, Julia
+can still see the previous method or report that the new method is too
+new. On Julia 1.12 and later this also applies to new global bindings.
+
+Lowering, binding, construction and inspection can already see those
+bindings. To use them during preparation and execution, put both steps in
+one function and enter it once with `Base.invokelatest`. For example,
+after installing a helper and building the model, use
+`Base.invokelatest(evaluate_points, built, bound, points)` with this function.
+
+```@example ppl
+function evaluate_points(built, bound, points)
+    q = prepare_query(built, bound, :sampler)
+    return map(q, points)
+end
+evaluate_points(built, bound, [u, zero(u)])
+```
+
+See the [PPL reference](ppl-api.md) for the query and sampler interfaces.
+
 Bind inputs with `model(; inputs...)` and observations with `| (; y)`.
 Sites reaching no observation are [generated quantities](generated-quantities.md).
 Pinning a variable by keyword removes its declaration and density.
@@ -183,9 +205,6 @@ entry_data(bound; derived = false)
 # The inputs held under a name of RKPPL's own, each with the caller's name.
 bound_value_inputs(bound)
 ```
-
-Compiled callers may need `Base.invokelatest` for `prepare_query` results.
-`prepare_sampler` handles world age. See the [PPL reference](ppl-api.md).
 
 `ReactiveKernels.prepare(built.spec; have, want)` accepts public per-cell columns
 such as `Symbol("cells.idx")` and `Symbol("cells.z")` in `have`, cutting their

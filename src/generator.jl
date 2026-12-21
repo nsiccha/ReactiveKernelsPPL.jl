@@ -91,12 +91,11 @@ Samplers on unedited builds from one [`KernelBuildCache`](@ref) that call the
 same functions share their preparation, as on a retained model.
 Concurrent tasks can call `build_kernel` independently.
 
-The returned spec closes over build-time
-eval'd code. Construction resolves module bindings in a package-owned
-latest-world scope, including just-evaluated kernels; subsequent execution
-uses its own boundary: `prepare` it and call it through [`prepare_query`](@ref) /
-[`prepare_sampler`](@ref) (which carry the `Base.invokelatest` world-age
-barrier) or wrap those calls in `Base.invokelatest` yourself.
+Construction resolves module bindings in the latest Julia world, including
+bindings just installed by the caller. For an ordinary model, build, prepare
+and call the query directly in one function. If that function also defines
+new helpers at runtime, enter their world once before preparation and
+execution, as described in [`prepare_query`](@ref).
 """
 build_kernel(plan::StructuralPlan; cache::Union{KernelBuildCache,Nothing}=nothing) =
     _with_build_structural_cache() do

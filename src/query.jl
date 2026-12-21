@@ -294,7 +294,7 @@ function _absent_refusal(f, plan::StructuralPlan, spec, have, want)
             # over an untyped plan asks `IteratorSize`, which a package
             # defining it for its own iterator invalidates (snag
             # downstream-workl-75f8cba4).
-            Base.invokelatest(ReactiveKernels.plan, spec;
+            ReactiveKernels.plan(spec;
                 have = (have..., absent...), want)::ReactiveKernels.Plan
         catch
             rethrow(e)
@@ -365,11 +365,16 @@ same source lowered in another gensym-created isolation module); one that
 generates another program (other levels, data element types, missing entries,
 another broadcast shape) is refused with a
 `ContractValidationError` naming the first difference, since the graph would
-evaluate the wrong program for it. The preparation itself is
-world-age safe (callable from compiled functions), but the RAW returned
-kernel closes over build-time eval'd code: call it from top level, wrap
-the call in `Base.invokelatest`, or use [`SamplerQuery`](@ref), whose
-calls cross that barrier only for a caller older than the query.
+evaluate the wrong program for it.
+
+Build, prepare and call the kernel directly in one function. Preparation
+and execution use the caller's Julia world, including for data-only work
+and differentiation. Define helpers before entering that function. If you
+install a method with `Core.eval` in the running caller, or a new binding
+on Julia 1.12 or later, enter once with
+`Base.invokelatest(run_model, built, plan)`, where `run_model` prepares
+and uses the query. Otherwise the new definition may
+be invisible, or a redefined method may still have its previous meaning.
 
 # Runtime inputs
 
@@ -533,12 +538,9 @@ function _prepare_wants(built, plan::StructuralPlan, want;
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
         on_error, exemplars, given, extra = score_weights)
-    # World-age barrier: `built.spec` holds closures eval'd at build time
-    # (newer than any already-compiled caller), so partial evaluation must
-    # run at the latest world. Same barrier guards every call below.
     have = (boundary..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
-        Base.invokelatest(_prepare_cached, plan, built.spec; have,
+        _prepare_cached(plan, built.spec; have,
             want, bound = merge(_query_bound(plan), score_weights), on_error, exemplars,
             _nonallocating = nonallocating)
     end
@@ -616,11 +618,9 @@ function _check_built_program(built, plan::StructuralPlan)
     children = plan.draw_source !== nothing &&
         any(x -> x isa KernelSpec, values(plan.draw_source.bindings))
     !children && _checked_program(plan, built.program) && return nothing
-    # Generating reads the model's own bindings (its helper functions and
-    # laws), which can be newer than the caller: a caller that evaluates a
-    # model and prepares it in one function. `build_kernel` generates behind
-    # the same barrier (`_build_kernel_latest`).
-    program = Base.invokelatest(_binding_program, plan, built.program)::Expr
+    # Program generation resolves the model's bindings in `_kernel_expr`,
+    # just as it does for the original build.
+    program = _binding_program(plan, built.program)::Expr
     _same_program(program, built.program) || throw(ContractValidationError(
         "[query] this binding generates a " *
         "different program than the one this graph was built from, so it " *
@@ -743,16 +743,9 @@ function _elide_long_arrays(x; limit = 20)
         string(length(v) - 8) * " more), " * shown(length(v) - 1:length(v)) * ">"
 end
 
-# The state a query's calls change: the integer state Gibbs reassigns, and the
-# value a gradient call stores on the barrier path (`_latest_value`). It also
-# holds the kernel and gradient, so the barrier path crosses with this one
-# reference: `Base.invokelatest` would copy an immutable query to the heap on
-# every call.
-mutable struct _SamplerCell{K,P,D}
-    const kernel::K
-    const ad::P
+# Copies of a sampler share the integer state that Gibbs reassigns.
+mutable struct _SamplerCell{D}
     discrete::D
-    value::Float64
 end
 
 """
@@ -762,15 +755,10 @@ Reusable sampler-space density + gradient over a built program: the prepared
 `:posterior` value kernel plus its `prepare_ad` gradient preparation.
 Construct with [`prepare_sampler`](@ref); not thread-safe (one per caller).
 
-The density and gradient calls enter the prepared kernel and gradient
-directly, so they allocate only what the kernel or gradient itself allocates
-and take no world-age barrier. That holds for a caller in the latest world.
-A caller still running in an older world,
-such as a function that built and prepared the query after the build (or the
-caller itself) had defined new methods, calls through `Base.invokelatest`
-instead: its compiled code cannot see those methods. This also preserves
-redefinitions made after preparation. That path boxes the
-density value (16 bytes per call) and is otherwise the same.
+The density and gradient call the prepared programs directly in the
+caller's Julia world. The same function can build, prepare and use the
+sampler. See [`prepare_query`](@ref) if the caller itself defines methods
+or bindings at runtime.
 
 With `LogDensityProblems` loaded, a query is a first-order LogDensityProblems
 target over all `layout.total` packed coordinates, for WarmupHMC, Pathfinder
@@ -811,11 +799,11 @@ struct SamplerQuery{K,P,L,D,F}
     kernel::K
     ad::P
     layout::L
-    cell::_SamplerCell{K,P,D}
+    cell::_SamplerCell{D}
     # `F` is whether the program may throw a `ReactiveKernels.NumericalFailure`
     # (`_numerical_failure_possible`): only then do the calls enter a handler.
     function SamplerQuery{K,P,L,D,F}(kernel::K, ad::P, layout::L,
-                                     cell::_SamplerCell{K,P,D}) where {K,P,L,D,F}
+                                     cell::_SamplerCell{D}) where {K,P,L,D,F}
         F isa Bool || throw(ArgumentError("SamplerQuery: `F` must be a Bool; got $(repr(F))"))
         new{K,P,L,D,F}(kernel, ad, layout, cell)
     end
@@ -827,7 +815,7 @@ SamplerQuery(kernel, ad, layout, discrete = nothing) =
     _sampler_query(kernel, ad, layout, discrete, true)
 _sampler_query(kernel::K, ad::P, layout::L, discrete::D, may_fail::Bool) where {K,P,L,D} =
     SamplerQuery{K,P,L,D,may_fail}(kernel, ad, layout,
-                                   _SamplerCell{K,P,D}(kernel, ad, discrete, NaN))
+                                   _SamplerCell(discrete))
 
 const _FallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,true}
 const _InfallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,false}
@@ -843,42 +831,6 @@ function Base.setproperty!(q::SamplerQuery, name::Symbol, x)
 end
 Base.propertynames(::SamplerQuery, private::Bool = false) =
     private ? (:kernel, :ad, :layout, :discrete, :cell) : (:kernel, :ad, :layout, :discrete)
-
-# Per-evaluation calls cross the world-age barrier with references only.
-# `Base.invokelatest` passes each argument as a boxed reference, so a prepared
-# kernel or AD operator stored inline in an immutable query was copied to the
-# heap on every call (1.1-2.5 KB per sampler gradient of a small model). The
-# other query types are mutable, so the query itself crosses uncopied;
-# `SamplerQuery` crosses with its mutable cell instead. A value call
-# returns its value through the barrier, which keeps it differentiable through
-# the query (callers differentiate `q(u, i)`). A gradient call instead stores
-# its value in the query's (or cell's) `value` field rather than returning a boxed
-# `(value, gradient)` tuple; queries are one per caller, so the field is never
-# shared. The helpers specialize on their function and argument count; an
-# unspecialized vararg method called dynamically would allocate and dispatch
-# again inside.
-_store_value!(f::F, query, args::Vararg{Any,N}) where {F,N} =
-    (query.value = f(query, args...); nothing)
-function _latest_value(f::F, query, args::Vararg{Any,N}) where {F,N}
-    Base.invokelatest(_store_value!, f, query, args...)
-    return query.value
-end
-
-# The world the running task executes in: its compiled code sees the methods
-# defined up to this world and no later ones.
-@static if isdefined(Base, :tls_world_age)
-    _caller_world() = Base.tls_world_age()
-else
-    _caller_world() = ccall(:jl_get_tls_world_age, UInt, ())
-end
-
-# Whether a `SamplerQuery` call from the running task may enter the prepared
-# kernel and gradient directly. Only the latest world sees everything that
-# `Base.invokelatest` would. Comparing with the preparation world is not
-# enough: a still-running caller can redefine a helper after preparation and
-# must see that redefinition too. Read the counter at each call; no query-local
-# world survives a later definition or a package-image restore.
-@inline _sampler_direct(::SamplerQuery) = _caller_world() == Base.get_world_counter()
 
 # A preparation passes `progress` on only when it records: with `nothing` it
 # calls the operator exactly as without the keyword, so an operator that takes
@@ -1055,7 +1007,7 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
             exemplar, discrete, choice, nonallocating, retain,
             native_forward_batch, backend, on_error)
         Treebars.@progress "prepare its gradient"
-        prep = Base.invokelatest(_prepare_sampler_ad, gradient_kernel, backend, exemplar...;
+        prep = _prepare_sampler_ad(gradient_kernel, backend, exemplar...;
             active = :unconstrained, warm, keywords..., _progress_keyword(__progress__)...)
         _sampler_query(kern, prep, layout, discrete, may_fail)
     end
@@ -1098,14 +1050,13 @@ function _sampler_programs(built, plan, exemplar, discrete, choice,
     # Read from the program as prepared, which the gradient also runs.
     kern isa ReactiveKernels.NonAllocatingKernel &&
         return kern, kern, _numerical_failure_possible(kern), (; retain = ())
-    kern = ReactiveKernels._kernel_latest_prepared(kern)
     gradient_kernel, wants = if isempty(retain)
         kern, ()
     else
         wants = _retained_wants(retain)
-        ReactiveKernels._kernel_latest_prepared(_prepare_wants(built, plan,
+        _prepare_wants(built, plan,
             (workflow_wants(:sampler), wants...); on_error,
-            exemplars = exemplar)), wants
+            exemplars = exemplar), wants
     end
     # `:auto` also keeps the ordinary sampler for a program a non-allocating
     # kernel cannot take, and for a program whose plates run as
@@ -1116,9 +1067,9 @@ function _sampler_programs(built, plan, exemplar, discrete, choice,
     # gradient run the same operations.
     may_fail = _numerical_failure_possible(kern, gradient_kernel)
     if nonallocating
-        kern = Base.invokelatest(ReactiveKernels.prepare_nonallocating, kern, exemplar...)
+        kern = ReactiveKernels.prepare_nonallocating(kern, exemplar...)
         gradient_kernel = isempty(wants) ? kern :
-            Base.invokelatest(ReactiveKernels.prepare_nonallocating, gradient_kernel, exemplar...)
+            ReactiveKernels.prepare_nonallocating(gradient_kernel, exemplar...)
         return kern, gradient_kernel, may_fail, (; retain = wants)
     end
     u = first(exemplar)
@@ -1155,9 +1106,6 @@ function _retained_wants(retain::Tuple)
     end
 end
 
-# `invokelatest` infers `Any`, so assert the public density contract after it.
-# Each path returns on its own: joined first, the direct value would be boxed
-# into the barrier's `Any`.
 # A numerical failure (`ReactiveKernels.NumericalFailure`) is a point outside
 # the support: `-Inf`. Anything else is not, so it propagates. A program that
 # cannot fail numerically enters no handler: Julia sets one up on every call.
@@ -1170,24 +1118,19 @@ HMC-loop case); any other real vector is converted. `u` must have
 """
 function (q::_FallibleSampler)(u::Vector{Float64})
     try
-        _sampler_direct(q) && return _sampler_density(q, u)::Float64
-        return Base.invokelatest(_sampler_density, getfield(q, :cell), u)::Float64
+        return _sampler_density(q, u)::Float64
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
         return -Inf
     end
 end
 function (q::_InfallibleSampler)(u::Vector{Float64})
-    _sampler_direct(q) && return _sampler_density(q, u)::Float64
-    return Base.invokelatest(_sampler_density, getfield(q, :cell), u)::Float64
+    return _sampler_density(q, u)::Float64
 end
 (q::SamplerQuery)(u::AbstractVector{<:Real}) = q(Vector{Float64}(u))
-_sampler_density(q::Union{SamplerQuery,_SamplerCell}, u) =
+_sampler_density(q::SamplerQuery, u) =
     q.kernel(u, _discrete_args(q.discrete)...)
 
-# The value is a `Float64` on both paths, as the query's `value` field makes it
-# on the barrier path, so the result type does not follow a gradient whose value
-# type inference cannot see.
 """
     sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u)
 
@@ -1200,7 +1143,7 @@ with `NaN`; every other exception propagates.
 """
 function sampler_value_and_gradient!(q::_FallibleSampler, g::AbstractVector, u::Vector{Float64})
     value = try
-        _sampler_value_and_gradient!(q, g, u)
+        _sampler_gradient!(q, g, u)
     catch err
         err isa ReactiveKernels.NumericalFailure || rethrow()
         fill!(g, NaN)
@@ -1209,21 +1152,17 @@ function sampler_value_and_gradient!(q::_FallibleSampler, g::AbstractVector, u::
     return (value, g)
 end
 sampler_value_and_gradient!(q::_InfallibleSampler, g::AbstractVector, u::Vector{Float64}) =
-    (_sampler_value_and_gradient!(q, g, u), g)
+    (_sampler_gradient!(q, g, u), g)
 sampler_value_and_gradient!(q::SamplerQuery, g::AbstractVector, u::AbstractVector) =
     sampler_value_and_gradient!(q, g, Vector{Float64}(u))
-@inline _sampler_value_and_gradient!(q::SamplerQuery, g, u) =
-    _sampler_direct(q) ? _sampler_gradient!(q, g, u) :
-        _latest_value(_sampler_gradient!, getfield(q, :cell), g, u)
-_sampler_gradient!(::Union{SamplerQuery{<:Any,Nothing},_SamplerCell{<:Any,Nothing}}, g, u) =
-    _no_sampler_gradient()
+_sampler_gradient!(::SamplerQuery{<:Any,Nothing}, g, u) = _no_sampler_gradient()
 @noinline _no_sampler_gradient() = throw(ArgumentError(
     "this sampler query was prepared with `backend = nothing` and has no gradient; " *
     "prepare it with an AD backend such as `AutoEnzyme(; mode = Enzyme.Reverse)`"))
 # A declared return type avoids dynamically dispatching `convert` when an
 # uninferred AD value is already Float64, while preserving conversion of other
-# real values just as assignment to `query.value` does on the latest path.
-function _sampler_gradient!(q::Union{SamplerQuery,_SamplerCell}, g, u)::Float64
+# real values.
+function _sampler_gradient!(q::SamplerQuery, g, u)::Float64
     args = _discrete_args(q.discrete)
     result = ad_value_and_gradient!(q.ad, g, u, args...)
     # Read the value without boxing it. A pair inferred as a tuple gives its
@@ -1282,15 +1221,11 @@ this call throws that `ReactiveKernels.NumericalFailure` instead of answering
 @inline function sampler_value_gradient_and_retained!(q::SamplerQuery, g::AbstractVector,
         u::AbstractVector)
     v = u isa Vector{Float64} ? u : Vector{Float64}(u)
-    cell = getfield(q, :cell)
-    _sampler_direct(q) && return _sampler_retained!(cell, g, v)
-    # Keep the value and destination inferred even though the retained
-    # fields depend on the program visible to the latest world.
-    value, _, retained = Base.invokelatest(_sampler_retained!, cell, g, v)
-    return (convert(Float64, value)::Float64, g, retained)
+    return _sampler_retained!(q, g, v)
 end
-_sampler_retained!(::_SamplerCell{<:Any,Nothing}, g, u) = _no_sampler_gradient()
-_sampler_retained!(q::_SamplerCell, g, u) = ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
+_sampler_retained!(::SamplerQuery{<:Any,Nothing}, g, u) = _no_sampler_gradient()
+_sampler_retained!(q::SamplerQuery, g, u) =
+    ad_value_gradient_and_retained!(q.ad, g, u, _discrete_args(q.discrete)...)
 
 """
     QueryAD
@@ -1303,8 +1238,8 @@ argument: `ad_gradient(q, u)`, `ad_value_and_gradient!(q, g, u)`,
 `ad_pullback(q, seed, u)`, `ad_pushforward(q, tangents, u)`,
 `ad_hvp(q, tangents, u)`, `ad_gradient_and_hvp(q, tangents, u)`,
 `ad_third(q, tangents, u)`, `ad_gradient_hvp_and_third(q, tangents, u)` and
-their other value/in-place forms. Each call carries the `Base.invokelatest` barrier
-the query's build-time code needs, so they are safe from compiled callers.
+their other value/in-place forms. As with [`prepare_query`](@ref), the
+operator runs in the caller's Julia world.
 Not thread-safe (one per caller).
 """
 mutable struct QueryAD{P,L,D}
@@ -1343,9 +1278,8 @@ function _indexed_active(x::AbstractVector{<:Real}, n::Int)
     return x isa Vector{Float64} ? x : Vector{Float64}(x)
 end
 
-_indexed_value(q, x, row) = q.kernel(x, row)
 (q::_IndexedValueQuery)(x, row) =
-    Base.invokelatest(_indexed_value, q, _indexed_active(x, q.ncoordinates), row)
+    q.kernel(_indexed_active(x, q.ncoordinates), row)
 
 """
     prepare_query(built, plan, indexed_value(name); base, coordinates, locality=nothing)
@@ -1378,7 +1312,7 @@ function prepare_query(built, plan::StructuralPlan, target::_IndexedValue;
     bound = merge(_query_bound(plan),
         (; _ppl_cell_base=Vector{Float64}(base), _ppl_cell_slots=slots))
     kernel = _absent_refusal(plan, spec, have, want) do
-        Base.invokelatest(prepare, spec; have, want, bound, on_error)
+        prepare(spec; have, want, bound, on_error)
     end
     return _IndexedValueQuery(kernel, length(selected))
 end
@@ -1402,7 +1336,7 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         q = prepare_query(built, plan, target; kwargs...)
         x = _indexed_active(exemplars[end-1], q.ncoordinates)
         Treebars.@progress "prepare its derivative"
-        prepared = Base.invokelatest(prepare_operator, q.kernel, backend,
+        prepared = prepare_operator(q.kernel, backend,
             Base.front(Base.front(exemplars))..., x, last(exemplars);
             active = :_ppl_cell_active, _progress_keyword(__progress__)...)
         _IndexedValueAD(prepared, q.ncoordinates)
@@ -1465,7 +1399,7 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
         Treebars.@progress "prepare the query program"
         kernel = prepare_query(built, plan, preset; on_error)
         Treebars.@progress "prepare its derivative"
-        prepared = Base.invokelatest(prepare_operator, kernel, backend,
+        prepared = prepare_operator(kernel, backend,
             Base.front(exemplars)..., Vector{Float64}(u0), _discrete_args(discrete)...;
             active = :unconstrained, _progress_keyword(__progress__)...)
         QueryAD(prepared, layout, discrete)
@@ -1479,7 +1413,7 @@ for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
         :ad_third, :ad_third!, :ad_gradient_hvp_and_third,
         :ad_gradient_hvp_and_third!)
     @eval ReactiveKernels.$verb(q::Union{QueryAD,_IndexedValueAD}, args...) =
-        Base.invokelatest(_query_ad_call, ReactiveKernels.$verb, q, args...)
+        _query_ad_call(ReactiveKernels.$verb, q, args...)
 end
 _query_ad_call(verb::F, q::QueryAD, args::Vararg{Any,N}) where {F,N} =
     verb(q.prepared, args..., _discrete_args(q.discrete)...)
@@ -1495,9 +1429,8 @@ end
 The log density of one cell of the plates that observe the selected
 observations: for an `@plate for i in …` loop, the densities its iteration `i`
 observes; for an elementwise observation (`y .~ …`), the density of entry `i`.
-Construct with [`prepare_cell_query`](@ref) and call `q(u, i)`. The call paths
-carry the `Base.invokelatest` barrier. Not thread-safe:
-prepare one per thread.
+Construct with [`prepare_cell_query`](@ref) and call `q(u, i)` directly.
+For concurrent use, prepare one per thread.
 """
 mutable struct CellQuery{K,L,C,I,S}
     const kernel::K
@@ -1514,7 +1447,7 @@ CellQuery(kernel, layout, observations, prefix) =
 CellQuery(kernel, layout, observations) = CellQuery(kernel, layout, observations, nothing)
 
 (q::CellQuery)(u::AbstractVector{Float64}, cell) =
-    Base.invokelatest(_cell_density, q, u, cell)::Float64
+    _cell_density(q, u, cell)::Float64
 (q::CellQuery)(u::AbstractVector{<:Real}, cell) = q(Vector{Float64}(u), cell)
 function _cell_density(q::CellQuery, u, cell)
     if q.prefix === nothing
@@ -1535,7 +1468,7 @@ function _cell_density_uncached(q::CellQuery, u, cell)
     # Preserve local reads through views and custom packed vectors.
     args = (u, cell)
     kernel = get!(q.specializations.kernels, typeof(args)) do
-        Base.invokelatest(prepare, q.kernel.plan;
+        prepare(q.kernel.plan;
             exemplars = args, on_error = q.specializations.on_error)
     end
     kernel(u, cell)
@@ -1642,14 +1575,14 @@ function prepare_cell_query(built, plan::StructuralPlan, observations;
         nothing
     else
         cache = _prepare_value_prefix(parts, built.layout, last(only(rule)), exemplar, on_error)
-        residual = Base.invokelatest(prepare, parts.residual;
+        residual = prepare(parts.residual;
             exemplars = (exemplar, 1, cache.values...), on_error)
         _value_query_prefix(cache, residual, parts.residual,
             (exemplar, 1, cache.values...), on_error)
     end
     parts === nothing || ((spec, want) = _cell_query_spec(built, plan, names; locality = :ignore))
     kernel = _absent_refusal(plan, spec, have, want) do
-        Base.invokelatest(_prepare_cached, plan, spec; have, want, bound = _query_bound(plan), on_error,
+        _prepare_cached(plan, spec; have, want, bound = _query_bound(plan), on_error,
             exemplars = (exemplar, 1))
     end
     specializations = prefix === nothing ?
@@ -1784,9 +1717,15 @@ function prepare_cell_sampler(built, plan::StructuralPlan, observations,
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
     q = prepare_cell_query(built, plan, observations; on_error, locality, discrete)
-    ad = Base.invokelatest(_prepare_sampler_ad, q.kernel, backend, Vector{Float64}(u0), 1;
+    ad = _prepare_sampler_ad(q.kernel, backend, Vector{Float64}(u0), 1;
         active = :unconstrained)
     return CellSampler(q.kernel, ad, layout, q.observations)
+end
+
+# Cell and partition samplers expose the last gradient's value as Float64.
+function _record_value!(s, value)
+    s.value = value
+    return s.value
 end
 
 """
@@ -1796,11 +1735,11 @@ Cell `i`'s log density and its gradient with respect to the packed
 unconstrained vector, written into `g`. Returns `(value, gradient)`.
 """
 cell_value_and_gradient!(s::CellSampler, g::AbstractVector, u::Vector{Float64}, cell::Int) =
-    (_latest_value(_cell_gradient!, s, g, u, cell), g)
+    (_cell_gradient!(s, g, u, cell), g)
 cell_value_and_gradient!(s::CellSampler, g::AbstractVector, u::AbstractVector, cell::Int) =
     cell_value_and_gradient!(s, g, Vector{Float64}(u), cell)
 _cell_gradient!(s, g, args::Vararg{Any,N}) where {N} =
-    first(ad_value_and_gradient!(s.ad, g, args...))
+    _record_value!(s, first(ad_value_and_gradient!(s.ad, g, args...)))
 
 # A packed point whose selected coordinates come from a compact active vector.
 # `slots[j]` is packed coordinate `j`'s position in `active`, or 0 when `j`
@@ -2010,7 +1949,7 @@ function prepare_compact_cell_sampler(built, plan::StructuralPlan, observations,
     plan = _fixed_integer_query(plan, built.layout, discrete)
     c = _prepare_compact_cell(:prepare_compact_cell_sampler, built, plan, observations,
         base0, indices0; on_error, locality)
-    ad = Base.invokelatest(_prepare_sampler_ad, c.kernel, backend, base0, c.active0, c.slots, 1;
+    ad = _prepare_sampler_ad(c.kernel, backend, base0, c.active0, c.slots, 1;
         active = :_ppl_cell_active)
     CompactCellSampler(ad, built.layout, c.names, c.selected, c.slots)
 end
@@ -2037,8 +1976,8 @@ function _prepare_compact_cell(caller::Symbol, built, plan::StructuralPlan, obse
     spec, want = _cell_query_spec(built, plan, names; locality)
     have = _compact_overlay!(spec, plan)
     kernel = _absent_refusal(plan, spec, have, want) do
-        Base.invokelatest(_prepare_cached, plan, spec; have, want, bound = _query_bound(plan), on_error,
-                          exemplars = (base0, active0, slots, 1))
+        _prepare_cached(plan, spec; have, want, bound = _query_bound(plan), on_error,
+            exemplars = (base0, active0, slots, 1))
     end
     (; kernel, names, active0, selected, slots)
 end
@@ -2078,7 +2017,7 @@ function cell_value_and_gradient!(sampler::CompactCellSampler, gradient::Abstrac
     length(gradient) == length(active) || throw(ContractValidationError(
         "[query] compact gradient length $(length(gradient)) ≠ active length $(length(active))"))
     _select_compact_cells!(sampler, base, active, indices)
-    return _latest_value(_cell_gradient!, sampler, gradient, base, active,
+    return _cell_gradient!(sampler, gradient, base, active,
         sampler.slots, cell), gradient
 end
 
@@ -2094,8 +2033,8 @@ it in place of the prepared operator, with `base, active, indices, cell` (as
 point: `ad_gradient_and_hvp(q, tangents, base, active, indices, cell)`,
 `ad_gradient_hvp_and_third(q, tangents, base, active, indices, cell)` and the
 other verbs [`QueryAD`](@ref) takes. Directions, gradients and results are over
-the selection, in `indices` order. `base` and `indices` are read only. Each
-call carries the `Base.invokelatest` barrier. Not thread-safe (one per caller).
+the selection, in `indices` order. `base` and `indices` are read only.
+Prepare one operator per concurrent caller.
 """
 mutable struct CompactCellAD{P,L,O,S}
     const prepared::P
@@ -2155,7 +2094,7 @@ function prepare_compact_cell_ad(prepare_operator, built, plan::StructuralPlan, 
             base0, indices0, backend, exemplars...; on_error, locality, partitioned)
     c = _prepare_compact_cell(:prepare_compact_cell_ad, built, plan, observations,
         base0, indices0; on_error, locality)
-    prepared = Base.invokelatest(prepare_operator, c.kernel, backend, exemplars...,
+    prepared = prepare_operator(c.kernel, backend, exemplars...,
         base0, c.active0, c.slots, 1; active = :_ppl_cell_active)
     CompactCellAD(prepared, built.layout, c.names, c.selected, c.slots, nothing)
 end
@@ -2167,7 +2106,7 @@ for verb in (:ad_gradient, :ad_value_and_gradient, :ad_value_and_gradient!,
         :ad_third, :ad_third!, :ad_gradient_hvp_and_third,
         :ad_gradient_hvp_and_third!)
     @eval ReactiveKernels.$verb(q::CompactCellAD, args...) =
-        Base.invokelatest(_compact_cell_ad_call, ReactiveKernels.$verb, q, args...)
+        _compact_cell_ad_call(ReactiveKernels.$verb, q, args...)
 end
 # The verb's trailing `base, active, indices, cell` become the operator's
 # point `base, active, slots, cell`; its leading arguments (outputs, tangents,
@@ -2326,7 +2265,7 @@ PartitionQuery(kernel, layout, observations, by, labels, plans, prefix = nothing
     PartitionQuery(kernel, layout, observations, by, labels, plans, prefix, nothing)
 
 (q::PartitionQuery)(u::AbstractVector{Float64}, label) =
-    Base.invokelatest(_partition_density, q, u, label)::Float64
+    _partition_density(q, u, label)::Float64
 (q::PartitionQuery)(u::AbstractVector{<:Real}, label) = q(Vector{Float64}(u), label)
 function _partition_density(q::PartitionQuery, u, label)
     if q.prefix === nothing
@@ -2390,7 +2329,7 @@ end
 function _prepare_partition_kernels(plan::StructuralPlan, spec, have, want, args::Tuple,
         on_error)
     kernel = _absent_refusal(plan, spec, have, want) do
-        Base.invokelatest(_prepare_cached, plan, spec; have, want,
+        _prepare_cached(plan, spec; have, want,
             bound = _query_bound(plan), on_error, exemplars = (args..., nothing))
     end
     _PartitionKernels(kernel, typeof(args), Dict{DataType,Any}(), on_error)
@@ -2401,13 +2340,13 @@ _partition_kernel_fits(k::_PartitionKernels, args::Tuple) = typeof(args) === k.t
 function _partition_kernel(k::_PartitionKernels, args::Tuple)
     _partition_kernel_fits(k, args) && return k.kernel
     get!(k.others, typeof(args)) do
-        Base.invokelatest(prepare, k.kernel.plan; exemplars = (args..., nothing),
+        prepare(k.kernel.plan; exemplars = (args..., nothing),
             on_error = k.on_error)
     end
 end
 # The plan of `label` for the kernel of these leading arguments.
-_partition_plan_for(k::_PartitionKernels, args::Tuple) = Base.invokelatest(
-    ReactiveKernels.partition_plan, _partition_kernel(k, args), args..., nothing)
+_partition_plan_for(k::_PartitionKernels, args::Tuple) =
+    ReactiveKernels.partition_plan(_partition_kernel(k, args), args..., nothing)
 
 const _PARTITION_PORT = :_ppl_partition
 # The plan port: the integer bookkeeping of a label (its rows, every pushed
@@ -2595,8 +2534,7 @@ which takes any point and label type.
 The final `nothing` supplies the plan port; the footprint kernel computes its
 own row bookkeeping. A result of `:whole` means all positions of `u`.
 For repeated calls, prepare `ReactiveKernels.partition_footprint_kernel(q.kernel)`
-once and call it with `(u, label, nothing)` through `Base.invokelatest`; it is
-typed like `q.kernel`.
+once and call it with `(u, label, nothing)`. It is typed like `q.kernel`.
 This does not prepare AD. For individual cell supports, use the
 [`prepare_cell_query`](@ref) footprint recipe: preparing a partition with one
 label per cell would retain a partition plan for every cell.
@@ -2641,8 +2579,8 @@ function _prepare_partition(built, plan::StructuralPlan, by, names;
     kernel = kernels.kernel
     if !isempty(rule)
         for label in labels
-            Base.invokelatest(ReactiveKernels.partition_separability,
-                _partition_kernel(kernels, (exemplar, label)), exemplar, label, nothing)
+            label_kernel = _partition_kernel(kernels, (exemplar, label))
+            ReactiveKernels.partition_separability(label_kernel, exemplar, label, nothing)
         end
     end
     plans = nothing
@@ -2652,13 +2590,13 @@ function _prepare_partition(built, plan::StructuralPlan, by, names;
         nothing
     else
         cache = _prepare_value_prefix(parts, built.layout, last(only(rule)), exemplar, on_error)
-        residual = Base.invokelatest(prepare, parts.residual;
+        residual = prepare(parts.residual;
             exemplars = (exemplar, first(labels), nothing, cache.values...), on_error)
         result = _value_query_prefix(cache, residual, parts.residual,
             (exemplar, first(labels), nothing, cache.values...), on_error)
         plans, _ = _partition_plans_each(labels) do label
             label_kernel = _query_residual(result, (exemplar, label, nothing, cache.values...))
-            Base.invokelatest(ReactiveKernels.partition_plan, label_kernel,
+            ReactiveKernels.partition_plan(label_kernel,
                 exemplar, label, nothing, cache.values...)
         end
         result
@@ -2725,7 +2663,7 @@ end
 _partition_ad(ad, label) = ad
 _partition_ad(ad::_PartitionADByType, label) = ad.operators[typeof(label)]
 _partition_gradient!(s, g, label, args::Vararg{Any,N}) where {N} =
-    first(ad_value_and_gradient!(_partition_ad(s.ad, label), g, args...))
+    _record_value!(s, first(ad_value_and_gradient!(_partition_ad(s.ad, label), g, args...)))
 
 function _partition_gradient_footprint(s::PartitionSampler, label, shared::Bool)
     footprints = shared ? s.footprints : s.local_footprints
@@ -2827,7 +2765,7 @@ _value_query_prefix(cache, residual, residual_plan, args, on_error) =
 function _query_residual(prefix, args)
     typeof(args) === typeof(prefix.args) && return prefix.residual
     get!(prefix.residuals, typeof(args)) do
-        Base.invokelatest(prepare, prefix.residual_plan;
+        prepare(prefix.residual_plan;
             exemplars = args, on_error = prefix.on_error)
     end
 end
@@ -2835,7 +2773,7 @@ end
 function _query_prefix_kernel(prefix, u)
     u isa Vector{Float64} && return prefix.cache.kernel
     get!(prefix.prefixes, typeof(u)) do
-        Base.invokelatest(prepare, prefix.cache.kernel.plan;
+        prepare(prefix.cache.kernel.plan;
             exemplars = (u, prefix.cache.point, prefix.cache.slots),
             on_error = prefix.on_error)
     end
@@ -2843,13 +2781,6 @@ end
 
 function _query_shared_parts(spec, plan, have, want, rule, varying, on_error)
     isempty(rule) && return nothing
-    # Binding the selected plan executes data-only helpers before the shared
-    # split. They may have been defined in the caller's fresh model module.
-    Base.invokelatest(_query_shared_parts_latest, spec, plan, have, want,
-        rule, varying, on_error)
-end
-
-function _query_shared_parts_latest(spec, plan, have, want, rule, varying, on_error)
     selected = ReactiveKernels.plan(spec; have, want)
     selected = ReactiveKernels._kernel_error_policy(selected, on_error)
     selected = ReactiveKernels._fuse_authored_plate_chains(selected; cells_only = true)
@@ -2985,10 +2916,9 @@ function _prepare_partition_sampler(built, plan::StructuralPlan, by, names, layo
     footprints = Dict{Any,Vector{Int}}()
     for label in labels
         label_kernel = _partition_kernel(kernels, (exemplar, label))
-        read = Base.invokelatest(ReactiveKernels.partition_footprint, label_kernel,
-                                 exemplar, label, nothing)
-        isempty(rule) || Base.invokelatest(ReactiveKernels.partition_separability,
-            label_kernel, exemplar, label, nothing; footprint = read)
+        read = ReactiveKernels.partition_footprint(label_kernel, exemplar, label, nothing)
+        isempty(rule) || ReactiveKernels.partition_separability(label_kernel,
+            exemplar, label, nothing; footprint = read)
         positions = read.unconstrained
         footprints[label] = positions === :whole ? collect(1:layout.total) : positions
     end
@@ -3004,7 +2934,7 @@ function _prepare_partition_sampler(built, plan::StructuralPlan, by, names, layo
         plans, _ = _partition_plans_each(label -> _partition_plan_for(kernels, (exemplar, label)),
             labels)
         ad = _partition_prepare_ad(labels) do label
-            Base.invokelatest(_prepare_sampler_ad, _partition_kernel(kernels, (exemplar, label)),
+            _prepare_sampler_ad(_partition_kernel(kernels, (exemplar, label)),
                 backend, exemplar, label, plans[label]; active = :unconstrained)
         end
         return PartitionSampler(kernel, ad, layout, names, keys_by_name, labels, exemplar,
@@ -3033,7 +2963,7 @@ function _prepare_partition_sampler(built, plan::StructuralPlan, by, names, layo
         compact_args(label)), labels)
     ad = _partition_prepare_ad(labels) do label
         args = compact_args(label)
-        Base.invokelatest(_prepare_sampler_ad, _partition_kernel(compact_kernels, args), backend,
+        _prepare_sampler_ad(_partition_kernel(compact_kernels, args), backend,
             args..., plans[label]; active = :_ppl_cell_active)
     end
     PartitionSampler(kernel, ad, layout, names, keys_by_name, labels, exemplar, footprints,
@@ -3066,10 +2996,10 @@ function partition_value_and_gradient!(s::PartitionSampler, g::AbstractVector,
         "[query] gradient length $(length(g)) ≠ expected length $expected " *
         "of partition $(repr(label))"))
     s.prefix === nothing || return (
-        _latest_value(_shared_partition_gradient!, s, g, u, label, shared), g)
+        _record_value!(s, _shared_partition_gradient!(s, g, u, label, shared)), g)
     if !_compact(s)
-        value = _latest_value(_partition_gradient!, s, g, label, u, label,
-                              _partition_plan_argument_of(s, label))
+        value = _partition_gradient!(s, g, label, u, label,
+            _partition_plan_argument_of(s, label))
         if !shared
             local_index = 1
             for position in eachindex(g)
@@ -3087,8 +3017,8 @@ function partition_value_and_gradient!(s::PartitionSampler, g::AbstractVector,
     for (k, position) in enumerate(selection)
         s.active[k] = u[position]
     end
-    value = _latest_value(_partition_gradient!, s, s.gradient, label, u, s.active, s.slots, label,
-                          _partition_plan_argument_of(s, label))
+    value = _partition_gradient!(s, s.gradient, label, u, s.active, s.slots, label,
+        _partition_plan_argument_of(s, label))
     for (k, position) in enumerate(footprint)
         g[k] = s.gradient[s.slots[position]]
     end
@@ -3134,8 +3064,8 @@ function partition_batch_value_and_gradient!(s::PartitionSampler, g::AbstractVec
         fill!(g, 0.0)
         return 0.0, g
     end
-    s.batch === nothing && (s.batch = Base.invokelatest(_prepare_partition_batch, s))
-    (_latest_value(_partition_batch!, s, s.batch, g, u, labels, weights), g)
+    s.batch === nothing && (s.batch = _prepare_partition_batch(s))
+    (_record_value!(s, _partition_batch!(s, s.batch, g, u, labels, weights)), g)
 end
 partition_batch_value_and_gradient!(s::PartitionSampler, g::AbstractVector, u::AbstractVector,
                                     labels; weights = nothing) =
@@ -3312,10 +3242,10 @@ function _prepare_value_prefix(parts, layout, coordinate_labels, exemplar, on_er
     end
     shared_point = exemplar[shared_positions]
     shared_slots = _compact_cell_slots(layout.total, shared_positions)
-    prefix = Base.invokelatest(prepare, _compact_partition_plan(parts.prefix);
+    prefix = prepare(_compact_partition_plan(parts.prefix);
         exemplars = (exemplar, shared_point, shared_slots), on_error)
     cached = map(_partition_cache_value, _partition_frontier_values(prefix,
-        Base.invokelatest(prefix, exemplar, shared_point, shared_slots)))
+        prefix(exemplar, shared_point, shared_slots)))
     _PartitionPrefix(prefix, nothing, shared_positions, shared_point, shared_slots, cached, nothing, true)
 end
 
@@ -3337,11 +3267,11 @@ function _prepare_partition_local(parts, layout, labels, exemplar, footprints,
     # The conditional overlay's planned rows retain the base/active choice
     # for a mixed parameter block, in compact storage owned by this call.
     plan = _conditional_cell_plan(_compact_partition_plan(parts.residual; whole_footprint=false))
-    kernel = Base.invokelatest(prepare, plan; exemplars=args, on_error)
-    planner = Base.invokelatest(ReactiveKernels.partition_plan_kernel, kernel)
+    kernel = prepare(plan; exemplars=args, on_error)
+    planner = ReactiveKernels.partition_plan_kernel(kernel)
     plans, _ = _partition_plans_each(labels; pool) do label
         selection = selections[label]
-        Base.invokelatest(planner, exemplar, exemplar[selection],
+        planner(exemplar, exemplar[selection],
             _compact_cell_slots(layout.total, selection), label, nothing, cached...)
     end
     ad = _partition_prepare_ad(labels) do label
@@ -3349,8 +3279,8 @@ function _prepare_partition_local(parts, layout, labels, exemplar, footprints,
         label_args = (exemplar, exemplar[selection],
             _compact_cell_slots(layout.total, selection), label, plans[label], cached...)
         label_kernel = typeof(label) === typeof(first(labels)) ? kernel :
-            Base.invokelatest(prepare, plan; exemplars=label_args, on_error)
-        Base.invokelatest(_prepare_sampler_ad, label_kernel, backend, label_args...; active=:_ppl_cell_active)
+            prepare(plan; exemplars=label_args, on_error)
+        _prepare_sampler_ad(label_kernel, backend, label_args...; active=:_ppl_cell_active)
     end
     _PartitionLocal(ad, selections, selected, slots, active, zeros(length(active)), plans)
 end
@@ -3360,7 +3290,7 @@ function _prepare_shared_partition_sampler(kernel, parts, layout, names, by, lab
     initial = _prepare_value_prefix(parts, layout, coordinate_labels, exemplar, on_error)
     cached = initial.values
     seed = _partition_frontier_seed(map(_partition_seed, cached))
-    prefix_ad = Base.invokelatest(prepare_ad_pullback, initial.kernel, backend, seed,
+    prefix_ad = prepare_ad_pullback(initial.kernel, backend, seed,
         exemplar, initial.point, initial.slots; active = :_ppl_cell_active)
 
     selections = compact ? _partition_selections(footprints) : Dict{Any,Vector{Int}}()
@@ -3370,14 +3300,14 @@ function _prepare_shared_partition_sampler(kernel, parts, layout, names, by, lab
     args = compact ? (exemplar, active, slots, first(labels), nothing, cached...) :
                      (exemplar, first(labels), nothing, cached...)
     residual_plan = compact ? _compact_partition_plan(parts.residual) : parts.residual
-    residual = Base.invokelatest(prepare, residual_plan; exemplars = args, on_error)
-    planner = Base.invokelatest(ReactiveKernels.partition_plan_kernel, residual)
+    residual = prepare(residual_plan; exemplars = args, on_error)
+    planner = ReactiveKernels.partition_plan_kernel(residual)
     pool = ReactiveKernels._PartitionPlanPool()
     plans, _ = _partition_plans_each(labels; pool) do label
         label_args = compact ? (exemplar, exemplar[selections[label]],
             _compact_cell_slots(layout.total, selections[label]), label, nothing, cached...) :
             (exemplar, label, nothing, cached...)
-        Base.invokelatest(planner, label_args...)
+        planner(label_args...)
     end
     selector = (compact ? :_ppl_cell_active : :unconstrained,
                 (v.name for v in parts.frontier)...)
@@ -3388,8 +3318,8 @@ function _prepare_shared_partition_sampler(kernel, parts, layout, names, by, lab
         # Exemplar preparation also specializes the kernel's call boundary.
         # Keep that boundary consistent with each AD context signature.
         label_kernel = typeof(label) === typeof(first(labels)) ? residual :
-            Base.invokelatest(prepare, residual_plan; exemplars = label_args, on_error)
-        Base.invokelatest(_prepare_sampler_ad, label_kernel, backend, label_args...; active = selector)
+            prepare(residual_plan; exemplars = label_args, on_error)
+        _prepare_sampler_ad(label_kernel, backend, label_args...; active = selector)
     end
     local_state = _prepare_partition_local(parts, layout, labels, exemplar,
         local_footprints, coordinate_labels, cached, backend, on_error; pool)

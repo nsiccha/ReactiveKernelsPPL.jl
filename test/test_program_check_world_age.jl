@@ -2,19 +2,10 @@ module PPLProgramCheckWorldAgeTests
 using ReactiveKernels, ReactiveKernelsPPL, Enzyme, Test
 using DifferentiationInterface: AutoEnzyme
 
-# Every preparation first checks that the binding generates the program its
-# build was made from (`_check_built_program`). Generating it reads the
-# model's own bindings, such as a helper function, and a caller that
-# evaluates a model and prepares it in one function is older than those.
-# Julia 1.12 and later print "WARNING: Detected access to binding
-# `….location` in a world prior to its definition world" for such a read and
-# announce an error in later versions; under `--depwarn=error`, `isdefined`
-# already answers `false` there, so such a read takes the binding for absent.
-# `prepare_query` printed it: the check generated the program in the caller's
-# world, and `kernel_expr` ran its finishing passes there. `build_kernel`
-# generates it behind `Base.invokelatest`, and so do the check, `kernel_expr`
-# and `density_factors` now, and `prepare_sampler`'s replay of a cached build.
-
+# Julia 1.12 and later diagnose reading a binding in a world before its
+# definition. Under --depwarn=error, isdefined can already answer false.
+# Construction, program checks and inspection must see a freshly installed
+# binding even before the caller enters the helper method's world.
 const BACKDATED = "in a world prior to its definition world"
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 
@@ -60,26 +51,34 @@ end
 backdated_seen(control) = VERSION < v"1.12" ||
     occursin(BACKDATED, control.text) || control.result isa UndefVarError
 
-# Every preparation runs in this function's world, older than its models.
-function older_world_preparations(good)
+# The failure scan inspects globals against the current method table.
+# Reading this new binding in the caller's world warns or falsely rejects it.
+function inspect_new_binding()
+    scope = Module(gensym(:FreshAlias))
+    Core.eval(scope, :(const transform = exp))
+    ref = GlobalRef(scope, :transform)
+    stderr_text(() -> ReactiveKernelsPPL._numerical_failure_witness(ref))
+end
+
+function older_world_checks()
     control = backdated_control()
+    alias = inspect_new_binding()
     a, b, c, d, e = (caller_evaluated(1.0) for _ in 1:5)
     other = caller_evaluated(2.0)
-    query = stderr_text(() -> prepare_query(a.built, a.plan, :sampler))
-    sampler = stderr_text(() -> prepare_sampler(b.built, b.plan, good; backend = BACKEND))
+    checked = stderr_text(() -> ReactiveKernelsPPL._check_built_program(a.built, a.plan))
     factors = stderr_text(() -> density_factors(c.built, c.plan))
     # A binding that generates another program is still refused.
     refused = stderr_text(() -> refusal(() -> prepare_query(d.built, other.plan, :sampler)))
-    # The generator itself, which the check and `model_view` call.
     program = stderr_text(() -> kernel_expr(e.plan, e.built.layout))
-    return (; control, query, sampler, factors, refused, program)
+    return (; control, alias, a, b, checked, factors, refused, program)
 end
 
-@testset "an older-world caller prepares without reading the model's bindings in its world" begin
+@testset "an older-world caller inspects freshly installed bindings" begin
     good, failing = [0.4], [2.0]
-    r = older_world_preparations(good)
+    r = older_world_checks()
     @test backdated_seen(r.control)
-    for step in (:query, :sampler, :factors, :refused, :program)
+    @test r.alias.result === nothing
+    for step in (:alias, :checked, :factors, :refused, :program)
         @test !occursin(BACKDATED, getproperty(r, step).text)
     end
     @test r.refused.result isa ContractValidationError
@@ -89,16 +88,21 @@ end
     y = [0.3, -0.1, 0.5]
     density = -0.5 * (good[1]^2 + sum(abs2, y .- 2good[1])) - 2log(2π)
     gradient = -good[1] + 2sum(y .- 2good[1])
-    @test Base.invokelatest(r.query.result, good) ≈ density
-    q = r.sampler.result
-    g = zeros(1)
-    @test Base.invokelatest(q, good) ≈ density
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, good)
-    @test value ≈ density && returned ≈ [gradient]
-    # A numerical failure is outside the support, as before.
-    @test Base.invokelatest(q, failing) == -Inf
-    value, returned = Base.invokelatest(sampler_value_and_gradient!, q, g, failing)
-    @test value == -Inf && all(isnan, returned)
+    Base.invokelatest() do
+        query = stderr_text(() -> prepare_query(r.a.built, r.a.plan, :sampler))
+        sampler = stderr_text(() -> prepare_sampler(r.b.built, r.b.plan, good; backend = BACKEND))
+        @test !occursin(BACKDATED, query.text)
+        @test !occursin(BACKDATED, sampler.text)
+        @test query.result(good) ≈ density
+        q = sampler.result
+        g = zeros(1)
+        @test q(good) ≈ density
+        value, returned = sampler_value_and_gradient!(q, g, good)
+        @test value ≈ density && returned ≈ [gradient]
+        @test q(failing) == -Inf
+        value, returned = sampler_value_and_gradient!(q, g, failing)
+        @test value == -Inf && all(isnan, returned)
+    end
     @test [f.site for f in select_factors(r.factors.result)] == [:mu]
     @test ReactiveKernelsPPL._same_program(ReactiveKernelsPPL._program_identity(r.program.result),
         caller_evaluated(1.0).built.program)
@@ -121,7 +125,8 @@ end
 
 # One binding of a cached build calling `adjustment(a) = a + shift`, from its
 # lowering to its sampler's density and gradient at each of `points`, all in
-# this function's world, older than the model's module.
+# this function's world, older than the model's module. Only the binding
+# is new here. The compiled callable itself can already run in this world.
 function older_world_cached_sampler(shift, cache, points)
     mod = Module(gensym(:CachedSamplerWorldAge))
     Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))

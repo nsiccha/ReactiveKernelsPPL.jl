@@ -401,6 +401,6 @@ function _chart_query(prog, plan::StructuralPlan, want; on_error = nothing)
     spec = prog.spec
     wantv = want isa NamedTuple ?
         map(w -> w isa NamedTuple ? map(n -> spec[n], w) : spec[w], want) : spec[want]
-    Base.invokelatest(_prepare_cached, plan, spec; have = prog.have,
+    _prepare_cached(plan, spec; have = prog.have,
         want = wantv, bound = _query_bound(plan), on_error)
 end

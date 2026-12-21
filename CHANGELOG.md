@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.112
+
+Build, prepare and call queries, samplers and derivative operators directly
+in one function. This includes cells, partitions and density factors.
+
+**Breaking:** Preparation and execution use the caller's Julia world. If
+your function defines a helper with `Core.eval` or `@eval`, or installs a
+binding on Julia 1.12 or later, call `Base.invokelatest(run_model, built, plan)`
+once after the definitions. Put preparation and the evaluation loop inside
+`run_model`. Lowering, binding, building and program inspection still see
+fresh bindings directly.
+
 ## 0.2.111
 
 `prepare_sampler(...; retain = (:pointwise,))` and other retained presets

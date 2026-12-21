@@ -184,9 +184,9 @@ function prepare_discrete_latents(built, plan::StructuralPlan; on_error = nothin
     return DiscreteLatentQuery(kernel)
 end
 
-(q::DiscreteLatentQuery)(u::AbstractVector) = Base.invokelatest(q.kernel, u)
+(q::DiscreteLatentQuery)(u::AbstractVector) = q.kernel(u)
 (q::DiscreteLatentQuery)(u::AbstractVector, discrete::NamedTuple) =
-    Base.invokelatest(q.kernel, u, discrete)
+    q.kernel(u, discrete)
 
 """
     discrete_latents_node(built) -> Symbol

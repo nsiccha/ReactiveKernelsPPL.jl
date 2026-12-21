@@ -76,7 +76,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
     # Record individual prior/Jacobian events, so independent scalar priors
     # are not grouped into a single aggregate before selecting conditionals.
     sites = _DensitySite[]
-    def = Base.invokelatest(_density_kernel_expr, plan, layout, sites)
+    def = _density_kernel_expr(plan, layout, sites)
     # As `kernel_expr` does: marginalized integers are summed out of `prior`
     # and `likelihood` by one runtime plate over their joint states.
     isempty(plan.marginalized_integers) || (def = _integer_marginal_program(plan, def))
@@ -99,10 +99,10 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
             :(return _ppl_gibbs_density))
         spec = _eval_kernel_def(Expr(:(=), def.args[1], body))
         _register_packed_check!(spec, layout)
-        kern = Base.invokelatest(_prepare_cached, plan, spec;
+        kern = _prepare_cached(plan, spec;
             have=_query_have(plan), want=:_ppl_gibbs_density,
             bound=_query_bound(plan), exemplars=exemplar, on_error)
-        prep = Base.invokelatest(_prepare_sampler_ad, kern, backend, exemplar...; active=:unconstrained)
+        prep = _prepare_sampler_ad(kern, backend, exemplar...; active=:unconstrained)
         _sampler_query(kern, prep, layout, deepcopy(discrete), _numerical_failure_possible(kern))
     end
     integers = map(groups) do group
@@ -136,7 +136,7 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         push!(outer, :(return _ppl_gibbs_conditional))
         spec = _eval_kernel_def(Expr(:(=), def.args[1], Expr(:block, outer...)))
         _register_packed_check!(spec, layout)
-        kernel = Base.invokelatest(_prepare_cached, plan, spec;
+        kernel = _prepare_cached(plan, spec;
             have=_query_have(plan), want=:_ppl_gibbs_conditional,
             bound=_query_bound(plan), exemplars=exemplar, on_error)
         (; names=group, paths=Tuple(paths[indices]), kernel)
@@ -378,7 +378,7 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
             :(return _ppl_gibbs_cells))
         spec = _eval_kernel_def(Expr(:(=), def.args[1], body))
         _register_packed_check!(spec, layout)
-        vectorized(want) = Base.invokelatest(_prepare_cached, plan, spec; have, want,
+        vectorized(want) = _prepare_cached(plan, spec; have, want,
             bound, exemplars=exemplar, on_error)
         return GibbsArrayBlock(p.name, path, true, vectorized(:_ppl_gibbs_cells),
             vectorized(:_ppl_gibbs_support))
@@ -389,7 +389,7 @@ function _gibbs_array_block(plan, p, def, statements, terms, layout, exemplar, o
         :(return _ppl_gibbs_density))
     spec = _eval_kernel_def(Expr(:(=), def.args[1], body))
     _register_packed_check!(spec, layout)
-    site(want) = Base.invokelatest(_prepare_cached, plan, spec; have, want, bound,
+    site(want) = _prepare_cached(plan, spec; have, want, bound,
         exemplars=exemplar, on_error)
     return GibbsArrayBlock(p.name, path, false, site(:_ppl_gibbs_density),
         site(:_ppl_gibbs_support))
@@ -435,7 +435,7 @@ _gibbs_values(supports::AbstractVector{<:AbstractRange}) = sort!(unique!(
 function _gibbs_block_supports(block::GibbsArrayBlock, position, values)
     n = length(_gibbs_lookup(values, block.path))
     return _gibbs_element_supports(block,
-        Base.invokelatest(block.support, position, values), n)
+        block.support(position, values), n)
 end
 
 # Every element's exact conditional log weights when the elements are
@@ -453,7 +453,7 @@ function _gibbs_elementwise_logweights(block::GibbsArrayBlock, position, values,
     state = similar(current, Int)
     for (j, s) in enumerate(candidates)
         _gibbs_candidate_state!(state, support, s)
-        cells = Base.invokelatest(block.cells, position,
+        cells = block.cells(position,
             _gibbs_set(values, block.path, state))
         length(cells) == n || throw(ArgumentError("Gibbs integer array " *
             "$(block.name): $(length(cells)) density cells for $n elements"))
@@ -491,7 +491,7 @@ function _gibbs_site_logweights!(logweights, block::GibbsArrayBlock, position,
         values, draw, i, own)
     for (j, s) in enumerate(own)
         draw[i] = s
-        logweights[j] = Base.invokelatest(block.cells, position,
+        logweights[j] = block.cells(position,
             _gibbs_set(values, block.path, draw))
     end
     return logweights

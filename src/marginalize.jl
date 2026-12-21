@@ -1637,7 +1637,7 @@ function prepare_marginalized_latents(built, plan::StructuralPlan; kwargs...)
 end
 
 function (q::MarginalizedLatentQuery)(u::AbstractVector, discrete::Vararg{NamedTuple})
-    values = Base.invokelatest(q.query, u, discrete...)
+    values = q.query(u, discrete...)
     k = length(_MARGINAL_ROLES)
     entries = Any[NamedTuple{_MARGINAL_ROLES}(Tuple(values[(i - 1) * k + r] for r in 1:k))
         for i in eachindex(q.names)]
