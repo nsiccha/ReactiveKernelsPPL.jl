@@ -1,6 +1,7 @@
 module CppCellLatents
 
 using Test, Libdl, Distributions, ReactiveKernels, ReactiveKernelsPPL
+import Eigen_jll
 
 # C++ entries of a plate's joint cell latents (snag `cpp-entry-of-a-p-20574160`):
 # one simplex per index, `theta[i] ~ Dirichlet(…)`, and a caller-owned
@@ -127,6 +128,20 @@ const UPPER_CORRELATION = @rkppl begin
     end
     y .~ Normal.(getindex.(U, 1, 2), 0.5)
 end
+const INDEXED_UPPER_CORRELATION = @rkppl begin
+    @plate for i in eachindex(y)
+        U[i] ~ LKJCholesky(K[i], eta[i], 'U')
+    end
+    y .~ Normal.(getindex.(U, 1, 2), 0.5)
+end
+# Multivariate rows of each index's matrix.
+const SLICES = @rkppl begin
+    @plate for i in eachindex(n)
+        eachrow(v[i][1:n[i], 1:K]) .~ MvNormalCholesky(mu, L)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
 # A positive family: the packed coordinates are logarithms.
 const POSITIVE = @rkppl begin
     @plate for i in eachindex(mu)
@@ -179,6 +194,14 @@ const CASES = (
     (:owned, OWNED, [(; n = 3, a = 1.5, m = 2), (; n = 5, a = 0.9, m = 4)]),
     (:correlation, CORRELATION, CORRELATION_INPUTS),
     (:upper_correlation, UPPER_CORRELATION, CORRELATION_INPUTS),
+    (:indexed_upper_correlation, INDEXED_UPPER_CORRELATION,
+        [(; K = [2, 3], eta = [1.0, 1.5], m = 2),
+         (; K = [3, 2, 4], eta = [0.8, 2.0, 1.2], m = 3),
+         (; K = Int[], eta = Float64[], m = 0)]),
+    (:slices, SLICES,
+        [(; n = [2, 0, 3], K = 2, mu = [0.1, -0.2], L = [1.0 0.0; 0.3 0.8], m = 3),
+         (; n = [1], K = 3, mu = [0.0, 0.4, 0.1], L = [0.5 0.0 0.0; -0.2 1.5 0.0; 0.1 0.2 1.0], m = 1),
+         (; n = Int[], K = 2, mu = [0.0, 0.0], L = [1.0 0.0; 0.0 1.0], m = 0)]),
 )
 # Of the dotted latents and the response inside its plate: ragged lengths, an
 # index with an empty array and a plate of no indices.
@@ -265,6 +288,10 @@ end
 const COMPILER = Sys.which("c++")
 const BOOST = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
 boost_flags() = isempty(BOOST) ? String[] : ["-isystem", BOOST]
+# Factoring a covariance matrix includes Eigen.
+const EIGEN = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
+    isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
+end
 function has_boost(dir)
     COMPILER === nothing && return false
     probe = joinpath(dir, "boost.cpp")
@@ -353,6 +380,79 @@ end
 @testset "C++ entries of dotted cell latents and of a response inside its plate" begin
     for (label, model, datasets) in DOTTED_CASES
         @testset "$label" check_entries(label, model, datasets)
+    end
+end
+
+# Multivariate slices outside a plate. Nothing is computed from the data, so
+# there is a sampler entry alone.
+const ROWS = @rkppl begin
+    eachrow(v[1:n, 1:K]) .~ MvNormalCholesky(mu, L)
+    near ~ Normal(sum(v), 1.0)
+end
+const COLUMNS = @rkppl begin
+    eachcol(v[1:K, 1:n]) .~ MvNormalCholesky(mu, L)
+    near ~ Normal(sum(v), 1.0)
+end
+const VECTOR = @rkppl begin
+    v[1:K] ~ MvNormalCholesky(mu, L)
+    near ~ Normal(sum(v), 1.0)
+end
+const COVARIANCE = @rkppl begin
+    eachrow(v[1:n, 1:K]) .~ MvNormal(mu, C)
+    near ~ Normal(sum(v), 1.0)
+end
+const STUDENT = @rkppl begin
+    eachrow(v[1:n, 1:K]) .~ MvTDistCholesky(nu, mu, L)
+    near ~ Normal(sum(v), 1.0)
+end
+@testset "C++ sampler of multivariate slices" begin
+    mu, L = [0.1, -0.2], [1.0 0.0; 0.3 0.8]
+    singular = [1.0 0.0; 0.3 0.0]
+    # Each program, its data sets, and data whose matrix cannot be factored.
+    cases = ((:rows, ROWS, [(; n = 3, mu, L), (; n = 1, mu, L)], (; n = 3, mu, L = singular)),
+        (:columns, COLUMNS, [(; n = 3, mu, L), (; n = 1, mu, L)], (; n = 3, mu, L = singular)),
+        (:vector, VECTOR, [(; mu, L)], (; mu, L = singular)),
+        (:covariance, COVARIANCE, [(; n = 3, mu, C = [1.0 0.3; 0.3 0.7])],
+            (; n = 3, mu, C = [1.0 2.0; 2.0 1.0])),
+        (:student, STUDENT, [(; n = 3, nu = 5.0, mu, L), (; n = 2, nu = 2.5, mu, L)],
+            (; n = 3, nu = 5.0, mu, L = singular)))
+    for (label, model, datasets, rejected) in cases
+        @testset "$label" begin
+            bindings = [model(; K = length(d.mu), d...) | (; near = 0.1) for d in (datasets..., rejected)]
+            builts = map(build_kernel, bindings)
+            name = Symbol(label, :_lp)
+            sources = [cpp_source(built, bound; name) for (built, bound) in zip(builts, bindings)]
+            @test allequal(sources)
+            # cpp_source documents that an empty data cut has no entry.
+            @test_throws r"computes nothing from its data" cpp_source(
+                first(builts), first(bindings); want = :data)
+            mktempdir() do dir
+                COMPILER !== nothing && has_boost(dir) ||
+                    (@test_skip "a C++17 compiler and Boost.Math are needed"; return)
+                handle = compile(dir, "$label", [first(sources)];
+                    flags = [boost_flags(); "-isystem"; EIGEN])
+                try
+                    entry = Libdl.dlsym(handle, name)
+                    for (k, (built, bound)) in enumerate(zip(builts, bindings))
+                        u = point(built.layout.total)
+                        inputs, keep = record((u, values(entry_data(bound; derived = false))...))
+                        value = [reinterpret(UInt64, 7.0)]
+                        status = GC.@preserve keep call(entry, inputs, value)
+                        native = prepare_query(built, bound, :sampler)
+                        if k <= length(datasets)
+                            @test status == 0
+                            @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
+                        else
+                            @test_throws ReactiveKernels.FactorizationFailure native(u)
+                            @test status == 11
+                            @test reinterpret(Float64, only(value)) == 7.0
+                        end
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
     end
 end
 

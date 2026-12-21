@@ -707,6 +707,22 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_check_slice_vector_ar
     ReactiveKernels._CppValue("", Nothing)
 end
 
+# Plain helpers of the multivariate slice densities (src/mv_slices.jl): the
+# slices' number and length, a vector as one row, and the `Float64` methods that
+# hand a solve and its margins to their recorded loops. Each is translated from
+# the method's own definition, as RK translates another package's plain helper
+# (`_cpp_lowered_source`), so that definition stays the only one.
+const _CppSliceHelper = Union{typeof(_slice_count),typeof(_slice_length),typeof(_slice_rows),
+    typeof(_arg_rows),typeof(_row_of),typeof(_lower_solve_rows),typeof(_solved_rows_logpdf),
+    typeof(_solved_rows_mvt_logpdf)}
+function ReactiveKernels._cpp_external_call(ctx, f::_CppSliceHelper, args)
+    types = ReactiveKernels._cpp_argtypes(args)
+    source = all(T -> T isa Type, types) ? ReactiveKernels._lowered_source(f, types) : nothing
+    source isa Tuple || ReactiveKernels._cpp_error(ctx, source === nothing ?
+        "`$f` with operands of types $types is not translated yet" : source)
+    return ReactiveKernels._cpp_lowered_call(ctx, f, args, types, source)
+end
+
 # A plain numeric C++ input has neither missing values nor a level pool.
 # DataAPI.levels therefore sorts the distinct labels. The recorded body of
 # _ppl_unique already gives first-occurrence order through RK's unique.

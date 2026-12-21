@@ -92,6 +92,46 @@ use `U[i] ~ LKJCholesky(K, eta, 'U')` and read `U[i][1, 2]` instead.
 Each factor uses `K * (K - 1) ÷ 2` unconstrained coordinates. The two
 factors above use six in total.
 
+For different dimensions and concentrations at each index, use
+`U[i] ~ LKJCholesky(K[i], eta[i], 'U')`. With `K = [2, 3]` the two blocks
+use one and three coordinates. Changing the lengths or values of `K` and
+`eta` requires another call to the data entry. The C++ source stays the same.
+
+## Multivariate slices
+
+From ReactiveKernelsPPL 0.2.117, the C++ sampler can score multivariate
+slices inside and outside a plate. Here each group has `n[i]` rows of
+`K` correlated measurements. The rows share a mean vector `mu` and a lower
+Cholesky factor `L`. The observation measures the sum of the group's entries.
+
+```@example cppcells
+model = @rkppl begin
+    @plate for i in eachindex(n)
+        eachrow(v[i][1:n[i], 1:K]) .~ MvNormalCholesky(mu, L)
+        s[i] = sum(v[i])
+    end
+    y .~ Normal.(s, 1)
+end
+bound = model(; n = [2, 0, 3], K = 2, mu = [0.1, -0.2],
+              L = [1.0 0.0; 0.3 0.8]) | (; y = [0.1, 0.6, 0.4])
+built = build_kernel(bound)
+@assert built.layout.total == 10
+data = cpp_source(built, bound; want = :data, name = :prepare)
+sampler = cpp_source(built, bound; name = :log_density)
+print(cpp_header(data), cpp_header(sampler))
+```
+
+The data entry packs four, zero and six coordinates. The middle group
+still contributes an observation with mean zero. Run the same entries
+with other row counts, a different `K` or an empty plate.
+
+Outside a plate, use `eachrow(v[1:n, 1:K])`, `eachcol(v[1:K, 1:n])` or
+one vector `v[1:K] ~ MvNormalCholesky(mu, L)`. If there is nothing to
+prepare from the data, emit just the sampler. For a covariance matrix use
+`MvNormal(mu, C)` and compile with Eigen headers. Student-t rows use
+`MvTDistCholesky(nu, mu, L)`. An unusable factor or a covariance that
+cannot be factored returns status 11 and leaves the result unchanged.
+
 ## An observation inside its plate
 
 From ReactiveKernelsPPL 0.2.80, `y[i] ~ …` can be observed inside a plate over its own
@@ -118,8 +158,3 @@ A caller-defined `ParameterGeometry` per index translates when `constrain`
 and `logjac` are `@kernel` graphs. Calling a Julia callback instead raises a
 `ContractValidationError` naming the latent. `jax_source` can translate those
 callbacks.
-
-With ReactiveKernels 0.2.139, the C++ sampler cannot yet translate the
-helpers for multivariate slices such as
-`eachrow(v[1:n, 1:2]) .~ MvNormalCholesky(…)`. This applies both inside
-and outside a plate.
