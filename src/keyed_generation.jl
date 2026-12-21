@@ -395,7 +395,7 @@ end
 function _keyed_row_arguments(rhs, site)
     dotted = _is_dotted_call(rhs)
     head = (Meta.isexpr(rhs, :call) || dotted) ? first(rhs.args) : nothing
-    head in (:MvNormalCholesky, :MvTDistCholesky) || _keyed_refusal(site,
+    _symbol_in(head, (:MvNormalCholesky, :MvTDistCholesky)) || _keyed_refusal(site,
         "$(_keyed_law_name(rhs)) has no ReactiveKernels draw; the keyed form draws " *
         "`eachrow` blocks of `MvNormalCholesky` or `MvTDistCholesky` rows")
     student = head === :MvTDistCholesky
