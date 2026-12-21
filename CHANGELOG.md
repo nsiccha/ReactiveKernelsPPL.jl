@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.118
+
+`jax_source` now exports `lkj_chol_constrain(u, K)` inside an ordinary
+ReactiveKernels kernel. Pass only the `K * (K - 1) ÷ 2` unconstrained
+partials. The lower factor uses the same stable row calculation as a
+declared `LKJCholesky` factor, including when `tanh` rounds to ±1.
+
 ## 0.2.117
 
 For `q = prepare_query(built, plan, indexed_value(:offset); base, coordinates)`,
