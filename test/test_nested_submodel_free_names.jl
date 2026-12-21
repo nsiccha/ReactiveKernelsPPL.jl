@@ -120,6 +120,88 @@ function same_model(free, twin)
     return total
 end
 
+module Library
+using ReactiveKernelsPPL, Distributions
+
+score(y, s) = -abs2(y - s)
+@rkppl stream() = begin
+    slot .~ LogDensity.(score, scale)
+    return slot
+end
+@rkppl difference() = begin
+    return score(score, scale)
+end
+@rkppl nested() = begin
+    scale ~ Normal(0, 1)
+    v ~ difference()
+    return v
+end
+@rkppl with_default(; value = identity(scale)) = begin
+    return value
+end
+@rkppl nested_default() = begin
+    scale ~ Normal(0, 1)
+    m ~ with_default()
+    return m
+end
+end
+
+@testset "a caller's value can share a name with a module function" begin
+    # Only score is a function argument. The imported Distributions.scale
+    # must not replace the model coordinate, even for an empty response.
+    for n in (0, 1, 7)
+        seen = collect(1.0:n)
+        plan = lowered(quote
+            scale ~ Normal(0, 1)
+            seen ~ Library.stream()
+        end, (; seen))
+        built = build_kernel(plan)
+        @test coordinate_names(built.layout) == [:scale]
+        query = prepare_query(built, plan, :sampler)
+        for s in (-0.3, 0.6)
+            @test query([s]) ≈ logpdf(Normal(), s) - sum(abs2, seen .- s)
+        end
+    end
+
+    # In score(score, scale), the head is Library.score, the first argument
+    # is the model's score and the second is the enclosing call's scale.
+    plan = lowered(quote
+        score ~ Normal(0, 1)
+        c ~ Library.nested()
+        seen ~ Normal(c, 1)
+    end, (; seen = 0.5))
+    built = build_kernel(plan)
+    @test coordinate_names(built.layout) == [:score, Symbol("c.scale")]
+    query = prepare_query(built, plan, :sampler)
+    @test query([0.3, -0.5]) ≈ logpdf(Normal(), 0.3) + logpdf(Normal(), -0.5) +
+        logpdf(Normal(-abs2(0.3 + 0.5), 1), 0.5)
+
+    # A default expression can read a data column through the same lookup.
+    data = (; seen = 0.5, scale = 0.25)
+    @test same_model(lowered(quote
+        a ~ Normal(0, 1)
+        c ~ Library.with_default()
+        seen ~ Normal(a, c)
+    end, data), lowered(quote
+        a ~ Normal(0, 1)
+        seen ~ Normal(a, scale)
+    end, data)) == 1
+
+    # The default reads the enclosing scale before the model's scale.
+    plan = lowered(quote
+        scale ~ Normal(0, 1)
+        c ~ Library.nested_default()
+        seen ~ Normal(c + scale, 1)
+    end, (; seen = 0.5))
+    built = build_kernel(plan)
+    @test coordinate_names(built.layout) == [:scale, Symbol("c.scale")]
+    query = prepare_query(built, plan, :sampler)
+    for (a, s) in ((0.75, -0.5), (-0.5, 0.75))
+        @test query([a, s]) ≈ logpdf(Normal(), a) + logpdf(Normal(), s) +
+            logpdf(Normal(s + a, 1), 0.5)
+    end
+end
+
 @testset "a nested submodel reads its caller's locals" begin
     plate(sm, data) = lowered(quote
         @plate for i in eachindex(ns)
