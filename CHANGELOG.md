@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.122
+
+A mixture whose components share the `Gamma` or `Beta` family now lowers when
+a component is written with its own shape and scale, as in
+`y .~ MixtureModel.(vcat.(Gamma.(1.0, s), Gamma.(1.0, 0.25)), Ref(w))`,
+`Gamma.(2.0, exp.(eta))` per row, or `Beta.(a, b)`. Such components compose
+through their component graphs, as components of different families do.
+Earlier versions refused them with "mixture components over GammaValueFam
+(or BetaShapeFam) are not admitted in v1". Components written in the mean
+spellings `Gamma.(alpha, mu ./ alpha)` and
+`Beta.(mu .* kappa, (1 .- mu) .* kappa)` keep their single-family lowering.
+
 ## 0.2.121
 
 A dotted cell latent `v[i] .~ D.(args…)` can now read more sampled model

@@ -14369,6 +14369,7 @@ function _lower_mixture_response(lhs, call, range, weights, evidence, ctx,
     scales_raw = Any[]
     trials_raw = Any[]
     wrappeds = Bool[]
+    linked_defs = copy(ctx.linked_defs)
     for (k, c) in enumerate(components)
         c isa Expr && c.head === :. && length(c.args) == 2 &&
             c.args[1] isa Symbol || _sfail("response $lhs: mixture " *
@@ -14386,6 +14387,14 @@ function _lower_mixture_response(lhs, call, range, weights, evidence, ctx,
         push!(scales_raw, sc)
         push!(trials_raw, tr)
         push!(wrappeds, wrapped)
+    end
+    if _value_scale_mixture(components, fams)
+        # The components were lowered above only to read their families;
+        # undo the definition splits that lowering requested.
+        empty!(ctx.linked_defs)
+        union!(ctx.linked_defs, linked_defs)
+        return _lower_graph_mixture_response(lhs, components, wraw, range,
+            weights, evidence, ctx, predictors, pred_idx, coefuse)
     end
     canonical_family(f) = f in (BernoulliProbitFam, BernoulliCloglogFam) ?
         BernoulliLogitFam : f in (BinomialProbitFam, BinomialCloglogFam) ?
@@ -14458,6 +14467,16 @@ function _distinct_plain_component_families(components)
     end
     return length(unique(heads)) > 1
 end
+
+# Components with one continuous head have no one-family lowering either when
+# any of them is written outside the head's mean spellings
+# (`Gamma.(alpha, mu ./ alpha)`, `Beta.(mu .* kappa, (1 .- mu) .* kappa)` and
+# their link forms): `Gamma.(shape, scale)` lowers to `GammaValueFam` and
+# `Beta.(a, b)` to `BetaShapeFam`, which a single-family mixture does not
+# carry. Those components compose through their component graphs too.
+_value_scale_mixture(components, families) =
+    any(f -> f === GammaValueFam || f === BetaShapeFam, families) &&
+        all(c -> _symbol_in(c.args[1], (:Gamma, :Beta)), components)
 
 # An unqualified continuous constructor of RKPPL's prior vocabulary
 # (`Gamma`, `Exponential`, `Beta`, ...) is RKPPL's own family in a component,
