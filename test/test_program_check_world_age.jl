@@ -108,25 +108,17 @@ end
         caller_evaluated(1.0).built.program)
 end
 
-# A sampler of a build from a `KernelBuildCache` prepares on the cache's private
-# build, which `prepare_sampler` replays (`_replayed_sampler_spec`). The replay
-# resolves the program's call of the caller's helper in the model's module, and
-# ran in the caller's world: `test_rebinding_preparation.jl`'s cached build
-# that calls other functions printed the warning for `adjustment`. Julia prints
-# it by default and under `--depwarn=yes`, which `Pkg.test` passes, so this
-# testset checks the printed text. Under `--depwarn=error` the read throws
-# instead, and the replay still returned a build whose sampler gave the same
-# values: this testset passes there with or without the barrier.
+# A cached build's private replay resolves the model's helper binding.
+# Exercise that construction step in the older world. Julia warns once per
+# binding under --depwarn=yes, so capture stderr from construction onward.
 const CACHED_SOURCE = quote
     a ~ Normal(0, 1)
     mu = adjustment(a)
     y ~ Normal(mu, 1)
 end
 
-# One binding of a cached build calling `adjustment(a) = a + shift`, from its
-# lowering to its sampler's density and gradient at each of `points`, all in
-# this function's world, older than the model's module. Only the binding
-# is new here. The compiled callable itself can already run in this world.
+# The compiled callable already exists, but preparing its program also
+# reads the new global binding `adjustment` on Julia 1.12 and later.
 function older_world_cached_sampler(shift, cache, points)
     mod = Module(gensym(:CachedSamplerWorldAge))
     Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))
@@ -134,23 +126,27 @@ function older_world_cached_sampler(shift, cache, points)
     stderr_text() do
         plan = bind_data(lower_rkppl(CACHED_SOURCE, data; mod, conditioned = (:y,)), data)
         built = build_kernel(plan; cache)
-        q = prepare_sampler(built, plan, [0.5]; backend = BACKEND)
-        evaluations = map(points) do a
-            value, gradient = sampler_value_and_gradient!(q, zeros(1), [a])
-            (; a, density = q([a]), value, gradient)
+        replayed = ReactiveKernelsPPL._sampler_build(built, plan).spec
+        evaluations = Base.invokelatest() do
+            q = prepare_sampler(built, plan, [0.5]; backend = BACKEND)
+            map(points) do a
+                value, gradient = sampler_value_and_gradient!(q, zeros(1), [a])
+                (; a, density = q([a]), value, gradient)
+            end
         end
-        (; plan, built, evaluations)
+        (; plan, built, replayed, evaluations)
     end
 end
 
-@testset "an older-world caller prepares a cached build's sampler on its private build" begin
+@testset "a cached build replays before the caller enters the helper's world" begin
     @test backdated_seen(backdated_control())
     cache = KernelBuildCache()
     for shift in (1.0, 4.0, 1.0)
         r = older_world_cached_sampler(shift, cache, (0.5, -1.25))
         @test !occursin(BACKDATED, r.text)
-        (; plan, built, evaluations) = r.result
+        (; plan, built, replayed, evaluations) = r.result
         shared = ReactiveKernelsPPL._sampler_build(built, plan).spec
+        @test replayed === shared
         @test shared === cache.shared.spec && shared !== built.spec
         for e in evaluations
             expected = -log(2π) - (e.a^2 + (e.a + shift)^2) / 2

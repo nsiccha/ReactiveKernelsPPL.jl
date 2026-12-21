@@ -555,11 +555,13 @@ end
         Core.eval(mod, :(const adjustment = $(ReactiveKernels.compile(:(x -> x + $shift)))))
         plan = bind_data(lower_rkppl(source, data; mod, conditioned = (:y,)), data)
         built = build_kernel(plan; cache)
-        q = prepare_sampler(built, plan, [0.5]; backend = _RP_BACKEND)
-        for a in (0.5, -1.25)
-            v, g = LogDensityProblems.logdensity_and_gradient(q, [a])
-            @test v ≈ -log(2pi) - (a^2 + (a + shift)^2) / 2
-            @test only(g) ≈ -a - (a + shift)
+        Base.invokelatest() do
+            q = prepare_sampler(built, plan, [0.5]; backend = _RP_BACKEND)
+            for a in (0.5, -1.25)
+                v, g = LogDensityProblems.logdensity_and_gradient(q, [a])
+                @test v ≈ -log(2pi) - (a^2 + (a + shift)^2) / 2
+                @test only(g) ≈ -a - (a + shift)
+            end
         end
         PPL._sampler_build(built, plan).spec
     end
