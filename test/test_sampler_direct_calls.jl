@@ -427,9 +427,10 @@ _jl_files(dir) = isdir(dir) ? [joinpath(root, f) for (root, _, files) in walkdir
                      _jl_files(joinpath(pkgdir(ReactiveKernelsPPL), "ext")),
                      _jl_files(joinpath(pkgdir(ReactiveKernelsPPL.DistributionKernelSources), "src")))
     files = vcat(_jl_files(joinpath(rk, "src")), _jl_files(joinpath(rk, "ext")), ppl_files)
-    # This package builds a `FactorizationFailure` only in its multivariate laws.
+    # This package builds a `FactorizationFailure` only in its multivariate laws:
+    # the slices and the keyed rows of `MvNormalCholesky`/`MvTDistCholesky`.
     @test basename.(filter(f -> occursin(r"FactorizationFailure\(", read(f, String)), ppl_files)) ==
-          ["mv_slices.jl"]
+          ["keyed_generation.jl", "mv_slices.jl"]
     throwing = filter(f -> occursin(r"throw\(\s*(ReactiveKernels\.)?ODESolveFailure\(", read(f, String)),
                       files)
     @test basename.(throwing) == ["ReactiveKernelsSciMLODEExt.jl"]
