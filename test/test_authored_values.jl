@@ -227,6 +227,55 @@ centre_lists(x, a) = [x, a .* x]
     end
 end
 
+# A model given a child kernel as a binding, as BRM's programs are (snag
+# `ReactiveKernelsPPL/snags?sig=authored-values-0303ca11`: listing 372 values
+# took 2,136 s, each value generating the whole program again to check the
+# binding and compiling its own query). Its values come from one query of all
+# of them, and its binding is checked against the build once.
+@kernel av_twice(x::Float64) = begin
+    y = x + x
+    return y
+end
+
+@testset "authored_values of a model with a child kernel" begin
+    function listed(main)
+        model = RKPPLModel(main; mod = @__MODULE__, bindings = (; helper = av_twice))
+        data = (; y = 0.7)
+        bound = bind_data(lower_rkppl(model, data; conditioned = (:y,)), data)
+        @test any(v -> v isa KernelSpec, values(bound.draw_source.bindings))
+        built = build_kernel(bound)
+        return built, bound, authored_values(built, bound)
+    end
+    built, bound, records = listed(quote
+        a ~ Normal(0, 1)
+        mu = helper(a)
+        v = exp(mu)
+        y ~ Normal(mu, 1)
+    end)
+    A = only(filter(e -> e.name === :a, built.layout.entries)).offset
+    @test records == [(; name = :a, shape = (), reads = [A], positive = false),
+        (; name = :mu, shape = (), reads = [A], positive = false),
+        (; name = :v, shape = (), reads = [A], positive = true)]
+    # Each record is its own query's value and footprint.
+    u0 = zeros(built.layout.total)
+    for r in records
+        q = prepare_query(built, bound, (r.name,))
+        @test ReactiveKernelsPPL._authored_shape(q(u0)) == r.shape
+        @test ReactiveKernels.partition_footprint(q, u0).unconstrained == r.reads
+    end
+    # Listing checked the binding: checking it again generates nothing.
+    recheck() = @allocated ReactiveKernelsPPL._check_built_program(built, bound)
+    recheck()
+    generate = @allocated ReactiveKernelsPPL._binding_program(bound, built.program)
+    @test 20 * recheck() < generate
+    # One listed value: its query returns the value itself, not a tuple.
+    _, _, single = listed(quote
+        a ~ Normal(0, 1)
+        y ~ Normal(helper(a), 1)
+    end)
+    @test single == [(; name = :a, shape = (), reads = [A], positive = false)]
+end
+
 @testset "authored_values needs a bound plan" begin
     plan = lower_rkppl(AST, DATA; conditioned = (:y, :seen), mod = @__MODULE__)
     built = build_kernel(bind_data(plan, DATA))
