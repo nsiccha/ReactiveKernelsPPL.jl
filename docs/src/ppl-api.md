@@ -2,6 +2,20 @@
 
 Exported interfaces are grouped by kind. The entries below come from the revision used to build this site.
 
+## Defining helpers at runtime
+
+One function can build, prepare and call a query or sampler directly.
+Preparation and execution use the caller's Julia world.
+Define helpers before calling the model. If a running function defines a method
+with `Core.eval` or `@eval`, Julia may still call the previous method or report
+that the new method is too new. On Julia 1.12 and later this also applies to
+new global bindings.
+
+Lowering, binding, construction and inspection already see fresh bindings.
+After installing a helper, enter the latest world once for both preparation
+and the evaluation loop. For the [regression example](rkppl.md), call
+`Base.invokelatest(evaluate_points, built, bound, points)`.
+
 ## Types
 
 ```@autodocs
