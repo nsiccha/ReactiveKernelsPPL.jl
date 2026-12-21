@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.123
+
+An unconditioned ordinal or categorical response is an ordinary generated
+quantity. A model with an omitted
+`y .~ Ordinal.(Cumulative(), LogitLink(), eta, Ref(c))` now lowers without
+binding `Cumulative` or `LogitLink` in the model module: the structure and
+link are read as spelling, as they are for an observed response.
+`prepare_generated` and `prepare_prior` draw the level of an `Ordinal`
+(either structure, any link, a discrimination, stopping-ratio threshold
+effects), `OrderedLogistic` or `CategoricalLogit` response from the class
+probabilities its density states. `interval_censored` still has no draw.
+
 ## 0.2.122
 
 A mixture whose components share the `Gamma` or `Beta` family now lowers when

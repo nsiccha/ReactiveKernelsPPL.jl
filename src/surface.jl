@@ -14998,13 +14998,26 @@ end
 # Ordinal tags (SB's typed composition, mirrored): structure
 # `Cumulative()`/`StoppingRatio()`, link
 # `LogitLink()`/`ProbitLink()`/`CloglogLink()` — nullary calls.
-function _ordinal_tag(lhs, arg, kinds::Tuple{Vararg{Symbol}}, what::String)
+const _ORDINAL_STRUCTURES = (:Cumulative, :StoppingRatio)
+const _ORDINAL_LINK_TAGS = (:LogitLink, :ProbitLink, :CloglogLink)
+
+_is_ordinal_tag(arg, kinds::Tuple{Vararg{Symbol}}) =
     arg isa Expr && arg.head === :call && length(arg.args) == 1 &&
-        arg.args[1] isa Symbol && _symbol_in(arg.args[1], kinds) ||
+    arg.args[1] isa Symbol && _symbol_in(arg.args[1], kinds)
+
+function _ordinal_tag(lhs, arg, kinds::Tuple{Vararg{Symbol}}, what::String)
+    _is_ordinal_tag(arg, kinds) ||
         _sfail("response $lhs: ordinal $what is " *
                join(("`$k()`" for k in kinds), "/") * ", got $(repr(arg))")
     return arg.args[1]
 end
+
+# Whether the arguments of an `Ordinal` law open with its structure and link
+# tags. They are spelling, read by name here and when the law is drawn
+# (`_generation_law`), never calls of the model module's functions.
+_ordinal_spelled_tags(args) = length(args) >= 2 &&
+    _is_ordinal_tag(args[1], _ORDINAL_STRUCTURES) &&
+    _is_ordinal_tag(args[2], _ORDINAL_LINK_TAGS)
 
 const _ORDINAL_LINKS = Dict{Symbol,LinkFunction}(
     :LogitLink => LogitLink,
@@ -15025,10 +15038,8 @@ function _lower_ordinal_response(lhs, call, range, weights, evidence,
         "explicit thresholds with their stated prior: use " *
         "(structure, link, eta, Ref(c), discrimination, eachrow(effects)); " *
         "the last two arguments are optional")
-    structure = _ordinal_tag(lhs, args[1], (:Cumulative, :StoppingRatio),
-        "structure")
-    linktag = _ordinal_tag(lhs, args[2],
-        (:LogitLink, :ProbitLink, :CloglogLink), "link")
+    structure = _ordinal_tag(lhs, args[1], _ORDINAL_STRUCTURES, "structure")
+    linktag = _ordinal_tag(lhs, args[2], _ORDINAL_LINK_TAGS, "link")
     pname = _lower_location(lhs, args[3], IdentityLink, ctx, predictors,
         pred_idx, coefuse; value = true)
     thresh = _explicit_thresholds!(ctx, lhs, args[4],

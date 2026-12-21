@@ -482,10 +482,17 @@ end
 
 _held_call_heads!(out::Set{Symbol}, ex, held) = out
 function _held_call_heads!(out::Set{Symbol}, ex::Expr, held)
-    if (ex.head === :call && !isempty(ex.args)) ||
-            (ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple))
+    dotted = ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+    if (ex.head === :call && !isempty(ex.args)) || dotted
         head = ex.args[1]
         head isa Symbol && held(head) && push!(out, head)
+        # An ordinal law's structure and link tags are its spelling, as the
+        # fitted surface reads them, and no call the draw makes.
+        args = dotted ? ex.args[2].args : ex.args[2:end]
+        if head === :Ordinal && _ordinal_spelled_tags(args)
+            foreach(a -> _held_call_heads!(out, a, held), args[3:end])
+            return out
+        end
     end
     foreach(a -> _held_call_heads!(out, a, held), ex.args)
     return out
@@ -1003,6 +1010,14 @@ function _generation_law(rhs, mod, names, site)
             vals = if head in (:truncated, :Ordered, :censored, :weighted) && !isempty(args)
                 Any[_generation_law(first(args), mod, names, site),
                     (_resolve_draw_calls(a, mod, names, site) for a in args[2:end])...]
+            elseif head === :Ordinal
+                # The structure and link tags are spelling, read by name as
+                # the fitted surface reads them (`_lower_ordinal_response`).
+                refusal = _ordinal_draw_refusal(args)
+                refusal === nothing || return _draw_refusal(site, refusal)
+                Any[QuoteNode(args[1].args[1] === :Cumulative ? :cumulative : :stopping),
+                    GlobalRef(@__MODULE__, args[2].args[1]),
+                    (_resolve_draw_calls(a, mod, names, site) for a in args[3:end])...]
             else
                 Any[_resolve_draw_calls(a, mod, names, site) for a in args]
             end
@@ -1010,6 +1025,20 @@ function _generation_law(rhs, mod, names, site)
         end
     end
     return _resolve_draw_calls(rhs, mod, names, site)
+end
+
+# Why an `Ordinal` law has no draw as written, or `nothing`. It is drawn in
+# the forms the fitted surface lowers (`_lower_ordinal_response`).
+function _ordinal_draw_refusal(args)
+    4 <= length(args) <= 6 || return "`Ordinal` takes (structure, link, eta, Ref(c)), " *
+        "then optionally a discrimination and `eachrow(effects)`"
+    _ordinal_spelled_tags(args) || return "`Ordinal` opens with its structure, " *
+        join(("`$k()`" for k in _ORDINAL_STRUCTURES), " or ") * ", and its link, " *
+        join(("`$k()`" for k in _ORDINAL_LINK_TAGS), ", ", " or ") *
+        "; got `$(args[1])` and `$(args[2])`"
+    length(args) == 6 && args[1].args[1] === :Cumulative && return "matrix threshold " *
+        "effects for cumulative responses are not built yet (row cutpoints must remain ordered)"
+    return nothing
 end
 
 _flat_law(law) = (Meta.isexpr(law, :call) || _is_dotted_call(law)) && first(law.args) in (:flat, :Flat)
