@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.117
+
+For `q = prepare_query(built, plan, indexed_value(:offset); base, coordinates)`,
+`jax_source(q)` exports a JAX module and `entry_data(q)` supplies its inputs.
+After `p = module.prepare_data(**raw)`, call `module.indexed_value(x, row, **p)`
+with the selected values and a one-based row. Differentiate with respect to
+`x` to get one derivative per selected coordinate. The remaining coordinates
+retain their saved values.
+
 ## 0.2.116
 
 A response can be defined by a literal. For example, `t = 2.0` followed
