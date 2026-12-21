@@ -29,8 +29,9 @@ struct _FlatPPLSite
     args::Vector{Any}
     response::Union{Nothing,Symbol}
     # The normalized window a declared support truncates the law to, as
-    # `(lo, hi)`, or `nothing`.
-    window::Union{Nothing,Tuple{Float64,Float64}}
+    # `(lo, hi)`, or `nothing`. A bound is a number or the name of the bound
+    # datum holding it.
+    window::Union{Nothing,Tuple{Union{Float64,Symbol},Union{Float64,Symbol}}}
 end
 
 # FlatPPL source text, so that the lowering's argument conversions
@@ -75,8 +76,10 @@ earlier site (`jointchain`).
 
 Returns `(; code, data, meta)` like [`flatppl_source`](@ref
 ReactiveKernels.flatppl_source), with `meta.program = "generative"`,
-`meta.sites` (each point field's RKPPL site) and `meta.point` (each field's
-FlatPPL domain). A site with no FlatPPL form yet is refused with its reason.
+`meta.sites` (each point field's RKPPL site), `meta.point` (each field's
+FlatPPL domain) and `meta.externals` (the value of each external real the
+program declares, a truncation bound given as data; set them one by one
+before compiling). A site with no FlatPPL form yet is refused with its reason.
 """
 flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
     flatppl_model(built, _bound_plan(m); kwargs...)
@@ -101,6 +104,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     # Example values give the translated cuts their input types: data as
     # bound, and the sites' constrained values at the origin.
     data = entry_data(built, plan)
+    sites, externals = _flatppl_externals(sites, data)
     values = isempty(latent) ? (;) : let r = Base.invokelatest(
             prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
         NamedTuple{Tuple(latent)}(map(v -> v isa AbstractArray ? collect(v) : v,
@@ -187,8 +191,10 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         # A law with per-element arguments is broadcast; one with scalar
         # arguments is repeated over the site's shape (`iid`).
         elementwise[s.name] = any(last, args)
+        window = s.window === nothing ? nothing :
+            map(b -> b isa Symbol ? _flatppl_external(b) : b, s.window)
         laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
-            s.window, elementwise[s.name])
+            window, elementwise[s.name])
     end
     order = _flatppl_draw_order(sites, reads)
     observed = [s for s in sites if s.response !== nothing]
@@ -215,7 +221,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         "L = likelihoodof(functionof(logweighted($text, Dirac(0)), " *
             "$(join(("$(var[n]) = $(var[n])" for n in latent), ", "))), 0)"
     end
-    domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n) for n in latent)
+    windows = Dict(s.name => s.window for s in sites if s.response === nothing)
+    domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n, windows[n]) for n in latent)
     statements = String[]
     for s in order
         if s.kernel === :lebesgue
@@ -244,8 +251,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         "K_model = kernelof(record($responses), $(fieldsof(latent)))\n" *
         "L = likelihoodof(K_model, record($given))"
     point = Pair{String,String}[var[n] => domains[n] for n in latent]
-    declared = isempty(fields) ? "" :
-        "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n"
+    declared = (isempty(fields) ? "" :
+        "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n") *
+        join(("$(_flatppl_external(k)) = external(reals)\n" for (k, _) in externals))
     code = """
         flatppl_compat = "0.1"
         $(declared)
@@ -264,6 +272,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         rkppl = string(pkgversion(@__MODULE__)),
         sites = Dict(var[n] => string(n) for n in latent),
         point = Dict(point), inputs,
+        externals = Dict(_flatppl_external(k) => v for (k, v) in externals),
         observations = observed_term ?
             [f for (f, input) in inputs if any(r -> String(r.response) == input, plan.responses)] :
             [var[s.name] for s in observed],
@@ -288,7 +297,29 @@ end
 _flatppl_window(law, ::Nothing) = law
 _flatppl_window(law, (lo, hi)) =
     "normalize(truncate($law, interval($(_flatppl_bound(lo)), $(_flatppl_bound(hi)))))"
+_flatppl_bound(x::String) = x
 _flatppl_bound(x) = x == Inf ? "inf" : x == -Inf ? "-inf" : _flatppl_number(x)
+
+# A truncation's bound named by bound data is an external real of the
+# program, declared on its own, with its value in the bundle's
+# `meta.externals`: the FlatPPL tools keep a truncated law's interval chart
+# for compiler inputs set one by one, not for loaded data or one record.
+# A site whose named bound is not a number of the data takes its density.
+function _flatppl_externals(sites, data)
+    externals = Pair{Symbol,Float64}[]
+    sites = map(sites) do s
+        s.window === nothing && return s
+        all(b -> !(b isa Symbol) || haskey(data, b) && data[b] isa Real, s.window) ||
+            return _FlatPPLSite(s.name, :term, Any[], nothing, nothing)
+        for b in s.window
+            b isa Symbol && !any(e -> first(e) === b, externals) &&
+                push!(externals, b => Float64(data[b]))
+        end
+        return s
+    end
+    return sites, externals
+end
+_flatppl_external(name::Symbol) = "x_" * _flatppl_identifier(name)
 
 _flatppl_identifier(name::Symbol) = replace(String(name), r"[^A-Za-z0-9_]" => "_")
 _flatppl_number(x::Integer) = string(x)
@@ -444,20 +475,30 @@ _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
     e.kind in (:coefficient, :plate) ? [e.size] : e.dims
 end
 
-function _flatppl_site_domain(layout, name)
+# A window bound named by data is the external the site's law reads; the
+# layout holds its value.
+function _flatppl_site_domain(layout, name, window = nothing)
     e = _flatppl_layout_entry(layout, name)
+    named(x, w) = w isa Symbol ? w : x
+    lo, hi = window === nothing ? (e.lo, e.hi) : (named(e.lo, window[1]), named(e.hi, window[2]))
     base = e.transform === :identity ? "reals" :
         e.transform === :exp ? "interval(0.0, inf)" :
         e.transform === :floored && e.lo isa Real ? "interval($(_flatppl_number(e.lo)), inf)" :
         e.transform === :logistic ? "interval(0.0, 1.0)" :
-        e.transform === :interval && e.lo isa Real && e.hi isa Real ?
-            "interval($(_flatppl_number(e.lo)), $(_flatppl_number(e.hi)))" :
+        e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
+                _flatppl_domain_bound(hi) !== nothing ?
+            "interval($(_flatppl_domain_bound(lo)), $(_flatppl_domain_bound(hi)))" :
         _no_draw(name, "the support of a `$(e.transform)` coordinate block")
     dims = _flatppl_site_dims(layout, name)
     isempty(dims) && return base
     return length(dims) == 1 ? "cartpow($base, $(only(dims)))" :
         "cartpow($base, [$(join(dims, ", "))])"
 end
+
+# A coordinate block's bound: a number, or the external holding a datum.
+_flatppl_domain_bound(x::Real) = _flatppl_number(x)
+_flatppl_domain_bound(x::Symbol) = _flatppl_external(x)
+_flatppl_domain_bound(x) = nothing
 
 # The typed law records of `plan` as draws, or the first site that has none.
 # A plate latent is a vector site whose law reads one argument value per
@@ -532,13 +573,16 @@ function _flatppl_prior_site(p, args, support)
     term = _FlatPPLSite(p.name, :term, Any[], nothing, nothing)
     (p.family === :flat || p.family === :branch) && return term
     support isa Tuple && support[1] in (:restricted, :restricted_half) && return term
-    # A half law at a literal-zero location and a truncation with literal
-    # bounds normalize the law on a fixed window.
+    # A half law at a literal-zero location and a truncation with literal or
+    # named bounds normalize the law on its window; a named bound that is not
+    # a number of the bound data takes the site's density instead
+    # (`_flatppl_externals`).
+    bound(x) = x isa Real ? Float64(x) : x isa Symbol ? x : nothing
     window = support === nothing ? nothing :
         support === :positive ? (0.0, Inf) :
         support isa Tuple && support[1] === :truncated && length(support) == 3 &&
-            support[2] isa Real && support[3] isa Real ?
-            (Float64(support[2]), Float64(support[3])) : return term
+            bound(support[2]) !== nothing && bound(support[3]) !== nothing ?
+            (bound(support[2]), bound(support[3])) : return term
     haskey(_PRIOR_ENDPOINTS, p.family) || return term
     return _FlatPPLSite(p.name, p.family, Any[args...], nothing, window)
 end

@@ -37,6 +37,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   literal truncations are normalized on their window. A flat site is a value
   of its domain under `Lebesgue`. Any other site is weighted by its own
   density (`logweighted`), the term `density_factors` records for it.
+  A truncation whose bounds are data reads each bound as an external real
+  (`x_<name> = external(reals)`), with its value in the bundle's
+  `meta.externals`, to be set one by one before compiling.
   A plate latent (one number per index) and a dotted cell latent (the array
   packing every index's values) are vector sites drawn elementwise.
   Observations that have no draw (a law outside the location-scale table, a

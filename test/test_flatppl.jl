@@ -202,6 +202,29 @@ end
     @test occursin("Pi_prior = Pi_2", out.code)
 end
 
+# A truncation whose bounds are data. With the FlatPPL tools of this writing,
+# a truncated law keeps its interval chart only for bounds set one by one as
+# compiler inputs, not for loaded data or one record (FlatPPLRust snag
+# construct-the-de-2585fc25), so each bound is an external real whose value
+# the bundle carries. The free chart against native RK is checked by the
+# FlatPPL consumer.
+@testset "flatppl_model: a truncation with data bounds reads externals" begin
+    model = @rkppl begin
+        m ~ truncated(Normal(0.0, 2.0), lo, hi)
+        s ~ Exponential(1.0)
+        y .~ Normal.(m, s)
+    end
+    bound = model(; lo = -1.0, hi = 2.5) | (; y = [0.3, -0.2, 0.9, 0.1])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin("$(var["m"]) ~ normalize(truncate(Normal(0.0, 2.0), interval(x_lo, x_hi)))", out.code)
+    @test count("x_lo = external(reals)", out.code) == 1
+    @test count("x_hi = external(reals)", out.code) == 1
+    @test out.meta.point[var["m"]] == "interval(x_lo, x_hi)"
+    @test out.meta.externals == Dict("x_lo" => -1.0, "x_hi" => 2.5)
+    @test sort!(collect(values(out.meta.inputs))) == ["y"]
+end
+
 @testset "flatppl_model: a plate latent is a vector site" begin
     # One number per plate index: a law with shared arguments repeats over the
     # plate (`iid`), one with an argument per index is a function broadcast.
