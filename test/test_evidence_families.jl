@@ -5,8 +5,9 @@ include("evidence_fixtures.jl")
         @testset "$name" begin
             for kind in (:truncated, :censored, :interval_censored)
                 println("EVIDENCE_CASE ",name," ",kind); flush(stdout)
+                # An interval response of `-Inf` is the event `(-Inf, hi]`.
                 ys = kind === :censored ? [lo, interior[end], hi] :
-                    kind === :interval_censored ? [lo, (lo+hi)/2] : interior
+                    kind === :interval_censored ? [lo, (lo+hi)/2, -Inf] : interior
                 wrapper = kind === :interval_censored ?
                     Expr(:., kind, Expr(:tuple, ctor, hi)) :
                     Expr(:., kind, Expr(:tuple, ctor, lo, hi))
@@ -20,7 +21,8 @@ include("evidence_fixtures.jl")
                 bound, built, kernel, u = _evidence_query(expr, data, (a=0.2,))
                 d = make_dist(0.2)
                 likelihood = if kind === :interval_censored
-                    sum(log(EvidenceD.cdf(d, hi)-EvidenceD.cdf(d, y)) for y in ys)
+                    sum(y == -Inf ? log(EvidenceD.cdf(d, hi)) :
+                        log(EvidenceD.cdf(d, hi)-EvidenceD.cdf(d, y)) for y in ys)
                 else
                     wrapped = kind === :truncated ? EvidenceD.truncated(d, lo, hi) :
                         EvidenceD.censored(d, lo, hi)
@@ -65,11 +67,12 @@ end
         wrap = kind === :interval_censored ? Expr(:.,kind,Expr(:tuple,ctor,2.0)) :
             Expr(:.,kind,Expr(:tuple,ctor,-0.5,2.0))
         expr=quote a ~ Normal(0,1); y .~ $wrap end
-        ys=kind===:censored ? [-0.5,0.2,2.0] : [0.2,0.5]
+        ys=kind===:censored ? [-0.5,0.2,2.0] : kind===:interval_censored ? [0.2,0.5,-Inf] : [0.2,0.5]
         data=Dict(:y=>ys)
         b,built,k,u=_evidence_query(expr,data,(a=0.2,))
         d=EvidenceD.MixtureModel([EvidenceD.Normal(0.2,1),EvidenceD.Normal(-1,0.7)],[0.3,0.7])
-        likelihood=kind===:interval_censored ? sum(log(EvidenceD.cdf(d,2)-EvidenceD.cdf(d,y)) for y in ys) :
+        likelihood=kind===:interval_censored ? sum(y==-Inf ? log(EvidenceD.cdf(d,2)) :
+            log(EvidenceD.cdf(d,2)-EvidenceD.cdf(d,y)) for y in ys) :
             sum(EvidenceD.logpdf.(Ref(kind===:censored ? EvidenceD.censored(d,-0.5,2) : EvidenceD.truncated(d,-0.5,2)),ys))
         @test Base.invokelatest(k,u)≈EvidenceD.logpdf(EvidenceD.Normal(),0.2)+likelihood atol=2e-12
     end

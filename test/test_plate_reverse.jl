@@ -342,6 +342,11 @@ end
             ("interval censored Normal", :(sigma ~ Exponential(1)),
                 :(y .~ interval_censored.(Normal.(eta, sigma), hi)),
                 rng -> (y = randn(rng, 120); Dict{Symbol,Any}(:y => y, :hi => y .+ 1.0))),
+            # Rows open below (`y = -Inf`), open above (`hi = Inf`) and certain.
+            ("interval censored Normal, open ends", :(sigma ~ Exponential(1)),
+                :(y .~ interval_censored.(Normal.(eta, sigma), hi)),
+                rng -> (y = randn(rng, 120); hi = y .+ 1.0; hi[2:4:end] .= Inf;
+                        y[1:3:end] .= -Inf; Dict{Symbol,Any}(:y => y, :hi => hi))),
             ("censored counts", nothing,
                 :(y .~ censored.(Poisson.(exp.(eta)), 0, hi)),
                 rng -> Dict{Symbol,Any}(:y => rand(rng, 0:3, 120), :hi => fill(3, 120))),
@@ -366,7 +371,7 @@ end
         report = _prv_compare(built, bound)
         @info "plate reverse: $name" report
         if name in ("NegativeBinomial2", "truncated Normal", "interval censored Normal",
-                    "censored counts")
+                    "interval censored Normal, open ends", "censored counts")
             # Check every total, including each partition of the censored counts.
             # A plate whose authored checks its argument types cannot prove has
             # a second, checked arm (RK 0.1.448), taken only for types the
