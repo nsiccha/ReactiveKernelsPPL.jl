@@ -195,11 +195,10 @@ function entry_data(plan::StructuralPlan; derived::Union{Bool,Symbol} = true)
 end
 function entry_data(built::NamedTuple, plan::StructuralPlan;
                     derived::Union{Bool,Symbol} = true)
-    built = _binding_build(built, plan)
-    isbound(plan) || throw(ContractValidationError(
-        "[cpp] entry_data requires a bound plan (bind_data first)"))
-    _check_built_program(built, plan)
-    derived === true || return _entry_bound_record(plan, derived)
+    if derived !== true
+        _entry_build(built, plan, "entry_data")
+        return _entry_bound_record(plan, derived)
+    end
     _, split, inputs = _entry_split(built, plan, "entry_data")
     _entry_split_record(split, plan, inputs)::NamedTuple
 end
@@ -259,6 +258,34 @@ _folded_values(built, plan, names) = isempty(names) ? () : let
     q = prepare_query(built, plan, Tuple(names))
     value = q(zeros(built.layout.total))
     length(names) == 1 ? (value,) : value
+end
+
+"""
+    export_spec(built, plan) -> KernelSpec
+
+Return the full graph of a bound model. Captured helpers become part of the
+code, as in `cpp_entry`. Compose the graph with other kernels before selecting
+inputs and outputs. In this example the model computes `mu` from its packed
+parameters and `x`.
+
+    @kernel summarize(mu) = total = sum(mu)
+    graph = ReactiveKernels.compose(export_spec(built, plan), summarize)
+    cut = ReactiveKernels.extract(graph; have = (:unconstrained, :x), want = :total)
+
+Data-only definitions remain in the graph. Supply their inputs to recompute
+them, or name a definition in `have` to supply its value directly. Numerical
+inputs keep their graph names, including captured numbers and arrays.
+Use [`entry_kernel`](@ref) for a selected entry with a single data record.
+
+Pass the result of [`build_kernel`](@ref) for the same program. Binding
+helpers can rebuild the graph from `plan`, so compose after this call.
+The native `built.spec` stays unchanged and may itself be returned when
+there are no calls to bind.
+"""
+export_spec(built::NamedTuple, m::_PlanSource) = export_spec(built, _bound_plan(m))
+function export_spec(built::NamedTuple, plan::StructuralPlan)
+    checked = _entry_build(built, plan, "export_spec")
+    _callee_model_spec(checked, plan, _capture_callees(plan))
 end
 
 """
@@ -480,6 +507,14 @@ function _cpp_check_cell_callbacks(plan, entry)
         "composed into the program and translates (`jax_source` translates callbacks)"))
 end
 
+function _entry_build(built, plan, what)
+    built = _binding_build(built, plan)
+    isbound(plan) || throw(ContractValidationError(
+        "[cpp] $what requires a bound plan (bind_data first)"))
+    _check_built_program(built, plan)
+    built
+end
+
 # The build of a bound `plan` and its model-wide data-versus-varying split
 # (`ReactiveKernels.cpp_data_split`) around the sampler boundary, checked as
 # every entry checks it; `what` names the caller in the refusal of an unbound
@@ -487,10 +522,7 @@ end
 # `entry_data`, `entry_kernel`, `:sampler`, `:prior`, `:likelihood`,
 # `:log_jacobian` and auxiliary wants on one consistent data boundary.
 function _entry_split(built, plan, what)
-    built = _binding_build(built, plan)
-    isbound(plan) || throw(ContractValidationError(
-        "[cpp] $what requires a bound plan (bind_data first)"))
-    _check_built_program(built, plan)
+    built = _entry_build(built, plan, what)
     callees = _capture_callees(plan)
     inputs, keep, b = _cpp_boundary(plan, _cpp_base(plan, callees))
     bound = _query_bound(plan)
