@@ -37,6 +37,11 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   literal truncations are normalized on their window. A flat site is a value
   of its domain under `Lebesgue`. Any other site is weighted by its own
   density (`logweighted`), the term `density_factors` records for it.
+  A design matrix prepared at binding (`DesignMatrix`) is bound data the
+  location reads; a scale predicted on the log scale (`ScalePredictorRef`
+  with `LogLink`) is its predictor's `exp`, applied once. A location that is
+  a definition (`pmf = …; y .~ Normal.(pmf, s)`) is read from that
+  definition, one number for every row or one per row.
   A truncation whose bounds are data reads each bound as an external real
   (`x_<name> = external(reals)`), with its value in the bundle's
   `meta.externals`, to be set one by one before compiling.

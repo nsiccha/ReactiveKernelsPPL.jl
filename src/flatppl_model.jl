@@ -176,15 +176,28 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
             # coefficient) are bound as data, one value per element.
             a isa AbstractVector{Float64} &&
                 return _FlatPPLText(bound!(Symbol(s.name, :_law_argument_, k), a)), true
+            if a isa ScalePredictorRef
+                text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
+                    a.predictor, latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
+                union!(reads[s.name], used)
+                f = _FLATPPL_SCALE_LINKS[a.link]
+                isempty(f) && return _FlatPPLText(text), !isempty(dims)
+                return _FlatPPLText(isempty(dims) ? "$f($text)" : "$f.($text)"), !isempty(dims)
+            end
             a isa Symbol || _no_draw(s.name, "a law argument written as `$a`")
             if a in latent
                 push!(reads[s.name], a)
                 return _FlatPPLText(var[a]), values[a] isa AbstractArray
             end
             haskey(data, a) && return _FlatPPLText(bound!(a, data[a])), data[a] isa AbstractArray
-            text, used, dims = _flatppl_value!(definitions, built, plan, a, latent,
-                values, data, var, bound!, constant!, "v$(i)_$(k)")
+            text, used, dims = _flatppl_cut!(s.name, definitions, built, plan, a,
+                latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
             union!(reads[s.name], used)
+            # A response's law argument is one number for every row or one per
+            # row, as the lowering's `_ppl_rows` reads it over the rows.
+            s.response === nothing || isempty(dims) ||
+                Tuple(dims) == size(data[s.response]) || _no_draw(s.name,
+                    "a law argument of $(Tuple(dims)) entries over $(size(data[s.response])) observations")
             return _FlatPPLText(text), !isempty(dims)
         end
         kernel, converted = _flatppl_endpoint(s.kernel, first.(args))
@@ -335,6 +348,17 @@ _flatppl_endpoint(kernel, args) = (kernel, args)
 
 # One graph value a law reads, translated with the sites it reads given.
 # Returns the call's source and the sites it reads.
+# A law argument ReactiveKernels translates, or the site refused with its
+# reason when it does not translate it yet.
+function _flatppl_cut!(site, args...)
+    try
+        return _flatppl_value!(args...)
+    catch e
+        e isa ArgumentError || rethrow()
+        _no_draw(site, "a law argument ReactiveKernels does not translate yet ($(e.msg))")
+    end
+end
+
 function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values,
         data, var, bound!, constant!, fname)
     entry, _, _ = _cpp_entry_plan(built, plan, value, (), Tuple(latent))
@@ -510,8 +534,7 @@ function _flatppl_sites(plan::StructuralPlan)
             (:scans, "a recurrence"),
             (:vector_parameters, "a constrained vector"),
             (:external_observations, "a law from a caller's constructor"),
-            (:cell_geometries, "a cell latent with its own geometry"),
-            (:matrices, "a design-matrix term"))
+            (:cell_geometries, "a cell latent with its own geometry"))
         isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
     end
     isempty(plan.factors) || _no_draw(_flatppl_first_name(plan.factors),
@@ -555,6 +578,9 @@ catch e
     e isa _FlatPPLNoDraw || rethrow()
     nothing
 end
+
+# A predicted scale is its link's inverse applied once to the predictor.
+const _FLATPPL_SCALE_LINKS = Dict{LinkFunction,String}(IdentityLink => "", LogLink => "exp")
 
 _flatppl_first_name(x::AbstractDict) = first(keys(x))
 _flatppl_first_name(x) = let r = first(x)
@@ -625,8 +651,19 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     (r.trials === nothing && r.range === nothing && r.thresholds === nothing &&
         isempty(r.extra_predictors) && r.mixture_family === nothing &&
         isempty(r.extra_responses)) || _no_draw(r.response, "a structured observation")
-    r.scale isa Union{Symbol,Real} || _no_draw(r.response, "a predicted scale")
+    scale = r.scale isa Union{Symbol,Real} ? r.scale :
+        r.scale isa ScalePredictorRef && haskey(_FLATPPL_SCALE_LINKS, r.scale.link) ?
+            r.scale : _no_draw(r.response, "a predicted scale with $(r.scale.link)")
     kernel = getglobal(law.binding.mod, law.binding.name)
-    return _FlatPPLSite(r.response, kernel, Any[_location_node(r, plan), r.scale],
+    return _FlatPPLSite(r.response, kernel, Any[_flatppl_location(r, plan), scale],
         r.response, nothing)
+end
+
+# The node holding a response's location. A location that is a definition
+# (`pmf = …; y .~ Normal.(pmf, s)`) is that definition: the lowering reads it
+# over the rows at the plate (`_ppl_rows`) and states no predictor node, so
+# the cut is at the value and its rows are checked where it is drawn.
+function _flatppl_location(r::LikelihoodSpec, plan::StructuralPlan)
+    value = _identity_location_value(plan, r.predictor)
+    return value === nothing ? _location_node(r, plan) : value
 end

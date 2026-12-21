@@ -5,6 +5,7 @@ module FlatPPLTests
 # assembles around that translation and the bundle it writes. Numerical
 # agreement with native RK is checked by the FlatPPL consumer, outside Julia.
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernels: @traceable
 import JSON, SHA
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
@@ -223,6 +224,76 @@ end
     @test out.meta.point[var["m"]] == "interval(x_lo, x_hi)"
     @test out.meta.externals == Dict("x_lo" => -1.0, "x_hi" => 2.5)
     @test sort!(collect(values(out.meta.inputs))) == ["y"]
+end
+
+# A design matrix assembled from data columns (`DesignMatrix`) is prepared at
+# binding: the location cut reads it as bound data. A scale predicted on the
+# log scale (`ScalePredictorRef` with `LogLink`) is its predictor's exp,
+# applied once (here an intercept: one scale for every row).
+function design_plan(; lognormal = false)
+    cols = Dict{Symbol,AbstractVector}(:y => [1.0, 2.0, 1.5, 2.5, 3.0, 2.0],
+        :x => [0.5, -1.0, 1.5, 0.0, -0.5, 1.0], :w => [0.2, 0.4, -0.3, 1.1, 0.0, -0.7])
+    preds = P.PredictorSpec[P.PredictorSpec(:mu, P.IdentityLink,
+        P.TermSpec[P.TermSpec(P.MatrixTerm, [:x, :w], (matrix = :X,), :X, :X_term)], :mu)]
+    priors = P.PopulationPrior[P.PopulationPrior(:mu, :Intercept, 0.5, 2.0),
+        P.PopulationPrior(:mu, :x, 0.0, 1.0), P.PopulationPrior(:mu, :w, 0.0, 0.5)]
+    scale, family = :sigma, P.GaussianFam
+    if lognormal
+        push!(preds, P.PredictorSpec(:logsd, P.IdentityLink,
+            P.TermSpec[P.TermSpec(P.InterceptTerm, P.ColumnRef[], NamedTuple(), :Intercept, :intercept)],
+            :logsd))
+        push!(priors, P.PopulationPrior(:logsd, :Intercept, -0.5, 1.0))
+        scale, family = P.ScalePredictorRef(:logsd, P.LogLink), P.LogNormalFam
+    end
+    return P.StructuralPlan(
+        P.LikelihoodSpec[P.LikelihoodSpec(family, P.IdentityLink, :y, :mu, scale, nothing,
+            P.ResponseEvidence(:none, nothing, nothing), :y_resp)],
+        preds, priors,
+        P.SampledParameter[P.SampledParameter(:sigma, :exponential, (arg1 = 1.0,), nothing, :sigma)],
+        P.AssignmentSpec[], cols, 6;
+        matrices = P.DesignMatrix[P.DesignMatrix(:X, Union{Nothing,Symbol}[nothing, :x, :w], :X)])
+end
+
+@testset "flatppl_model: a design matrix is bound data" begin
+    plan = design_plan()
+    out = flatppl_model(build_kernel(plan), plan)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(r"\w+ = cartpow\(reals, \[6, 3\]\)", out.code)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(p1, p2\\) -> Normal\\(p1, p2\\), " *
+        "\\w+\\(bound\\.\\w+, $(var["mu_coef"])\\), $(var["sigma"])\\)"), out.code)
+    @test out.meta.point[var["mu_coef"]] == "cartpow(reals, 3)"
+    plan = design_plan(lognormal = true)
+    out = flatppl_model(build_kernel(plan), plan)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(p1, p2\\) -> LogNormal\\(p1, p2\\), " *
+        "\\w+\\(bound\\.\\w+, $(var["mu_coef"])\\), exp\\(\\w+\\($(var["logsd_coef"])\\)\\)\\)"),
+        out.code)
+    @test count("exp", out.code) == 1
+end
+
+# A location that is a definition (BRM's delay masses `pmf = censored_pmf(…)`)
+# has no predictor node; the lowering reads it over the rows at the plate
+# (`_ppl_rows`): one number for every row, or one per row.
+@traceable flatppl_shares(mu, sigma, k) =
+    exp.(mu .+ sigma .* k) ./ sum(exp.(mu .+ sigma .* k))
+const VALUE_LOCATION = @rkppl begin
+    mu ~ Normal(-1.0, 0.5)
+    sigma ~ Exponential(1.0)
+    pmf = flatppl_shares(mu, sigma, k)
+    y .~ Normal.(pmf, 0.05)
+end
+
+@testset "flatppl_model: a location that is a definition" begin
+    bound = VALUE_LOCATION(; k = [1.0, 2.0, 3.0, 4.0]) | (; y = [0.15, 0.2, 0.3, 0.35])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(p1, p2\\) -> Normal\\(p1, p2\\), " *
+        "\\w+\\(bound\\.\\w+, $(var["mu"]), $(var["sigma"])\\), 0\\.05\\)"), out.code)
+    # One entry fills every row in Julia's broadcast, which a FlatPPL
+    # broadcast over the location does not do: it is refused, not drawn once.
+    bound = VALUE_LOCATION(; k = [1.0]) | (; y = [0.15, 0.2, 0.3, 0.35])
+    @test_throws r"`y`: a law argument of \(1,\) entries over \(4,\) observations" flatppl_model(
+        build_kernel(bound), bound)
 end
 
 @testset "flatppl_model: a plate latent is a vector site" begin
