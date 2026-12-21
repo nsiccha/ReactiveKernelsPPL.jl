@@ -52,13 +52,15 @@ The bound `K`, the prior scale `s0` and the noise `s` are inputs of the binding,
 
 `prepare_sampler` returns a `LogDensityProblems` target with Enzyme reverse-mode gradients. `completion_warmup_mcmc` runs independent adaptive chains and admits only chains that pass its health checks (step size, divergences and posterior mass compared with the other chains). With `min_completed` equal to the number of chains, every chain must pass, and the draws are those of ordinary multi-chain sampling.
 
+Each chain keeps 8,000 draws because it moves slowly between different numbers of occupied clusters. Successive draws are correlated, so the effective sample size can be much smaller than the 32,000 draws we keep.
+
 ```@example dpmm
 using WarmupHMC, LogDensityProblems, Enzyme, DifferentiationInterface
 
 target = prepare_sampler(built, bound, zeros(built.layout.total);
     backend=AutoEnzyme(; mode=Enzyme.Reverse))
 chains = 4
-fit = completion_warmup_mcmc([Xoshiro(seed) for seed in 1:chains], target; n_draws=500)
+fit = completion_warmup_mcmc([Xoshiro(seed) for seed in 1:chains], target; n_draws=8_000)
 positions = reduce(hcat, (r.posterior_position for r in fit.results))
 divergent = fit.completion.n_divergent_samples
 (; admitted=length(fit.results), draws=size(positions, 2), divergent)
@@ -83,7 +85,9 @@ probability = counts ./ length(occupied)
 
 ## Diagnostics
 
-R-hat and effective sample sizes need quantities that mean the same in every chain. The cluster means do not, since the chains may label the clusters differently; the concentration `alpha` (its first coordinate, on the log scale, which leaves rank-based diagnostics unchanged) and the number of occupied clusters do. The arrays are draws × chains × quantities, over the draws every chain retained.
+Cluster labels can change from one chain to another, so comparing the mean of cluster 2 across chains can be misleading. We check two quantities that keep their meaning across chains. The first is the log of the concentration `alpha`, stored in the first coordinate. The second is the number of occupied clusters. The array below has dimensions draws × chains × quantities.
+
+For this example we aimed for R-hat at most 1.01 and at least 400 effective draws in the bulk of each distribution. With four sets of chain seeds, the first 500 draws per chain missed both targets each time. At 8,000 draws per chain all four fits met both targets.
 
 ```@example dpmm
 using MCMCDiagnosticTools
