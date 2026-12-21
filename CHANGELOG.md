@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.120
+
+`cpp_source` now translates multivariate slices inside and outside a plate.
+For example, `eachrow(v[i][1:n[i], 1:K]) .~ MvNormalCholesky(mu, L)`
+allows a different number of rows at each index, including zero. The same
+compiled entries handle changes in the data. A cell can also draw an upper
+correlation factor with indexed arguments `LKJCholesky(K[i], eta[i], 'U')`.
+
 ## 0.2.119
 
 `jax_source(built, plan, observations; partition_only = true, ...)` exports

@@ -845,7 +845,7 @@ function _lower_solve_rows(X::AbstractMatrix{Float64}, F::AbstractMatrix{Float64
     return _lower_solve_rows!(zeros(Float64, k, groups), X, F)
 end
 
-function _lower_solve_rows!(Z::Matrix{Float64}, X::AbstractMatrix{Float64},
+@traceable function _lower_solve_rows!(Z::Matrix{Float64}, X::AbstractMatrix{Float64},
         F::AbstractMatrix{Float64})
     groups, k = size(X)
     groups == 0 && return Z
@@ -861,8 +861,12 @@ function _lower_solve_rows!(Z::Matrix{Float64}, X::AbstractMatrix{Float64},
     return Z
 end
 
-# Σ z² in the order the solve writes the margins.
-function _solved_rows_logpdf(Z::AbstractMatrix{Float64}, logdet::Float64)
+# Σ z² in the order the solve writes the margins. The loop has a name of its
+# own: `jax_source` reads the recorded source of `_solved_rows_logpdf`, the
+# array form above, and `cpp_source` this loop.
+_solved_rows_logpdf(Z::AbstractMatrix{Float64}, logdet::Float64) =
+    _solved_rows_logpdf_entries(Z, logdet)
+@traceable function _solved_rows_logpdf_entries(Z, logdet)
     k, groups = size(Z)
     groups == 0 && return 0.0
     squares = 0.0
@@ -1034,9 +1038,10 @@ end
 end
 
 # The same density over `Float64` solved margins, in the order the solve
-# writes them, with no temporaries.
-function _solved_rows_mvt_logpdf(Z::AbstractMatrix{Float64}, nu::Float64,
-        logdet::Float64)
+# writes them, with no temporaries; its loop is named as the normal one is.
+_solved_rows_mvt_logpdf(Z::AbstractMatrix{Float64}, nu::Float64, logdet::Float64) =
+    _solved_rows_mvt_logpdf_entries(Z, nu, logdet)
+@traceable function _solved_rows_mvt_logpdf_entries(Z, nu, logdet)
     k, groups = size(Z)
     groups == 0 && return 0.0
     tail = 0.0
