@@ -758,6 +758,10 @@ function _column_value_info(v::_AbsentArray{T,N}) where {T<:Real,N}
     N == 0 && return _OS.value_info(v)
     return _OS.array_info(T, size(v)...; container_type = AbstractArray{T,N})
 end
+# An absent number represents a number of its type. The stand-in's own type
+# has no broadcast rule in OutputSignatures, so a definition broadcasting it
+# (`m .* x`, `m = mean(y)`) had no axes, and its location another program.
+_column_value_info(::_AbsentNumber{T}) where {T} = _OS.scalar_info(T)
 
 # The type of the number an observed scalar declaration binds (an absent one:
 # the type it stands for), or `nothing` when it binds none.

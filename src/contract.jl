@@ -2736,9 +2736,10 @@ struct _AbsentArray{T,N} <: AbstractArray{T,N}
     name::Symbol        # the absent observation this value comes from
     dims::NTuple{N,Int}
     elements::Union{Nothing,Array} # nested type/shape descriptors, never values
+    dense::Bool         # it stands for an `Array`, not a range, view or sparse array
 end
-_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}) where {T,N} =
-    _AbsentArray{T,N}(name, dims, nothing)
+_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}, elements = nothing) where {T,N} =
+    _AbsentArray{T,N}(name, dims, elements, true)
 struct _AbsentNumber{T<:Real} <: Real
     name::Symbol
 end
@@ -2819,6 +2820,12 @@ _absent_observations(plan::StructuralPlan) =
 # An absent value never reaches a value check: binding validates only the
 # values a caller supplied.
 _supplied(x) = !(x isa _Absent)
+
+# Whether a bound value is an `Array` or stands for one, as an absent
+# observation does unless the binding being rebound held another storage.
+_is_array_storage(::Union{Nothing,Array}) = true
+_is_array_storage(v::_AbsentArray) = v.dense
+_is_array_storage(v) = false
 
 # The observation names `plan` reads from data that `columns` does not
 # supply, as the absent stand-ins binding starts from: responses (with a
@@ -3045,7 +3052,9 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                 w = _joint_absent_width(axis_plan, r)
                 columns[nm] = _absent_like(nm, eltype(old), (first(dims), w))
             else
-                columns[nm] = cells === nothing ? _absent_like(nm, eltype(old), dims) :
+                columns[nm] = cells === nothing ?
+                    _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
+                        _is_array_storage(get(plan.columns, nm, nothing))) :
                     _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
             end
         end
@@ -10830,8 +10839,10 @@ function _absent_definition_value(nm::Symbol, source::Symbol, exprs, vector_defs
             sprint(showerror, e) * ". Supply `$source`."))
     end
     v isa Real && return _AbsentNumber{typeof(v)}(source)
-    v isa AbstractArray && return _frozen_input_stub(source, _frozen_input_info(v))
-    return v
+    v isa AbstractArray || return v
+    stub = _frozen_input_stub(source, _frozen_input_info(v))::_AbsentArray
+    return typeof(stub)(stub.name, stub.dims, stub.elements,
+        v isa Array || _is_normalized_dense_array(v))
 end
 
 # Value matrices (`_value_design_matrix_names`): each binds under
