@@ -189,6 +189,16 @@ end
     @test builds.entry === entry
     @test a.built.spec.graph !== b.built.spec.graph
     @test a.target([0.2]) != b.target([0.2])
+    # While the child is unedited, its binding is checked against the build
+    # once: the check records the child's revision and does not generate the
+    # program again (snag `ReactiveKernelsPPL/snags?sig=authored-values-0303ca11`:
+    # 1.6 to 1.9 s per query of an 838-coordinate BRM program, once per value
+    # in `authored_values`).
+    recheck() = @allocated ReactiveKernelsPPL._check_built_program(a.built, a.plan)
+    recheck()
+    generate = @allocated ReactiveKernelsPPL._binding_program(a.plan, a.built.program)
+    @test 20 * recheck() < generate
+    # An edit changes the revision, so the binding is checked again and refused.
     ReactiveKernels.input_check!(child, :x, isfinite, :x)
     @test_throws ContractValidationError prepare_query(a.built, a.plan, :sampler)
     check(() -> model(child), (; y=0.7), 2.0; cache, builds)

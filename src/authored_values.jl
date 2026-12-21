@@ -69,13 +69,19 @@ function authored_values(built, plan::StructuralPlan;
         Dict{Symbol,Bool}(), Set{Symbol}())
     records = NamedTuple{(:name, :shape, :reads, :positive),
         Tuple{Symbol,Tuple{Vararg{Int}},Union{Vector{Int},Symbol},Bool}}[]
-    for name in names
-        # A local or eliminated value may have no port. A failure to
-        # prepare a port that is present must reach the caller.
-        haskey(built.spec.ports, name) && !haskey(WORKFLOW_WANTS, name) || continue
-        q = prepare_query(built, plan, (name,))
-        shape = _authored_shape(q(u, args...))
+    # A local or eliminated value may have no port. A failure to prepare a
+    # port that is present must reach the caller.
+    filter!(n -> haskey(built.spec.ports, n) && !haskey(WORKFLOW_WANTS, n), names)
+    isempty(names) && return records
+    # Every value at `u` from one query, evaluated once, instead of one
+    # compiled query per value (snag `authored-values-0303ca11`).
+    all_values = prepare_query(built, plan, Tuple(names))(u, args...)
+    length(names) == 1 && (all_values = (all_values,))
+    for (name, value) in zip(names, all_values)
+        shape = _authored_shape(value)
         shape === nothing && continue
+        # A read set is a query's own: one value's footprint.
+        q = prepare_query(built, plan, (name,))
         reads = ReactiveKernels.partition_footprint(q, u, args...).unconstrained
         push!(records, (; name, shape,
             reads = reads isa Symbol ? reads : collect(Int, reads),

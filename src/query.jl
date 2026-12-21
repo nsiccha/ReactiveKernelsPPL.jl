@@ -614,10 +614,7 @@ function _check_built_program(built, plan::StructuralPlan)
     # Base's `hasproperty` spelled out, so a package adding a `hasproperty`
     # method does not invalidate this untyped call (snag downstream-workl-75f8cba4).
     :program in propertynames(built) || return nothing
-    # A locally supplied child can be edited without changing the plan.
-    children = plan.draw_source !== nothing &&
-        any(x -> x isa KernelSpec, values(plan.draw_source.bindings))
-    !children && _checked_program(plan, built.program) && return nothing
+    _checked_program(plan, built.program) && return nothing
     # Program generation resolves the model's bindings in `_kernel_expr`,
     # just as it does for the original build.
     program = _binding_program(plan, built.program)::Expr
@@ -645,34 +642,67 @@ end
 # `brm-s-nlme-cell-d70abd20`). So each binding is checked against each build
 # once. The record sits in the binding's lowering cache (`_structural_cache`)
 # and holds the binding's column table and the build's program weakly.
+#
+# A child kernel the model was given as a binding (`RKPPLModel(main; bindings)`)
+# can be edited without changing the binding, and an edit changes the program
+# the binding generates: the program holds each spliced child's
+# `kernel_revision` (`_program_identity`). So each check also records the
+# revisions of the binding's children, and holds only while they are unchanged
+# (`kernel_revision` compared with `==`, as its contract says). Checking again
+# on every preparation instead cost an 838-coordinate BRM program with 11 child
+# kernels 1.6 to 1.9 s and 1.1 GB per query, and `authored_values` prepares one
+# query per value (snag `ReactiveKernelsPPL/snags?sig=authored-values-0303ca11`).
 mutable struct _CheckedPrograms
     const columns::WeakRef
     programs::Vector{WeakRef}
+    # The children's revisions each program was checked at, by position.
+    revisions::Vector{Any}
 end
 
 _checked_program_key(plan::StructuralPlan) =
     (:checked_program, _structure_fields(plan), objectid(plan.columns), plan.n_obs)
 
+# The revision of every child kernel among the binding's bindings, by name;
+# `nothing` when it has none.
+function _child_revisions(plan::StructuralPlan)
+    src = plan.draw_source
+    src === nothing && return nothing
+    revisions = nothing
+    for name in sort!(collect(keys(src.bindings)))
+        value = src.bindings[name]
+        value isa KernelSpec || continue
+        revisions === nothing && (revisions = Pair{Symbol,Any}[])
+        push!(revisions, name => kernel_revision(value))
+    end
+    return revisions
+end
+
 function _checked_program(plan::StructuralPlan, program::Expr)
     cache = _structural_cache(plan)
+    revisions = _child_revisions(plan)
     lock(cache.lock) do
         checked = get(cache.entries, _checked_program_key(plan), nothing)
         checked isa _CheckedPrograms && checked.columns.value === plan.columns &&
-            any(ref -> ref.value === program, checked.programs)
+            any(i -> checked.programs[i].value === program && checked.revisions[i] == revisions,
+                eachindex(checked.programs))
     end
 end
 
 function _record_checked_program!(plan::StructuralPlan, program::Expr)
     cache = _structural_cache(plan)
     key = _checked_program_key(plan)
+    revisions = _child_revisions(plan)
     lock(cache.lock) do
         checked = get(cache.entries, key, nothing)
         if !(checked isa _CheckedPrograms && checked.columns.value === plan.columns)
             length(cache.entries) >= _STRUCTURAL_CACHE_LIMIT && empty!(cache.entries)
-            checked = cache.entries[key] = _CheckedPrograms(WeakRef(plan.columns), WeakRef[])
+            checked = cache.entries[key] = _CheckedPrograms(WeakRef(plan.columns), WeakRef[], Any[])
         end
-        filter!(ref -> ref.value !== nothing, checked.programs)
+        live = findall(ref -> ref.value !== nothing && ref.value !== program, checked.programs)
+        checked.programs = checked.programs[live]
+        checked.revisions = checked.revisions[live]
         push!(checked.programs, WeakRef(program))
+        push!(checked.revisions, revisions)
     end
     return nothing
 end
