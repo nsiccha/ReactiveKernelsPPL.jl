@@ -1264,7 +1264,13 @@ indexed_value(name::Symbol) = _IndexedValue(name)
 
 mutable struct _IndexedValueQuery{K}
     const kernel::K
-    const ncoordinates::Int
+    # Keep the query's description for source export. The native kernel
+    # already owns this base, and uses a sparse lookup for the positions.
+    const built::NamedTuple
+    const plan::StructuralPlan
+    const name::Symbol
+    const base::Vector{Float64}
+    const coordinates::Vector{Int}
 end
 
 mutable struct _IndexedValueAD{P}
@@ -1279,7 +1285,7 @@ function _indexed_active(x::AbstractVector{<:Real}, n::Int)
 end
 
 (q::_IndexedValueQuery)(x, row) =
-    q.kernel(_indexed_active(x, q.ncoordinates), row)
+    q.kernel(_indexed_active(x, length(q.coordinates)), row)
 
 """
     prepare_query(built, plan, indexed_value(name); base, coordinates, locality=nothing)
@@ -1314,7 +1320,7 @@ function prepare_query(built, plan::StructuralPlan, target::_IndexedValue;
     kernel = _absent_refusal(plan, spec, have, want) do
         prepare(spec; have, want, bound, on_error)
     end
-    return _IndexedValueQuery(kernel, length(selected))
+    return _IndexedValueQuery(kernel, built, plan, target.name, bound._ppl_cell_base, selected)
 end
 
 """
@@ -1334,12 +1340,12 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
     Treebars.@progress_scope progress begin
         Treebars.@progress "prepare the query program"
         q = prepare_query(built, plan, target; kwargs...)
-        x = _indexed_active(exemplars[end-1], q.ncoordinates)
+        x = _indexed_active(exemplars[end-1], length(q.coordinates))
         Treebars.@progress "prepare its derivative"
         prepared = prepare_operator(q.kernel, backend,
             Base.front(Base.front(exemplars))..., x, last(exemplars);
             active = :_ppl_cell_active, _progress_keyword(__progress__)...)
-        _IndexedValueAD(prepared, q.ncoordinates)
+        _IndexedValueAD(prepared, length(q.coordinates))
     end
 end
 
