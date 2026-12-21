@@ -25,6 +25,8 @@ f = jax.jit(lambda *a: getattr(m, NAME)(*a, **prepared))
 def jl(x):
     if isinstance(x, dict):
         return "(; " + ", ".join("%s = %s" % (k, jl(v)) for k, v in x.items()) + ")"
+    if isinstance(x, tuple):
+        return "(" + ", ".join(jl(v) for v in x) + ",)"
     a = np.asarray(x, dtype=np.float64)
     flat = "Float64[" + ", ".join(repr(float(v)) for v in a.reshape(-1, order="F")) + "]"
     return ("only(" + flat + ")" if a.ndim == 0 else flat if a.ndim == 1 else
@@ -125,6 +127,32 @@ end
             enumerate(qm(Float64[], (; w = [4, 5, 6]), 2).w))
         # The cut does not leave the keys held as data: C++ still takes them.
         @test cpp_source(qm; name = :w) isa String
+    end
+end
+
+@testset "keyed JAX draws preserve each member's matrix shape and values" begin
+    z, v = Symbol("members.group.z"), Symbol("members.group.v")
+    keys = Dict(z => [11, 12], v => [21, 22])
+    for n in (3, 0)
+        raw = (; x = [zeros(n), zeros(2)], widths = [1, 2])
+        q = prepare_generated(KeyedFixtures.SIZED_MEMBERS(; raw...); keyed = true)
+        src = jax_source(q)
+        @test src isa JAXSource
+        if !rk_jax_available()
+            @test_skip "RK_JAX_PYTHON not set"
+            continue
+        end
+        given = (map(s -> keys[first(s)], keyed_sites(q))..., 5)
+        group = only(keyed_jax(src, raw, Float64[], [given])).members.group
+        native = q(Float64[], keys, 5).members.group
+        values, shapes = group.z
+        @test shapes == [n 1; 2 2]
+        @test group.v_lengths == [n, 2]
+        for i in eachindex(native.z)
+            # Only the prefix belongs to this member, even for an empty matrix.
+            @test values[i, 1:length(native.z[i])] ≈ vec(native.z[i]) rtol = 1e-13
+            @test group.v[i, 1:length(native.v[i])] ≈ native.v[i] rtol = 1e-13
+        end
     end
 end
 
