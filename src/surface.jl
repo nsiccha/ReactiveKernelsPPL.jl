@@ -5162,10 +5162,10 @@ end
 
 # Resolve a call head; built-in heads come back unchanged.
 function _resolve_call_head(fn, mod::Module, names::Set{Symbol}, where;
-        dotted::Bool = false, bind_reductions::Bool = false)
+        dotted::Bool = false, bind_reductions::Bool = false, caller = nothing)
     fn isa _SourceRef && return fn
     if _constructed_endpoint_head(fn)
-        constructor = _resolve_module_calls(fn.args[1], mod, names, where; bind_reductions)
+        constructor = _resolve_module_calls(fn.args[1], mod, names, where, caller; bind_reductions)
         binding = constructor.args[1]
         object = binding isa _SourceRef ? _binding_value(binding) : nothing
         object isa _KernelObject ||
@@ -5323,22 +5323,29 @@ _law_object_call(a) = Meta.isexpr(a, :call) && !isempty(a.args) && a.args[1] isa
 _law_construction(a::Symbol, laws::Dict{Symbol,Any}) = get(laws, a, nothing)
 _law_construction(a, laws::Dict{Symbol,Any}) = _law_object_call(a) ? a : nothing
 
+# A submodel resolves heads in its defining module, but a value position
+# can read the model or any enclosing call. Keep these names symbolic until
+# _hsubst_scoped substitutes the innermost binding.
+_caller_value(name::Symbol, caller) = caller !== nothing &&
+    (name in caller.declared || haskey(caller.enclosing, name))
+
 # A bare function name passed to a module function (`map(abs2, v)`) is the
 # function value, as in Julia; model names shadow it.
-function _resolve_function_arg(a, mod::Module, names::Set{Symbol}, where)
+function _resolve_function_arg(a, mod::Module, names::Set{Symbol}, where, caller = nothing)
     if a isa Symbol
-        (a in names || !isdefined(mod, a)) && return a
+        (a in names || _caller_value(a, caller) || !isdefined(mod, a)) && return a
         getfield(mod, a) isa Union{Function,KernelSpec} || return a
         return GlobalRef(mod, a)
     elseif a isa Expr && a.head === :kw && length(a.args) == 2
         return Expr(:kw, a.args[1],
-            _resolve_function_arg(a.args[2], mod, names, where))
+            _resolve_function_arg(a.args[2], mod, names, where, caller))
     elseif a isa Expr && a.head === :parameters
         return Expr(:parameters, Any[_resolve_function_arg(p, mod, names,
-            where) for p in a.args]...)
+            where, caller) for p in a.args]...)
     elseif a isa Expr && a.head === :. && length(a.args) == 2 &&
             a.args[2] isa QuoteNode && a.args[2].value isa Symbol
-        a.args[1] isa Symbol && _symbol_in(a.args[1], names) && return a
+        root = a.args[1]
+        root isa Symbol && (root in names || _caller_value(root, caller)) && return a
         m = _resolve_module_path(a.args[1], mod, where)
         return _module_binding(m, a.args[2].value, where, repr(a))
     end
@@ -5369,10 +5376,10 @@ _same_args(a, b) = length(a) == length(b) && all(k -> a[k] === b[k], eachindex(a
 # `nothing` and `missing` keep Julia's meaning: Base's values, whether
 # written as names or interpolated by an AST emitter. A model name shadows
 # the name, as any Julia binding would.
-_resolve_module_calls(::Nothing, ::Module, ::Set{Symbol}, where;
+_resolve_module_calls(::Nothing, ::Module, ::Set{Symbol}, where, caller = nothing;
         values::Bool = true, types::Bool = values, bind_reductions::Bool = false) =
     GlobalRef(Base, :nothing)
-_resolve_module_calls(::Missing, ::Module, ::Set{Symbol}, where;
+_resolve_module_calls(::Missing, ::Module, ::Set{Symbol}, where, caller = nothing;
         values::Bool = true, types::Bool = values, bind_reductions::Bool = false) =
     GlobalRef(Base, :missing)
 
@@ -5489,10 +5496,11 @@ function _map_generator(scoped, ex, outer, inner)
     return Expr(:generator, scoped(ex.args[1], inner), clauses...)
 end
 
-function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
+function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where, caller = nothing;
         values::Bool = true, types::Bool = values, bind_reductions::Bool = false)
     # Names only: an interpolated `missing` value compares as `missing`.
     if ex isa Symbol
+        _caller_value(ex, caller) && return ex
         number = _base_number(ex, mod, names)
         number === nothing || return number
         _symbol_in(ex, (:nothing, :missing)) && !_symbol_in(ex, names) && return GlobalRef(Base, ex)
@@ -5509,7 +5517,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     # A signed Base number is its literal, as Julia reads `-1.0`: `-Inf` stays
     # a literal wherever one is read (a truncation or censoring bound).
     if ex.head === :call && length(ex.args) == 2 && _symbol_in(ex.args[1], (:-, :+)) &&
-            ex.args[2] isa Symbol
+            ex.args[2] isa Symbol && !_caller_value(ex.args[2], caller)
         number = _base_number(ex.args[2], mod, names)
         number === nothing || return ex.args[1] === :- ? -number : number
     end
@@ -5520,7 +5528,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     # A `let`'s bindings shadow a module type inside it, as a lambda's locals do.
     scope = types && ex.head === :let ?
         union(names, _lambda_assigned!(Set{Symbol}(), ex)) : names
-    recur(a) = _resolve_module_calls(a, mod, scope, where;
+    recur(a) = _resolve_module_calls(a, mod, scope, where, caller;
         values = values && !(_symbol_in(ex.head, _BINDING_VALUE_HEADS)), types, bind_reductions)
     # A keyword's name, and the shorthand `f(x; s)` for `s = s`, stay names.
     ex.head === :kw && length(ex.args) == 2 &&
@@ -5551,7 +5559,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
         resolved = copy(spec.args)
         for i in (2, 3)
             resolved[i] = QuoteNode(_resolve_module_calls(spec.args[i].value,
-                mod, cell_names, where; bind_reductions))
+                mod, cell_names, where, caller; bind_reductions))
         end
         return Expr(:call, ex.args[1], Expr(:tuple, resolved...), ex.args[3:end]...)
     end
@@ -5562,31 +5570,31 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where;
     # `carry` is not a module path (snag `a-brm-plate-cell-bf665a16`).
     if ex.head === :-> && length(ex.args) == 2
         inner = union(names, _lambda_locals(ex))
-        return Expr(:->, Any[_resolve_module_calls(a, mod, inner, where;
+        return Expr(:->, Any[_resolve_module_calls(a, mod, inner, where, caller;
             values = false, types, bind_reductions) for a in ex.args]...)
     end
     if ex.head === :generator && length(ex.args) >= 2
         inner = union(names, _generator_binders(ex))
-        scoped(a, n) = _resolve_module_calls(a, mod, n, where;
+        scoped(a, n) = _resolve_module_calls(a, mod, n, where, caller;
             values = false, types, bind_reductions)
         return _map_generator(scoped, ex, names, inner)
     end
     if ex.head === :call && !isempty(ex.args)
         head = _julia_reduction_call(ex.args[1], ex.args[2:end]) ?
             _julia_reduction_ref(ex.args[1]) :
-            _resolve_call_head(ex.args[1], mod, names, where; bind_reductions)
+            _resolve_call_head(ex.args[1], mod, names, where; bind_reductions, caller)
         args = Any[recur(a) for a in ex.args[2:end]]
         if _is_constructor_head(head) || _constructed_endpoint_head(head)
-            args = Any[_resolve_function_arg(a, mod, names, where)
+            args = Any[_resolve_function_arg(a, mod, names, where, caller)
                 for a in args]
         end
         return Expr(:call, head, args...)
     elseif _is_dotted_call(ex)
         head = _resolve_call_head(ex.args[1], mod, names, where;
-            dotted = true, bind_reductions)
+            dotted = true, bind_reductions, caller)
         args = Any[recur(a) for a in ex.args[2].args]
         if head isa _SourceRef
-            args = Any[_resolve_function_arg(a, mod, names, where)
+            args = Any[_resolve_function_arg(a, mod, names, where, caller)
                 for a in args]
         end
         return Expr(:., head, Expr(:tuple, args...))
@@ -12683,7 +12691,7 @@ end
 function _scope_program_edits(sm, gen, call, ctx, data, returns::Bool;
         enclosing::AbstractDict = Dict{Symbol,Any}())
     scope = ctx.by_binding[call.args[2]::Symbol]
-    args = _bind_submodel_arguments(call.args[3], sm)
+    args = _bind_submodel_arguments(call.args[3], sm, (; ctx.declared, enclosing))
     substitutions = merge(Dict{Symbol,Any}(zip(_submodel_args(sm), args)), scope.locals)
     reads = _caller_reads(enclosing, substitutions)
     variant_edits = Tuple{Expr,Module}[]
@@ -13281,7 +13289,7 @@ function _generative_stream_stmts(stmts, ret, data)
 end
 
 # Bind positional arguments and declared keyword defaults.
-function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel)
+function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel, caller = nothing)
     posargs = Any[]
     keywords = Dict{Symbol,Any}()
     for a in callexpr.args[2:end]
@@ -13313,8 +13321,11 @@ function _bind_submodel_arguments(callexpr::Expr, sm::RKPPLSubmodel)
                 Set{Symbol}(keys(substitutions))))
             resolved = _resolve_module_calls(default_expr, sm.mod,
                 Set{Symbol}(_submodel_args(sm)),
-                "submodel `$(sm.name)` keyword default `$k`")
-            _hsubst(resolved, substitutions)
+                "submodel `$(sm.name)` keyword default `$k`", caller)
+            # The body substitutes the resulting argument as a unit. Resolve
+            # its free reads here, with earlier arguments taking precedence.
+            caller === nothing ? _hsubst(resolved, substitutions) :
+                _hsubst_scoped(resolved, substitutions, _caller_reads(caller.enclosing, substitutions))
         end
         push!(posargs, value)
         substitutions[k] = value
@@ -13385,7 +13396,8 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
                               enclosing::AbstractDict = Dict{Symbol,Any}())
     sm = _resolve_submodel(callexpr, mod)::RKPPLSubmodel
     _check_submodel_cycle(sm, chain)
-    callargs = _bind_submodel_arguments(callexpr, sm)
+    caller = (; used.declared, enclosing)
+    callargs = _bind_submodel_arguments(callexpr, sm, caller)
     callargs = Any[_resolve_function_arg(a, mod,
         union(used.declared, Set{Symbol}(keys(used.name_paths))),
         "submodel `$(sm.name)` argument") for a in callargs]
@@ -13442,42 +13454,42 @@ function _expand_one_submodel(lhs::Symbol, callexpr::Expr, mod::Module,
     observed && ret isa Symbol && push!(observes, ret)
     out = Any[_hsubst_scoped(_resolve_submodel_stmt(_hsubst(
         _module_observation_laws(st, observes, sm.mod), functions),
-        sm, bodynames; observes), submap, reads)
+        sm, bodynames, caller; observes), submap, reads)
         for st in stmts]
     stream && !observed && (out = _generative_stream_stmts(out, submap[ret], data))
     # Every latent call binds its return value. An observed stream already
     # binds the response column, so it has no trailing assignment.
     observed || push!(out, Expr(:(=), lhs, _hsubst_scoped(_resolve_module_calls(
         _hsubst(ret, functions),
-        sm.mod, bodynames, "submodel `$(sm.name)` return `$(repr(ret))`";
+        sm.mod, bodynames, "submodel `$(sm.name)` return `$(repr(ret))`", caller;
         values = false), submap, reads)))
     # The third value says whether the statements end in that return binding;
     # the fourth is what a call the body makes reads as its callers' names.
     return sm, out, !observed, merge(enclosing, submap)
 end
 
-function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
+function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol}, caller;
         observes::Set{Symbol} = Set{Symbol}())
     st isa Expr || return st
     # Plate cell definitions execute in the submodel's defining module too.
     # Visit statement positions only: sampling heads and loop binders retain
     # their DSL spelling until the ordinary surface passes lower them.
     if st.head === :block
-        return Expr(:block, (_resolve_submodel_stmt(a, sm, names; observes)
+        return Expr(:block, (_resolve_submodel_stmt(a, sm, names, caller; observes)
             for a in st.args)...)
     elseif st.head === :macrocall && !isempty(st.args) &&
             _symbol_in(st.args[1], (Symbol("@plate"),))
         return Expr(:macrocall, st.args[1:end-1]...,
-            _resolve_submodel_stmt(st.args[end], sm, names; observes))
+            _resolve_submodel_stmt(st.args[end], sm, names, caller; observes))
     elseif st.head === :for && length(st.args) == 2
-        return Expr(:for, st.args[1], _resolve_submodel_stmt(st.args[2], sm, names; observes))
+        return Expr(:for, st.args[1], _resolve_submodel_stmt(st.args[2], sm, names, caller; observes))
     end
     if (_is_sample(st) || _is_broadcast_sample(st)) && _external_rhs(last(st.args)) &&
             _sampled_submodel(last(st.args), sm.mod) === nothing
         rhs = st.args[3]
         resolved = rhs isa Symbol && rhs ∉ names ?
             _resolve_call_head(rhs, sm.mod, names, "submodel sampling RHS") :
-            _resolve_module_calls(rhs, sm.mod, names, "submodel sampling RHS";
+            _resolve_module_calls(rhs, sm.mod, names, "submodel sampling RHS", caller;
                 values = false)
         return Expr(:call, st.args[1], st.args[2],
             resolved)
@@ -13489,7 +13501,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
         where = "submodel `$(sm.name)` sampling RHS `$(repr(st.args[3]))`"
         rhs = _map_rhs_values(st.args[3]) do value
             _bind_module_calls(value) do call
-                _resolve_module_calls(call, sm.mod, names, where;
+                _resolve_module_calls(call, sm.mod, names, where, caller;
                     values = false)
             end
         end
@@ -13502,7 +13514,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol};
     # Free value names resolve in the caller (§12): the expansion substitutes
     # the enclosing calls' names, and the calling program's lowering the rest.
     return Expr(:(=), st.args[1], _resolve_module_calls(rhs, sm.mod, names,
-        "submodel `$(sm.name)` definition `$(st.args[1]) = $(repr(rhs))`";
+        "submodel `$(sm.name)` definition `$(st.args[1]) = $(repr(rhs))`", caller;
         values = false))
 end
 
@@ -13636,7 +13648,8 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     # A broadcast's cells are named by the statement the author wrote.
     broadcast = _symbol_get(used.broadcasts, ivar, nothing)
     site = broadcast === nothing ? "$col[$ivar] ~ $(sm.name)(...)" : broadcast.statement
-    callargs = _bind_submodel_arguments(callexpr, sm)
+    caller = (; used.declared, enclosing)
+    callargs = _bind_submodel_arguments(callexpr, sm, caller)
     length(callargs) == length(_submodel_args(sm)) || _sfail(
         "submodel `$(sm.name)` expects $(length(sm.argnames)) argument(s) " *
         "$(Tuple(sm.argnames)), got $(length(callargs)) at `$site`")
@@ -13749,7 +13762,7 @@ function _expand_cell_submodel(colref::Expr, callexpr::Expr, ivar::Symbol,
     out = Any[]
     for st in stmts
         if _plate_loop(st) !== nothing
-            st = _resolve_submodel_stmt(st, sm, body_names; observes=argset)
+            st = _resolve_submodel_stmt(st, sm, body_names, caller; observes=argset)
         end
         push!(out, _hsubst_scoped(st, submap, reads))
     end

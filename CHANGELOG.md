@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.113
+
+A submodel can read a caller's value even when its defining module imports
+a function of the same name. For example, a law taking `scale` reads the
+caller's parameter when the submodel imports `Distributions.scale`.
+Calls still use the functions in the submodel's defining module.
+
 ## 0.2.112
 
 `cpp_source`, `cpp_entry`, `entry_kernel` and `entry_data` accept a model
