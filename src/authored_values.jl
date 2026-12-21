@@ -73,16 +73,17 @@ function authored_values(built, plan::StructuralPlan;
     # port that is present must reach the caller.
     filter!(n -> haskey(built.spec.ports, n) && !haskey(WORKFLOW_WANTS, n), names)
     isempty(names) && return records
-    # Every value at `u` from one query, evaluated once, instead of one
-    # compiled query per value (snag `authored-values-0303ca11`).
-    all_values = prepare_query(built, plan, Tuple(names))(u, args...)
+    # Every value and every read set at `u` from one query: one preparation and
+    # one footprint compilation however many values are listed, instead of one
+    # compiled query per value (snag `authored-values-0303ca11`, todo `02s20o3`).
+    query = prepare_query(built, plan, Tuple(names))
+    all_values = query(u, args...)
     length(names) == 1 && (all_values = (all_values,))
-    for (name, value) in zip(names, all_values)
+    footprints = ReactiveKernels.partition_footprints(query, u, args...)
+    for (name, value, footprint) in zip(names, all_values, footprints)
         shape = _authored_shape(value)
         shape === nothing && continue
-        # A read set is a query's own: one value's footprint.
-        q = prepare_query(built, plan, (name,))
-        reads = ReactiveKernels.partition_footprint(q, u, args...).unconstrained
+        reads = footprint.unconstrained
         push!(records, (; name, shape,
             reads = reads isa Symbol ? reads : collect(Int, reads),
             positive = _proven_positive(proof, name)))
