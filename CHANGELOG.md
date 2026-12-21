@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.121
+
+A dotted cell latent `v[i] .~ D.(args…)` can now read more sampled model
+values in its arguments, as long as their shapes still follow from data:
+
+- An array declared with `1:n` axes, read whole. For example `b` from
+  `b[1:K] .~ …`, `B` from `eachrow(B[1:n, 1:K]) .~ …`, or `L` from
+  `L ~ LKJCholesky(K, eta)`. A `:` read of such an array, such as
+  `B[i, :]`, has that axis.
+- Julia's `*` of arrays. `X[i] * vcat(exp.(b), exp(c))` has `size(X[i], 1)`
+  entries at each index, `X[i] * B` is a matrix, and `x[i]' * b` is a number.
+- `vcat`, `hcat`, `[a; b]` and `[a b]`.
+
+Extents that Julia would refuse to multiply or concatenate fail when the data
+are bound, with a `DimensionMismatch` that names them. The JAX host and the
+C++ data entry compute the same shapes and refuse the same extents. Arrays declared over `levels(g)` or another data vector still
+fail at lowering with "must follow from data".
+
 ## 0.2.120
 
 `cpp_source` now translates multivariate slices inside and outside a plate.

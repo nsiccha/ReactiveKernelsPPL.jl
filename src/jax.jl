@@ -2310,6 +2310,128 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._jax_function_call(ctx, Base.Broadcast.broadcast_shape, arrays)
 end
 
+# The axes of a model array declared with `1:n` axes, from its extents.
+const _JAX_CELL_DECLARED_AXES_NP = """
+def _rkppl_cell_declared_axes_np(*extents):
+    out = []
+    for n in extents:
+        if int(n) != n or n < 0:
+            raise ValueError("a cell latent's declared extent must be a nonnegative integer")
+        out.append(range(1, int(n) + 1))
+    return tuple(out)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_cell_declared_axes), args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing &&
+        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_declared_axes, args)
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_declared_axes_np",
+        _JAX_CELL_DECLARED_AXES_NP)
+    ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+        NTuple{length(args),Base.OneTo{Int}}, true)
+end
+
+# Julia's axes of a product or a concatenation in a cell latent's argument
+# (`_ppl_cell_product_axes`, `_ppl_cell_vcat_axes`, `_ppl_cell_hcat_axes`),
+# from each operand's extents: `None` for a number, otherwise the extents and,
+# for a product, whether the operand is a row vector. The rules and their
+# errors are the native ones. The number of axes follows from the operands'
+# types, as it does natively, so the native rule applied to operands of
+# extent one gives the result's type.
+const _JAX_CELL_PRODUCT_AXES_NP = """
+def _rkppl_cell_product_axes_np(*ops):
+    acc = None
+    for op in ops:
+        if op is None:
+            continue
+        if acc is None:
+            acc = op
+            continue
+        (a, arow), (b, brow) = acc, op
+        if arow and len(b) == 1 and not brow:
+            inner, acc = (a[1], b[0]), None
+        elif arow and len(b) == 2 and not brow:
+            inner, acc = (a[1], b[0]), ((1, b[1]), True)
+        elif not arow and len(a) == 2 and len(b) == 1:
+            inner, acc = (a[1], b[0]), ((a[0],), False)
+        elif not arow and len(a) == 2 and len(b) == 2:
+            inner, acc = (a[1], b[0]), ((a[0], b[1]), False)
+        elif not arow and len(a) == 1 and len(b) == 2:
+            inner, acc = (1, b[0]), ((a[0], b[1]), False)
+        else:
+            raise ValueError("a cell latent argument multiplies arrays with `*` that Julia does not")
+        if inner[0] != inner[1]:
+            raise ValueError("a cell latent argument multiplies an array with %d columns by one with %d rows" % inner)
+    return () if acc is None else tuple(range(1, int(n) + 1) for n in acc[0])
+"""
+const _JAX_CELL_CONCAT_AXES_NP = """
+def _rkppl_cell_concat_axes_np(vertical, *shapes):
+    shapes = [() if s is None else s for s in shapes]
+    if any(len(s) > 2 for s in shapes):
+        raise ValueError("a cell latent argument concatenates an array of more than two dimensions, which is not built yet")
+    rows = [s[0] if len(s) else 1 for s in shapes]
+    cols = [s[1] if len(s) == 2 else 1 for s in shapes]
+    if vertical and not any(len(s) == 2 for s in shapes):
+        return (range(1, sum(rows) + 1),)
+    if vertical:
+        if any(c != cols[0] for c in cols):
+            raise ValueError("a cell latent argument concatenates vertically arrays with different numbers of columns")
+        return (range(1, sum(rows) + 1), range(1, cols[0] + 1))
+    if any(r != rows[0] for r in rows):
+        raise ValueError("a cell latent argument concatenates horizontally arrays with different numbers of rows")
+    return (range(1, rows[0] + 1), range(1, sum(cols) + 1))
+"""
+
+_jax_cell_row_vector(T) = T <: Union{LinearAlgebra.Adjoint{<:Any,<:AbstractVector},
+    LinearAlgebra.Transpose{<:Any,<:AbstractVector}}
+
+# One operand of the rules above: the code of its extents (`nothing` for a
+# number), whether it is a row vector, and a value of its type with extent one
+# along every axis for the native rule.
+function _jax_cell_shape_operand(ctx, a::ReactiveKernels._PyVal, what)
+    T = a.T
+    T isa Type && (T <: Number || T === Tuple{}) && return nothing, false, ()
+    if T isa Type && T <: Tuple && isconcretetype(T) &&
+            all(F -> F <: AbstractUnitRange, fieldtypes(T))
+        return "tuple(len(r) for r in " * a.code * ")", false,
+            ntuple(_ -> Base.OneTo(1), fieldcount(T))
+    end
+    if T isa Type && T <: AbstractArray
+        _jax_cell_row_vector(T) && return "(1, int(np.size(" * a.code * ")))", true,
+            LinearAlgebra.adjoint(zeros(1))
+        return "tuple(np.shape(" * a.code * "))", false, zeros(ntuple(_ -> 1, ndims(T)))
+    end
+    ReactiveKernels._jax_error(what, " of an operand of type `", T,
+        "` have no host translation", ReactiveKernels._jax_where(ctx))
+end
+
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_cell_product_axes), args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing &&
+        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_product_axes, args)
+    ops = [_jax_cell_shape_operand(ctx, a, "the axes of a product") for a in args]
+    N = length(_ppl_cell_product_axes(last.(ops)...))
+    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_product_axes_np",
+        _JAX_CELL_PRODUCT_AXES_NP)
+    code = join((c === nothing ? "None" : "(" * c * ", " * (row ? "True" : "False") * ")"
+        for (c, row, _) in ops), ", ")
+    ReactiveKernels._PyVal(name * "(" * code * ")", NTuple{N,Base.OneTo{Int}}, true)
+end
+
+for (f, vertical) in ((:_ppl_cell_vcat_axes, "True"), (:_ppl_cell_hcat_axes, "False"))
+    @eval function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+            ::typeof($f), args::Vector{ReactiveKernels._PyVal})
+        ctx.host === nothing &&
+            return ReactiveKernels._jax_traceable_or_lowered(ctx, $f, args)
+        ops = [_jax_cell_shape_operand(ctx, a, "the axes of a concatenation") for a in args]
+        N = length($f(last.(ops)...))
+        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_concat_axes_np",
+            _JAX_CELL_CONCAT_AXES_NP)
+        code = join((c === nothing ? "None" : c for (c, _, _) in ops), ", ")
+        ReactiveKernels._PyVal(name * "(" * $vertical * ", " * code * ")",
+            NTuple{N,Base.OneTo{Int}}, true)
+    end
+end
+
 # A model value read at an index holds numbers: the binding checks the data
 # it reads (`_ppl_cell_number_entries`); its axes are the read's.
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,

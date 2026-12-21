@@ -1067,6 +1067,115 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_latent_axes)
         NTuple{N,Base.OneTo{Int}})
 end
 
+# Axes from extents: `(1:n₁, 1:n₂, …)`.
+_cpp_cell_axes_value(extents) = ReactiveKernels._CppValue("std::make_tuple(" *
+    join(("rk_cpp::range{1, $e}" for e in extents), ", ") * ")",
+    NTuple{length(extents),Base.OneTo{Int}})
+
+# The axes of a model array declared with `1:n` axes (`_ppl_cell_declared_axes`):
+# each extent a nonnegative integer, else the argument error (status 1;
+# `std::invalid_argument` in the exception runtime), where native evaluation
+# throws an `ArgumentError`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_declared_axes), args)
+    extents = map(args) do a
+        n = _cpp_cell_operand(ctx, a)
+        _cpp_cell_extent_type(n.T) || ReactiveKernels._cpp_error(ctx,
+            "a declared extent of type ", n.T, " is not translated; of Int64 or Int32 it is")
+        e = ReactiveKernels._cpp_name!(ctx, :cell_extent)
+        ReactiveKernels._cpp_line!(ctx, "const int64_t $e = static_cast<int64_t>($(n.code));")
+        ReactiveKernels._cpp_guard!(ctx, "$e < 0", 1, "std::invalid_argument(\"a cell " *
+            "latent's declared extent must be a nonnegative integer\")")
+        e
+    end
+    _cpp_cell_axes_value(extents)
+end
+
+# One operand of a product or a concatenation in a cell latent's argument: the
+# code of each extent (none for a number) and whether it is a row vector. A
+# sampled operand is a tuple of axes; a data operand of a product is its value.
+function _cpp_cell_shape_operand(ctx, a)
+    v = _cpp_cell_operand(ctx, a)
+    T = v.T
+    (T <: Number || T === Tuple{}) && return String[], false
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    if T <: Tuple && isconcretetype(T) && all(F -> F <: AbstractUnitRange, fieldtypes(T))
+        t = name(:cell_operand_axes)
+        ReactiveKernels._cpp_line!(ctx, "const auto $t = $(v.code);")
+        return ["rk_cpp::length(std::get<$(d - 1)>($t))" for d in 1:fieldcount(T)], false
+    end
+    if T <: AbstractVector && !(T <: LinearAlgebra.Adjoint || T <: LinearAlgebra.Transpose)
+        x = name(:cell_operand)
+        ReactiveKernels._cpp_line!(ctx, "auto&& $x = $(v.code);")
+        return ["rk_cpp::length($x)"], false
+    end
+    if T <: AbstractMatrix && !(T <: LinearAlgebra.Adjoint || T <: LinearAlgebra.Transpose)
+        x = name(:cell_operand)
+        ReactiveKernels._cpp_line!(ctx, "auto&& $x = $(v.code);")
+        val = ReactiveKernels._CppValue(x, T)
+        return [ReactiveKernels._cpp_call(ctx, size, Any[val, ReactiveKernels._cpp_literal(ctx, Int64(d))]).code
+            for d in 1:2], false
+    end
+    ReactiveKernels._cpp_error(ctx, "the axes of a ", T, " operand of a cell latent's ",
+        "argument are not translated; of numbers, vectors, matrices and axes they are")
+end
+
+# A guard that two extents agree, else the dimension error (status 1;
+# `std::invalid_argument` in the exception runtime), where native evaluation
+# throws a `DimensionMismatch`.
+_cpp_cell_same_extent!(ctx, a, b, what) = ReactiveKernels._cpp_guard!(ctx, "($a) != ($b)", 1,
+    "std::invalid_argument(\"a cell latent argument $what\")")
+
+# The axes of a product in a cell latent's argument (`_ppl_cell_product_axes`):
+# the native rule, left to right, on the operands' ranks, which their types
+# give; the extents are checked when the entry runs.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_cell_product_axes), args)
+    acc = nothing
+    for a in args
+        lens, _ = _cpp_cell_shape_operand(ctx, a)
+        isempty(lens) && continue
+        acc === nothing && (acc = lens; continue)
+        inner = "multiplies arrays whose inner extents differ"
+        if length(acc) == 2 && length(lens) in (1, 2)
+            _cpp_cell_same_extent!(ctx, acc[2], lens[1], inner)
+            acc = length(lens) == 1 ? acc[1:1] : [acc[1], lens[2]]
+        elseif length(acc) == 1 && length(lens) == 2
+            _cpp_cell_same_extent!(ctx, "int64_t(1)", lens[1], inner)
+            acc = [acc[1], lens[2]]
+        else
+            ReactiveKernels._cpp_error(ctx, "a cell latent argument multiplies arrays of ",
+                length(acc), " and ", length(lens), " dimensions with `*`, which Julia does not")
+        end
+    end
+    acc === nothing && return ReactiveKernels._CppValue("std::make_tuple()", Tuple{})
+    _cpp_cell_axes_value(acc)
+end
+
+# The axes of `vcat(…)` and `hcat(…)` in a cell latent's argument
+# (`_ppl_cell_vcat_axes`, `_ppl_cell_hcat_axes`), by the native rule.
+for (f, vertical) in ((:_ppl_cell_vcat_axes, true), (:_ppl_cell_hcat_axes, false))
+    @eval function ReactiveKernels._cpp_external_call(ctx, ::typeof($f), args)
+        ops = [first(_cpp_cell_shape_operand(ctx, a)) for a in args]
+        any(o -> length(o) > 2, ops) && ReactiveKernels._cpp_error(ctx, "a cell latent ",
+            "argument concatenates an array of more than two dimensions, which is not built yet")
+        rows = [isempty(o) ? "int64_t(1)" : o[1] for o in ops]
+        cols = [length(o) == 2 ? o[2] : "int64_t(1)" for o in ops]
+        total(xs) = "(" * join(xs, " + ") * ")"
+        if $vertical
+            any(o -> length(o) == 2, ops) || return _cpp_cell_axes_value([total(rows)])
+            for c in cols[2:end]
+                _cpp_cell_same_extent!(ctx, cols[1], c,
+                    "concatenates vertically arrays with different numbers of columns")
+            end
+            return _cpp_cell_axes_value([total(rows), cols[1]])
+        end
+        for r in rows[2:end]
+            _cpp_cell_same_extent!(ctx, rows[1], r,
+                "concatenates horizontally arrays with different numbers of rows")
+        end
+        _cpp_cell_axes_value([rows[1], total(cols)])
+    end
+end
+
 # One index's entries of an argument broadcast to its dimensions, in
 # column-major order (`_ppl_cell_latent_entries`): a number fills the block;
 # a vector or matrix is read at each entry's position, a singleton axis
