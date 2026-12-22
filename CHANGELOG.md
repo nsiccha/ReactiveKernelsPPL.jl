@@ -47,7 +47,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   lowering evaluates its kernel at: the linear predictor at `log_rate` or
   `logit`, whose inverse link the law applies once, or a bare parameter at
   the natural coordinate; Bool observations are `booleans`. A Binomial with
-  zero-trial rows is not drawn yet. A prior argument written as a literal
+  zero-trial rows is drawn as FlatPPL's formulas state it, one trial that
+  never succeeds where there are none (`Binomial(max(n, 1),
+  ifelse(equal(n, 0), 0.0, p))`). A prior argument written as a literal
   list (`[1.0, 0.4]`) is one value per element. A site with its own density
   term is a value of its domain; a term that reads earlier sites weights
   their joint measure (`logweighted(functionof(…), joint(…))`) and reads its

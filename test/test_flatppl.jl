@@ -380,11 +380,12 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
     @test occursin("$(only(out.meta.observations)) ~ iid(Poisson($(var["lam"])), 3)", out.code)
-    # FlatPPL's Binomial takes positive trials: a zero-trial row is a point
-    # mass at zero, which the draw does not state yet.
+    # FlatPPL's Binomial takes positive trials: a zero-trial row is the point
+    # mass at zero, one trial that never succeeds (FlatPPL's formulas).
     bound = binomial(; x = [-0.5, 0.5], n = [3, 0]) | (; y = [1, 0])
-    plan = P._bound_plan(bound)
-    @test_throws "zero-trial rows" P._flatppl_response_site(only(plan.responses), plan)
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin("broadcast((n, m) -> Binomial(max(n, 1), ifelse(equal(n, 0), 0.0, " *
+        "invlogit(m))), bound.", out.code)
 end
 
 # A prior argument written as a literal list (`[1.0, 0.4]`, as BRM writes

@@ -77,6 +77,14 @@ struct _FlatPPLZeroCount
     port::Symbol
 end
 
+# A Binomial law over trials some of which are zero, drawn per row as
+# FlatPPL's own formulas state it: `Binomial(max(n, 1), ifelse(equal(n, 0),
+# 0.0, p))`, one trial that never succeeds where there are none. The law
+# reads the trials, then the probability at `port` (`:logit` or `:p`).
+struct _FlatPPLZeroTrials
+    port::Symbol
+end
+
 # FlatPPL source text, so that the lowering's argument conversions
 # (`_prior_endpoint`) apply to a translated value as they do to graph code.
 struct _FlatPPLText
@@ -930,6 +938,13 @@ function _flatppl_site_law(k::_FlatPPLZeroCount, args, ::Nothing, broadcast, ::N
     broadcast || return law("($location)", "($probability)")
     return "broadcast((m, p) -> $(law("m", "p")), $location, $probability)"
 end
+function _flatppl_site_law(k::_FlatPPLZeroTrials, args, ::Nothing, broadcast, ::Nothing)
+    probability(m) = k.port === :logit ? "invlogit($m)" : m
+    law(n, m) = "Binomial(max($n, 1), ifelse(equal($n, 0), 0.0, $(probability(m))))"
+    n, m = args
+    broadcast || return law("($n)", "($m)")
+    return "broadcast((n, m) -> $(law("n", "m")), $n, $m)"
+end
 _flatppl_mixture_weights(k::_FlatPPLMixture, w) =
     k.weights === :literal ? "[$(join(_flatppl_number.(k.literal), ", "))]" :
     k.weights === :vector ? "[$(join(w, ", "))]" :
@@ -1001,13 +1016,14 @@ function _flatppl_linked_site(r::LikelihoodSpec, plan::StructuralPlan, law, para
         r.response, nothing, (port,))
     r.trials isa Union{Symbol,Int} ||
         _no_draw(r.response, "trials given as a `$(typeof(r.trials))`")
-    # FlatPPL's Binomial takes positive trials; a row of zero trials is a
-    # point mass at zero, a law per row this writer does not split out yet.
+    # FlatPPL's Binomial takes positive trials; a row of zero trials is the
+    # point mass at zero, which FlatPPL's formulas state as one trial that
+    # never succeeds.
     n = r.trials isa Int ? r.trials : get(plan.columns, r.trials, nothing)
+    args = Any[r.trials, _flatppl_location(r, plan)]
     n !== nothing && any(iszero, n) &&
-        _no_draw(r.response, "a binomial observation with zero-trial rows")
-    return _FlatPPLSite(r.response, kernel, Any[r.trials, _flatppl_location(r, plan)],
-        r.response, nothing, (:n, port))
+        return _FlatPPLSite(r.response, _FlatPPLZeroTrials(port), args, r.response, nothing)
+    return _FlatPPLSite(r.response, kernel, args, r.response, nothing, (:n, port))
 end
 
 # Two-parameter families the lowering evaluates at a coordinate of a
