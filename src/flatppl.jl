@@ -121,6 +121,7 @@ _flatppl_field(input::Symbol, i::Int) =
 
 _flatppl_base(::Type{Int}) = "integers"
 _flatppl_base(::Type{Float64}) = "reals"
+_flatppl_base(::Type{Bool}) = "booleans"
 
 function _flatppl_checked(input, x)
     all(isfinite, x) || throw(ContractValidationError(
@@ -128,9 +129,9 @@ function _flatppl_checked(input, x)
     x
 end
 
-_flatppl_data(input, x::Union{Float64,Int}) =
+_flatppl_data(input, x::Union{Float64,Int,Bool}) =
     (_flatppl_base(typeof(x)), _flatppl_checked(input, x))
-function _flatppl_data(input, x::Union{AbstractVector{Float64},AbstractVector{Int}})
+function _flatppl_data(input, x::Union{AbstractVector{Float64},AbstractVector{Int},AbstractVector{Bool}})
     isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
     ("cartpow($(_flatppl_base(eltype(x))), $(length(x)))", collect(_flatppl_checked(input, x)))
 end
@@ -149,9 +150,33 @@ function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Float64}})
         "ends = cartpow(integers, $n))",
         Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends))
 end
+# An index column of nonempty integer cells (a cell latent's positions in
+# its block) is ReactiveKernels' segment record, with each entry's cell.
+function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Int}})
+    any(isempty, x) && throw(ContractValidationError(
+        "[flatppl] input $input has an empty index cell"))
+    s = ReactiveKernels.flatppl_segments(Vector{Int}[collect(v) for v in x])
+    m, n = length(s.values), length(s.ends)
+    ("cartprod(values = cartpow(integers, $m), starts = cartpow(integers, $m), " *
+        "ends = cartpow(integers, $n), cells = cartpow(integers, $m))",
+        Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends,
+            "cells" => s.cells))
+end
+# A cell latent's one-dimensional shape per index is its width.
+_flatppl_data(input, x::AbstractVector{Tuple{Int}}) = _flatppl_data(input, first.(x))
 _flatppl_data(input, x) = throw(ContractValidationError(
-    "[flatppl] input $input is a `$(typeof(x))`; FlatPPL data are Float64 or Int " *
-    "scalars, vectors or matrices, or vectors of Float64 vectors"))
+    "[flatppl] input $input is a `$(typeof(x))`; FlatPPL data are Float64, Int or " *
+    "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
+    "vectors, or one-dimensional shapes"))
+
+# Every index's block of a cell latent's packed vector (`_ppl_cell_blocks`)
+# and a vector latent's value at an index from its block
+# (`_ppl_cell_latent_block`) are ReactiveKernels' cell operations: the block
+# ranges from bound offsets, and the block itself for a one-dimensional shape.
+ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_blocks), args) =
+    ReactiveKernels._FlatPPL.block_ranges(ctx, only(args))
+ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
+    ReactiveKernels._FlatPPL.cell_vector(args...)
 
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes

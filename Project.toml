@@ -59,8 +59,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4390f0d9d30d4e92195f4a5d6a130bacb55c44dd"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4390f0d9d30d4e92195f4a5d6a130bacb55c44dd", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -150,11 +150,12 @@ PrecompileTools = "1.2"
 # packed matrices column-major and selects matrix rows in a plate; from
 # 0.2.207 it runs a cut's checks on every input and lists only the inputs
 # the cut reads in `src.inputs`; from 0.2.210 it translates a called kernel's
-# argument checks (a density term's `let`).
-ReactiveKernels = "0.2.210"
+# argument checks (a density term's `let`); 0.2.214 has the cell operations
+# (`_FlatPPL.block_ranges`, `cell_vector`) and integer segment records.
+ReactiveKernels = "0.2.214"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
-# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, the version
-# beside ReactiveKernels 0.2.204.
-ReactiveKernelsDistributionKernels = "0.1.41"
+# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
+# link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.214.
+ReactiveKernelsDistributionKernels = "0.1.43"
 SpecialFunctions = "2"
 julia = "1.10"

@@ -6,6 +6,7 @@ module FlatPPLTests
 # agreement with native RK is checked by the FlatPPL consumer, outside Julia.
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernels: @traceable
+using LogExpFunctions: logistic
 import JSON, SHA
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
@@ -65,7 +66,18 @@ end
     @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends)
     @test_throws "is empty" P._flatppl_data(:x, Float64[])
     @test_throws "not finite" P._flatppl_data(:x, [1.0, NaN])
-    @test_throws "Vector{Tuple{Int64}}" P._flatppl_data(:dims, [(2,), (3,)])
+    # A cell latent's index cells and one-dimensional shapes, as RK's cell
+    # operations read them: the integer segment record with each entry's
+    # cell, and the widths.
+    domain, value = P._flatppl_data(:pos, [[1, 2], [1]])
+    s = RK.flatppl_segments([[1, 2], [1]])
+    @test domain == "cartprod(values = cartpow(integers, 3), starts = cartpow(integers, 3), " *
+        "ends = cartpow(integers, 2), cells = cartpow(integers, 3))"
+    @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends,
+        "cells" => s.cells)
+    @test_throws "empty index cell" P._flatppl_data(:pos, [[1, 2], Int[]])
+    @test P._flatppl_data(:dims, [(2,), (3,)]) == ("cartpow(integers, 2)", [2, 3])
+    @test P._flatppl_data(:y, [true, false]) == ("cartpow(booleans, 2)", [true, false])
     @test P._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
 end
 
@@ -296,6 +308,72 @@ end
         build_kernel(bound), bound)
 end
 
+# A count or binary response is drawn at the coordinate RKPPL's lowering
+# evaluates its kernel at (`_response_coordinate!`): the linear predictor at
+# `log_rate` or `logit`, whose inverse link the law's table applies once
+# (`flatppl_law(…; ports)`), or a bare parameter at the natural coordinate.
+@testset "flatppl_model: a linked response is drawn at its coordinate" begin
+    poisson = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Poisson.(exp.(a .+ x))
+    end
+    bound = poisson(; x = [-0.5, 0.5]) | (; y = [1, 2])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(x -> Poisson\\(exp\\(x\\)\\), " *
+        "\\w+\\(bound\\.\\w+, \\w+\\)\\)"), out.code)
+    bernoulli = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Bernoulli.(logistic.(a .+ x))
+    end
+    bound = bernoulli(; x = [-0.5, 0.5]) | (; y = [true, false])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin("x -> Bernoulli(invlogit(x))", out.code)
+    @test occursin(r"\w+_y = cartpow\(booleans, 2\)", out.code)
+    binomial = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        y .~ Binomial.(n, logistic.(a .+ x))
+    end
+    bound = binomial(; x = [-0.5, 0.5], n = [3, 4]) | (; y = [1, 2])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin(r"broadcast\(\(x, y\) -> Binomial\(x, invlogit\(y\)\), bound\.\w+_n, ", out.code)
+    rate = @rkppl begin
+        lam ~ Gamma(2.0, 1.0)
+        y .~ Poisson.(lam)
+    end
+    bound = rate() | (; y = [0, 2, 1])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin("$(only(out.meta.observations)) ~ iid(Poisson($(var["lam"])), 3)", out.code)
+    # FlatPPL's Binomial takes positive trials: a zero-trial row is a point
+    # mass at zero, which the draw does not state yet.
+    bound = binomial(; x = [-0.5, 0.5], n = [3, 0]) | (; y = [1, 0])
+    plan = P._bound_plan(bound)
+    @test_throws "zero-trial rows" P._flatppl_response_site(only(plan.responses), plan)
+end
+
+# A prior argument written as a literal list (`[1.0, 0.4]`, as BRM writes
+# coefficient priors that differ) is one value per element of the site.
+@testset "flatppl_model: a literal list argument is per-element data" begin
+    model = @rkppl begin
+        b[1:2] .~ Normal.(0.0, [1.0, 0.4])
+        y .~ Normal.(b[g], 1.0)
+    end
+    bound = model(; g = [1, 2, 2]) | (; y = [0.1, 0.5, -0.2])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(Regex("$(var["b"]) ~ broadcast\\(\\(p1, p2\\) -> Normal\\(p1, p2\\), 0\\.0, bound\\.(\\w+)\\)"), out.code)
+    field = match(Regex("$(var["b"]) ~ .*bound\\.(\\w+)\\)"), out.code)[1]
+    @test out.data[field] == [1.0, 0.4]
+    # One entry fills every element in Julia's broadcast, which a FlatPPL
+    # broadcast over the list does not do: it is refused.
+    model = @rkppl begin
+        b[1:2] .~ Normal.(0.0, [0.4])
+        y .~ Normal.(b[g], 1.0)
+    end
+    bound = model(; g = [1, 2, 2]) | (; y = [0.1, 0.5, -0.2])
+    @test_throws "1 literals for 2 elements" flatppl_model(build_kernel(bound), bound)
+end
+
 @testset "flatppl_model: a plate latent is a vector site" begin
     # One number per plate index: a law with shared arguments repeats over the
     # plate (`iid`), one with an argument per index is a function broadcast.
@@ -318,6 +396,36 @@ end
     @test out.meta.point[var["w"]] == "cartpow(interval(0.0, inf), 2)"
 end
 
+@testset "flatppl_model: a plate latent's term reads its own plate argument" begin
+    # A plate latent with no draw has its density term, which reads an earlier
+    # site and, per plate index, an argument the recording program computes
+    # from the data. FlatPPL cannot close a term over a kernel's argument, so
+    # the earlier part's measure joined with the site's Lebesgue measure is
+    # weighted by the term as a function of both fields.
+    model = @rkppl begin
+        tau ~ Exponential(1.0)
+        @plate for k in eachindex(r)
+            w[k] ~ restricted(Normal(0.0, tau * r[k]), 0.0, 2.0)
+        end
+        y .~ Normal.(x .* w[g], 1.0)
+    end
+    bound = model(; r = [1.0, 0.75], g = [1, 2, 2], x = [1.0, 0.5, -0.4]) |
+        (; y = [0.1, 0.5, 0.3])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    tau, w = var["tau"], var["w"]
+    domain = "cartpow(interval(0.0, 2.0), 2)"
+    @test occursin("$w = elementof($domain)", out.code)
+    term = match(Regex("logweighted\\(functionof\\((\\w+)\\($w, $tau\\), $tau = $tau, $w = $w\\), " *
+        "joint\\(Pi_1, joint\\($w = Lebesgue\\(\\Q$domain\\E\\)\\)\\)\\)"), out.code)
+    @test term !== nothing
+    # The term reads the plate's argument from the program's own data.
+    call = match(Regex("$(term[1])\\($w, $tau\\) = \\w+\\(([^)]*)\\)"), out.code)
+    fields = [chop(a; head = length("bound."), tail = 0) for a in split(call[1], ", ")
+        if startswith(a, "bound.")]
+    @test any(f -> out.data[f] == [1, 2], fields)
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence reads its own earlier values: no draw states it yet.
     walk = @rkppl begin
@@ -333,12 +441,13 @@ end
     end
     bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
     @test_throws "has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
-    # Observations without a draw are one likelihood term; while
-    # ReactiveKernels does not translate it, the response is refused with
-    # ReactiveKernels' reason.
+    # Observations without a draw (a law in neither table) are one likelihood
+    # term; while ReactiveKernels does not translate it, the response is
+    # refused with ReactiveKernels' reason.
     counts = @rkppl begin
         a ~ Normal(0.0, 1.0)
-        y .~ Poisson.(exp.(a .+ x))
+        phi ~ Exponential(1.0)
+        y .~ NegativeBinomial2.(exp.(a .+ x), phi)
     end
     bound = counts(; x = [-0.5, 0.5]) | (; y = [1, 2])
     @test_throws r"`y`: a likelihood ReactiveKernels does not translate yet \(.+\) has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)

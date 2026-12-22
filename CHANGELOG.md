@@ -42,6 +42,17 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   with `LogLink`) is its predictor's `exp`, applied once. A location that is
   a definition (`pmf = …; y .~ Normal.(pmf, s)`) is read from that
   definition, one number for every row or one per row.
+  A Poisson, Bernoulli or Binomial response is drawn at the coordinate the
+  lowering evaluates its kernel at: the linear predictor at `log_rate` or
+  `logit`, whose inverse link the law applies once, or a bare parameter at
+  the natural coordinate; Bool observations are `booleans`. A Binomial with
+  zero-trial rows is not drawn yet. A prior argument written as a literal
+  list (`[1.0, 0.4]`) is one value per element. A site with its own density
+  term is a value of its domain; a term that reads earlier sites weights
+  their joint measure (`logweighted(functionof(…), joint(…))`) and reads its
+  recording program's own data (a plate's argument vectors).
+  A cell latent's index cells and shapes bind as ReactiveKernels' cell
+  operations read them.
   A truncation whose bounds are data reads each bound as an external real
   (`x_<name> = external(reals)`), with its value in the bundle's
   `meta.externals`, to be set one by one before compiling.
@@ -68,8 +79,8 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B = Z[g, :] * M`) now has one row per observation and reads by column
 (`B[:, j]`). It was refused as scalar-valued.
 
-Requires ReactiveKernels 0.2.210 and ReactiveKernelsDistributionKernels
-0.1.41.
+Requires ReactiveKernels 0.2.214 and ReactiveKernelsDistributionKernels
+0.1.43.
 
 ## 0.2.134
 

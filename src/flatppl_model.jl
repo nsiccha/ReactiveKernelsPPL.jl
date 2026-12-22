@@ -32,7 +32,12 @@ struct _FlatPPLSite
     # `(lo, hi)`, or `nothing`. A bound is a number or the name of the bound
     # datum holding it.
     window::Union{Nothing,Tuple{Union{Float64,Symbol},Union{Float64,Symbol}}}
+    # The kernel input coordinates the arguments are in (a link's coordinate,
+    # `(:log_rate,)`), or `nothing` for the law's positional parameters.
+    ports::Union{Nothing,Tuple{Vararg{Symbol}}}
 end
+_FlatPPLSite(name, kernel, args, response, window) =
+    _FlatPPLSite(name, kernel, args, response, window, nothing)
 
 # FlatPPL source text, so that the lowering's argument conversions
 # (`_prior_endpoint`) apply to a translated value as they do to graph code.
@@ -141,6 +146,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     # built when a site needs its term.
     recorded = _DensitySite[]
     densities = Ref{Any}(nothing)
+    density_data = Ref{Any}(nothing)
     for (i, s) in enumerate(sites)
         # A site with constant density is a value of its domain (step 2).
         s.kernel === :lebesgue && (elementwise[s.name] = false; continue)
@@ -148,14 +154,18 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         # own density in constrained values (step 2), cut from the recorded
         # program with every site given.
         if s.kernel === :term
-            densities[] === nothing &&
-                (densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout))
+            # The recording program computes its own binding-derived inputs (a
+            # plate's argument vectors), which its data entry holds.
+            if densities[] === nothing
+                densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout)
+                density_data[] = entry_data(densities[], plan)
+            end
             found = [d for d in recorded if d.kind === :prior && d.site === s.name]
             length(found) == 1 || _no_draw(s.name,
                 "a density the lowering records in $(length(found)) parts")
             text, used, dims = try
                 _flatppl_value!(definitions, densities[], plan, only(found).total,
-                    latent, values, data, var, bound!, constant!, "t$(i)")
+                    latent, values, density_data[], var, bound!, constant!, "t$(i)")
             catch e
                 e isa ArgumentError || rethrow()
                 _no_draw(s.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
@@ -171,6 +181,17 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         end
         # Each argument's source, and whether it holds one value per element.
         args = map(enumerate(s.args)) do (k, a)
+            # A per-coefficient list of literals (`[1.0, 0.4]`, as BRM writes
+            # priors that differ by coefficient) is that vector, one entry per
+            # element of the site.
+            if a isa Expr && a.head === :vect
+                all(x -> x isa Real && isfinite(x), a.args) ||
+                    _no_draw(s.name, "a law argument written as `$a`")
+                a = Float64[x for x in a.args]
+                width = prod(_flatppl_site_dims(layout, s.name); init = 1)
+                s.response === nothing && length(a) == width || _no_draw(s.name,
+                    "a law argument of $(length(a)) literals for $width elements")
+            end
             a isa Real && return _FlatPPLText(_flatppl_number(a)), false
             # Per-coefficient literals (a block whose priors differ by
             # coefficient) are bound as data, one value per element.
@@ -207,7 +228,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         window = s.window === nothing ? nothing :
             map(b -> b isa Symbol ? _flatppl_external(b) : b, s.window)
         laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
-            window, elementwise[s.name])
+            window, elementwise[s.name], s.ports)
     end
     order = _flatppl_draw_order(sites, reads)
     observed = [s for s in sites if s.response !== nothing]
@@ -238,7 +259,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n, windows[n]) for n in latent)
     statements = String[]
     for s in order
-        if s.kernel === :lebesgue
+        # A site without a draw (a constant density or its own density term)
+        # is a value of its domain; the prior measure weights it.
+        if s.kernel === :lebesgue || s.kernel === :term
             push!(statements, "$(var[s.name]) = elementof($(domains[s.name]))")
             continue
         end
@@ -297,9 +320,12 @@ end
 # window. A law with per-element arguments is a function broadcast over them,
 # not a dotted call: with the pinned FlatPPL tools a dotted positive law's free
 # chart maps to the wrong domain, while the function form keeps the support.
-_flatppl_site_law(kernel, args, window, broadcast) =
+_flatppl_site_law(kernel, args, window, broadcast, ::Nothing = nothing) =
     broadcast ? _flatppl_broadcast_law(kernel, args, window) :
         _flatppl_window(flatppl_law(kernel, args), window)
+# A law at a link coordinate: its kernel's table applies the inverse link once.
+_flatppl_site_law(kernel, args, ::Nothing, broadcast, ports::Tuple) =
+    flatppl_law(kernel, args; broadcast, ports)
 function _flatppl_broadcast_law(kernel, args, window)
     params = Tuple("p$j" for j in eachindex(args))
     law = _flatppl_window(flatppl_law(kernel, params), window)
@@ -346,8 +372,6 @@ _flatppl_endpoint(family::Symbol, args) = let (ep, a) = _prior_endpoint(family, 
 end
 _flatppl_endpoint(kernel, args) = (kernel, args)
 
-# One graph value a law reads, translated with the sites it reads given.
-# Returns the call's source and the sites it reads.
 # A law argument ReactiveKernels translates, or the site refused with its
 # reason when it does not translate it yet.
 function _flatppl_cut!(site, args...)
@@ -359,6 +383,8 @@ function _flatppl_cut!(site, args...)
     end
 end
 
+# One graph value a law reads, translated with the sites it reads given.
+# Returns the call's source and the sites it reads.
 function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values,
         data, var, bound!, constant!, fname)
     entry, _, _ = _cpp_entry_plan(built, plan, value, (), Tuple(latent))
@@ -403,7 +429,9 @@ end
 # but draws: constant densities (`Lebesgue`), density terms
 # (`logweighted(term, Lebesgue(domain))`) and the draws (`lawof`). Each later
 # part adds, as a kernel of every earlier field (`jointchain`), the draws that
-# read an earlier part, then the terms that do. `terms` holds each term
+# read an earlier part; then the terms that do, as the earlier part joined with
+# their Lebesgue measures and weighted by the terms as a function of every
+# field (`logweighted(functionof(…), joint(…))`). `terms` holds each term
 # site's function and the other sites it reads.
 function _flatppl_prior_measure(latent, reads, var, domain, terms)
     kind(s) = s.kernel === :lebesgue ? :lebesgue : haskey(terms, s.name) ? :term : :draw
@@ -432,8 +460,8 @@ function _flatppl_prior_measure(latent, reads, var, domain, terms)
         filter!(n -> !(n in level), pending)
     end
     field(n) = "$(var[n]) = $(var[n])"
-    weighted(n, args) = "$(var[n]) = logweighted($(first(terms[n])), Lebesgue($(domain[n]))" *
-        join((", " * var[a] for a in args)) * ")"
+    # A first-part term reads no other site: a function of its own value.
+    weighted(n) = "$(var[n]) = logweighted($(first(terms[n])), Lebesgue($(domain[n])))"
     first_level = levels[1]
     flat = [n for n in first_level if kinds[n] === :lebesgue]
     term = [n for n in first_level if kinds[n] === :term]
@@ -441,7 +469,7 @@ function _flatppl_prior_measure(latent, reads, var, domain, terms)
     parts = String[]
     isempty(flat) || push!(parts,
         "Lebesgue(cartprod($(join(("$(var[n]) = $(domain[n])" for n in flat), ", "))))")
-    isempty(term) || push!(parts, "joint($(join((weighted(n, ()) for n in term), ", ")))")
+    isempty(term) || push!(parts, "joint($(join((weighted(n) for n in term), ", ")))")
     isempty(drawn) || push!(parts, "lawof(record($(join(map(field, drawn), ", "))))")
     statements = String["Pi_1 = $(length(parts) == 1 ? only(parts) : "joint(" * join(parts, ", ") * ")")"]
     earlier = copy(first_level)
@@ -459,10 +487,17 @@ function _flatppl_prior_measure(latent, reads, var, domain, terms)
             append!(earlier, drawn)
         end
         if !isempty(term)
+            # A term reading earlier sites weights the joint measure of the
+            # earlier part and the term sites' Lebesgue measures by a function
+            # of the joint record's fields. A kernel's argument is a
+            # placeholder no inner `functionof` may close over, and a third
+            # `logweighted` argument is not the earlier site's value.
             step += 1
-            push!(statements, "K_$step($(join((var[n] for n in earlier), ", "))) = " *
-                "joint($(join((weighted(n, last(terms[n])) for n in term), ", ")))")
-            push!(statements, "Pi_$step = jointchain(Pi_$(step - 1), K_$step)")
+            weight = join(("$(first(terms[n]))($(join([var[n]; [var[a] for a in last(terms[n])]], ", ")))"
+                for n in term), " + ")
+            push!(statements, "Pi_$step = logweighted(functionof($weight, " *
+                "$(join(map(field, [earlier; term]), ", "))), joint(Pi_$(step - 1), " *
+                "joint($(join(("$(var[n]) = Lebesgue($(domain[n]))" for n in term), ", ")))))")
             append!(earlier, term)
         end
     end
@@ -639,7 +674,45 @@ function _flatppl_lane(name, values)
     _no_draw(name, "coefficient priors whose arguments differ and are not all literals")
 end
 
+# Count and binary families the lowering evaluates at its link's coordinate
+# of a distribution kernel: the kernel, the parameter the link maps, and
+# whether the law reads trials.
+const _FLATPPL_LINKED_FAMILIES = Dict{LikelihoodFamily,Tuple{Symbol,Symbol,Bool}}(
+    PoissonLogFam => (:poisson, :rate, false),
+    BernoulliLogitFam => (:bernoulli, :p, false),
+    BinomialLogitFam => (:binomial, :p, true))
+
+# The response at the coordinate the lowering's plate reads
+# (`_response_coordinate!`): the linear predictor at `(:log_rate,)` or
+# `(:logit,)`, or a bare parameter at the natural `(:rate,)` or `(:p,)`.
+function _flatppl_linked_site(r::LikelihoodSpec, plan::StructuralPlan, law, parameter, trials)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    (r.range === nothing && r.thresholds === nothing && isempty(r.extra_predictors) &&
+        r.mixture_family === nothing && isempty(r.extra_responses) &&
+        (trials || r.trials === nothing)) || _no_draw(r.response, "a structured observation")
+    kernel = getglobal(DistributionKernelSources, law)
+    link = _is_bare_param_location(r, plan) ? IdentityLink : r.link
+    port = _law_coordinate(kernel, parameter, link)
+    port === parameter && link !== IdentityLink && _no_draw(r.response,
+        "a `$(r.family)` observation whose link ($(link)) is no coordinate of its law")
+    trials || return _FlatPPLSite(r.response, kernel, Any[_flatppl_location(r, plan)],
+        r.response, nothing, (port,))
+    r.trials isa Union{Symbol,Int} ||
+        _no_draw(r.response, "trials given as a `$(typeof(r.trials))`")
+    # FlatPPL's Binomial takes positive trials; a row of zero trials is a
+    # point mass at zero, a law per row this writer does not split out yet.
+    n = r.trials isa Int ? r.trials : get(plan.columns, r.trials, nothing)
+    n !== nothing && any(iszero, n) &&
+        _no_draw(r.response, "a binomial observation with zero-trial rows")
+    return _FlatPPLSite(r.response, kernel, Any[r.trials, _flatppl_location(r, plan)],
+        r.response, nothing, (:n, port))
+end
+
 function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
+    linked = get(_FLATPPL_LINKED_FAMILIES, r.family, nothing)
+    linked === nothing || return _flatppl_linked_site(r, plan, linked...)
     law = _location_scale_law(r.family)
     law === nothing && _no_draw(r.response, "a `$(r.family)` observation")
     law.ports == (:location, :scale) ||

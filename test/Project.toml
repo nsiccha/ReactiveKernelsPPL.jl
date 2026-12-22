@@ -78,12 +78,13 @@ PrecompileTools = "1.2"
 # packed matrices column-major and selects matrix rows in a plate; from
 # 0.2.207 it runs a cut's checks on every input and lists only the inputs
 # the cut reads in `src.inputs`; from 0.2.210 it translates a called kernel's
-# argument checks (a density term's `let`).
-ReactiveKernels = "0.2.210"
+# argument checks (a density term's `let`); 0.2.214 has the cell operations
+# (`_FlatPPL.block_ranges`, `cell_vector`) and integer segment records.
+ReactiveKernels = "0.2.214"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
-# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, the version
-# beside ReactiveKernels 0.2.204.
-ReactiveKernelsDistributionKernels = "0.1.41"
+# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
+# link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.214.
+ReactiveKernelsDistributionKernels = "0.1.43"
 SciMLBase = "2.150, 3.46"
 SciMLSensitivity = "7.119"
 SpecialFunctions = "2"
@@ -109,8 +110,8 @@ OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev =
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8e14d4aeb2d1ed9c915f9854ed1f6904678520b0", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4390f0d9d30d4e92195f4a5d6a130bacb55c44dd"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "4390f0d9d30d4e92195f4a5d6a130bacb55c44dd", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}
