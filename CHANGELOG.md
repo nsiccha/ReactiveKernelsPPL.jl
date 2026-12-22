@@ -69,8 +69,10 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   logit-linked predictor. A finite mixture of Gaussian components
   (`MixtureModel.(vcat.(Normal.(…), …), weights)`) is drawn per row as
   `normalize(ksuperpose(Normal, weights, mu = […], sigma = […]))`, its
-  weights literal, a simplex, one probability and its complement, or a
-  complement pair per row (`vcat.(1 .- w, w)`). A
+  weights literal, a simplex, one probability and its complement (a
+  parameter or a computed `[1 - w, w]`), or a complement pair per row
+  (`vcat.(1 .- w, w)`). RKPPL's `logistic` of a number translates as
+  FlatPPL's `invlogit`. A
   dotted cell's response that holds one vector of observations per index
   (real values, or counts in nonempty cells, under any law drawn above
   except one with trials) is drawn over its entries in cell order, an

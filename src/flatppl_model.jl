@@ -1187,6 +1187,12 @@ function _flatppl_mixture_site(r::LikelihoodSpec, plan::StructuralPlan)
     elseif w isa Vector{Float64}
         length(w) == k || _no_draw(r.response, "$(length(w)) weights for $k components")
         :literal, nothing, w
+    elseif w isa MixtureWeightValue
+        # One computed vector of weights every row reads: a complement pair
+        # of one probability (`[1 - w, w]`) is that probability, any other
+        # vector is read whole.
+        side, p = k == 2 ? _flatppl_complement_value(plan, w.name) : (nothing, nothing)
+        p === nothing ? (:vector, w.name, Float64[]) : (side, p, Float64[])
     elseif w isa Symbol
         :vector, w, Float64[]
     else
@@ -1227,8 +1233,28 @@ function _flatppl_complement_rows(plan, name)
     f = ex.args[1]
     (f === :vcat || f isa GlobalRef && f.name === :vcat &&
         isdefined(f.mod, :vcat) && getglobal(f.mod, :vcat) === vcat) || return nothing, nothing
-    a, b = ex.args[2].args
-    complement(x, p) = Meta.isexpr(x, :call, 3) && x.args[1] === :.- &&
+    return _flatppl_complement_pair(ex.args[2].args...)
+end
+
+# The weights every row reads as one computed pair, `[1 - p, p]` or
+# `[p, 1 - p]` (`Base.vect`), as for `_flatppl_complement_rows`.
+function _flatppl_complement_value(plan, name)
+    d = _find_definition(plan, name)
+    d === nothing && return nothing, nothing
+    ex = d.expr
+    Meta.isexpr(ex, :vect, 2) && return _flatppl_complement_pair(ex.args...)
+    Meta.isexpr(ex, :call, 3) && _flatppl_base_function(ex.args[1], :vect) ||
+        return nothing, nothing
+    return _flatppl_complement_pair(ex.args[2:3]...)
+end
+_flatppl_base_function(f, name) = f === name ||
+    f isa GlobalRef && f.name === name && f.mod === Base
+# Which of two weights is one probability `p` the other complements
+# (`1 - p`, or `1 .- p` per row): `(:first, p)`, `(:second, p)`, or
+# `(nothing, nothing)`.
+function _flatppl_complement_pair(a, b)
+    complement(x, p) = Meta.isexpr(x, :call, 3) &&
+        (_flatppl_base_function(x.args[1], :-) || _flatppl_base_function(x.args[1], :.-)) &&
         x.args[2] isa Real && isone(x.args[2]) && x.args[3] === p
     b isa Symbol && complement(a, b) && return :second, b
     a isa Symbol && complement(b, a) && return :first, a

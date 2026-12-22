@@ -483,6 +483,18 @@ end
     end
     @test occursin(r"ksuperpose\(Normal, \[w1, w2\], .*, s\d+_w\[1\], s\d+_w\[2\]\)$",
         law(simplex, x, y))
+    # A computed pair every row reads (`Ref([1 - w, w])`) is its one
+    # probability; RKPPL's `logistic` of a number is FlatPPL's `invlogit`.
+    shared = @rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        s ~ Exponential(1.0); tau ~ Exponential(1.0)
+        w = logistic(c)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, s), Normal.(a .+ x .+ 1.0, tau)), Ref([1 - w, w]))
+    end
+    bound = shared(; x...) | y
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin("ksuperpose(Normal, [1.0 - p, p], ", out.code)
+    @test occursin(r"\w+\(port1\) = invlogit\(port1\)", out.code)
 end
 
 @testset "flatppl_model: a Student-t response is drawn" begin

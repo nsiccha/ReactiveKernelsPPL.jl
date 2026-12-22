@@ -212,6 +212,17 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values)
     F.read_index(ctx, x, i)
 end
 
+# RKPPL's `logistic` (`_ppl_logistic`), which picks a stable form by the
+# sign of its argument, is FlatPPL's `invlogit` of a real number. Any other
+# argument keeps the translation of the call.
+function ReactiveKernels._flatppl_function_call(ctx,
+        ::typeof(PPLGeneratedModels._ppl_logistic), args)
+    F = ReactiveKernels._FlatPPL
+    x = only(args)
+    x isa F.Term && x.element === Float64 && x.n === nothing || return nothing
+    return F.Term("invlogit($x)", Float64)
+end
+
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes
 # unchanged, and an array is refused by the message lowering wrote.
