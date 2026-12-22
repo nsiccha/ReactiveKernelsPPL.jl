@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.136
+
+More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):
+
+- A parameter given a value (`m ~ Normal(a, s)` with `m = 0.4`) is an
+  observation of the generative program, stated by its own density. It was
+  refused as a conditioned parameter.
+- A parameter under a caller's law (a `ParameterGeometry`) is a value of the
+  support that the law declares, weighted by the law's density. FlatPPL
+  chooses the coordinates, so the law's own transform does not enter the
+  generative program. `support = :real` with one coordinate per value is
+  accepted. Any other declared support is refused by name.
+- A range given as data (`x = 0.0:0.5:1.0`) is bound as the vector of its
+  values, in both programs. It was refused as an unsupported input.
+- The packed density (`flatppl_source`) of a model with two or more
+  coefficients declared one by one (`a ~ Normal(0, 1); b ~ Normal(0, 1)`) is
+  written, and so are Student-t, Gamma, Beta, Cauchy, HalfNormal, Dirichlet,
+  Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit terms.
+  `y ~ BetaBinomial(n, exp(a), b)` is still refused: its shapes are checked at
+  each trial point, and FlatPPL has no exceptions.
+
+Requires ReactiveKernels 0.2.253, and pins it and
+ReactiveKernelsDistributionKernels 0.1.44 at that commit.
+
 ## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed

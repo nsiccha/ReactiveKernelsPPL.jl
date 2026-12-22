@@ -154,8 +154,7 @@ end
     @test occursin("point.unconstrained", out.code)
     @test occursin("bound.", out.code)
     # Coefficients declared one by one share a prior plate over their tuple
-    # `(a, b)`, which is ReactiveKernels' to translate. The likelihood does
-    # not read that plate.
+    # `(a, b)`, which ReactiveKernels translates from 0.2.253.
     m = @rkppl begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -163,14 +162,7 @@ end
         y .~ Normal.(a .+ b .* x, s)
     end
     bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
-    built = build_kernel(bound)
-    @test occursin("bound.", RK.flatppl_source(built, bound; want = :likelihood).code)
-    err = try
-        RK.flatppl_source(built, bound); nothing
-    catch e
-        sprint(showerror, e)
-    end
-    @test err === nothing || occursin("plate argument", err)
+    @test occursin("bound.", RK.flatppl_source(build_kernel(bound), bound).code)
 end
 
 @testset "write_flatppl: a complete bundle or none" begin
