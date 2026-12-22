@@ -3998,13 +3998,11 @@ function _response_likelihood_stmts_full(r::LikelihoodSpec, plan::StructuralPlan
         return _law_plate_stmts(r, plan, node, pw, :exponential, :scale)
     elseif r.family === VonMisesFam
         return _vonmises_plate_stmts(r, plan, node, pw)
-    elseif r.family in (BinomialLogitFam, BinomialProbitFam, BinomialCloglogFam)
+    elseif r.family in (BinomialLogitFam, BinomialProbitFam, BinomialCloglogFam, BinomialProbFam)
         # Sum the law's signed logit kernels as for Bernoulli. Subtracting
         # two vector totals can lose another row or overflow both totals
         # even when every log density is finite.
         return _binomial_plate_stmts(r, plan, node, pw)
-    elseif r.family === BinomialProbFam
-        return _binomial_prob_plate_stmts(r, plan, node, pw)
     elseif r.family === ZeroInflatedBinomialFam
         return _zib_plate_stmts(r, plan, node, pw)
     elseif r.family === NegativeBinomial2Fam
@@ -4252,11 +4250,7 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         memberships === nothing || (memberships = :($valid ? $memberships :
             $(GlobalRef(@__MODULE__, :_ppl_membership_nan))($(GlobalRef(Base, :Val))($K))))
     end
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    stmts = Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    stmts = _response_plate_stmts(pre, r, pw, node, inputs, cell)
     memberships === nothing || push!(stmts, :($(_membership_name(r.label)) =
         $(_plate_closure(inputs, Expr[memberships]))))
     return stmts
@@ -4798,9 +4792,7 @@ function _law_plate_stmts(r, plan, node, pw, law, parameter, auxiliary=nothing;
     # A usable converted value is a valid one, so the tests above guard both arms.
     cell = _with_converted_arm(cell, law, bindings, converted)
     cell = :($valid ? $cell : -Inf)
-    if r.weights !== nothing
-        cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
-    end
+    cell = _weighted_cell(r, inputs, cell)
     # The statements a converted arm reads come first in the cell.
     isempty(statements) ||
         (cell = Expr[statements..., (cell isa Expr ? (cell,) : cell)...])
@@ -5182,6 +5174,16 @@ function _weighted_cell(wv, cell::Expr)
     return Expr[:(_ppl_arm::Float64 = $cell), :($wv * _ppl_arm)]
 end
 
+# One observation's term of `r`, weighted where the response has weights.
+_weighted_cell(r::LikelihoodSpec, inputs::Vector{Any}, cell) = r.weights === nothing ? cell :
+    _weighted_cell(_thread_ref!(inputs, r.weights), cell)
+
+# The statements of a response: `pre`, the plate of its observations' terms
+# (`cell`, unweighted) and the plate's sum.
+_response_plate_stmts(pre::Vector{Expr}, r::LikelihoodSpec, pw::Symbol, node::Symbol,
+        inputs::Vector{Any}, cell) =
+    Expr[pre..., _plate_sum_stmts(pw, node, inputs, _weighted_cell(r, inputs, cell))...]
+
 # Keep the response, location and any varying scale in the same plate
 # positions for the observation query. A shared scale or degrees of freedom
 # is then also visible to RK when it prepares the sum.
@@ -5255,10 +5257,7 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     cell = _wrap_evidence!(r, plan, pre, inputs, endpoint(:logpdf, yv);
         cdf = b -> endpoint(:cdf, b), ccdf = b -> endpoint(:ccdf, b))
     cell = :($valid ? $cell : -Inf)
-    if r.weights !== nothing
-        cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Bernoulli Bool normalization (snag `bernoulli-int-la-78487520`): a
@@ -5338,11 +5337,7 @@ function _bernoulli_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::S
         cell = :((($pv >= 0) & ($pv <= 1)) ? $cell : -Inf)
     end
     cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 function _poisson_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
@@ -5380,11 +5375,7 @@ function _zip_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
     port === :rate && (valid = :($value >= 0 && $valid))
     cell = :($valid ? $dist.logpdf($yv) : -Inf)
     cell = _wrap_evidence!(r, plan, pre, inputs, cell)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Hurdle-Poisson likelihood (SB `hurdle_poisson` mirror): a zero part
@@ -5421,11 +5412,7 @@ function _hurdle_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symb
         cdf = b -> :($b < 0 ? 0.0 : ($b == 0 ? $p0v :
             $p0v + (1 - $p0v) * ($distribution.cdf($b) - exp(-$rate)) / (-expm1(-$rate)))),
         ccdf = b -> :($b < 0 ? 1.0 : (1 - $p0v) * $distribution.ccdf($b) / (-expm1(-$rate))))
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Von Mises likelihood: `kappa <= 0 → -Inf` outermost, then the support
@@ -5475,11 +5462,7 @@ function _vonmises_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sy
         b -> :(rk_von_mises_periodic_cdf($muv, $kapv, $b, $lo, $hi))
     end
     cell = _wrap_evidence!(r, plan, pre, inputs, cell; cdf=ecdf, ccdf=b -> :(1.0 - $(ecdf(b))))
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 function _binomial_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
@@ -5509,27 +5492,8 @@ function _binomial_normalizer(yin, trials, family::Symbol)
     return ninputs, :($family(; n = $nn).lognormalizer($(_dovar(1))))
 end
 
-# Prob-space Binomial (SB `binomial(n, theta)` with a Beta prior — the Rate
-# family): the location is the Beta parameter name itself (no LP node —
-# the Categorical `r.predictor`-as-symbol precedent), threaded scalar
-# through the plate against the positional prob-space kernel.
-function _binomial_prob_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
-    y = r.response
-    pre = Expr[]
-    yin = _count_yplate!(pre, plan, y, r.label)
-    inputs = Any[yin]
-    yv = _dovar(1)
-    trials = _count_trials!(pre, plan, r.trials, r.label)
-    nref = _thread_ref!(inputs, trials, true)
-    pref = _thread_ref!(inputs, r.predictor)
-    law = m -> :(binomial($nref, $pref).$m($yv))
-    ninputs, normalizer = _binomial_normalizer(yin, trials, :binomial)
-    stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, ninputs, normalizer)
-    return Expr[pre..., stmts...]
-end
-
-# Zero-inflated-Binomial plate (the ZIB head): prob-space scalar p (the
-# BinomialProb precedent) plus the zi slot (the ZIP precedent). The
+# Zero-inflated-Binomial plate (the ZIB head): the Binomial slots plus the
+# zi slot (the ZIP precedent). The
 # kernel endpoint takes all three positionally; weights multiply the
 # cell (the NB2 precedent).
 function _zib_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
@@ -5675,11 +5639,7 @@ function _beta_shape_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         cdf = b -> :(beta($alpha, $beta_arg).cdf($b)),
         ccdf = b -> :(beta($alpha, $beta_arg).ccdf($b)))
     cell = :($valid ? $density : -Inf)
-    if r.weights !== nothing
-        weight = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(weight, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Reference-coded multi-logit categorical (SB `CategoricalLogit`): K−1
@@ -5724,11 +5684,7 @@ function _categorical_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node:
     end
     cell = _wrap_evidence!(r,plan,pre,inputs,cell;
         cdf=b->categorical_tail(b,false),ccdf=b->categorical_tail(b,true))
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv,cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw,node,inputs,cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Reference-coded multi-logit categorical over the slices of one logit
@@ -5754,11 +5710,7 @@ function _categorical_slices_plate_stmts(r::LikelihoodSpec,
     cell = r.evidence.kind === :none ? :(1 <= $yv && $yv <= $levels ? $law : -Inf) :
         _wrap_evidence!(r, plan, pre, inputs, law;
             cdf = b -> tail(b, false), ccdf = b -> tail(b, true), levels)
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv, cell)
-    end
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # The lower (`upper = false`: P(y ≤ b)) or upper (`upper = true`:
@@ -5980,10 +5932,7 @@ function _ordinal_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sym
     cell = _wrap_evidence!(r, plan, prests, inputs, cell;
         logcdf=b -> ordinal_logtail(b, false), logccdf=b -> ordinal_logtail(b, true))
     validref === nothing || (cell = :($validref ? $cell : -Inf))
-    if r.weights !== nothing
-        cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell)
-    end
-    return Expr[prests..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(prests, r, pw, node, inputs, cell)
 end
 
 # Cumulative cell over the shared threshold vector `c`: the first level
@@ -6118,16 +6067,14 @@ function _ordinal_stopping_evidence_stmts(r, plan, node, pw, K)
     if r.discrimination isa ScalePredictorRef
         cell = :(isfinite($d) && $d > 0 ? $cell : -Inf)
     end
-    r.weights === nothing || (cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell))
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 function _ordinal_single_evidence_stmts(r, plan, node, pw)
     pre, inputs = Expr[], Any[r.response]
     cell = _wrap_evidence!(r, plan, pre, inputs, :(0.0 * $(_dovar(1)));
         logcdf=b -> :($b < 1 ? -Inf : 0.0), logccdf=b -> :($b < 1 ? 0.0 : -Inf))
-    r.weights === nothing || (cell = _weighted_cell(_thread_ref!(inputs, r.weights), cell))
-    return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Shared-simplex multinomial (SB `brm_multinomial` vector[K] method): the
@@ -6188,12 +6135,8 @@ function _categorical_plain_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     cell = _wrap_evidence!(r,plan,pre,inputs,cell;
         cdf=b -> :(rk_logprob_tail($lv,$b,false)),
         ccdf=b -> :(rk_logprob_tail($lv,$b,true)))
-    if r.weights !== nothing
-        wv = _thread_ref!(inputs, r.weights)
-        cell = _weighted_cell(wv,cell)
-    end
-    return Expr[pre..., :($logp::AbstractVector{Float64} = log.($(r.predictor))),
-        _plate_sum_stmts(pw, node, inputs, cell)...]
+    push!(pre, :($logp::AbstractVector{Float64} = log.($(r.predictor))))
+    return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
 
 # Joint correlated-outcomes likelihood (SB's per-row

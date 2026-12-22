@@ -14280,14 +14280,9 @@ function _lower_response(lhs, rhs, range, ctx, predictors, pred_idx, coefuse;
     lowered = _lower_response_base(lhs, call, ctx)
     family, lik_link, pred_link, loc, scale_raw, trials, nu_raw, zi_raw, interval_raw = lowered
     extra_args = Iterators.drop(lowered, 9)
-    # Prob-space families retain a sampled scalar or a fixed value
-    # predictor. Every other family
-    # routes through `_lower_location`, which admits a value location
-    # here (a scalar parameter or data column under the written link).
-    pname = family === BinomialProbFam ?
-        _lower_prob_location(lhs, loc, ctx, predictors, pred_idx,
-            family === BinomialProbFam ? "Binomial" : "ZeroInflatedBinomial") :
-        family in (BetaShapeFam, GammaValueFam, WeibullValueFam) ?
+    # A location is a value too (a scalar parameter or data column under the
+    # written link).
+    pname = family in (BetaShapeFam, GammaValueFam, WeibullValueFam) ?
         _lower_argument_predictor!(lhs, loc, ctx, predictors, pred_idx,
             coefuse, Symbol(lhs, "_value")) :
         _lower_location(lhs, loc, pred_link, ctx, predictors, pred_idx,
@@ -16135,21 +16130,6 @@ function _reject_legacy_inverse_link(lhs, arg)
     replacement === nothing && return nothing
     inverse, reason = replacement
     _sfail("response $lhs: $reason; use `$inverse.(eta)`")
-end
-
-# Prob-space Binomial-family location: a sampled name or a fixed value
-# predictor. A fully fixed likelihood contributes density without coordinates.
-function _lower_prob_location(lhs, loc, ctx, predictors, pred_idx,
-        what::String = "Binomial")
-    loc isa Symbol && loc in ctx.prior_names && return loc
-    if loc isa Real
-        isfinite(loc) && 0 <= loc <= 1 || _sfail(
-            "response $lhs: $what literal probability must lie in [0, 1]")
-        return _value_location!(lhs, loc, IdentityLink, ctx, predictors, pred_idx)
-    end
-    return _sfail("response $lhs: prob-space $what probability takes a " *
-                  "Beta parameter name (`theta ~ Beta(...)` in the model), " *
-                  "got $(repr(loc))")
 end
 
 # Distribution arguments are values. Named affine predictors retain their
