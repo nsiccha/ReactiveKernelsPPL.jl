@@ -59,8 +59,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b8a5b2621909ba271840a7808c730108cf24e78d"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b8a5b2621909ba271840a7808c730108cf24e78d", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e9256c24010e8b8a3fe779f17f6e246c029002a5"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "e9256c24010e8b8a3fe779f17f6e246c029002a5", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 

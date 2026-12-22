@@ -117,6 +117,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   a vector of its blocks' sets, one per element
   (`cartprod(interval(0.0, inf), reals, …)`); while ReactiveKernels does not
   translate a seed density's support check, it is refused for that.
+  A stochastic `@scan` inside a plate has one packed site per seed and per
+  step draw; the joint prior is weighted once by the scan's initial and
+  transition densities summed over the cells.
   An observation under a law from a caller's constructor is its own density
   term, the one the lowering states for it, weighting a point mass at zero
   (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;
@@ -165,7 +168,8 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B[:, j]`). It was refused as scalar-valued.
 
 Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
-0.1.44, and pins both at ReactiveKernels 0.2.224's commit.
+0.1.44, and pins both at ReactiveKernels 0.2.229's commit, the first that
+translates a `@scan` inside a plate.
 
 ## 0.2.134
 
