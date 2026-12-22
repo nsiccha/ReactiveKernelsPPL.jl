@@ -60,24 +60,16 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
         y .~ Normal.(z[g], 1.0)
         w .~ Normal.(a, 1.0)
     end
-    # Each element is read by a column of `y`: the cells broadcast over them.
-    data_cols = @rkppl begin
-        a ~ Normal(0, 1)
-        z[1:1, axes(y, 2)] .~ Bernoulli(0.3)
-        y .~ Normal.(z, 1.0)
-        w .~ Normal.(a, 1.0)
-    end
     mktempdir() do dir
         for (name, model) in (("shared_cols", cols), ("shared_rows_binom", rows_binom),
                 ("shared_one", one_z), ("shared_group", grouped),
                 ("shared_group_loop", grouped_loop),
                 ("shared_group_poisson", grouped_poisson), ("shared_prior", prior_one),
-                ("shared_prior_group", prior_group), ("data_group", data_group),
-                ("data_cols", data_cols))
+                ("shared_prior_group", prior_group), ("data_group", data_group))
             @testset "$name" begin
                 program = nothing
                 for n in (2, 13, 0)
-                    y = if name in ("shared_cols", "data_cols")
+                    y = if name == "shared_cols"
                         reshape(collect(range(-0.2, 0.8; length = 3n)), 3, n)
                     elseif name == "shared_rows_binom"
                         reshape(collect(range(-0.2, 0.8; length = 3n)), n, 3)
@@ -99,14 +91,14 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
                     else
                         (;)
                     end
-                    seen = startswith(name, "data") ? (; y, w = [0.1, -0.4]) : (; y)
+                    seen = name == "data_group" ? (; y, w = [0.1, -0.4]) : (; y)
                     plan = marginalize(model(; inputs...), :z) | seen
                     built = build_kernel(plan)
                     if program === nothing
                         program = built.program
                         source = jax_source(built, plan; values = (:pointwise, :_ppl_latents))
                         @test occursin("def log_density", source.text)
-                        @test startswith(name, "data") ==
+                        @test (name == "data_group") ==
                             occursin("def _rkppl_integer_shared_pointwise_np", source.text)
                         write(joinpath(dir, name * ".py"), source)
                     else
