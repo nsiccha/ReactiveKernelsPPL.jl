@@ -1212,6 +1212,42 @@ end
     end
 end
 
+# A `@plate` over an array computed from the observation has that array's
+# length: known when other data fix the rows, refused when nothing does.
+@testset "absent observations: a plate over an array computed from them" begin
+    X = _ao_x(6)
+    Y = 0.4 .+ 0.9 .* X
+    model(def, range, loc) = quote
+        $def
+        a ~ Normal(0, 1); s ~ Exponential(1)
+        @plate for i in $range
+            z[i] ~ Normal(0, 1)
+        end
+        mu = $loc
+        y .~ Normal.(mu, s)
+    end
+    fitted(src, data) = bind_data(lower_rkppl(src, data; conditioned = (:y,),
+        mod = @__MODULE__), data)
+    for (def, range) in ((:(q = y .+ x), :(eachindex(q))), (:(M = hcat(y, x)), :(axes(M, 1))))
+        data = Dict{Symbol,Any}(:x => X, :y => Y)
+        fit = fitted(model(def, range, :(a .+ sum(z) .* x)), data)
+        built = build_kernel(fit)
+        for rows in (1:6, 2:4, 3:3)
+            d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+            n = length(rows)
+            u = unconstrain(ReactiveKernelsPPL.assign_layout(d),
+                (; a = 0.3, s = 0.8, z = fill(0.2, n)))
+            @test _ao_eval(prepare_query(built, d, :prior), u) ≈ logpdf(Normal(0, 1), 0.3) +
+                logpdf(Exponential(1), 0.8) + n * logpdf(Normal(0, 1), 0.2) rtol = 1e-12
+            @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+        end
+    end
+    fit = fitted(model(:(q = 2 .* y), :(eachindex(q)), :(a .+ sum(z))), Dict{Symbol,Any}(:y => Y))
+    built = build_kernel(fit)
+    d = bind_data(fit, Dict{Symbol,Any}())
+    @test _ao_refused(() -> prepare_query(built, d, :prior), :y)
+end
+
 # A size the observation's rows or values decide has no value without it. The
 # stand-in for such a matrix has some size, and serving that number would pack
 # another parameter than the fit's.
