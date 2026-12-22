@@ -102,7 +102,8 @@ end
 # Values the binding leaves absent are not inputs: a query reading one has
 # nothing to read (`_absent_refusal`). Frozen definitions the graph computes
 # are inputs too, at their own nodes: RK computes neither them nor what only
-# they read (`_frozen_graph_names`).
+# they read (`_frozen_graph_names`), and so are the sizes known of absent
+# values (`_absent_sizes`).
 function _query_columns(plan::StructuralPlan)
     # Binding materializes derived observations for validation. An alias
     # still denotes its source node in the graph, so binding both names
@@ -114,7 +115,8 @@ function _query_columns(plan::StructuralPlan)
 end
 
 _query_bound_names(plan) =
-    (_query_columns(plan)..., keys(_capture_arguments(plan))..., _frozen_graph_names(plan)...)
+    (_query_columns(plan)..., keys(_capture_arguments(plan))..., _frozen_graph_names(plan)...,
+        keys(_absent_sizes(plan))...)
 
 _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
@@ -206,7 +208,7 @@ end
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
     return merge(NamedTuple{Tuple(names)}(Tuple(Any[plan.columns[k] for k in names])),
-        _capture_arguments(plan), _frozen_graph_values(plan))
+        _capture_arguments(plan), _frozen_graph_values(plan), _absent_sizes(plan))
 end
 
 """
@@ -2036,7 +2038,7 @@ function _compact_overlay!(spec, plan::StructuralPlan, point=_compact_cell_point
     filter!(!=(:unconstrained), spec.have_names)
     prepend!(spec.have_names, [:_ppl_cell_base, :_ppl_cell_active, :_ppl_cell_slots])
     filter!(n -> n ∉ _absent_inputs(plan), spec.have_names)
-    (spec.have_names..., _frozen_graph_names(plan)...)
+    (spec.have_names..., _frozen_graph_names(plan)..., keys(_absent_sizes(plan))...)
 end
 
 """

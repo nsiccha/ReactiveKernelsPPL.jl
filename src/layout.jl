@@ -1923,7 +1923,8 @@ end
 
 # Which reads a binding's program may use. A read must name data that every
 # binding of this model has: an observation can be absent, so nothing reads one
-# (a design binding of a fit's build generates the same program). And it must
+# (a design binding of a fit's build generates the same program). A value
+# computed from an observation is read alike in both bindings. And it must
 # evaluate to the size this binding packs: a read that disagrees would silently
 # read other coordinates, so that block keeps its literal size instead.
 function _read_tests(plan::StructuralPlan)
@@ -1931,11 +1932,17 @@ function _read_tests(plan::StructuralPlan)
     merge!(exprs, Dict{Symbol,Any}(d.name => d.expr for d in plan.derived))
     observed = union(Set{Symbol}(plan.conditioned),
         Set{Symbol}(r.response for r in plan.responses if r.response isa Symbol))
+    computed = _computed_value_names(plan)
     known = Dict{Symbol,Bool}()
     function isdata(name)
         name in observed && return false
-        _holds_bound_value(plan, plan.columns, name) &&
-            return _supplied(get(plan.columns, name, nothing))
+        if _holds_bound_value(plan, plan.columns, name)
+            _supplied(get(plan.columns, name, nothing)) && return true
+            # Computed from an absent observation: data wherever that one is
+            # bound, so the program reads its size. This binding supplies the
+            # size on its own when it knows it (`_absent_sizes`).
+            return _symbol_in(name, computed)
+        end
         haskey(exprs, name) || return false
         return get!(known, name) do
             known[name] = false # a cyclic definition is not data
@@ -1960,6 +1967,108 @@ function _read_tests(plan::StructuralPlan)
     end
     return (; reads_data, agrees)
 end
+
+# The names of the values the model computes: its definitions and its design
+# matrices. Once per structure (shared).
+_computed_value_names(plan::StructuralPlan) =
+    _structural_set(plan, (:computed_value_names,); columns = :none, fresh = false) do
+        union!(Set{Symbol}(m.name for m in plan.matrices), _defined_names(plan))
+    end
+
+# The sizes a binding knows of values it leaves absent, by the program's own
+# name for each (`_layout_reads`). A definition computed from an absent
+# observation, `M = [y y .^ 2]`, has no value here, yet its shape rule can give
+# a size that no entry and no row of `y` decides: `size(M, 2)` is 2. A query
+# takes that number at the read's node and so needs no `M`. Any other size, one
+# `y`'s rows or values decide, has no value, and a query reading it is refused
+# naming `y`. The stand-in's own shape is no evidence: it is computed from
+# ones, whose distinct values, for example, are not those of `y`.
+function _absent_sizes(plan::StructuralPlan)
+    # Every definition computed from an absent value, one RK computes and the
+    # binding holds no column of included.
+    computed = union!(Set{Symbol}(keys(_absent_definition_sources(plan, plan.columns;
+        supplied = keys(plan.frozen.values)))),
+        (m.name for m in plan.matrices if get(plan.columns, m.name, nothing) isa _Absent))
+    isempty(computed) && return (;)
+    absent = union(computed, (k for (k, v) in plan.columns if v isa _Absent))
+    # Without their stand-ins, the definitions' own shape rules answer.
+    shapes = _with(plan; columns = Dict{Symbol,ColumnData}(
+        k => v for (k, v) in plan.columns if !(k in computed)))
+    found = Pair{Symbol,Int}[]
+    known = Dict{Symbol,Any}()
+    unknown = Set{Symbol}()
+    lookup(name) = haskey(known, name) ? known[name] : _bound_value(plan, plan.columns, name)
+    for statement in assign_layout(plan).reads
+        name, read = statement.args[1].args[1]::Symbol, statement.args[2]
+        size = _known_size_read(shapes, plan.columns, read, absent)
+        if size === nothing || any(in(unknown), _value_symbols(size))
+            push!(unknown, name)
+            continue
+        end
+        known[name] = _eval_value_expr(size, lookup, :layout_read)
+        size == read || push!(found, name => known[name])
+    end
+    return NamedTuple{Tuple(first.(found))}(Tuple(last.(found)))
+end
+
+# `read` with every size of an absent value written as its shape rule gives
+# it, or `nothing` when the read needs more of an absent value than that.
+function _known_size_read(shapes::StructuralPlan, held, read, absent)
+    read isa Symbol && return read in absent ? nothing : read
+    read isa Expr || return read
+    of = _absent_size_of(read, absent)
+    if of !== nothing
+        name, d = of
+        haskey(shapes.columns, name) && return nothing
+        _indexes_by_positions(shapes, held, name) || return nothing
+        dims = _value_axes(shapes, name; symbolic_data = true)
+        dims === nothing && return nothing
+        sizes = Any[_array_axis_read(x) for x in dims]
+        size = d === nothing ? foldl(_read_mul, sizes; init = 1) : get(sizes, d, 1)
+        return _known_size_read(shapes, held, size, absent)
+    end
+    args = Any[_known_size_read(shapes, held, a, absent) for a in read.args]
+    return any(isnothing, args) ? nothing : Expr(read.head, args...)
+end
+
+# `(name, d)` when `read` is the size of the absent value `name` along its
+# axis `d`, or its length (`d === nothing`), as the layout writes one:
+# `size(M, 2)`, `length(M)`, `length(axes(M, 2))`, `length(eachindex(M))`.
+function _absent_size_of(read::Expr, absent)
+    calls(ex, f) = Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+        (ex.args[1] === f || ex.args[1] === GlobalRef(Base, f))
+    if calls(read, :size) && length(read.args) == 3
+        name, d = read.args[2], read.args[3]
+    elseif calls(read, :length) && length(read.args) == 2
+        name, d = read.args[2], nothing
+        if calls(name, :eachindex) && length(name.args) == 2
+            name = name.args[2]
+        elseif calls(name, :axes) && length(name.args) == 3
+            name, d = name.args[2], name.args[3]
+        end
+    else
+        return nothing
+    end
+    name isa Symbol && name in absent && (d === nothing || d isa Int) || return nothing
+    return name, d
+end
+
+# Whether everything the absent `name` is computed from is indexed by
+# positions, whose count is the selection's. The shape rules read an index of
+# unknown element type as positions; a mask selects by its values instead.
+# `held` are the binding's columns, whose stand-ins keep the element type.
+function _indexes_by_positions(plan::StructuralPlan, held, name::Symbol)
+    exprs, _ = _definition_exprs(plan)
+    position(i) = _is_slice_index(plan, i) ||
+        i isa Symbol && _holds_positions(get(held, i, nothing))
+    plain(ex) = !(ex isa Expr) || (ex.head !== :ref || all(position, ex.args[2:end])) &&
+        all(plain, ex.args)
+    return all(n -> plain(get(exprs, n, nothing)),
+        get(_definition_read_orders(plan), name, (name,)))
+end
+_holds_positions(v::_AbsentNumber{T}) where {T} = T <: Integer && T !== Bool
+_holds_positions(v) = v isa Integer ? !(v isa Bool) :
+    v isa AbstractArray && eltype(v) <: Integer && !(eltype(v) <: Bool)
 
 # `read` when it reads data and agrees with this binding's `value`, else `value`.
 _checked_read(tests, read, value::Int) =
