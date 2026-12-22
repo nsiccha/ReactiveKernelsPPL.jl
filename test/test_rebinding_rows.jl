@@ -205,6 +205,118 @@ function _rr_case(kind)
         bind = n -> m(; x = xs(n)) | (; y = ys(n))
         lik = (nt, n) -> sum((sum(logpdf.(Normal.(nt.a .+ x, nt.s), y))
             for (x, y) in zip(xs(n), ys(n))); init = 0.0)
+    elseif kind in _RR_TABLES
+        return _rr_tables_case(kind)
+    end
+    return (; bind, lik)
+end
+
+# Two observed tables of `m` and `n` rows, bound at `(m, n)`. No statement
+# joins them, so each length is free of the other. `loc(nt, xa, za)` gives
+# the two tables' locations.
+const _RR_TABLES = (:computed_offsets, :computed_locations, :shared_location,
+    :shared_sum, :two_outcomes, :slopes, :derived_slopes, :wide_designs)
+
+function _rr_tables_case(kind)
+    A = [1.0 0.0; 0.2 0.5]
+    m, inputs, loc = if kind === :computed_offsets
+        # An entry of a computed array has no proven shape.
+        @rkppl(begin
+            u[1:2] .~ Normal.(0, 1)
+            b = A * u
+            xeta = xa .+ b[1]
+            x .~ Normal.(xeta, 1.0)
+            zeta = za .+ b[2]
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; A, xa, za),
+        (nt, xa, za) -> (b = A * nt.u; (xa .+ b[1], za .+ b[2]))
+    elseif kind === :computed_locations
+        @rkppl(begin
+            u[1:2] .~ Normal.(0, 1)
+            b = A * u
+            xeta = b[1]
+            x .~ Normal.(xeta, 1.0)
+            zeta = b[2]
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; A),
+        (nt, xa, za) -> (b = A * nt.u; (fill(b[1], length(xa)), fill(b[2], length(za))))
+    elseif kind === :shared_location
+        @rkppl(begin
+            u[1:2] .~ Normal.(0, 1)
+            b = A * u
+            eta = b[2]
+            x .~ Normal.(eta, 1.0)
+            z .~ Normal.(eta, 1.0)
+        end), (xa, za) -> (; A),
+        (nt, xa, za) -> (b = A * nt.u; (fill(b[2], length(xa)), fill(b[2], length(za))))
+    elseif kind === :shared_sum
+        # Only the location joins the two statements: no column does.
+        @rkppl(begin
+            u[1:2] .~ Normal.(0, 1)
+            b = A * u
+            eta = b[1] .+ b[2]
+            x .~ Normal.(eta, 1.0)
+            z .~ Normal.(eta, 1.0)
+        end), (xa, za) -> (; A),
+        (nt, xa, za) -> (b = sum(A * nt.u); (fill(b, length(xa)), fill(b, length(za))))
+    elseif kind === :two_outcomes
+        # Two outcomes `x` and `w` of the first table read its location.
+        @rkppl(begin
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            xeta = a .+ b .* xa
+            x .~ Normal.(xeta, 1.0)
+            w .~ Normal.(xeta, 2.0)
+            zeta = a .+ b .* za
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; xa, za),
+        (nt, xa, za) -> (nt.a .+ nt.b .* xa, nt.a .+ nt.b .* za)
+    elseif kind === :slopes
+        @rkppl(begin
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            xeta = a .+ b .* xa
+            x .~ Normal.(xeta, 1.0)
+            zeta = a .+ b .* za
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; xa, za),
+        (nt, xa, za) -> (nt.a .+ nt.b .* xa, nt.a .+ nt.b .* za)
+    elseif kind === :derived_slopes
+        @rkppl(begin
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            xc = xa ./ 2.0
+            zc = za .- 1.0
+            xeta = a .+ b .* xc
+            x .~ Normal.(xeta, 1.0)
+            zeta = a .+ b .* zc
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; xa, za),
+        (nt, xa, za) -> (nt.a .+ nt.b .* xa ./ 2, nt.a .+ nt.b .* (za .- 1))
+    else
+        @rkppl(begin
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            c ~ Normal(0, 1)
+            d ~ Normal(0, 1)
+            xeta = a .+ b .* xa .+ c .* xb .+ d .* xc
+            x .~ Normal.(xeta, 1.0)
+            zeta = a .+ d .* za
+            z .~ Normal.(zeta, 1.0)
+        end), (xa, za) -> (; xa, xb = xa .^ 2, xc = xa .^ 3, za),
+        (nt, xa, za) -> (nt.a .+ nt.b .* xa .+ nt.c .* xa .^ 2 .+ nt.d .* xa .^ 3,
+            nt.a .+ nt.d .* za)
+    end
+    tables((nx, nz)) = (; xa = [0.4k - 1 for k in 1:nx], za = [0.7 - 0.3k for k in 1:nz],
+        x = [0.2 + 0.1k for k in 1:nx], w = [0.3 - 0.2k for k in 1:nx],
+        z = [0.5 * (-1)^k for k in 1:nz])
+    outcomes(t) = kind === :two_outcomes ? (; t.x, t.w, t.z) : (; t.x, t.z)
+    bind = n -> (t = tables(n); m(; inputs(t.xa, t.za)...) | outcomes(t))
+    lik = function (nt, n)
+        t = tables(n)
+        xeta, zeta = loc(nt, t.xa, t.za)
+        return sum(logpdf.(Normal.(xeta, 1.0), t.x)) + sum(logpdf.(Normal.(zeta, 1.0), t.z)) +
+            (kind === :two_outcomes ? sum(logpdf.(Normal.(xeta, 2.0), t.w)) : 0.0)
     end
     return (; bind, lik)
 end
@@ -270,6 +382,26 @@ end
         @testset "$kind" begin
             _rr_check(kind; fit = 6, new = 0)
             _rr_check(kind; fit = 0, new = 6)
+        end
+    end
+end
+
+# Whether two unrelated tables are equally long is no part of the program. The
+# row count of the whole plan is one table's only while they are, so a
+# location compared with it took another form once one table grew (snag
+# rebind-one-rkppl-9c1f0c7c): a model fitted on empty tables needed a second
+# graph when the first table had a row.
+@testset "a built graph serves equal and unequal table lengths" begin
+    for kind in _RR_TABLES
+        @testset "$kind" begin
+            bind = _rr_case(kind).bind
+            program = _rr_source(bind((2, 2)))
+            for n in ((0, 0), (1, 0), (0, 2), (1, 1), (3, 2), (2, 5))
+                @test ReactiveKernelsPPL._same_program(program, _rr_source(bind(n)))
+            end
+            _rr_check(kind; fit = (0, 0), new = (1, 0))
+            _rr_check(kind; fit = (4, 4), new = (6, 3))
+            _rr_check(kind; fit = (6, 3), new = (4, 4))
         end
     end
 end

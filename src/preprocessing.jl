@@ -155,7 +155,7 @@ end
 _is_row_vector(col, rows::Int) = col isa AbstractVector{<:Number} &&
     _is_array_storage(col) && axes(col) == (Base.OneTo(rows),)
 
-function _fusable_derived_column(plan::StructuralPlan, name::Symbol)
+function _fusable_derived_column(plan::StructuralPlan, name::Symbol, rows::Int)
     i = findfirst(d -> d.name === name, plan.derived)
     i === nothing && return false
     ex = plan.derived[i].expr
@@ -164,13 +164,60 @@ function _fusable_derived_column(plan::StructuralPlan, name::Symbol)
     _, args = parts
     any(args) do arg
         arg isa Symbol || return false
-        _is_row_vector(get(plan.columns, arg, nothing), plan.n_obs)
+        _is_row_vector(get(plan.columns, arg, nothing), rows)
     end || return false
     all(args) do arg
         _value_axes(plan, arg; data_axes = true) == Any[] && return true
         arg isa Symbol || return false
-        _is_row_vector(get(plan.columns, arg, nothing), plan.n_obs)
+        _is_row_vector(get(plan.columns, arg, nothing), rows)
     end
+end
+
+# The rows a predictor's own operands line up with: those of the observation
+# statements it locates, or `nothing` when they share no single row axis (an
+# array response, tables of different lengths, or two statements that only
+# the predictor joins, whose lengths are free of each other). A plan's
+# `n_obs` is that count only while every statement observes as many rows;
+# for tables of different lengths it is their total, which is no table's
+# length. Comparing an operand with it made a location's form, and so the
+# program, depend on whether two unrelated tables happened to be equally long
+# (snag rebind-one-rkppl-9c1f0c7c). A predictor no statement reads (a graph
+# law's keyword) is compared with every statement.
+_predictor_table_rows(plan::StructuralPlan, pred::PredictorSpec) =
+    _data_fact(plan -> _located_table_rows(plan, pred), plan)::Union{Nothing,Int}
+
+function _located_table_rows(plan::StructuralPlan, pred::PredictorSpec)
+    columns = _observation_columns(plan)
+    # Without bound observations every value has the plan's rows.
+    !isempty(plan.responses) && all(r -> r.response in columns, plan.responses) ||
+        return plan.n_obs
+    located = _located_responses(plan, pred.name)
+    isempty(located) && (located = plan.responses)
+    designs = _observation_design_columns(plan)
+    rows = nothing
+    for r in located
+        domain = _response_domain(plan, r, _response_reads(plan, r, columns), columns, designs)
+        length(domain) == 1 || return nothing
+        n = length(only(domain))
+        (rows === nothing || rows == n) || return nothing
+        rows = n
+    end
+    return _one_table(plan, located) ? rows : nothing
+end
+
+# Whether statements observe the same rows whatever the data: each is joined
+# to the others by a per-observation column they both read.
+function _one_table(plan::StructuralPlan, located)
+    length(located) > 1 || return true
+    columns = _row_columns(plan)
+    reads = [_response_reads(plan, r, columns) for r in located]
+    joined, pending = first(reads), reads[2:end]
+    while !isempty(pending)
+        i = findfirst(rd -> !isdisjoint(rd, joined), pending)
+        i === nothing && return false
+        joined = union(joined, popat!(pending, i))
+    end
+    return true
 end
 
 function _scalar_column_plate_eligible(plan::StructuralPlan, pred::PredictorSpec,
@@ -181,6 +228,8 @@ function _scalar_column_plate_eligible(plan::StructuralPlan, pred::PredictorSpec
     all(t -> t.kind in (InterceptTerm, ContinuousTerm, OffsetTerm), pred.terms) || return false
     any(t -> t.kind === ContinuousTerm, pred.terms) || return false
     length(shape.blocks) == length(pred.terms) || return false
+    rows = _predictor_table_rows(plan, pred)
+    rows === nothing && return false
     return all(shape.blocks) do b
         b.kind === InterceptTerm && return true
         # A gathered or computed offset is already a graph value. Reading it
@@ -188,12 +237,12 @@ function _scalar_column_plate_eligible(plan::StructuralPlan, pred::PredictorSpec
         # Unknown and non-vector shapes keep the existing affine paths.
         if b.kind === OffsetTerm
             haskey(plan.columns, b.column) &&
-                return _is_row_vector(plan.columns[b.column], plan.n_obs)
-            return _value_axes(plan, b.column; data_axes = true) == Any[plan.n_obs]
+                return _is_row_vector(plan.columns[b.column], rows)
+            return _value_axes(plan, b.column; data_axes = true) == Any[rows]
         end
         b.kind === ContinuousTerm || return false
-        return _is_row_vector(get(plan.columns, b.column, nothing), plan.n_obs) ||
-            _fusable_derived_column(plan, b.column)
+        return _is_row_vector(get(plan.columns, b.column, nothing), rows) ||
+            _fusable_derived_column(plan, b.column, rows)
     end
 end
 
@@ -240,8 +289,11 @@ function _broadcast_affine(plan::StructuralPlan, pred::PredictorSpec)
     return _data_fact(plan -> _operands_broadcast_affine(plan, pred), plan)::Bool
 end
 
-# The same question of the bound operands' and responses' axes.
+# The same question of the bound operands' axes and of the rows of the
+# observation statements the predictor locates, never of another table's.
 function _operands_broadcast_affine(plan::StructuralPlan, pred::PredictorSpec)
+    rows = _located_table_rows(plan, pred)
+    rows === nothing && return true
     for t in pred.terms
         t.kind in (ContinuousTerm, OffsetTerm, FactorTerm, ComposedTerm) || continue
         for c in t.columns
@@ -249,15 +301,10 @@ function _operands_broadcast_affine(plan::StructuralPlan, pred::PredictorSpec)
                 _is_derived(plan, c) && return true
             col = get(plan.columns, c, nothing)
             col isa AbstractArray || continue
-            (ndims(col) != 1 || length(col) != plan.n_obs) && return true
+            (ndims(col) != 1 || length(col) != rows) && return true
         end
     end
-    observations = _observation_axes(plan)
-    observations === nothing && return false
-    # Scalar-only affine predictors also retain scalar shape beside an
-    # array response or several independent observation domains.
-    return any(a -> length(a) != 1 || length(only(a)) != plan.n_obs,
-        values(observations.domains))
+    return false
 end
 
 # Every summand is an intercept, a proven scalar or a value the graph

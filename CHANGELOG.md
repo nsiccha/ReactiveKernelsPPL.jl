@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.127
+
+A model with several observed tables generates one program whether or not the
+tables are equally long, so a build serves a rebinding that changes only the
+tables' row counts. Before, `xeta = a .+ b .* xa; x .~ Normal.(xeta, 1.0)`
+beside a second table `z` could need another `build_kernel` when one table
+grew: the row count of the whole model decided how each location was written,
+and that count is one table's only while all have the same length. Each
+location now follows the table it locates.
+
+A location that adds a value of unknown shape to a data column, such as
+`xa .+ b[1]` with `b = A * u`, or to an effect read at one (`b[subject, 1]`),
+no longer copies the sum to the table's rows, which the column or effect
+already has. This also applies to models with one table.
+
 ## 0.2.126
 
 A prediction design may omit an observation that a location reads through a
