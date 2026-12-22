@@ -238,7 +238,6 @@ such a column holds, and stopped with "AbsentObservationError: `r_fit` is
 absent in this binding". An omitted index now has no positions to check. An
 index the design supplies is checked as before.
 
-
 ## 0.2.130
 
 A named definition may multiply a matrix the model computes by a `@plate`
@@ -366,7 +365,6 @@ Extents that Julia would refuse to multiply or concatenate fail when the data
 are bound, with a `DimensionMismatch` that names them. The JAX host and the
 C++ data entry compute the same shapes and refuse the same extents. Arrays declared over `levels(g)` or another data vector still
 fail at lowering with "must follow from data".
-
 
 ## 0.2.120
 
