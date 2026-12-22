@@ -492,6 +492,42 @@ const _FZ_GATHERS = [
     end
 end
 
+@testset "frozen definitions: arithmetic over a gather by an omitted column" begin
+    # The frozen summaries read `1 .* g_fit`, whose gather reads the omitted
+    # integers. Their stand-in has the fit's program, whatever stored them
+    # (todo `0g5m5a2`).
+    src = quote
+        cw_fit = cumsum(w_fit)
+        @plate for i in eachindex(r_fit)
+            g_fit[i] = cw_fit[r_fit[i]]
+        end
+        e_fit = 1 .* g_fit
+        m = _fz_fit_mean(e_fit)
+        s = _fz_fit_sd(e_fit)
+        a ~ Normal(0, 5)
+        b ~ Normal(0, 1)
+        mu = a .+ b .* (x .- m) ./ s
+        y .~ Normal.(mu, 1.0)
+    end
+    w, r = [0.3, 0.9, 1.4, 0.8, 1.9, 0.6], [3, 2, 1, 4, 6, 5]
+    x, y = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0], [0.1, 0.2, 0.5, 0.9, 0.3, 0.4]
+    new = (; x = 2 .* x, y = y .+ 0.1)
+    for (label, r_fit) in (("a vector", r), ("a range", 1:6), ("a view", view([9; r], 2:7)))
+        @testset "$label" begin
+            data = (; x, y, w_fit = w, r_fit)
+            fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+            state = frozen_values(fit, (:m, :s))
+            built = build_kernel(fit)
+            u = unconstrain(built.layout, (; a = 0.3, b = -0.7))
+            design = bind_data(fit, new; frozen = state)
+            @test !ReactiveKernelsPPL._supplied(design.columns[:r_fit])
+            reference = bind_data(fit, merge(new, (; w_fit = w, r_fit)))
+            @test isequal(_fz_eval(prepare_query(built, design, :sampler), u),
+                _fz_eval(prepare_query(built, reference, :sampler), u))
+        end
+    end
+end
+
 @testset "frozen definitions: an input another value reads stays required" begin
     # `x` is read by the frozen fit and by the per-row transform.
     src = quote

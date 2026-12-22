@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.132
+
+A prediction design may omit an integer observation that per-row arithmetic
+gathers by, and the fit's build serves it. With `e = 2 .* k` and
+`q = a .* e[y]`, a fit on a `Vector` wrote the gather in another form than a
+binding without `y`, and every query of it on the fit's build was refused,
+`:prior` included. The generated program no longer depends on how the integers
+are stored: a `Vector`, a range, a view and an omitted observation share one,
+so a build also serves the same column in another storage. Values that read `y`
+are still refused, naming it.
+
 ## 0.2.131
 
 `bind_data(plan, design; frozen)` binds without an index column that only
