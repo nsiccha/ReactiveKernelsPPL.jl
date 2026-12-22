@@ -39,6 +39,17 @@ end
 _FlatPPLSite(name, kernel, args, response, window) =
     _FlatPPLSite(name, kernel, args, response, window, nothing)
 
+# An ordered categorical law the lowering states by its category masses
+# (`Ordinal`, `OrderedLogistic`): `structure` is `:cumulative` or `:stopping`,
+# `link` maps a scaled cutpoint distance to a probability, and the law has
+# `cutpoints + 1` categories. FlatPPL states it exactly as a categorical law
+# whose probabilities are those masses.
+struct _FlatPPLOrdinal
+    structure::Symbol
+    link::LinkFunction
+    cutpoints::Int
+end
+
 # FlatPPL source text, so that the lowering's argument conversions
 # (`_prior_endpoint`) apply to a translated value as they do to graph code.
 struct _FlatPPLText
@@ -151,8 +162,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     # the lowering's `_ppl_rows` reads it over the rows. The rows of a dotted
     # cell's response are its entries in cell order, and an argument with one
     # value per cell (`sigma[c]`) is read at each entry's cell.
-    function rows(s, text, dims)
-        (s.response === nothing || isempty(dims) || _flatppl_vector_law(s.kernel)) &&
+    function rows(s, text, dims, k)
+        (s.response === nothing || isempty(dims) || _flatppl_whole_argument(s.kernel, k)) &&
             return text
         y = data[s.response]
         n = _flatppl_response_rows(s, y)
@@ -216,7 +227,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
                 text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
                     a.predictor, latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
                 union!(reads[s.name], used)
-                text = rows(s, text, dims)
+                text = rows(s, text, dims, k)
                 f = _FLATPPL_SCALE_LINKS[a.link]
                 isempty(f) && return _FlatPPLText(text), !isempty(dims)
                 return _FlatPPLText(isempty(dims) ? "$f($text)" : "$f.($text)"), !isempty(dims)
@@ -226,20 +237,21 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
             a = _flatppl_shared_column(plan, a)
             if a in latent
                 push!(reads[s.name], a)
-                return _FlatPPLText(rows(s, var[a], size(values[a]))), values[a] isa AbstractArray
+                return _FlatPPLText(rows(s, var[a], size(values[a]), k)), values[a] isa AbstractArray
             end
-            haskey(data, a) && return _FlatPPLText(rows(s, bound!(a, data[a]), size(data[a]))),
+            haskey(data, a) && return _FlatPPLText(rows(s, bound!(a, data[a]), size(data[a]), k)),
                 data[a] isa AbstractArray
             text, used, dims = _flatppl_cut!(s.name, definitions, built, plan, a,
                 latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
             union!(reads[s.name], used)
-            return _FlatPPLText(rows(s, text, dims)), !isempty(dims)
+            return _FlatPPLText(rows(s, text, dims, k)), !isempty(dims)
         end
         kernel, converted = _flatppl_endpoint(s.kernel, first.(args))
         # A law with per-element arguments is broadcast; one with scalar
         # arguments is repeated over the site's shape (`iid`). A law over a
         # whole vector reads its vector argument as one value.
-        elementwise[s.name] = !_flatppl_vector_law(kernel) && any(last, args)
+        elementwise[s.name] = any(last(a) for (k, a) in enumerate(args)
+            if !_flatppl_whole_argument(kernel, k))
         window = s.window === nothing ? nothing :
             map(b -> b isa Symbol ? _flatppl_external(b) : b, s.window)
         laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
@@ -343,6 +355,60 @@ _flatppl_site_law(kernel, args, window, broadcast, ::Nothing = nothing) =
 # A law at a link coordinate: its kernel's table applies the inverse link once.
 _flatppl_site_law(kernel, args, ::Nothing, broadcast, ports::Tuple) =
     flatppl_law(kernel, args; broadcast, ports)
+# An ordered categorical law over rows: one categorical law per row, its
+# location and cutpoints passed to the row's function (a function FlatPPL
+# reifies captures no draw).
+function _flatppl_site_law(k::_FlatPPLOrdinal, args, ::Nothing, broadcast, ::Nothing)
+    eta, cut = args
+    cuts = ["$cut[$j]" for j in 1:k.cutpoints]
+    broadcast || return _flatppl_ordinal_law(k, "($eta)", cuts)
+    params = ["c$j" for j in 1:k.cutpoints]
+    return "broadcast((e, $(join(params, ", "))) -> $(_flatppl_ordinal_law(k, "e", params)), " *
+        "$eta, $(join(cuts, ", ")))"
+end
+
+# The categorical law of the category masses at location `e` and cutpoints
+# `c`, as the lowering states them (`_ordinal_cumulative_cell`,
+# `_ordinal_stopping_stmts`). It is given by its log masses (`softmax` of
+# masses summing to one is those masses), which stay exact in both tails
+# where the masses themselves underflow: a logit interior mass is
+# `F(hi) (1 - F(lo)) (1 - exp(lo - hi))`, a cloglog one
+# `CC(lo) (1 - exp(exp(hi) expm1(lo - hi)))` and a probit one the standard
+# normal's mass between the two distances. A stopping-ratio category stops
+# at its stage after surviving every earlier one.
+function _flatppl_ordinal_law(k::_FlatPPLOrdinal, e, c)
+    logF, logCC, interior = _flatppl_ordinal_logmasses(k.link)
+    z = ["($(c[j]) - $e)" for j in eachindex(c)]
+    logmasses = if k.structure === :cumulative
+        [logF(z[1]); [interior(z[j - 1], z[j], "($(c[j - 1]) - $(c[j]))") for j in 2:length(c)];
+            logCC(z[end])]
+    else
+        survived(j) = join((logCC(z[i]) for i in 1:j - 1), " + ")
+        [[j == 1 ? logF(z[1]) : "$(survived(j)) + $(logF(z[j]))" for j in eachindex(z)];
+            survived(length(z) + 1)]
+    end
+    return "Categorical(softmax([$(join(logmasses, ", "))]))"
+end
+
+# A link's log distribution function, its log complement and the log mass
+# between two distances `lo < hi` (`gap = lo - hi`), each exact in its tails.
+# FlatPPL names no normal distribution function: the probit's are the
+# standard normal's mass between the distances.
+function _flatppl_ordinal_logmasses(link::LinkFunction)
+    if link === LogitLink
+        logF = x -> "-logsumexp([0.0, -$x])"
+        logCC = x -> "-logsumexp([0.0, $x])"
+        return logF, logCC, (lo, hi, gap) -> "$(logF(hi)) + $(logCC(lo)) + log(-expm1($gap))"
+    elseif link === ProbitLink
+        mass = (lo, hi) -> "log(totalmass(truncate(Normal(0.0, 1.0), interval($lo, $hi))))"
+        return x -> mass("-inf", x), x -> mass(x, "inf"), (lo, hi, gap) -> mass(lo, hi)
+    elseif link === CloglogLink
+        return x -> "log(-expm1(-exp($x)))", x -> "-exp($x)",
+            (lo, hi, gap) -> "-exp($lo) + log(-expm1(exp($hi) * expm1($gap)))"
+    end
+    throw(ArgumentError("no ordinal link $link"))
+end
+
 function _flatppl_broadcast_law(kernel, args, window)
     params = Tuple("p$j" for j in eachindex(args))
     law = _flatppl_window(flatppl_law(kernel, params), window)
@@ -716,6 +782,10 @@ end
 # repeated or broadcast over its elements.
 _flatppl_vector_law(kernel) = kernel === DistributionKernelSources.dirichlet ||
     kernel === DistributionKernelSources._categorical_distribution
+# Whether a law reads its `k`th argument whole (a concentration, a vector of
+# probabilities, an ordinal's cutpoints), not one value per element or row.
+_flatppl_whole_argument(kernel, k) = k == 1 && _flatppl_vector_law(kernel)
+_flatppl_whole_argument(::_FlatPPLOrdinal, k) = k == 2
 
 # A predictor's coefficient block (`<predictor>_coef`) with its population
 # priors, one per coefficient (`coefficient_prior_specs`): one law over the
@@ -781,6 +851,7 @@ end
 
 function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     r.family === CategoricalFam && return _flatppl_categorical_site(r, plan)
+    r.family in (OrdinalFam, OrderedLogisticFam) && return _flatppl_ordinal_site(r, plan)
     linked = get(_FLATPPL_LINKED_FAMILIES, r.family, nothing)
     linked === nothing || return _flatppl_linked_site(r, plan, linked...)
     law = _location_scale_law(r.family)
@@ -817,6 +888,27 @@ function _flatppl_categorical_site(r::LikelihoodSpec, plan::StructuralPlan)
         _no_draw(r.response, "a categorical observation without one shared simplex")
     return _FlatPPLSite(r.response, DistributionKernelSources._categorical_distribution,
         Any[r.predictor], r.response, nothing)
+end
+
+# An ordered response over one vector of cutpoints (a declared vector or
+# bound data), its location the linear predictor: one categorical law per row.
+function _flatppl_ordinal_site(r::LikelihoodSpec, plan::StructuralPlan)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    structure = r.family === OrderedLogisticFam ? :cumulative : r.ordinal_structure
+    link = r.family === OrderedLogisticFam ? LogitLink : r.link
+    link in (LogitLink, ProbitLink, CloglogLink) ||
+        _no_draw(r.response, "an ordinal observation with link $link")
+    (r.range === nothing && r.discrimination === nothing && isempty(r.extra_predictors) &&
+        isempty(r.threshold_columns) && r.threshold_coefs === nothing &&
+        r.threshold_effects === nothing && r.thresholds isa Symbol &&
+        !_group_thresholds(plan, r) && !_computed_thresholds(plan, r)) ||
+        _no_draw(r.response, "a structured ordinal observation")
+    r.n_levels isa Int && r.n_levels >= 2 ||
+        _no_draw(r.response, "an ordinal observation of $(r.n_levels) levels")
+    return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, r.n_levels - 1),
+        Any[_flatppl_location(r, plan), r.thresholds], r.response, nothing)
 end
 
 # A response observed by a dotted plate cell (`y[c] .~ D.(…)`) that holds one

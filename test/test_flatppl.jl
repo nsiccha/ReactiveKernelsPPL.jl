@@ -549,6 +549,44 @@ end
     @test_throws "Cholesky" site(:cholesky_corr_lkj, (arg1 = 2.0,))
 end
 
+# FlatPPL has no ordinal law: an ordered response is one categorical law per
+# row, given by its category log masses at the row's location and the
+# cutpoints, each passed to the row's function.
+@testset "flatppl_model: an ordinal response is a categorical law per row" begin
+    x = [0.5, -1.0, 1.5, 0.0, -0.5, 1.0]
+    yo = [1, 2, 4, 3, 1, 4]
+    cumulative = @rkppl begin
+        b ~ Normal(0.0, 2.0)
+        c ~ Ordered(Normal(0.5, 2.0), 3)
+        yo .~ Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c))
+    end
+    bound = cumulative(; x) | (; yo)
+    out = flatppl_model(build_kernel(bound), bound)
+    c = Dict(v => k for (k, v) in out.meta.sites)["c"]
+    law = match(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(e, c1, c2, c3\\) -> " *
+        "Categorical\\(softmax\\(\\[(.*)\\]\\)\\), \\w+\\(.*\\), $c\\[1\\], $c\\[2\\], $c\\[3\\]\\)"),
+        out.code)
+    @test law !== nothing
+    @test occursin("log(-expm1((c1 - c2)))", law[1])
+    @test !occursin("Dirac(0)", out.code)
+    stopping = @rkppl begin
+        b ~ Normal(0.0, 1.0)
+        t[1:3] .~ Normal.(0.0, 1.0)
+        yo .~ Ordinal.(StoppingRatio(), ProbitLink(), b .* x, Ref(t))
+    end
+    bound = stopping(; x) | (; yo)
+    out = flatppl_model(build_kernel(bound), bound)
+    t = Dict(v => k for (k, v) in out.meta.sites)["t"]
+    @test occursin("$t ~ iid(Normal(0.0, 1.0), 3)", out.code)
+    @test occursin("totalmass(truncate(Normal(0.0, 1.0), interval(-inf, (c1 - e))))", out.code)
+    # A discrimination scales the cutpoint distances: no draw yet.
+    r = only(P._bound_plan(bound).responses)
+    scaled = P.LikelihoodSpec(r.family, r.link, r.response, r.predictor, r.scale, r.weights,
+        r.evidence, r.label, r.trials, r.range; r.n_levels, r.thresholds,
+        r.ordinal_structure, discrimination = 2.0)
+    @test_throws "structured ordinal" P._flatppl_ordinal_site(scaled, P._bound_plan(bound))
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence reads its own earlier values: no draw states it yet.
     walk = @rkppl begin

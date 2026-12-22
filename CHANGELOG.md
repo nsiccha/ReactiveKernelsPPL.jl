@@ -60,7 +60,11 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   `stdsimplex(K)`, and a categorical response from one law of that simplex.
   An ordered vector is a value of `ordered(K)` weighted by its element
   densities, or of constant density for flat elements. A plain vector
-  repeats its element law. An LKJ Cholesky factor is still refused.
+  repeats its element law. An LKJ Cholesky factor is still refused. An
+  ordinal response (`Ordinal` with cumulative or stopping-ratio structure and
+  a logit, probit or cloglog link, or `OrderedLogistic`) over one vector of
+  cutpoints is one categorical law per row, `Categorical(softmax(...))` of
+  its category log masses.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,
