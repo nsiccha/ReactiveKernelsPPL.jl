@@ -114,11 +114,14 @@ end
 # direction again (snag learning-filter-8c01d6de: about 1 % of the exact SD
 # after twelve windows of an applied-model replay).
 function ridge_target(G,s,location,covariance)
+    # The calibration model has no rows, so its density is the prior of (mu, z).
+    # Its likelihood names `z` all the same: a value no likelihood reads is a
+    # generated quantity and gets no coordinates.
     data=(;y=Float64[],G)
     plan=bind_data(lower_rkppl(quote
         mu ~ Normal()
         z[1:G] .~ Normal.(0,1)
-        y .~ Normal.(mu,1)
+        y .~ Normal.(mu + sum(z),1)
     end,data;conditioned=(:y,)),data)
     static=prepare_smc(build_kernel(plan),plan,zeros(G+1);backend=F.BACKEND,
         model_id="ridge-static-filter",binding_id="empty")
