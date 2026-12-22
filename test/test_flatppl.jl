@@ -486,6 +486,29 @@ end
     @test_throws "same count" P._flatppl_response_rows((; name = :y), [[0.1, 0.2], Float64[]])
 end
 
+# FlatPPL states no choice between laws: a choice on bound data is, for that
+# data, the arm Julia's evaluation selects, and a choice on any other value
+# keeps the site's own density.
+@testset "flatppl_model: a law chosen by bound data is the selected arm" begin
+    model = @rkppl begin
+        s ~ flag ? Exponential(1.0) : Gamma(2.0, 0.5)
+        y .~ Normal.(0.0, s)
+    end
+    for (flag, law) in ((false, "Gamma(2.0, (1.0 / 0.5))"), (true, "Exponential(1.0 / (1.0))"))
+        bound = model(; flag) | (; y = [0.3, -0.2])
+        out = flatppl_model(build_kernel(bound), bound)
+        var = Dict(v => k for (k, v) in out.meta.sites)
+        @test occursin("$(var["s"]) ~ $law", out.code)
+    end
+    bound = model(; flag = false) | (; y = [0.3, -0.2])
+    plan = P._bound_plan(bound)
+    exponential = P.SampledParameter(:s, :exponential, (arg1 = 1.0,), nothing, :s, ())
+    gamma = P.SampledParameter(:s, :gamma, (arg1 = 2.0, arg2 = 0.5), nothing, :s, ())
+    sampled = P.SampledParameter(:s, :branch, (arg1 = :c,), :positive, :s,
+        ((:c, exponential), (true, gamma)))
+    @test P._flatppl_branch_arm(sampled, plan) === sampled
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence reads its own earlier values: no draw states it yet.
     walk = @rkppl begin

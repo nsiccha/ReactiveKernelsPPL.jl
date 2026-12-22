@@ -55,6 +55,8 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   dotted cell's response that holds one vector of observations per index is
   drawn over its entries in cell order, an argument per cell read at each
   entry's cell and a shared value the cell reads per index as that value.
+  A law chosen by bound Bool data (`s ~ flag ? A : B`) is drawn as the arm
+  the data select.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,

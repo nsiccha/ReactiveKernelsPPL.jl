@@ -592,6 +592,7 @@ function _flatppl_sites(plan::StructuralPlan)
     sites = _FlatPPLSite[]
     for p in plan.parameters
         p.name in plan.conditioned && _no_draw(p.name, "a conditioned parameter")
+        p = _flatppl_branch_arm(p, plan)
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for a in plan.array_parameters
@@ -642,9 +643,9 @@ function _flatppl_prior_site(p, args, support)
     p.family === :flat && (support === nothing || support === :positive) &&
         return _FlatPPLSite(p.name, :lebesgue, Any[], nothing, nothing)
     # A site whose law the table cannot state exactly takes its own density
-    # (step 2): a flat law on a window, a law chosen by a condition, a
-    # restriction that keeps its mass, a truncation with computed bounds and a
-    # family outside the table.
+    # (step 2): a flat law on a window, a law chosen by a condition on a
+    # sampled value (`_flatppl_branch_arm`), a restriction that keeps its mass,
+    # a truncation with computed bounds and a family outside the table.
     term = _FlatPPLSite(p.name, :term, Any[], nothing, nothing)
     (p.family === :flat || p.family === :branch) && return term
     support isa Tuple && support[1] in (:restricted, :restricted_half) && return term
@@ -660,6 +661,21 @@ function _flatppl_prior_site(p, args, support)
             (bound(support[2]), bound(support[3])) : return term
     haskey(_PRIOR_ENDPOINTS, p.family) || return term
     return _FlatPPLSite(p.name, p.family, Any[args...], nothing, window)
+end
+
+# A law chosen by conditions (`s ~ flag ? A : B`) whose conditions are bound
+# Bool data or literals is, for that data, the first arm whose condition
+# holds, as Julia evaluates the choice: FlatPPL states no choice between laws.
+# A condition on any other value keeps the site's own density.
+function _flatppl_branch_arm(p, plan::StructuralPlan)
+    p.family === :branch || return p
+    for (condition, law) in p.arms
+        holds = condition isa Bool ? condition :
+            condition isa Symbol && get(plan.columns, condition, nothing) isa Bool ?
+                plan.columns[condition] : return p
+        holds && return law
+    end
+    return p
 end
 
 # A predictor's coefficient block (`<predictor>_coef`) with its population
