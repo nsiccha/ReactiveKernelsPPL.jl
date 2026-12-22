@@ -113,8 +113,8 @@ OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev =
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "be5406603ebcfd9095cda484c853f6b9876b91c8"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "be5406603ebcfd9095cda484c853f6b9876b91c8", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "161addc18272bf6eb9dc80802b46c34bc57a0ec8"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "161addc18272bf6eb9dc80802b46c34bc57a0ec8", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}

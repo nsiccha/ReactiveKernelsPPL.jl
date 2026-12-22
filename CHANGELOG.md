@@ -169,8 +169,9 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B[:, j]`). It was refused as scalar-valued.
 
 Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
-0.1.44, and pins both at ReactiveKernels 0.2.230's commit. A `@scan` inside
-a plate needs 0.2.229, and a positive scan seed 0.2.230.
+0.1.44, and pins both at ReactiveKernels 0.2.236's commit. A `@scan` inside
+a plate needs 0.2.229, a positive scan seed 0.2.230 and a mixture weight
+written as `logistic.(...)` 0.2.232.
 
 ## 0.2.134
 

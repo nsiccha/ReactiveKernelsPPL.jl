@@ -301,11 +301,8 @@ end
         end
         @test jax_density_of(REPEATED, (; J = 1, n = [5], b = [2.0]), (; y = [2]))[2]([0.2]) ===
               -2.929518222099612
-        # Unsupported in RK 0.2.200: a static integer count beside a shape
-        # computed from the trial point fails in the emitted `_logrising_value`
-        # (snag ReactiveKernels `jax-logrising-co-bb43c92a`).
         jax_density, _ = jax_density_of(PROBE, (; b = 2.0), (; y = 2))
-        @test_broken jax_density([0.2]) ≈ -2.929518222099612 rtol = 1e-12
+        @test jax_density([0.2]) ≈ -2.929518222099612 rtol = 1e-12
     end
 end
 
