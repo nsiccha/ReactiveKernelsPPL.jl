@@ -17824,7 +17824,7 @@ function _analyze_predictor(pname, rhs, ctx, lhs; composed_sub::Bool = false)
                 _symbol_in(use[1], ctx.ordinary_parameters) && _symbol_haskey(ctx.factor_axes, use[1]) &&
                 any(t -> t.kind === FactorTerm && _parameter_term(t) &&
                     t.columns == term.columns && _symbol_haskey(ctx.factor_axes, t.options.parameter) &&
-                    ctx.factor_axes[t.options.parameter] != ctx.factor_axes[use[1]],
+                    ctx.factor_axes[t.options.parameter::Symbol] != ctx.factor_axes[use[1]],
                     terms)
             # LevelMaps describe one design block per predictor/column.
             # A different declared subset keeps its ordinary gather value.
@@ -18697,7 +18697,7 @@ function _lower_coefficient_priors(sample, coefuse, predictors,
         for t in pred.terms
             if _parameter_term(t)
                 if t.kind === FactorTerm
-                    name = t.options.parameter
+                    name = t.options.parameter::Symbol
                     s = stated[name]
                     s.levels === nothing && _sfail("parameter $name is " *
                         "read as a factor but needs a sized levels declaration")
@@ -18928,7 +18928,9 @@ function _coefficient_prior_call(name, rhs, pname; dotted::Bool)
         (!dotted || length(rhs.args) == 2 && Meta.isexpr(rhs.args[2], :tuple)) ||
         _sfail("$where_ needs a $(dotted ? "broadcast" : "scalar") prior (one of " *
             "$_COEF_FAMILY_MSG$(dotted ? ", dotted" : "")), got $(repr(rhs))")
-    fam = _COEF_FAMILIES[head]
+    # Typed: looking up a key of unknown type compares it with a Symbol
+    # untyped, which a package's `==` with a Symbol invalidates.
+    fam = _COEF_FAMILIES[head::Symbol]
     args = dotted ? rhs.args[2].args : _plain_args(rhs, "coefficient prior")
     want = fam === :flat ? 0 : first(_COEF_SHAPES[fam])
     length(args) == want || _sfail(fam === :flat ?
