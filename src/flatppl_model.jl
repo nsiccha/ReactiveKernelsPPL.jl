@@ -131,6 +131,9 @@ Each site takes the first of these that states it:
    observations read the value, computed from the coordinates.
 
 A plate latent and a dotted cell latent are vector sites drawn elementwise.
+For a stochastic `@scan` inside a plate, the packed sites hold the draws.
+The joint prior is weighted once by the scan's initial and transition
+densities summed over cells.
 An observed response is a draw from its law. A response with no draw
 (another law, a link, per-index data in a plate), and an observation under a
 caller's law, is its own term: the density the lowering states for it,
@@ -217,12 +220,19 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     recorded = _DensitySite[]
     densities = Ref{Any}(nothing)
     density_data = Ref{Any}(nothing)
-    function record_densities()
+    function recorded_prior(site)
         if densities[] === nothing
-            densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout)
-            density_data[] = entry_data(densities[], plan)
+            # Cell priors are already named sums in the original graph. They
+            # have no single owning site in the density catalogue. Record
+            # only the remaining priors, keeping all the cell definitions.
+            declarations = isempty(plan.cell_priors) ? plan : _with(plan; cell_priors = Symbol[])
+            densities[] = (; spec = _density_factor_spec(declarations, layout, recorded), layout)
+            density_data[] = entry_data(densities[], declarations)
         end
-        return recorded
+        found = [d for d in recorded if d.kind === :prior && d.site === site]
+        length(found) == 1 || _no_draw(site,
+            "a density the lowering records in $(length(found)) parts")
+        return only(found).total
     end
     # A response's law argument is one number for every row or one per row, as
     # the lowering's `_ppl_rows` reads it over the rows. The rows of a dotted
@@ -278,11 +288,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             _flatppl_site_domain(layout, s.name, s.window)
             # The recording program computes its own binding-derived inputs (a
             # plate's argument vectors), which its data entry holds.
-            found = [d for d in record_densities() if d.kind === :prior && d.site === s.name]
-            length(found) == 1 || _no_draw(s.name,
-                "a density the lowering records in $(length(found)) parts")
+            total = recorded_prior(s.name)
             text, used, dims = try
-                _flatppl_value!(definitions, densities[], plan, only(found).total,
+                _flatppl_value!(definitions, densities[], plan, total,
                     latent, values, density_data[], value, bound!, constant!, "t$(i)")
             catch e
                 e isa ArgumentError || rethrow()
@@ -350,27 +358,34 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             window, elementwise[s.name], s.ports)
     end
     order = _flatppl_draw_order(sites, reads)
-    # A density on a definition (`total ~ D` with `total = f(x)`) weights the
-    # prior measure by a function of the sites it reads, cut from the
-    # recorded program with every site given.
+    # A joint density weights the prior by a function of the sites it reads.
+    # Cut just its scalar total with every site given.
     factors = Tuple{String,Vector{Symbol}}[]
-    for (k, f) in enumerate(plan.factors)
-        found = [d for d in record_densities() if d.kind === :prior && d.site === f.name]
-        length(found) == 1 || _no_draw(f.name,
-            "a density the lowering records in $(length(found)) parts")
+    function add_factor!(site, source, node, inputs)
+        k = length(factors) + 1
         text, used, dims = try
-            _flatppl_value!(definitions, densities[], plan, only(found).total,
-                latent, values, density_data[], value, bound!, constant!, "f$(k)")
+            _flatppl_value!(definitions, source, plan, node,
+                latent, values, inputs, value, bound!, constant!, "f$(k)")
         catch e
             e isa ArgumentError || rethrow()
-            _no_draw(f.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
+            _no_draw(site, "a density ReactiveKernels does not translate yet ($(e.msg))")
         end
-        isempty(dims) || _no_draw(f.name, "a density on a definition that is not one number")
+        isempty(dims) || _no_draw(site, "a joint density that is not one number")
         args = [n for n in latent if n in used]
-        isempty(args) && _no_draw(f.name, "a density on a definition that reads no site")
-        fn = "factor$(k)_" * _flatppl_identifier(f.name)
+        isempty(args) && _no_draw(site, "a joint density that reads no site")
+        fn = "factor$(k)_" * _flatppl_identifier(site)
         push!(definitions, "$fn($(join((var[a] for a in args), ", "))) = $text")
         push!(factors, (fn, args))
+    end
+    for f in plan.factors
+        total = recorded_prior(f.name)
+        add_factor!(f.name, densities[], total, density_data[])
+    end
+    # A cell scan's seed and step arrays are flat sites. Their conditional
+    # laws share a single sum across the plate, independent of how many
+    # responses read the trajectory.
+    for prior in plan.cell_priors
+        add_factor!(prior, built, prior, data)
     end
     observed = [s for s in sites if s.response !== nothing]
     isempty(observed) && throw(ContractValidationError(
@@ -699,7 +714,7 @@ function _flatppl_prior_measure(latent, reads, var, domain, terms, factors = ())
             append!(earlier, term)
         end
     end
-    # Densities on definitions weight the whole prior by a function of its
+    # Joint densities weight the whole prior by a function of its
     # record: a lambda reads the fields, where a `functionof` of one input
     # would take a one-field record whole.
     if !isempty(factors)

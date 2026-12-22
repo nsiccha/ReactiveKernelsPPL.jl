@@ -847,6 +847,48 @@ end
     @test occursin("$h = elementof(cartpow(reals, 3))", out.code)
 end
 
+@testset "flatppl_model: a plate scan weights the joint prior once" begin
+    centered = @rkppl begin
+        rho ~ Beta(2.0, 2.0)
+        tau ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            @scan begin
+                state[1] ~ Normal(0.0, 1.0)
+                for t in 2:T
+                    state[t] ~ Normal(rho * state[t - 1], tau)
+                end
+            end
+            y[i] .~ Poisson.(exposure[i] .* exp.(state))
+        end
+    end
+    for (n, steps) in ((2, 3), (3, 5))
+        plan = centered(; T = steps, exposure = ones(n)) |
+            (; y = [ones(Int, steps) for _ in 1:n])
+        prior = only(plan.cell_priors)
+        out = try
+            flatppl_model(build_kernel(plan), plan)
+        catch e
+            # RK 0.2.224 cannot emit even the observation's per-cell scan.
+            # Once that cut translates, a missing prior is never acceptable.
+            e isa P._FlatPPLNoDraw && e.site === :y &&
+                occursin("scan needs real scalar fields", e.reason) || rethrow()
+            @test_skip "ReactiveKernels lacks per-cell scan emission"
+            continue
+        end
+        var = Dict(v => k for (k, v) in out.meta.sites)
+        seed, draw = var["_rkppl_scan_state_seed_state_1"], var["_rkppl_scan_state_draw_state"]
+        @test out.meta.point[seed] == "cartpow(reals, $n)"
+        @test out.meta.point[draw] == "cartpow(reals, $(n * (steps - 1)))"
+        # Both blocks and both parameters participate in one weight. The
+        # observed counts still have their own draw, with no density term.
+        weight = "factor1_$(prior)(r.$(var["rho"]), r.$(var["tau"]), r.$seed, r.$draw)"
+        @test count(weight, out.code) == 1
+        @test occursin("Pi_2 = logweighted(r -> $weight, Pi_1)\nPi_prior = Pi_2", out.code)
+        @test occursin("$(only(out.meta.observations)) ~ Poisson.", out.code)
+        @test occursin("scan(", out.code)
+    end
+end
+
 # A density on a definition weights the prior measure by a function of the
 # sites the definition reads.
 @testset "flatppl_model: a density on a definition weights the prior" begin
@@ -864,6 +906,14 @@ end
         occursin(Regex("$x ~ .*Normal"), out.code)
     @test occursin(Regex("factor1_total\\($x\\) = "), out.code)
     @test occursin(Regex("Pi_(\\d+) = logweighted\\(r -> factor1_total\\(r\\.$x\\), Pi_\\d+\\)\nPi_prior = Pi_\\1"), out.code)
+
+    # Exercise the plan contract even on RK versions without per-cell scans.
+    # Add the scalar cell sum itself as a log weight alongside its Normal
+    # density. Only the latter needs the authored density catalogue.
+    tilted = P._with(bound; cell_priors = [:total])
+    combined = flatppl_model(build_kernel(tilted), tilted)
+    @test occursin("logweighted(r -> factor1_total(r.$x) + factor2_total(r.$x), Pi_1)",
+        combined.code)
 end
 
 @testset "flatppl_model: an LKJ factor is its packed block" begin
