@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.131
+
+`bind_data(plan, design; frozen)` binds without an index column that only
+frozen values read, such as `r_fit` in `e = cw[r_fit]` with
+`cw = cumsum(w_fit)`, below a frozen `mean(e)`. A design that omits an
+observation used as an index (`w[y]`) binds too. Binding checked the positions
+such a column holds, and stopped with "AbsentObservationError: `r_fit` is
+absent in this binding". An omitted index now has no positions to check. An
+index the design supplies is checked as before.
+
 ## 0.2.130
 
 A named definition may multiply a matrix the model computes by a `@plate`

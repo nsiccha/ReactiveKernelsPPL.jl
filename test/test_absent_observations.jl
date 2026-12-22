@@ -433,6 +433,45 @@ end
     @test _ao_refused(() -> prepare_query(built, d, :sampler), :k)
 end
 
+# Binding checks the positions an index column holds. An absent observation
+# used as an index has none to check (snag bind-a-data-free-bf6cce0f).
+@testset "absent observations: an index into another array" begin
+    x, y = _ao_x(5), [1, 3, 2, 4, 2]
+    k = [0.1, 0.2, 0.3, 0.4]
+    for (label, defs) in ("a data array" => :(w = cumsum(k)),
+            "a plate output" => :(@plate for j in 1:4; w[j] = a * k[j]; end))
+        @testset "$label" begin
+            src = quote
+                a ~ Normal(0, 1); b ~ Normal(0, 1)
+                y .~ Poisson.(exp.(a .+ b .* x))
+                $defs
+                q = sum(w[y])
+            end
+            plan = lower_rkppl(src, (; x, k, y); conditioned = (:y,), mod = @__MODULE__)
+            fit = bind_data(plan, (; x, k, y))
+            d = bind_data(plan, (; x, k))
+            @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+            built, alone = build_kernel(fit), build_kernel(d)
+            @test alone.program == built.program
+            u = unconstrain(built.layout, (; a = 0.7, b = -0.4))
+            @test _ao_eval(prepare_query(built, d, :prior), u) ≈
+                logpdf(Normal(0, 1), 0.7) + logpdf(Normal(0, 1), -0.4) rtol = 1e-12
+            @test _ao_refused(() -> prepare_query(built, d, (:q,)), :y)
+            w = label == "a data array" ? cumsum(k) : 0.7 .* k
+            @test only(_ao_eval(prepare_query(alone, fit, (:q,)), u)) ≈ sum(w[y]) rtol = 1e-12
+        end
+    end
+    # refused: a supplied index outside the plate's range, as Julia refuses it
+    outside = quote
+        a ~ Normal(0, 1)
+        y .~ Poisson.(exp.(a .+ x))
+        @plate for j in 1:4; w[j] = a * j; end
+        q = sum(w[y])
+    end
+    plan = lower_rkppl(outside, (; x, y); conditioned = (:y,), mod = @__MODULE__)
+    @test_throws "`y` holds indices outside `1:4`" bind_data(plan, (; x, y = [1, 9, 2, 4, 2]))
+end
+
 @testset "absent observations: slices have the axes inferred from the law" begin
     function check_slice(stmts...; n = 7, rows = nothing)
         body = Expr(:block, :(a ~ Normal(0, 1)), :(c ~ Normal(0, 1)),
