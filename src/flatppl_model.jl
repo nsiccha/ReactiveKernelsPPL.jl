@@ -939,11 +939,48 @@ function _flatppl_linked_site(r::LikelihoodSpec, plan::StructuralPlan, law, para
         r.response, nothing, (:n, port))
 end
 
+# Two-parameter families the lowering evaluates at a coordinate of a
+# distribution kernel's location parameter, beside an auxiliary it reads at
+# its natural value (`_law_plate_stmts`, `_nb2_plate_stmts`): the kernel, the
+# location parameter and the auxiliary.
+const _FLATPPL_AUXILIARY_FAMILIES = Dict{LikelihoodFamily,Tuple{Symbol,Symbol,Symbol}}(
+    NegativeBinomial2Fam => (:negative_binomial2, :mu, :phi),
+    GammaValueFam => (:gamma, :scale, :shape),
+    GammaLogFam => (:gamma, :mu, :shape),
+    WeibullFam => (:weibull, :theta, :k),
+    WeibullValueFam => (:weibull, :theta, :k),
+    BetaLogitFam => (:beta, :mu, :precision))
+
+# The response at the coordinate the lowering's plate reads its location
+# (`_response_coordinate!`: a linked predictor at `(:log_mu,)`,
+# `(:log_scale,)`, `(:logit_mu,)` or `(:log_theta,)`, or a bare value at the
+# parameter itself), and its auxiliary as a positive value, which the
+# kernel's FlatPPL law reads on its natural scale (`flatppl_law`'s `ports`).
+function _flatppl_auxiliary_site(r::LikelihoodSpec, plan::StructuralPlan, law, parameter,
+        auxiliary)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    (r.range === nothing && r.thresholds === nothing && isempty(r.extra_predictors) &&
+        r.mixture_family === nothing && isempty(r.extra_responses) &&
+        r.trials === nothing) || _no_draw(r.response, "a structured observation")
+    kernel = getglobal(DistributionKernelSources, law)
+    link = _is_bare_param_location(r, plan) ? IdentityLink : r.link
+    port = _law_coordinate(kernel, parameter, link)
+    port === parameter && link !== IdentityLink && _no_draw(r.response,
+        "a `$(r.family)` observation whose link ($(link)) is no coordinate of its law")
+    aux = _flatppl_positive_argument(r, r.scale, String(auxiliary))
+    return _FlatPPLSite(r.response, kernel, Any[_flatppl_location(r, plan), aux],
+        r.response, nothing, (port, auxiliary))
+end
+
 function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     r.family === CategoricalFam && return _flatppl_categorical_site(r, plan)
     r.family in (OrdinalFam, OrderedLogisticFam) && return _flatppl_ordinal_site(r, plan)
     linked = get(_FLATPPL_LINKED_FAMILIES, r.family, nothing)
     linked === nothing || return _flatppl_linked_site(r, plan, linked...)
+    auxiliary = get(_FLATPPL_AUXILIARY_FAMILIES, r.family, nothing)
+    auxiliary === nothing || return _flatppl_auxiliary_site(r, plan, auxiliary...)
     law = _location_scale_law(r.family)
     law === nothing && _no_draw(r.response, "a `$(r.family)` observation")
     # A Student-t law also reads its degrees of freedom, first in its

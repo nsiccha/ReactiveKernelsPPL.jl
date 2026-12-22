@@ -52,6 +52,12 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   their joint measure (`logweighted(functionof(…), joint(…))`) and reads its
   recording program's own data (a plate's argument vectors).
   A Student-t response is drawn as its law, degrees of freedom first. A
+  negative binomial (`NegativeBinomial2`), Gamma (by scale or mean), Weibull
+  or Beta (by logit mean) response is drawn as its law at the coordinate the
+  lowering evaluates its kernel at, a linked predictor at `log_mu`,
+  `log_scale`, `log_theta` or `logit_mu` or a bare value at the parameter,
+  beside its auxiliary (dispersion, shape, precision) at its natural value;
+  before, these responses were density terms. A
   dotted cell's response that holds one vector of observations per index is
   drawn over its entries in cell order, an argument per cell read at each
   entry's cell and a shared value the cell reads per index as that value.
@@ -131,7 +137,7 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B[:, j]`). It was refused as scalar-valued.
 
 Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
-0.1.43.
+0.1.44, and pins both at ReactiveKernels 0.2.224's commit.
 
 ## 0.2.134
 

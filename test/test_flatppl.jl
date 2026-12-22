@@ -391,6 +391,50 @@ end
 # coefficient priors that differ) is one value per element of the site.
 # A Student-t response is its law, degrees of freedom first: the kernel's
 # branch for infinite degrees of freedom stays out of the program.
+@testset "flatppl_model: a two-parameter response is drawn at its coordinate" begin
+    # The lowering reads these laws at a link's coordinate of the location
+    # (`_response_coordinate!`) beside the auxiliary at its natural value;
+    # each kernel's FlatPPL law takes that pair (`ports`), predictor first.
+    law(m, data, y) = let bound = m(; data...) | y
+        out = flatppl_model(build_kernel(bound), bound)
+        only(l for l in split(out.code, '\n') if startswith(l, "$(only(out.meta.observations)) ~"))
+    end
+    x = (; x = [-0.5, 0.5, 1.0])
+    counts = @rkppl begin
+        a ~ Normal(0, 1)
+        phi ~ Exponential(1.0)
+        y .~ NegativeBinomial2.(exp.(a .+ x), phi)
+    end
+    @test occursin("NegativeBinomial(y, ((y) / (exp(x))))", law(counts, x, (; y = [1, 2, 0])))
+    positive = (; y = [1.2, 0.7, 2.5])
+    scale = @rkppl begin
+        a ~ Normal(0, 1)
+        k ~ Exponential(1.0)
+        y .~ Gamma.(k, exp.(a .+ x))
+    end
+    # FlatPPL's Gamma takes a rate: at log scale `x` it is `exp(-x)`.
+    @test occursin("Gamma(y, exp(-(x)))", law(scale, x, positive))
+    mean = @rkppl begin
+        a ~ Normal(0, 1)
+        k ~ Exponential(1.0)
+        y .~ Gamma.(k, exp.(a .+ x) ./ k)
+    end
+    @test occursin("Gamma(y, exp(log(y) - (x)))", law(mean, x, positive))
+    weibull = @rkppl begin
+        a ~ Normal(0, 1)
+        k ~ Exponential(1.0)
+        y .~ Weibull.(k, exp.(a .+ x))
+    end
+    @test occursin("Weibull(y, exp(x))", law(weibull, x, positive))
+    beta = @rkppl begin
+        a ~ Normal(0, 1)
+        phi ~ Exponential(0.2)
+        y .~ Beta.(logistic.(a .+ x) .* phi, (1 .- logistic.(a .+ x)) .* phi)
+    end
+    @test occursin("Beta(((y) * invlogit(x)), ((y) * invlogit(-(x))))",
+        law(beta, x, (; y = [0.2, 0.7, 0.45])))
+end
+
 @testset "flatppl_model: a Student-t response is drawn" begin
     model = @rkppl begin
         a ~ Normal(0.0, 1.0)
@@ -763,14 +807,13 @@ end
     # term, beside the drawn responses; while ReactiveKernels does not
     # translate it, that response is refused with ReactiveKernels' reason and
     # why it has no draw. The drawn response does not enter the refusal.
-    counts = @rkppl begin
+    censored_y = @rkppl begin
         a ~ Normal(0.0, 1.0)
-        phi ~ Exponential(1.0)
         w .~ Normal.(a, 1.0)
-        y .~ NegativeBinomial2.(exp.(a .+ x), phi)
+        y .~ censored.(Normal.(a .+ x, 1.0), lod, 100.0)
     end
-    bound = counts(; x = [-0.5, 0.5]) | (; w = [0.1, 0.3], y = [1, 2])
-    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: a `NegativeBinomial2Fam` observation has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    bound = censored_y(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
+    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     # A conditioned declaration's density is a term of the likelihood alone:
     # with no site for it, the program would leave it out.
     simplex_given = @rkppl begin
