@@ -154,11 +154,23 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
         shape === nothing || return k <= length(shape) ? shape[k] : 1
     end
     _symbol_haskey(plan.columns, M) || _fail(label, "array $name axis " *
-        "`$fn($M, $k)` needs a bound matrix $M")
+        "`$fn($M, $k)` needs a bound matrix $M" * _computed_size_hint(plan, M))
     col = plan.columns[M::Symbol]
     col isa AbstractArray || _fail(label, "array $name axis " *
         "`$fn($M, $k)` needs an array, got $(summary(col))")
     return size(col, k)
+end
+
+# Why the model's own `M` has no size here, and what to do about it.
+function _computed_size_hint(plan::StructuralPlan, M::Symbol)
+    M in _defined_names(plan) || return ""
+    source = get(_absent_definition_sources(plan, plan.columns), M, nothing)
+    source === nothing || return ". The model computes $M from `$source`. This " *
+        "binding leaves `$source` absent, and its shape does not decide the size " *
+        "of $M. Supply `$source`"
+    return ". The model computes $M, and the shapes of what it reads do not " *
+        "decide its size, as with a mask, which selects by its values. Select " *
+        "with `findall(mask)`, or compute $M before binding and bind it as data"
 end
 
 _array_dim_size(plan::StructuralPlan, p::ArrayParameter, d; kwargs...) =
@@ -1254,7 +1266,11 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     end
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
-    rows = _OS.value_axes(meta(idx[k]))
+    index = meta(idx[k])
+    # A mask (`y[y .> 1]`) selects the entries where it is `true`: its own
+    # length is not the selection's, which only its values decide.
+    _OS.type_bound(index) <: AbstractArray{Bool} && return _OS.ValueInfo()
+    rows = _OS.value_axes(index)
     # A data-only definition gathers by one label or position per entry
     # (`sg = s[indexin(levels(g), g)]` in `tau[sg, 1]`): the gathered axis is
     # the definition's own axis, as in Julia, even where the structure does

@@ -923,6 +923,115 @@ end
     @test occursin("law argument of the absent response y has 2 rows", sprint(showerror, e))
 end
 
+# A declared array sized by a matrix computed from the absent observation
+# (todo 2026-12-22T01-09-43-733-001h2nx). The program reads `size(M, 2)`. A
+# design has no `M`, but the shapes of what `M` is computed from give its
+# width, so the design supplies that number, and everything that does not read
+# an entry of `M` evaluates on the fit's build.
+@testset "absent observations: a parameter sized by a matrix computed from them" begin
+    X = _ao_x(6)
+    Y = 0.4 .+ 0.9 .* X .+ 0.05 .* sin.(1:6)
+    model(M, declaration = quote be[axes(M, 2)] .~ Normal.(0, 1) end) = quote
+        $(M.args...)
+        a ~ Normal(0, 1); s ~ Exponential(1)
+        $(declaration.args...)
+        t ~ Normal(0, 2)
+        mu = a .+ M * be .+ t
+        y .~ Normal.(mu, s)
+    end
+    powers = quote M = [y y .^ 2] end
+    cases = (
+        "columns of y" => (model(powers), (; y = Y)),
+        "a mean of y times data" => (model(quote m = mean(y); M = hcat(m .* x, x) end),
+            (; x = X, y = Y)),
+        "a range over the width" => (model(powers, quote be[1:size(M, 2)] .~ Normal.(0, 1) end),
+            (; y = Y)),
+        "selected columns" => (model(quote Z = [y y .^ 2 y .^ 3]; M = Z[:, 2:3] end), (; y = Y)),
+        "a plate over the columns" => (quote
+            M = [y y .^ 2]
+            a ~ Normal(0, 1); s ~ Exponential(1)
+            @plate for j in axes(M, 2)
+                be[j] ~ Normal(0, 1)
+            end
+            t ~ Normal(0, 2)
+            mu = a .+ sum(M) .* sum(be) .+ t
+            y .~ Normal.(mu, s)
+        end, (; y = Y)),
+    )
+    for (label, (src, values)) in cases
+        @testset "$label" begin
+            data = Dict{Symbol,Any}(pairs(values))
+            fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            a, s, be, t = 0.3, 0.8, [0.7, -0.4], 1.1
+            u = unconstrain(built.layout, (; a, s, be, t))
+            prior = logpdf(Normal(0, 1), a) + logpdf(Exponential(1), s) +
+                sum(logpdf.(Normal(0, 1), be)) + logpdf(Normal(0, 2), t)
+            for rows in (1:6, 2:4)
+                d = bind_data(fit, Dict{Symbol,Any}(k => v[rows] for (k, v) in data if k !== :y))
+                @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈ prior rtol = 1e-12
+                got = _ao_eval(_ao_prepare(built, d, (:be, :t)), u)
+                @test got[1] ≈ be && got[2] ≈ t
+                @test _ao_eval(prepare_query(built, d, :log_jacobian), u) ≈ log(s) rtol = 1e-12
+                @test _ao_refused(() -> _ao_prepare(built, d, (:mu,)), :y)
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+            # The width stays a runtime input: the build serves other rows of `y`.
+            more = bind_data(fit, Dict{Symbol,Any}(k => vcat(v, v) for (k, v) in data))
+            @test _ao_eval(prepare_query(built, more, :prior), u) ≈ prior rtol = 1e-12
+        end
+    end
+end
+
+# A size the observation's rows or values decide has no value without it. The
+# stand-in for such a matrix has some size, and serving that number would pack
+# another parameter than the fit's.
+@testset "absent observations: a size only the observation decides" begin
+    Y = [0.5, 1.5, 0.5, 2.5]
+    design(def, axis) = begin
+        src = quote
+            $(def.args...)
+            s ~ Exponential(1)
+            be[axes(M, $axis)] .~ Normal.(0, 1)
+            y .~ Normal.(sum(M) .+ sum(be), s)
+        end
+        data = Dict{Symbol,Any}(:y => Y)
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+        prepare_query(build_kernel(fit), bind_data(fit, Dict{Symbol,Any}()), :prior)
+    end
+    @test _ao_refused(() -> design(quote M = [y y .^ 2] end, 1), :y)
+    # Positions only `y`'s values give.
+    @test _ao_refused(() -> design(quote
+        Z = [y y .^ 2]; M = Z[:, findall(vec(sum(Z; dims = 1)) .> 6)]
+    end, 2), :y)
+    # One column per distinct value.
+    @test _ao_refused(() -> design(quote
+        M = reduce(hcat, [Float64.(y .== l) for l in unique(y)])
+    end, 2), :y)
+end
+
+# One build of a model whose parameter has the observation's length serves
+# other data sizes: the length is a runtime input.
+@testset "absent observations: a parameter of the observation's length" begin
+    src = quote
+        n = length(y)
+        s ~ Exponential(1)
+        u[1:n] .~ Normal.(0, 1)
+        y .~ Normal.(u .+ x, s)
+    end
+    bound(n) = (; x = _ao_x(n), y = sin.(_ao_x(n)))
+    data(n) = Dict{Symbol,Any}(pairs(bound(n)))
+    fit = bind_data(lower_rkppl(src, data(6); conditioned = (:y,), mod = @__MODULE__), data(6))
+    built = build_kernel(fit)
+    for n in (6, 3, 12)
+        d = bind_data(fit, data(n))
+        u = fill(0.1, n + 1)
+        @test _ao_eval(prepare_query(built, d, :prior), u) ≈
+            logpdf(Exponential(1), exp(0.1)) + n * logpdf(Normal(0, 1), 0.1) rtol = 1e-12
+    end
+end
+
 @testset "absent observations: what stays refused" begin
     X = _ao_x(6)
     data = Dict{Symbol,Any}(:x => X, :x_fit => X, :y => X)

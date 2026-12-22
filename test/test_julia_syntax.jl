@@ -816,6 +816,27 @@ end
     end
 end
 
+# A mask's length is not its selection's: Julia's `y[y .> 1]` holds the entries
+# where it is `true`. A parameter sized by one had the mask's length.
+@testset "a parameter is not sized by a mask's own length" begin
+    data = Dict{Symbol,Any}(:x => [0.1, 0.2, 0.3, 0.4], :w => [0.5, 1.5, 0.5, 2.5],
+        :y => [0.0, 1.0, 2.0, 3.0])
+    bound(selection) = bind_data(lower_rkppl(quote
+        kept = $selection
+        b[axes(kept, 1)] .~ Normal.(0, 1)
+        y .~ Normal.(x .+ sum(b) .+ sum(kept), 1)
+    end, data; conditioned = (:y,), mod = @__MODULE__), data)
+    message = try
+        bound(:(w[w .> 1]))
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("mask", message) && occursin("findall", message)
+    @test ReactiveKernelsPPL.assign_layout(bound(:(w[findall(w .> 1)]))).total ==
+        length(data[:w][data[:w] .> 1])
+end
+
 @testset "ranges, matrix slices and loop bounds in a law" begin
     refusal(ast) = try
         bind_data(lower_rkppl(ast, DATA; conditioned = (:y,), mod = @__MODULE__), DATA)

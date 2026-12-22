@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.128
+
+A prediction design may omit an observation that a design matrix is computed
+from. With `M = [y y .^ 2]`, or `m = mean(y)` and `M = hcat(m .* x, x)`, and
+`b[axes(M, 2)] .~ Normal.(0, 1)`, a binding without `y` generated another
+program, and every query of it on the fit's build was refused, `:prior`
+included. Such a binding now supplies the width of `M`, which the shapes of
+its operands decide. What reads an entry of `M`, or a size that the rows or
+values of `y` decide, is still refused, naming `y`.
+
+A parameter sized by a masked selection, `b[axes(kept, 1)]` with
+`kept = w[w .> 1]`, had one entry per entry of the mask, not of the selection.
+Binding now refuses it and says to select with `findall(w .> 1)`, whose count
+it knows.
+
 ## 0.2.127
 
 A model with several observed tables generates one program whether or not the
