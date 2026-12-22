@@ -88,7 +88,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   weighted by the density the lowering records for it; the observations
   read its trajectory, which ReactiveKernels translates as a FlatPPL
   `scan`. A scan whose blocks pack on their own scales (a positive seed) is
-  still refused.
+  a vector of its blocks' sets, one per element
+  (`cartprod(interval(0.0, inf), reals, …)`); while ReactiveKernels does not
+  translate a seed density's support check, it is refused for that.
   An observation under a law from a caller's constructor is its own density
   term, the one the lowering states for it, weighting a point mass at zero
   (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;

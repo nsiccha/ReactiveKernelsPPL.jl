@@ -678,10 +678,14 @@ end
 # layout holds its value.
 function _flatppl_site_domain(layout, name, window = nothing)
     e = _flatppl_layout_entry(layout, name)
-    # A recurrence's blocks with their own transforms (a positive seed) are
-    # values of several sets.
-    e.kind === :scan && !isempty(e.scan_blocks) &&
-        _no_draw(name, "a recurrence whose blocks have their own transforms")
+    # A recurrence whose blocks have their own transforms (a positive seed)
+    # is a vector whose elements are in their blocks' sets, in packed order:
+    # a positional product of scalar sets (FlatPPL spec §03). The product of
+    # the blocks' vector sets, which the spec also allows, has no membership
+    # test in the pinned compiler.
+    e.kind === :scan && !isempty(e.scan_blocks) && return "cartprod(" * join(
+        (_flatppl_element_set(name, b, b.lo, b.hi) for b in e.scan_blocks
+            for _ in 1:b.size), ", ") * ")"
     # FlatPPL's sets of n-vectors: a simplex and an ordered vector.
     e.kind === :vector && e.transform === :simplex && window === nothing &&
         return "stdsimplex($(_vector_constrained_size(e)))"
@@ -689,18 +693,23 @@ function _flatppl_site_domain(layout, name, window = nothing)
         return "ordered($(_vector_constrained_size(e)))"
     named(x, w) = w isa Symbol ? w : x
     lo, hi = window === nothing ? (e.lo, e.hi) : (named(e.lo, window[1]), named(e.hi, window[2]))
-    base = e.transform === :identity ? "reals" :
-        e.transform === :exp ? "interval(0.0, inf)" :
-        e.transform === :floored && e.lo isa Real ? "interval($(_flatppl_number(e.lo)), inf)" :
-        e.transform === :logistic ? "interval(0.0, 1.0)" :
-        e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
-                _flatppl_domain_bound(hi) !== nothing ?
-            "interval($(_flatppl_domain_bound(lo)), $(_flatppl_domain_bound(hi)))" :
-        _no_draw(name, "the support of a `$(e.transform)` coordinate block")
+    base = _flatppl_element_set(name, e, lo, hi)
     dims = _flatppl_site_dims(layout, name)
     isempty(dims) && return base
     return length(dims) == 1 ? "cartpow($base, $(only(dims)))" :
         "cartpow($base, [$(join(dims, ", "))])"
+end
+
+# The set of one element of a coordinate block, from its transform.
+function _flatppl_element_set(name, e, lo, hi)
+    e.transform === :identity && return "reals"
+    e.transform === :exp && return "interval(0.0, inf)"
+    e.transform === :floored && e.lo isa Real && return "interval($(_flatppl_number(e.lo)), inf)"
+    e.transform === :logistic && return "interval(0.0, 1.0)"
+    e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
+        _flatppl_domain_bound(hi) !== nothing &&
+        return "interval($(_flatppl_domain_bound(lo)), $(_flatppl_domain_bound(hi)))"
+    _no_draw(name, "the support of a `$(e.transform)` coordinate block")
 end
 
 # A coordinate block's bound: a number, or the external holding a datum.

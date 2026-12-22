@@ -788,8 +788,9 @@ end
 end
 
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
-    # A recurrence whose seed packs on its own scale is a value of no one
-    # FlatPPL set yet.
+    # A recurrence whose seed packs on its own scale is a vector of its
+    # blocks' sets, one per element. The seed's density checks its support,
+    # a branch ReactiveKernels does not translate yet.
     walk = @rkppl begin
         phi ~ Normal(0, 0.5)
         @scan begin
@@ -802,7 +803,10 @@ end
         y .~ Normal.(h, 0.3)
     end
     bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
-    @test_throws "a recurrence whose blocks have their own transforms" flatppl_model(build_kernel(bound), bound)
+    built = build_kernel(bound)
+    @test ReactiveKernelsPPL._flatppl_site_domain(built.layout, :_ppl_scan_z_h) ==
+        "cartprod(interval(0.0, inf), reals, reals)"
+    @test_throws r"`_ppl_scan_z_h`: a density ReactiveKernels does not translate yet \(.*lazy branch\)" flatppl_model(built, bound)
     # A response without a draw (a law in neither table) is its own density
     # term, beside the drawn responses; while ReactiveKernels does not
     # translate it, that response is refused with ReactiveKernels' reason and
