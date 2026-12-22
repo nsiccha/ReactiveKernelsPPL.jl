@@ -886,11 +886,7 @@ end
 # rejects the proposal, and every other caller sees the error (decision
 # `1xy7nz7`). A finite matrix that is asymmetric, or a finite factor that is
 # not lower triangular, is a model error and throws `ArgumentError`.
-# ReactiveKernels 0.2.4 adds `FactorizationFailure`. On the 0.1 line, which
-# this package still supports, such a matrix stays an `ArgumentError`, as
-# before, and the sampler targets keep raising it.
-const _FactorizationFailure = isdefined(ReactiveKernels, :FactorizationFailure) ?
-    ReactiveKernels.FactorizationFailure : ArgumentError
+using ReactiveKernels: FactorizationFailure
 
 # Σ log F[i, i] of a K×K lower-triangular Cholesky factor, checking finite
 # entries, the positive diagonal and the zero upper triangle. Each entry is
@@ -904,11 +900,11 @@ const _FactorizationFailure = isdefined(ReactiveKernels, :FactorizationFailure) 
         for j in 1:k
             f = F[i, j]
             ReactiveKernels._runtime_check(isfinite(f),
-                _FactorizationFailure(
+                FactorizationFailure(
                     "MvNormalCholesky or MvTDistCholesky factor has a non-finite entry"))
             if j == i
                 ReactiveKernels._runtime_check(f > 0,
-                    _FactorizationFailure(
+                    FactorizationFailure(
                         "MvNormalCholesky or MvTDistCholesky factor has a nonpositive diagonal entry"))
                 logdet += log(f)
             end
@@ -934,14 +930,14 @@ end
         for j in 1:k
             if j == i
                 ReactiveKernels._runtime_check(isfinite(Sigma[i, i]),
-                    _FactorizationFailure(
+                    FactorizationFailure(
                         "MvNormal covariance or MvTDist scale matrix has a non-finite entry"))
             end
             if j < i
                 lower = Sigma[i, j]
                 upper = Sigma[j, i]
                 ReactiveKernels._runtime_check(isfinite(lower) & isfinite(upper),
-                    _FactorizationFailure(
+                    FactorizationFailure(
                         "MvNormal covariance or MvTDist scale matrix has a non-finite entry"))
                 ReactiveKernels._runtime_check(abs(lower - upper) <= 1e-8,
                     ArgumentError("MvNormal covariance or MvTDist scale matrix is not symmetric"))
@@ -953,13 +949,13 @@ end
 
 @traceable function _covariance_cholesky(Sigma, k)
     _check_covariance(Sigma, k)
-    return ReactiveKernels._cholesky_lower(Sigma, _FactorizationFailure(
+    return ReactiveKernels._cholesky_lower(Sigma, FactorizationFailure(
         "MvNormal covariance or MvTDist scale matrix is not positive definite"))
 end
 
 function _covariance_cholesky!(F::Matrix{Float64}, Sigma::AbstractMatrix{Float64}, k)
     _check_covariance(Sigma, k)
-    return ReactiveKernels._cholesky_lower!(F, Sigma, _FactorizationFailure(
+    return ReactiveKernels._cholesky_lower!(F, Sigma, FactorizationFailure(
         "MvNormal covariance or MvTDist scale matrix is not positive definite"))
 end
 

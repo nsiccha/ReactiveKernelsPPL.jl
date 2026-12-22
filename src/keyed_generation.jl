@@ -63,9 +63,9 @@ end
     for i in 1:k
         for j in 1:k
             f = F[i, j]
-            isfinite(f) || throw(_FactorizationFailure(
+            isfinite(f) || throw(FactorizationFailure(
                 "MvNormalCholesky or MvTDistCholesky factor has a non-finite entry"))
-            j == i && !(f > 0) && throw(_FactorizationFailure(
+            j == i && !(f > 0) && throw(FactorizationFailure(
                 "MvNormalCholesky or MvTDistCholesky factor has a nonpositive diagonal entry"))
             j > i && f != 0 && throw(ArgumentError(
                 "MvNormalCholesky or MvTDistCholesky factor is not lower triangular"))
@@ -139,7 +139,7 @@ end
     fresh = order[m+1:k]
     scale = factor * transpose(factor)
     L = ReactiveKernels._cholesky_lower([scale[order[a], order[b]] for a in 1:k, b in 1:k],
-        _FactorizationFailure("MvNormalCholesky or MvTDistCholesky rows' scale matrix is not positive definite"))
+        FactorizationFailure("MvNormalCholesky or MvTDistCholesky rows' scale matrix is not positive definite"))
     leading = L[1:m, 1:m]
     shift = L[m+1:k, 1:m]
     residual = L[m+1:k, m+1:k]

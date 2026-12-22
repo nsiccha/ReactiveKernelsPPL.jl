@@ -134,15 +134,32 @@ end
     # Its Normal and Exponential kernels guard their value (`s > 0 ? ... : -Inf`),
     # which ReactiveKernels translates from 0.2.240.
     m = @rkppl begin
+        b[1:2] .~ Normal.(0, 1)
+        s ~ Exponential(1.0)
+        y .~ Normal.(b[1] .+ b[2] .* x, s)
+    end
+    bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
+    out = RK.flatppl_source(build_kernel(bound), bound)
+    @test occursin("point.unconstrained", out.code)
+    @test occursin("bound.", out.code)
+    # Coefficients declared one by one share a prior plate over their tuple
+    # `(a, b)`, which is ReactiveKernels' to translate. The likelihood does
+    # not read that plate.
+    m = @rkppl begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
         s ~ Exponential(1.0)
         y .~ Normal.(a .+ b .* x, s)
     end
     bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
-    out = RK.flatppl_source(build_kernel(bound), bound)
-    @test occursin("point.unconstrained", out.code)
-    @test occursin("bound.", out.code)
+    built = build_kernel(bound)
+    @test occursin("bound.", RK.flatppl_source(built, bound; want = :likelihood).code)
+    err = try
+        RK.flatppl_source(built, bound); nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err === nothing || occursin("plate argument", err)
 end
 
 @testset "write_flatppl: a complete bundle or none" begin

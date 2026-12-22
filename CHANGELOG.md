@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.135
+## 0.2.136
 
 FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
 
@@ -172,9 +172,12 @@ Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
 0.1.44, and pins both at ReactiveKernels 0.2.240's commit. A `@scan` inside
 a plate needs 0.2.229, a positive scan seed 0.2.230, a mixture weight
 written as `logistic.(...)` 0.2.232, and the packed density of a model with
-Normal, LogNormal or Exponential terms (`flatppl_source`) 0.2.240.
+Normal, LogNormal or Exponential terms (`flatppl_source`) 0.2.240. Two or
+more coefficients declared one by one (`a ~ Normal(0, 1); b ~ Normal(0, 1)`)
+still stop there; declared as one array (`b[1:2] .~ Normal.(0, 1)`) they are
+written.
 
-## 0.2.134
+## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed
 from that point is NaN or negative infinity, or zero where the argument must
@@ -194,6 +197,19 @@ the same trials: the `jax_source` density returns `-inf`, a `cpp_source`
 entry returns status 12, and the JavaScript density throws an error named
 `DistributionParameterFailure`. Requires ReactiveKernels 0.2.200 and
 ReactiveKernelsDistributionKernels 0.1.40.
+
+## 0.2.134
+
+`VonMises` responses, exact and circular, evaluate at any concentration. Their
+density used the unscaled Bessel function, which overflows above a
+concentration of about 700, so the value and the gradient stopped there with an
+`AmosException`. `cpp_source` now translates that density. It refused every
+model with a `VonMises` response.
+
+`jax_source` works for a marginalized integer array that observations share
+through an index and that no parameter reaches, such as `z[1:G] .~
+Bernoulli(0.3)` with `y .~ Normal.(z[g], 1.0)`. `prepare_data` stopped with a
+Python `NameError`.
 
 ## 0.2.133
 

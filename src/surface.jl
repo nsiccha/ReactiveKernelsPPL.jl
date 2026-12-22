@@ -14286,14 +14286,9 @@ function _lower_response(lhs, rhs, range, ctx, predictors, pred_idx, coefuse;
     lowered = _lower_response_base(lhs, call, ctx)
     family, lik_link, pred_link, loc, scale_raw, trials, nu_raw, zi_raw, interval_raw = lowered
     extra_args = Iterators.drop(lowered, 9)
-    # Prob-space families retain a sampled scalar or a fixed value
-    # predictor. Every other family
-    # routes through `_lower_location`, which admits a value location
-    # here (a scalar parameter or data column under the written link).
-    pname = family === BinomialProbFam ?
-        _lower_prob_location(lhs, loc, ctx, predictors, pred_idx,
-            family === BinomialProbFam ? "Binomial" : "ZeroInflatedBinomial") :
-        family in (BetaShapeFam, GammaValueFam, WeibullValueFam) ?
+    # A location is a value too (a scalar parameter or data column under the
+    # written link).
+    pname = family in (BetaShapeFam, GammaValueFam, WeibullValueFam) ?
         _lower_argument_predictor!(lhs, loc, ctx, predictors, pred_idx,
             coefuse, Symbol(lhs, "_value")) :
         _lower_location(lhs, loc, pred_link, ctx, predictors, pred_idx,
@@ -16141,21 +16136,6 @@ function _reject_legacy_inverse_link(lhs, arg)
     replacement === nothing && return nothing
     inverse, reason = replacement
     _sfail("response $lhs: $reason; use `$inverse.(eta)`")
-end
-
-# Prob-space Binomial-family location: a sampled name or a fixed value
-# predictor. A fully fixed likelihood contributes density without coordinates.
-function _lower_prob_location(lhs, loc, ctx, predictors, pred_idx,
-        what::String = "Binomial")
-    loc isa Symbol && loc in ctx.prior_names && return loc
-    if loc isa Real
-        isfinite(loc) && 0 <= loc <= 1 || _sfail(
-            "response $lhs: $what literal probability must lie in [0, 1]")
-        return _value_location!(lhs, loc, IdentityLink, ctx, predictors, pred_idx)
-    end
-    return _sfail("response $lhs: prob-space $what probability takes a " *
-                  "Beta parameter name (`theta ~ Beta(...)` in the model), " *
-                  "got $(repr(loc))")
 end
 
 # Distribution arguments are values. Named affine predictors retain their
@@ -18738,22 +18718,9 @@ end
 # `_COEF_SHAPES`.
 function _coefficient_matrix_prior(name, rhs, pname, K,
         hyper_names::Set{Symbol})
-    rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
-        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) &&
-        rhs.args[2] isa Expr && rhs.args[2].head === :tuple || _sfail(
-            "coefficient $name of predictor $pname needs a broadcast " *
-            "prior (one of $_COEF_FAMILY_MSG, dotted), got $(repr(rhs))")
-    head = rhs.args[1]
-    fam = _COEF_FAMILIES[head::Symbol]
-    args = rhs.args[2].args
-    if fam === :flat
-        isempty(args) || _sfail("coefficient $name of predictor $pname: " *
-                                "`Flat.()` takes no arguments")
-        return :flat, fill(0.0, K), fill(1.0, K), fill(NaN, K)
-    end
-    want, lipos, spos, npos = _COEF_SHAPES[fam]
-    length(args) == want || _sfail("coefficient $name of predictor $pname " *
-                                   "needs `$head` with $want arguments")
+    head, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = true)
+    fam === :flat && return :flat, fill(0.0, K), fill(1.0, K), fill(NaN, K)
+    _, lipos, spos, npos = _COEF_SHAPES[fam]
     vecs = [_matrix_prior_arg(name, a, pname, K, "arg$i", hyper_names)
         for (i, a) in enumerate(args)]
     npos == 0 || all(v -> v isa Real, vecs[npos]) || _sfail(
@@ -18813,22 +18780,9 @@ end
 # (per-level priors are not in slice 1), positions from `_COEF_SHAPES`.
 function _coefficient_broadcast_prior(name, rhs, pname, col,
         hyper_names::Set{Symbol})
-    rhs isa Expr && rhs.head === :. && length(rhs.args) == 2 &&
-        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) &&
-        rhs.args[2] isa Expr && rhs.args[2].head === :tuple || _sfail(
-            "coefficient $name of predictor $pname needs a broadcast " *
-            "prior (one of $_COEF_FAMILY_MSG, dotted), got $(repr(rhs))")
-    head = rhs.args[1]
-    fam = _COEF_FAMILIES[head::Symbol]
-    args = rhs.args[2].args
-    if fam === :flat
-        isempty(args) || _sfail("coefficient $name of predictor $pname: " *
-                                "`Flat.()` takes no arguments")
-        return :flat, 0.0, 1.0, NaN
-    end
-    want, lipos, spos, npos = _COEF_SHAPES[fam]
-    length(args) == want || _sfail("coefficient $name of predictor $pname " *
-                                   "needs `$head` with $want arguments")
+    head, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = true)
+    fam === :flat && return :flat, 0.0, 1.0, NaN
+    _, lipos, spos, npos = _COEF_SHAPES[fam]
     # Location/scale take literals or shared-hyperparameter names (the
     # centered shape: `c[levels(g)] .~ Normal.(mu_alpha, sigma_alpha)`);
     # nu stays a literal, and per-level vectors stay out of slice 1.
@@ -18882,8 +18836,7 @@ const _COEF_FAMILIES = Dict{Symbol,Symbol}(
     :Laplace => :laplace, :Logistic => :logistic, :Flat => :flat,
     :Uniform => :uniform,
 )
-const _COEF_FAMILY_MSG =
-    "Normal, StudentT, Cauchy, Laplace, Logistic, Flat, Uniform"
+const _COEF_FAMILY_MSG = join(sort!(collect(keys(_COEF_FAMILIES))), ", ")
 
 # Coefficient-prior arg shapes → (arity, location index, scale index, nu
 # index or 0). One row per family, shared by the scalar, broadcast, and
@@ -18894,6 +18847,25 @@ const _COEF_SHAPES = Dict{Symbol,NTuple{4,Int}}(
     :student_t => (3, 2, 3, 1), :uniform => (2, 1, 2, 0),
 )
 
+# The head, family and arguments of a coefficient prior, `Normal(0, 1)` or,
+# `dotted`, `Normal.(0, 1)`, with the number of arguments its family takes.
+function _coefficient_prior_call(name, rhs, pname; dotted::Bool)
+    where_ = "coefficient $name of predictor $pname"
+    head = rhs isa Expr && rhs.head === (dotted ? :. : :call) && !isempty(rhs.args) ?
+        rhs.args[1] : nothing
+    head isa Symbol && _symbol_haskey(_COEF_FAMILIES, head) &&
+        (!dotted || length(rhs.args) == 2 && Meta.isexpr(rhs.args[2], :tuple)) ||
+        _sfail("$where_ needs a $(dotted ? "broadcast" : "scalar") prior (one of " *
+            "$_COEF_FAMILY_MSG$(dotted ? ", dotted" : "")), got $(repr(rhs))")
+    fam = _COEF_FAMILIES[head]
+    args = dotted ? rhs.args[2].args : _plain_args(rhs, "coefficient prior")
+    want = fam === :flat ? 0 : first(_COEF_SHAPES[fam])
+    length(args) == want || _sfail(fam === :flat ?
+        "$where_: `$head$(dotted ? "." : "")()` takes no arguments" :
+        "$where_ needs `$head` with $want arguments")
+    return head, fam, args
+end
+
 # Scalar coefficient prior → (family, location, scale, nu): location and
 # scale are literals or names (parameters, assignments, hoisted argument
 # expressions — the contract resolves their roles); `nu` and `Uniform`
@@ -18901,21 +18873,9 @@ const _COEF_SHAPES = Dict{Symbol,NTuple{4,Int}}(
 # an ordinary parameter). `nu` is `NaN` unless StudentT; `:flat` carries
 # conventional `(0.0, 1.0, NaN)`, ignored downstream.
 function _coefficient_prior(name, rhs, pname, addr)
-    rhs isa Expr && rhs.head === :call && !isempty(rhs.args) &&
-        rhs.args[1] isa Symbol && _symbol_haskey(_COEF_FAMILIES, rhs.args[1]) ||
-        _sfail("coefficient $name of predictor $pname needs a " *
-               "scalar prior (one of $_COEF_FAMILY_MSG), got $(repr(rhs))")
-    head = rhs.args[1]
-    fam = _COEF_FAMILIES[head::Symbol]
-    args = _plain_args(rhs, "coefficient prior")
-    if fam === :flat
-        isempty(args) || _sfail("coefficient $name of predictor $pname: " *
-                                "`Flat()` takes no arguments")
-        return :flat, 0.0, 1.0, NaN
-    end
-    want, lipos, spos, npos = _COEF_SHAPES[fam]
-    length(args) == want || _sfail("coefficient $name of predictor $pname " *
-                                   "needs `$head` with $want arguments")
+    _, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = false)
+    fam === :flat && return :flat, 0.0, 1.0, NaN
+    _, lipos, spos, npos = _COEF_SHAPES[fam]
     vals = Any[_coefficient_arg(name, a, pname) for a in args]
     return fam, vals[lipos], vals[spos], npos == 0 ? NaN : vals[npos]
 end
