@@ -279,6 +279,7 @@ include("tuning_lifecycle_replay.jl")
 include("tuning_parallel.jl")
 include("worker_resume_replay.jl")
 include("generated_tuning_replay.jl")
+include("target_types.jl")
 
 @testset "Fresh-process checkpoint continuation" begin
     mktempdir() do directory

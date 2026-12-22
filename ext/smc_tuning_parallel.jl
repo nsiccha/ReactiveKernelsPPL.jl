@@ -40,21 +40,20 @@ function _finish_grid_slot(cp, i, learned)
         phase=pending === nothing ? :complete : :grid))
 end
 
-function _tune_independent_grid(cp, source, target, options, tuning_progress,
+function _tune_independent_grid(cp, bridge::BridgeTarget, options, tuning_progress,
         callback, checkpoint_dir, observing)
     if isempty(cp.pilots)
         cp = merge(cp, (; pilots=NamedTuple[(; seed=rand(cp.rng, UInt64),
             warmup=nothing, kernel=nothing, work=nothing) for _ in cp.config.temperatures]))
     end
     if observing
-        cp = _capture_tuning(cp, source, target)
+        cp = _capture_tuning(cp, bridge)
         _write_tuning_checkpoint(checkpoint_dir, cp)
     end
     pending = findall(p -> p.kernel === nothing, cp.pilots)
     workers = min(options.nthreads, Threads.nthreads(), length(pending))
     # Construct factories serially too: the factory need not support concurrent
     # calls, while each resulting evaluator must be exclusively owned.
-    bridge = BridgeTarget(source, target, first(cp.config.temperatures), _dimension(target))
     targets = [_worker_target(bridge) for _ in 1:workers]
     jobs = Channel{Int}(length(pending))
     foreach(i -> put!(jobs, i), pending)
@@ -73,8 +72,7 @@ function _tune_independent_grid(cp, source, target, options, tuning_progress,
                         seed=p.seed, warmup=p.warmup))
                 end
                 beta = local_cp.config.temperatures[i]
-                t = targets[worker]
-                bridge_i = BridgeTarget(t.source, t.target, beta, t.dimension)
+                bridge_i = _at(targets[worker], beta)
                 label = "Grid pilot $i/$(length(local_cp.config.temperatures)) (temperature=$beta)"
                 stopped = Ref(false)
                 result = with_progress(tuning_progress; description=label, transient=true) do pilot_progress
@@ -94,7 +92,7 @@ function _tune_independent_grid(cp, source, target, options, tuning_progress,
                                 evaluations=payload.total_evaluation_counter)
                             _record_tuning(cp, event)
                             if checkpoint_dir !== nothing
-                                _write_tuning_checkpoint(checkpoint_dir, _capture_tuning(cp, source, target))
+                                _write_tuning_checkpoint(checkpoint_dir, _capture_tuning(cp, bridge))
                             end
                             update_progress!(tuning_progress; phase=label, boundary,
                                 window=event.window, evaluations=event.evaluations,
@@ -122,7 +120,7 @@ function _tune_independent_grid(cp, source, target, options, tuning_progress,
                         evaluations=learned.work.evaluations)
                     _record_tuning(cp, event)
                     if checkpoint_dir !== nothing
-                        _write_tuning_checkpoint(checkpoint_dir, _capture_tuning(cp, source, target))
+                        _write_tuning_checkpoint(checkpoint_dir, _capture_tuning(cp, bridge))
                     end
                     update_progress!(tuning_progress; completed_knots=length(cp.kernels),
                         phase=label, boundary=:pilot)
@@ -153,10 +151,10 @@ function _tune_independent_grid(cp, source, target, options, tuning_progress,
     end
     if cp.phase === :complete
         update_progress!(tuning_progress; result=:ready)
-        return _tuning_schedule(cp, source)
+        return _tuning_schedule(cp, bridge.source)
     end
     event = stop_event[] === nothing ? _tuning_event(cp, :pending) : stop_event[]
-    snapshot = _capture_tuning(cp, source, target)
+    snapshot = _capture_tuning(cp, bridge)
     _write_tuning_checkpoint(checkpoint_dir, snapshot)
     update_progress!(tuning_progress; result=:partial)
     return SMCTuningPartial(snapshot, event)
