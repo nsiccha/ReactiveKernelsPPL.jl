@@ -3569,6 +3569,81 @@ end
 _concrete_guarded_argument(ex) = Expr(:call,
     GlobalRef(@__MODULE__, :_concrete_guarded_numeric_storage), ex)
 
+# The bound arrays that hold observations or are read beside them: every
+# array column except model-level values and mi()-managed columns.
+function _observation_columns(plan::StructuralPlan)
+    modelvals, managed = _axis_exempt_columns(plan)
+    return Set{Symbol}(k for (k, v) in plan.columns
+        if k ∉ modelvals && k ∉ managed && v isa AbstractArray)
+end
+
+# A design matrix lines up with the observations along its rows.
+_observation_column_axes(plan::StructuralPlan, designs, c::Symbol) =
+    c in designs ? (axes(plan.columns[c], 1),) : axes(plan.columns[c])
+
+# The broadcast axes of one observation statement, whose per-observation
+# columns are `rd`: a caller that asks about one statement need not derive
+# those of every other table (`_observation_axes`).
+function _response_domain(plan::StructuralPlan, r::LikelihoodSpec, rd, perobs, designs)::Tuple
+    colaxes(c) = _observation_column_axes(plan, designs, c)
+    responseaxes = r.range isa Expr ? axes(_selected_response_column(plan, r)) :
+        (_joint_matrix_outcomes(r) && plan.columns[r.response] isa AbstractMatrix) ?
+            (axes(plan.columns[r.response], 1),) : colaxes(r.response)
+    # `eachrow(E)` supplies one threshold-effect vector per response
+    # cell. Its stage axis belongs to the ordinal law, not the broadcast
+    # domain. Keep that role local to this reader of the ordinary matrix.
+    axesread(c) = (c === r.threshold_effects ||
+            (_joint_matrix_means(r) && c === r.predictor &&
+             plan.columns[c] isa AbstractMatrix)) ?
+        (axes(plan.columns[c], 1),) : colaxes(c)
+    operandaxes(c) = r.range isa Expr && r.response in plan.indexed_observations ?
+        _indexed_operand_axes(plan, r, c, c in designs || c === r.threshold_effects) : axesread(c)
+    valuesread = r.range isa Expr ? _response_reads(plan, _with(r; range=nothing), perobs) : rd
+    if r.response in plan.indexed_observations
+        domain = responseaxes
+        n = prod(length, domain::Tuple; init = 1)
+        if n == 0
+            # An empty authored loop never indexes its other operands.
+            return domain
+        end
+        for c in rd
+            c === r.response && continue
+            operandaxes(c) == domain && continue
+            m = prod(length, operandaxes(c)::Tuple; init = 1)
+            m < n && _fail(c, "indexed column length $m ≠ the $n " *
+                "rows of $(r.response); explicit `@plate` indexing " *
+                "does not stretch singleton operands")
+            _fail(c, "explicit `@plate` indexing with different " *
+                "operand axes is not built yet: $c has $(colaxes(c)), " *
+                "$(r.response) has $domain")
+        end
+    end
+    domain = responseaxes
+    for c in sort!(collect(setdiff(rd, (r.response,))))
+        c in valuesread || continue # a range source contributes indices, not broadcast values
+        domain = try
+            Base.Broadcast.broadcast_shape(domain, operandaxes(c))
+        catch e
+            e isa DimensionMismatch || rethrow()
+            if length(colaxes(c)) == length(domain) == 1
+                _fail(c, "column length $(length(plan.columns[c])) ≠ " *
+                    "the $(length(only(domain))) rows of $(r.response), " *
+                    "which an observation statement reads beside it " *
+                    "(one observation axis): " * sprint(showerror, e))
+            end
+            y = r.response
+            hint = plan.columns[c] isa AbstractVector && plan.columns[y] isa AbstractMatrix ?
+                ". For one value per column of $y, supply a vector of length " *
+                "`size($y, 2)` and use the row `$c'`" : ""
+            _fail(c, "RKPPL reads data column $c beside response $y " *
+                "one entry per observation, along $y's axes, and $c's shape " *
+                "$(size(plan.columns[c])) does not broadcast with $y's " *
+                "$(size(plan.columns[y])) (" * sprint(showerror, e) * ")" * hint)
+        end
+    end
+    return domain
+end
+
 """Broadcast domains of bound observation statements: `(; rows, total,
 domains)`, where `domains` maps response labels to Julia broadcast axes.
 Singleton operands do not join independent domains. Structured constructors
@@ -3576,77 +3651,16 @@ retain their existing row-domain validation.
 Several domains beside slots outside `_MULTI_AXIS_SLOTS` are not built yet."""
 function _observation_axes(plan::StructuralPlan)
     _uses_structured_observation_axes(plan) && return _structured_observation_axes(plan)
-    modelvals, managed = _axis_exempt_columns(plan)
-    perobs = Set{Symbol}(k for (k, v) in plan.columns
-        if k ∉ modelvals && k ∉ managed &&
-            v isa AbstractArray)
+    perobs = _observation_columns(plan)
     resps = [r.response for r in plan.responses]
     all(in(perobs), resps) || return nothing
     isempty(resps) && return nothing
     reads = [_response_reads(plan, r, perobs) for r in plan.responses]
     designs = _observation_design_columns(plan)
-    colaxes = Dict{Symbol,Tuple}(c => c in designs ? (axes(plan.columns[c], 1),) :
-        axes(plan.columns[c]) for c in perobs)
-    domains = Dict{Symbol,Tuple}()
-    for (r, rd) in zip(plan.responses, reads)
-        responseaxes = r.range isa Expr ? axes(_selected_response_column(plan, r)) :
-            (_joint_matrix_outcomes(r) && plan.columns[r.response] isa AbstractMatrix) ?
-                (axes(plan.columns[r.response], 1),) : colaxes[r.response]
-        # `eachrow(E)` supplies one threshold-effect vector per response
-        # cell. Its stage axis belongs to the ordinal law, not the broadcast
-        # domain. Keep that role local to this reader of the ordinary matrix.
-        axesread(c) = (c === r.threshold_effects ||
-                (_joint_matrix_means(r) && c === r.predictor &&
-                 plan.columns[c] isa AbstractMatrix)) ?
-            (axes(plan.columns[c], 1),) : colaxes[c]
-        operandaxes(c) = r.range isa Expr && r.response in plan.indexed_observations ?
-            _indexed_operand_axes(plan, r, c, c in designs || c === r.threshold_effects) : axesread(c)
-        valuesread = r.range isa Expr ? _response_reads(plan, _with(r; range=nothing), perobs) : rd
-        if r.response in plan.indexed_observations
-            domain = responseaxes
-            n = prod(length, domain::Tuple; init = 1)
-            if n == 0
-                # An empty authored loop never indexes its other operands.
-                domains[r.label] = domain
-                continue
-            end
-            for c in rd
-                c === r.response && continue
-                operandaxes(c) == domain && continue
-                m = prod(length, operandaxes(c)::Tuple; init = 1)
-                m < n && _fail(c, "indexed column length $m ≠ the $n " *
-                    "rows of $(r.response); explicit `@plate` indexing " *
-                    "does not stretch singleton operands")
-                _fail(c, "explicit `@plate` indexing with different " *
-                    "operand axes is not built yet: $c has $(colaxes[c]), " *
-                    "$(r.response) has $domain")
-            end
-        end
-        domain = responseaxes
-        for c in sort!(collect(setdiff(rd, (r.response,))))
-            c in valuesread || continue # a range source contributes indices, not broadcast values
-            domain = try
-                Base.Broadcast.broadcast_shape(domain, operandaxes(c))
-            catch e
-                e isa DimensionMismatch || rethrow()
-                if length(colaxes[c]) == length(domain) == 1
-                    _fail(c, "column length $(length(plan.columns[c])) ≠ " *
-                        "the $(length(only(domain))) rows of $(r.response), " *
-                        "which an observation statement reads beside it " *
-                        "(one observation axis): " * sprint(showerror, e))
-                end
-                y = r.response
-                hint = plan.columns[c] isa AbstractVector && plan.columns[y] isa AbstractMatrix ?
-                    ". For one value per column of $y, supply a vector of length " *
-                    "`size($y, 2)` and use the row `$c'`" : ""
-                _fail(c, "RKPPL reads data column $c beside response $y " *
-                    "one entry per observation, along $y's axes, and $c's shape " *
-                    "$(size(plan.columns[c])) does not broadcast with $y's " *
-                    "$(size(plan.columns[y])) (" * sprint(showerror, e) * ")" * hint)
-            end
-        end
-        domains[r.label] = domain
-    end
+    colaxes = Dict{Symbol,Tuple}(c => _observation_column_axes(plan, designs, c)
+        for c in perobs)
+    domains = Dict{Symbol,Tuple}(r.label => _response_domain(plan, r, rd, perobs, designs)
+        for (r, rd) in zip(plan.responses, reads))
     several = length(unique(values(domains))) > 1
     lens = join(sort!(unique!(Int[prod(length, a; init = 1) for a in values(domains)])), ", ")
     if several

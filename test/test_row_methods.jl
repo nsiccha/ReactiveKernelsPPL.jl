@@ -93,6 +93,8 @@ end
     # The spellings BRM's programs reach: effects and a field, and a population
     # product beside a field. A scalar beside them lowers through its affine
     # coefficient instead and stays local, so it needs no rows at run time.
+    # Neither does an effect read at each observation's subject: it has one
+    # entry per row already, and so has the sum it is broadcast into.
     models = (
         (quote
             sigma ~ Exponential(1.0)
@@ -101,7 +103,7 @@ end
             f ~ field(t, subject)
             mu = .+(r, f)
             y .~ Normal.(mu, sigma)
-        end, (names, u, i) -> ranef(names, u, i) + field_value(names, u, i), true),
+        end, (names, u, i) -> ranef(names, u, i) + field_value(names, u, i), false),
         (quote
             sigma ~ Exponential(1.0)
             a ~ Normal(0, 1)

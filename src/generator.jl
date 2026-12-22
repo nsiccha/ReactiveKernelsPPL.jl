@@ -2500,8 +2500,9 @@ function _predictor_statements(plan::StructuralPlan)
         # against the rows would, rather than a ones vector per summand.
         # A value of known extent other than the rows (a one-entry declared
         # array) broadcasts to them directly: its type then does not depend
-        # on `_ppl_rows`'s run-time length test.
-        if rows && !_gathered_location(plan, pred)
+        # on `_ppl_rows`'s run-time length test. Beside an operand
+        # known to have those rows, broadcasting has given them already.
+        if rows && !_gathered_location(plan, pred) && !_operand_has_rows(plan, pred)
             n = _located_rows_source(plan, pred)
             if _known_row_mismatch(plan, pred, rhs)
                 rhs = Expr(:call, :.*, Expr(:call, :ones, n), rhs)
@@ -2698,6 +2699,16 @@ function _has_located_axes(plan::StructuralPlan, pred::PredictorSpec, ex)
             _value_axes(plan, r.response; data_axes = true) == a
     end
 end
+
+# An operand of an affine predictor known to have one entry per located row, as
+# a data column or a gather at a data column has: the sum it is broadcast into
+# has those rows, whatever shape the other summands have, so `_ppl_rows` would
+# only copy the sum.
+_operand_has_rows(plan::StructuralPlan, pred::PredictorSpec) =
+    any(pred.terms) do t
+        t.kind in (ContinuousTerm, OffsetTerm) &&
+            any(c -> _has_located_axes(plan, pred, c), t.columns)
+    end
 
 # A value whose known extent is not the location's rows (a one-entry
 # declared array), so `_ppl_rows` would always take its broadcast branch.
