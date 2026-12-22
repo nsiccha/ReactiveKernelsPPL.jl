@@ -67,6 +67,11 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   its category log masses, each cutpoint distance scaled by a literal
   positive discrimination. A prior whose argument is a list of computed
   entries takes the site's own density.
+  A plate over a value that reads a parameter (`@plate for s in
+  eachindex(center)` with `center = a .+ x`) has the cell count its data
+  give it: every entry (`entry_data`, `cpp_source`, `flatppl_model`)
+  counts the cells from those data, as binding does, instead of refusing
+  the program as one whose count binding computes on the host.
   A density on a definition (`total ~ D` with `total = f(x)`, a dotted one
   included) weights the prior measure by a function of the sites it reads,
   `logweighted(r -> f(r.x), Pi)`.

@@ -116,6 +116,34 @@ end
     @test occursin("rk_rate_data", cpp_header(built, bound))
 end
 
+@testset "cpp_source of a built @rkppl program: a plate over a value its data shape" begin
+    # A value that reads a parameter (`center = a .+ x`) has the shape its
+    # data give it: the data entry counts the plate's cells from those data,
+    # as binding does (`_value_iterator_length`). Before, every entry refused
+    # the program: "cannot compute `_rkppl_extent_center` from the data".
+    m = @rkppl begin
+        sigma ~ Exponential(1.0)
+        a ~ Normal(0, 1)
+        center = a .+ x
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    for x in ([0.1, 0.2], [0.1, 0.2, -0.3])
+        bound = m(; x, n_weeks = 2) | (; y = collect(range(-0.5, 0.5; length = 2 * length(x))))
+        built = build_kernel(bound)
+        data = entry_data(built, bound)
+        @test data._rkppl_extent_center == length(x)
+        n = built.layout.total
+        for u in (zeros(n), collect(range(-0.4, 0.5; length = n)))
+            @test prepare(entry_kernel(built, bound))(u, data) ≈
+                prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+        end
+    end
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind

@@ -419,7 +419,7 @@ end
 # data (`@plate for i in eachindex(v)`) iterates `1:extent`, a bound column the
 # graph takes as an input. The data entry computes it from the value, as
 # binding does (`length(v)`, `size(v, d)`), so the caller passes the data alone.
-function _cpp_extent_spec(spec, extents)
+function _cpp_extent_spec(spec, extents, plan, data_inputs)
     isempty(extents) && return spec
     ports = getfield(spec, :ports)
     args = Dict{Symbol,Any}()
@@ -427,10 +427,24 @@ function _cpp_extent_spec(spec, extents)
     defined = Symbol[]
     for (input, it) in extents
         source = it.args[2]
-        haskey(ports, source) && haskey(ports, input) || continue
-        args[source] = ReactiveKernels.valtype(ports[source])
+        haskey(ports, input) || continue
         T = ReactiveKernels.valtype(ports[input])
-        n = length(it.args) == 2 ? :(length($source)) : :(size($source, $(it.args[3])))
+        n = if haskey(ports, source) && _cpp_plans(spec, data_inputs, source)
+            args[source] = ReactiveKernels.valtype(ports[source])
+            length(it.args) == 2 ? :(length($source)) : :(size($source, $(it.args[3])))
+        else
+            # A value that reads parameters has the shape its data give it,
+            # as binding counts it (`_value_iterator_length`): count the cells
+            # from those data, as the JAX data definitions do.
+            n = _cpp_data_extent(plan, it)
+            n === nothing && continue
+            reads = _cpp_extent_reads(n)
+            all(r -> haskey(ports, r) && r in data_inputs, reads) || continue
+            for r in reads
+                args[r] = ReactiveKernels.valtype(ports[r])
+            end
+            n
+        end
         push!(stmts, :($input::$T = $n))
         push!(defined, input)
     end
@@ -441,6 +455,22 @@ function _cpp_extent_spec(spec, extents)
         Expr(:block, stmts...))
     ReactiveKernels.compose(spec, _eval_kernel_def(def))
 end
+
+# The cell count of a plate over a value, read from the data that shape the
+# value, or `nothing` when they do not.
+function _cpp_data_extent(plan, it)
+    shape = _value_axes(plan, it.args[2]; symbolic_data = true)
+    shape === nothing && return nothing
+    sizes = map(_array_axis_read, shape)
+    length(it.args) == 2 && return foldl(_read_mul, sizes; init = 1)
+    return it.args[3] <= length(sizes) ? sizes[it.args[3]] : 1
+end
+
+# The names an extent read takes as inputs (not the functions it calls).
+_cpp_extent_reads(x) = x isa Symbol ? Symbol[x] : Symbol[]
+_cpp_extent_reads(x::Expr) = x.head === :call ?
+    unique!(reduce(vcat, map(_cpp_extent_reads, x.args[2:end]); init = Symbol[])) :
+    unique!(reduce(vcat, map(_cpp_extent_reads, x.args); init = Symbol[]))
 
 # A selection's value ports, with the name each takes in an output record.
 _cpp_want(w::Symbol) = get(WORKFLOW_WANTS, w, w)
@@ -562,9 +592,10 @@ function _entry_split(built, plan, what)
     # A function the model captured (`bindings`) is no input: every entry,
     # the data entry included, translates its calls with the function the
     # definition bound, as a module's function translates.
-    spec = _cpp_extent_spec(
-        _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges), b.extents)
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
+    spec = _cpp_extent_spec(
+        _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges), b.extents,
+        plan, data_inputs)
     base_have = Tuple(first(p) for p in inputs)
     # A binding-derived value the graph cannot compute from the data (the
     # presence mask of a response with missing entries) has no C++ entry yet,
