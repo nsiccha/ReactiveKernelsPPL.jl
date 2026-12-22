@@ -148,6 +148,13 @@ function _dotted_numeric_parts(ex)
     return nothing
 end
 
+# A bound numeric `Vector` with one entry per row, which a plate cell reads at
+# its row. An absent observation, or a definition computed from one, counts as
+# the vector it stands for, so a location reading it has the form it has where
+# the observation is supplied.
+_is_row_vector(col, rows::Int) = col isa AbstractVector{<:Number} &&
+    _is_array_storage(col) && axes(col) == (Base.OneTo(rows),)
+
 function _fusable_derived_column(plan::StructuralPlan, name::Symbol)
     i = findfirst(d -> d.name === name, plan.derived)
     i === nothing && return false
@@ -157,14 +164,12 @@ function _fusable_derived_column(plan::StructuralPlan, name::Symbol)
     _, args = parts
     any(args) do arg
         arg isa Symbol || return false
-        col = get(plan.columns, arg, nothing)
-        col isa Vector{<:Number} && axes(col) == (Base.OneTo(plan.n_obs),)
+        _is_row_vector(get(plan.columns, arg, nothing), plan.n_obs)
     end || return false
     all(args) do arg
         _value_axes(plan, arg; data_axes = true) == Any[] && return true
         arg isa Symbol || return false
-        col = get(plan.columns, arg, nothing)
-        col isa Vector{<:Number} && axes(col) == (Base.OneTo(plan.n_obs),)
+        _is_row_vector(get(plan.columns, arg, nothing), plan.n_obs)
     end
 end
 
@@ -182,17 +187,12 @@ function _scalar_column_plate_eligible(plan::StructuralPlan, pred::PredictorSpec
         # in the same plate keeps its producer available to ordinary fusion.
         # Unknown and non-vector shapes keep the existing affine paths.
         if b.kind === OffsetTerm
-            if haskey(plan.columns, b.column)
-                col = plan.columns[b.column]
-                return col isa Vector{<:Number} &&
-                    axes(col) == (Base.OneTo(plan.n_obs),)
-            end
+            haskey(plan.columns, b.column) &&
+                return _is_row_vector(plan.columns[b.column], plan.n_obs)
             return _value_axes(plan, b.column; data_axes = true) == Any[plan.n_obs]
         end
         b.kind === ContinuousTerm || return false
-        col = get(plan.columns, b.column, nothing)
-        return (col isa Vector{<:Number} &&
-            axes(col) == (Base.OneTo(plan.n_obs),)) ||
+        return _is_row_vector(get(plan.columns, b.column, nothing), plan.n_obs) ||
             _fusable_derived_column(plan, b.column)
     end
 end

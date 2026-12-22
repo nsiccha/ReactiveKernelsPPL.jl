@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.126
+
+A prediction design may omit an observation that a location reads through a
+computed value, and the fit's build serves it. With `m = mean(y)` and
+`mu = a .+ m .* x`, or `yc = y .- mean(y)` and `mu = a .+ b .* yc`, a binding
+without `y` generated another program, and every query of it on the fit's
+build was refused, `:prior` included. The same holds where a second response's
+location reads `y` itself (`z .~ Normal.(c .+ d .* y, s)`). Values that read
+`y` are still refused, naming it.
+
 ## 0.2.125
 
 One entry of a `@plate` output over a stepped range bounded by data can be

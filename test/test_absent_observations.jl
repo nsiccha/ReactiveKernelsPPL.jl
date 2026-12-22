@@ -686,6 +686,87 @@ function _ao_scan_state(rho, x)
     return state
 end
 
+# A location that reads a value computed from the absent observation, or the
+# observation itself, has the form it has in the fit (snag
+# bind-a-predictio-7a62ecde): a number computed from `y` broadcast over a
+# column (`m .* x`), a vector (`b .* yc`), and another response's covariate.
+@testset "absent observations: a location reading the absent observation" begin
+    X = _ao_x(6)
+    Y = [0.4, 1.9, 1.1, 2.6, 0.7, 3.2]
+    # Whether a model reads `name`. `b` is declared only where it is read: a
+    # site that reaches no likelihood is generated and has no prior density.
+    reads(ex, name) = ex === name || ex isa Expr && any(a -> reads(a, name), ex.args)
+    model(law, body) = Expr(:block, :(a ~ Normal(0, 1)), :(s ~ Exponential(1)),
+        (any(ex -> reads(ex, :b), body) ? (:(b ~ Normal(0, 1)),) : ())..., body..., law)
+    normal(body...) = model(:(y .~ Normal.(mu, s)), body)
+    counts(body...) = model(:(y .~ Poisson.(exp.(mu ./ s))), body)
+    m = :(m = Statistics.mean(y))
+    cases = (
+        ("a mean times a column", normal(m, :(mu = a .+ m .* x)), Y),
+        ("a mean of a transform", normal(:(q = log.(y .+ 1.2)), :(m = Statistics.mean(q)),
+            :(mu = a .+ m .* x)), Y),
+        ("a mean in a nonlinear column", normal(m, :(mu = a .* exp.(-m .* x))), Y),
+        ("a mean beside a sampled slope", normal(m, :(mu = a .+ b .* x .+ m .* x)), Y),
+        ("an integer statistic", counts(:(m = maximum(y)), :(mu = a .+ m .* x)),
+            [0, 2, 1, 4, 0, 3]),
+        ("a centred vector", normal(:(yc = y .- Statistics.mean(y)), :(mu = a .+ b .* yc)), Y),
+        ("a centred vector beside a column",
+            normal(:(yc = y .- Statistics.mean(y)), :(mu = a .+ b .* yc .+ s .* x)), Y),
+        ("a centred vector times a parameter",
+            normal(:(yc = y .- Statistics.mean(y)), :(mu = a .+ b .* (yc .* s))), Y),
+        ("a lagged vector", normal(:(y0 = [0.0; y[1:end-1]]), :(mu = a .+ b .* y0)), Y),
+        # The stand-in counts as the storage the fit held.
+        ("a vector itself", normal(:(mu = a .+ b .* y)), Y),
+        ("a range itself", normal(:(mu = a .+ b .* y)), 0.5:0.5:3.0),
+        ("a view itself", normal(:(mu = a .+ b .* y)), view([Y; Y], 1:6)),
+    )
+    for (label, src, y) in cases
+        @testset "$label" begin
+            data = Dict{Symbol,Any}(:y => y)
+            reads(src, :x) && (data[:x] = X)
+            fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            values = reads(src, :b) ? (; a = 0.3, s = 0.8, b = -0.7) : (; a = 0.3, s = 0.8)
+            u = unconstrain(built.layout, values)
+            prior = logpdf(Normal(0, 1), 0.3) + logpdf(Exponential(1), 0.8) +
+                (reads(src, :b) ? logpdf(Normal(0, 1), -0.7) : 0.0)
+            for rows in (1:6, 2:4)
+                design = Dict{Symbol,Any}(k => v[rows] for (k, v) in data if k !== :y)
+                d = bind_data(fit, design)
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈ prior rtol = 1e-12
+                @test _ao_refused(() -> _ao_prepare(built, d, (:mu,)), :y)
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+            # A graph built without the response serves the fit.
+            d = bind_data(fit, Dict{Symbol,Any}(k => v for (k, v) in data if k !== :y))
+            @test _ao_eval(prepare_query(build_kernel(d), fit, :sampler), u) ≈
+                _ao_eval(prepare_query(built, fit, :sampler), u) rtol = 1e-12
+        end
+    end
+end
+
+@testset "absent observations: a second response's location reads the absent one" begin
+    X = _ao_x(6)
+    Y, Z = 0.3 .+ X, cos.(X)
+    src = quote
+        a ~ Normal(0, 1); b ~ Normal(0, 1); s ~ Exponential(1)
+        mu = a .+ b .* x
+        y .~ Normal.(mu, s)
+        mz = b .+ a .* y
+        z .~ Normal.(mz, s)
+    end
+    data = Dict{Symbol,Any}(:x => X, :y => Y, :z => Z)
+    fit = bind_data(lower_rkppl(src, data; conditioned = (:y, :z), mod = @__MODULE__), data)
+    built = build_kernel(fit)
+    u = unconstrain(built.layout, (; a = 0.3, b = -0.7, s = 0.8))
+    for rows in (1:6, 2:4)
+        d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+        @test ReactiveKernelsPPL._absent_observations(d) == [:y, :z]
+        @test _ao_eval(_ao_prepare(built, d, (:mu,)), u) ≈ 0.3 .- 0.7 .* X[rows] rtol = 1e-12
+        @test _ao_refused(() -> _ao_prepare(built, d, (:mz,)), :y)
+    end
+end
+
 @testset "absent observations: a location computed from a scan's carried array" begin
     T = 9
     X = collect(range(0.1, 1.3; length = T))
