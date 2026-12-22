@@ -194,16 +194,18 @@ const _FZ_MIXED = quote
     y .~ Normal.(mu, sigma)
 end
 
-_fz_fit(src) = bind_data(lower_rkppl(src, (; x = _FZ_X, x_fit = _FZ_X, y = _FZ_Y);
-    conditioned = (:y,), mod = @__MODULE__), (; x = _FZ_X, x_fit = _FZ_X, y = _FZ_Y))
+function _fz_fit(src; x = _FZ_X)
+    data = (; x, x_fit = x, y = _FZ_Y)
+    bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+end
 
 # The frozen design against the design that evaluates from the training
 # column: same program, and every value, density and gradient equal.
-function _fz_check_equivalent(fit, state, points)
+function _fz_check_equivalent(fit, state, points; x_fit = _FZ_X)
     # Each structural-cache hit of these binds is recomputed and compared.
     ReactiveKernelsPPL._STRUCTURAL_CACHE_CHECK[] = true
     reference, design = try
-        (bind_data(fit, (; x = _FZ_XNEW, x_fit = _FZ_X, y = _FZ_YNEW)),
+        (bind_data(fit, (; x = _FZ_XNEW, x_fit, y = _FZ_YNEW)),
             bind_data(fit, (; x = _FZ_XNEW, y = _FZ_YNEW); frozen = state))
     finally
         ReactiveKernelsPPL._STRUCTURAL_CACHE_CHECK[] = false
@@ -212,7 +214,9 @@ function _fz_check_equivalent(fit, state, points)
     @test !ReactiveKernelsPPL._supplied(design.columns[:x_fit])
     @test sort!(collect(keys(design.columns))) == sort!(collect(keys(reference.columns)))
     for (k, v) in reference.columns
-        k === :x_fit || @test isequal(design.columns[k], v)
+        # The input and what only frozen definitions read are absent.
+        ReactiveKernelsPPL._supplied(design.columns[k]) || continue
+        @test isequal(design.columns[k], v)
     end
     built = build_kernel(reference)
     @test build_kernel(design).program == built.program
@@ -304,6 +308,61 @@ end
     points = [unconstrain(layout, (; a = 0.3, b = -0.7, c = 0.2, sigma = 0.8)),
         unconstrain(layout, (; a = -1.1, b = 0.4, c = -0.9, sigma = 2.5))]
     _fz_check_equivalent(fit, state, points)
+end
+
+# Between the omitted input and the frozen values lie definitions nothing else
+# reads, on expressions Julia rejects at one, the stand-in for an absent value,
+# though they accept every fitted value (snag bind-a-data-free-d29ed636).
+_fz_log(v) = log(v)
+_fz_log_above(v) = log.(v .- 1.2)
+_fz_guarded(v) = (all(>(1.2), v) || error("needs values above 1.2"); sum(v))
+_fz_opaque(v) = Base.inferencebarrier(_fz_log_above)(v)
+const _FZ_REJECTING = [
+    "a broadcast" => (:(_fz_log.(x_fit .- 1.2)), :lx),
+    "nested broadcasts" => (:(sqrt.(_fz_log.(x_fit .- 1.2) .+ 5)), :lx),
+    "a function's array" => (:(_fz_log_above(x_fit)), :lx),
+    "one array per row" => (:(map(v -> _fz_log_above([v, 2v]), x_fit)), :lx),
+    "a comprehension" => (:([log(v - 1.2) for v in x_fit]), :lx),
+    "a type inference cannot tell" => (:(_fz_opaque(x_fit)), :lx),
+    "a number" => (:(sqrt(minimum(x_fit) - 1.2)), :lx),
+    "a function's number" => (:(_fz_guarded(x_fit)), :lx),
+    "an integer" => (:(Int(minimum(x_fit) / 2)), :lx),
+]
+@testset "frozen definitions: an unread definition undefined at the stand-in" begin
+    x_fit = _FZ_X .+ 1
+    for (label, (rhs, name)) in _FZ_REJECTING
+        @testset "$label" begin
+            src = quote
+                $name = $rhs
+                x_mean = _fz_fit_mean(reduce(vcat, $name))
+                z = log.(x .- 1.2) .- x_mean
+                a ~ Normal(0, 5)
+                b ~ Normal(0, 2)
+                sigma ~ Exponential(1.0)
+                y .~ Normal.(a .+ b .* z, sigma)
+            end
+            fit = _fz_fit(src; x = x_fit)
+            state = frozen_values(fit, :x_mean)
+            built = build_kernel(fit)
+            points = [unconstrain(built.layout, (; a = 0.3, b = -0.7, sigma = 0.8)),
+                unconstrain(built.layout, (; a = -1.1, b = 0.4, sigma = 2.5))]
+            design, reference = _fz_check_equivalent(fit, state, points; x_fit)
+            @test !ReactiveKernelsPPL._supplied(design.columns[name])
+            # refused: an absent value has no value to query
+            @test _fz_refused(() -> prepare_query(built, design, (name,)), "x_fit")
+            # A bundle lowers and binds without a fitted binding to read
+            # types from. One that inference cannot tell is then unknown, so
+            # that program needs its own build.
+            lowered = lower_rkppl(src, (; x = _FZ_XNEW); conditioned = (:y,),
+                mod = @__MODULE__, frozen = state)
+            fresh = bind_data(lowered, (; x = _FZ_XNEW, y = _FZ_YNEW))
+            graph = startswith(label, "a type") ? build_kernel(fresh) : built
+            for u in points
+                @test isequal(_fz_eval(prepare_query(graph, fresh, :sampler), u),
+                    _fz_eval(prepare_query(built, reference, :sampler), u))
+            end
+        end
+    end
 end
 
 @testset "frozen definitions: a design lowered without the training data" begin
