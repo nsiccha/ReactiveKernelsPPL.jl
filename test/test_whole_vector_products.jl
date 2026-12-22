@@ -135,6 +135,122 @@ end
     end
 end
 
+# A `@plate` vector with one entry per column is the vector of a matrix
+# product too (todos `1spj24x`, `0z87uye`). Lowering took it for a number, so
+# a named `Z * be` with `Z = 2 .* X` became `Z .* be`: another density for a
+# square matrix, and a refusal for any other. `X * be` itself was refused.
+plate_products() = [
+    "X * be" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        mu = a .+ X * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ X * be),
+    "X * (a .* be)" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        mu = X * (a .* be)
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> X * (a .* be)),
+    "a product named on its own" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        f = X * be
+        mu = a .+ f
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ X * be),
+    "a matrix scaled by a number" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = 2 .* X
+        mu = a .+ Z * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (2 .* X) * be),
+    "a matrix scaled by a parameter" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = a .* X
+        mu = a .+ Z * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (a .* X) * be),
+    "a chain of matrices" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = X .- 1
+        V = Z ./ 2
+        mu = a .+ V * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ ((X .- 1) ./ 2) * be),
+]
+
+# The sampler's value and its Enzyme Reverse gradient against Julia's own
+# `location(a, v)`, `v` the `@plate` vector of `n` entries.
+function check_plate(model, data, y, n, location)
+    bound = model(; data...) | (; y)
+    built = build_kernel(bound)
+    names = coordinate_names(built.layout)
+    @test length(names) == n + 1
+    at_a = findfirst(==(:a), names)
+    rest = setdiff(1:n+1, at_a)
+    oracle(u) = sum(logpdf.(Normal(), u)) +
+        sum(logpdf.(Normal.(location(u[at_a], u[rest]), 1), y))
+    u = [0.3 + 0.2 * sin(1.9i) for i in 1:n+1]
+    sampler = prepare_sampler(built, bound, u; backend = BACKEND)
+    gradient = similar(u)
+    value, _ = sampler_value_and_gradient!(sampler, gradient, u)
+    @test value ≈ oracle(u) rtol = 1e-12
+    h = 1e-6
+    central = [(oracle(u .+ h .* (eachindex(u) .== i)) -
+        oracle(u .- h .* (eachindex(u) .== i))) / 2h for i in eachindex(u)]
+    @test gradient ≈ central rtol = 1e-6
+end
+
+@testset "a computed matrix times a plate vector" begin
+    for N in (6, 2), (name, (model, location)) in plate_products()
+        @testset "N=$N: $name" begin
+            x = [0.7 * sin(1.3i + 0.2) for i in 1:N]
+            y = [0.6 * cos(1.7i - 0.3) for i in 1:N]
+            X = [x x .^ 2]
+            check_plate(model, (; x), y, 2, (a, be) -> location(X, a, be))
+        end
+    end
+end
+
+@testset "a number times a plate vector still scales it" begin
+    N = 5
+    x = [0.7 * sin(1.3i + 0.2) for i in 1:N]
+    y = [0.6 * cos(1.7i - 0.3) for i in 1:N]
+    scaled = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            z[i] ~ Normal(0, 1)
+        end
+        f = a * z
+        g = z * 2
+        mu = f .+ g .+ x * a
+        y .~ Normal.(mu, 1)
+    end
+    check_plate(scaled, (; x), y, N, (a, z) -> a * z .+ z * 2 .+ x * a)
+end
+
 @testset "a vector times a vector stays Julia's refused product" begin
     fx = fixture(7, 7)
     m = @rkppl begin

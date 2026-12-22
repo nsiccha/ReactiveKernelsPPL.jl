@@ -16,6 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.130
+
+A named definition may multiply a matrix the model computes by a `@plate`
+vector with one entry per column. After `Z = 2 .* X` with `X = [x x .^ 2]`,
+`mu = a .+ Z * be` was computed as `a .+ Z .* be`: a wrong density, without an
+error, where `X` has as many rows as columns, and a refusal elsewhere.
+`mu = a .+ X * be` itself was refused with "cannot broadcast with the rows of
+`y`". Both now have Julia's value. The same product written in the response,
+over a matrix bound as data, or with `be[axes(X, 2)] .~ ...` was correct.
+
+## 0.2.129
+
+`bind_data(plan, design; frozen)` binds without an input that reaches the
+frozen values only through a definition undefined at `1`, such as
+`lx = log.(w_fit .- 1.2)` below a frozen `mean(lx)`. Binding evaluated `lx` at
+ones to learn its type and shape, and stopped with "its value's type and shape
+cannot be determined without `w_fit`'s values: DomainError". A definition that
+only frozen values read no longer stops a binding, whatever its expression.
+A definition the program does read, such as `q = log.(y .- 1.2)` when a
+prediction design omits `y`, takes its type from inference and its shape from
+the call where the ones are rejected. It is still refused, naming the input to
+supply, where only the values tell its size (an array a function returns).
+
 ## 0.2.128
 
 A prediction design may omit an observation that a design matrix is computed

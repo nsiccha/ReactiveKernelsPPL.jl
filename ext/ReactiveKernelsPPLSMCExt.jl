@@ -64,8 +64,8 @@ struct PreparedSMCTarget{F,P,B,S} <: AbstractSMCTarget
     signature::S
 end
 
-_dimension(t::AbstractSMCTarget) = t.query.layout.total
-_dimension(t::PreparedSMCTarget) = t.signature.layout.total
+_dimension(@nospecialize(t::AbstractSMCTarget)) = Int(t.query.layout.total)::Int
+_dimension(@nospecialize(t::PreparedSMCTarget)) = Int(t.signature.layout.total)::Int
 
 function _smc_problem(make_problem, dimension)
     problem = make_problem()
@@ -93,7 +93,7 @@ end
 
 # A factory owns reconstruction of opaque solver state. Never deepcopy it or
 # the consumer's problem: shared immutable data may sit beside native resources.
-_execution_target(t::AbstractSMCTarget) = t
+_execution_target(@nospecialize(t::AbstractSMCTarget)) = t
 _execution_target(t::PreparedSMCTarget) = PreparedSMCTarget(t.make_problem,
     _smc_problem(t.make_problem, _dimension(t)), t.backend, t.signature)
 
@@ -174,7 +174,7 @@ struct ReferenceTarget{R,K,A,C}
     standard_deviation::Vector{Float64}
 end
 
-function _reference(target, reference)
+function _reference(@nospecialize(target), reference)
     length(reference.location) == _dimension(target) ||
         throw(DimensionMismatch("reference and target dimensions differ"))
     r = SMCReference(reference.location, reference.scale)
@@ -266,14 +266,26 @@ function _checked_gradient(value, g, u, endpoint, temperature)
     return value
 end
 
-struct BridgeTarget{A,B}
-    source::A
-    target::B
+# A prepared target's type names its generated program, so data that generate
+# another program give another type. The bridge and `SMCState` therefore hold
+# their endpoints untyped: one compiled bridge, NUTS step and mutation loop
+# serves every (source, target) pair, and a new target type compiles only its
+# own density and gradient. Each endpoint evaluation is one run-time dispatch.
+# Closures handed to a sampler capture the bridge, never a bare endpoint, whose
+# type would otherwise become part of the closure's.
+struct BridgeTarget
+    source::Any
+    target::Any
     temperature::Float64
     dimension::Int
 end
+_at(t::BridgeTarget, temperature) =
+    BridgeTarget(t.source, t.target, temperature, t.dimension)
+_endpoint_value(value) = value isa Float64 ? value : Float64(value)::Float64
+_endpoint_density(@nospecialize(t), u) = _endpoint_value(_density(t, u))
+_endpoint_gradient(@nospecialize(t), g, u) = _endpoint_value(_gradient(t, g, u))
 LogDensityProblems.dimension(t::BridgeTarget) = t.dimension
-LogDensityProblems.capabilities(::Type{<:BridgeTarget}) = LogDensityProblems.LogDensityOrder{1}()
+LogDensityProblems.capabilities(::Type{BridgeTarget}) = LogDensityProblems.LogDensityOrder{1}()
 
 # Sampler queries and reference AD are prepared with Vector{Float64}. Retained
 # checkpoint points can arrive in another AbstractVector container.
@@ -283,10 +295,10 @@ _bridge_position(u::AbstractVector) = Vector{Float64}(u)
 # Endpoints branch explicitly: 0 * -Inf must never contaminate the other end.
 function LogDensityProblems.logdensity(t::BridgeTarget, u)
     u = _bridge_position(u)
-    t.temperature == 1 && return _checked(_density(t.target, u), u, :target, t.temperature)
-    t.temperature == 0 && return _checked(_density(t.source, u), u, :source, t.temperature)
-    a = _checked(_density(t.source, u), u, :source, t.temperature)
-    b = _checked(_density(t.target, u), u, :target, t.temperature)
+    t.temperature == 1 && return _checked(_endpoint_density(t.target, u), u, :target, t.temperature)
+    t.temperature == 0 && return _checked(_endpoint_density(t.source, u), u, :source, t.temperature)
+    a = _checked(_endpoint_density(t.source, u), u, :source, t.temperature)
+    b = _checked(_endpoint_density(t.target, u), u, :target, t.temperature)
     return _checked((1-t.temperature) * a + t.temperature * b, u, :bridge, t.temperature)
 end
 
@@ -298,10 +310,10 @@ function LogDensityProblems.logdensity_and_gradient(t::BridgeTarget, u)
         t.temperature == 0 ? (t.source, nothing) : (t.source, t.target)
     g = similar(u)
     endpoint = t.temperature == 1 ? :target : :source
-    value = _checked_gradient(_gradient(a, g, u), g, u, endpoint, t.temperature)
+    value = _checked_gradient(_endpoint_gradient(a, g, u), g, u, endpoint, t.temperature)
     if b !== nothing
         h = similar(u)
-        other = _checked_gradient(_gradient(b, h, u), h, u, :target, t.temperature)
+        other = _checked_gradient(_endpoint_gradient(b, h, u), h, u, :target, t.temperature)
         value = (1-t.temperature) * value + t.temperature * other
         g .= (1-t.temperature) .* g .+ t.temperature .* h
         _checked_gradient(value, g, u, :bridge, t.temperature)
@@ -332,9 +344,9 @@ end
 Base.:(==)(a::SMCStage, b::SMCStage) =
     all(getfield(a, k) == getfield(b, k) for k in fieldnames(SMCStage))
 
-struct SMCState{A,B}
-    source::A
-    target::B
+struct SMCState
+    source::Any
+    target::Any
     positions::Matrix{Float64}
     weights::Vector{Float64}
     temperature::Float64
@@ -373,7 +385,7 @@ function _temperatures(temperatures)
     return grid
 end
 
-function _options(options, d, source, target)
+function _options(options, d, @nospecialize(source), @nospecialize(target))
     options.metric === nothing || PPL._smc_scale_dimension(options.metric) == d ||
         throw(DimensionMismatch("metric and target dimensions differ"))
     _validate_kernel(_kernel(options, d), d)
@@ -400,7 +412,7 @@ function _stage_kernel(options, d, beta)
     return tuning.kernels[i], i
 end
 
-function PPL.tune_smc(target::AbstractSMCTarget; rng::Xoshiro, init::AbstractVector,
+function PPL.tune_smc(@nospecialize(target::AbstractSMCTarget); rng::Xoshiro, init::AbstractVector,
         reference=nothing, previous=nothing, reference_inflation::Real=2.0,
         temperatures=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.1, 0.5, 1.0),
         pilot_steps::Integer=64, pilot::Symbol=:continuous,
@@ -432,7 +444,9 @@ function PPL.tune_smc(target::AbstractSMCTarget; rng::Xoshiro, init::AbstractVec
     scale isa AbstractVector || throw(ArgumentError("pilot initialization requires diagonal scales"))
     _validate_kernel(_kernel(options, d), d)
     if pilot === :adaptive
-        return _tune_adaptive(target; rng, init, reference, previous,
+        # Every type on this path is known, so without the barrier a continuous
+        # pilot would first infer the whole adaptive warmup it never runs.
+        return Base.inferencebarrier(_tune_adaptive)(target; rng, init, reference, previous,
             reference_inflation, grid, pilot_steps, max_reflections,
             recording_target, pilot_evaluations, options, scale,
             progress, callback, checkpoint_dir, resume, overwrite, grid_start)
@@ -562,7 +576,7 @@ function PPL.carry_smc(state::SMCState; calibration_id::AbstractString, scale=no
     return SMCCarriedReference(reference,frame,String(calibration_id),deepcopy(diagnostics))
 end
 
-function PPL.initialize_smc(target::AbstractSMCTarget; rng::Xoshiro, particles::Integer=1000,
+function PPL.initialize_smc(@nospecialize(target::AbstractSMCTarget); rng::Xoshiro, particles::Integer=1000,
         reference=nothing, options=SMCOptions())
     particles >= 2 || throw(ArgumentError("SMC needs at least two particles"))
     target = _execution_target(target)
@@ -786,8 +800,8 @@ function PPL.smc_step(state::SMCState)
     delta = Vector{Float64}(undef, n)
     for i in 1:n
         u = state.positions[:, i]
-        a = _checked(_density(state.source, u), u, :source, state.temperature)
-        b = _checked(_density(state.target, u), u, :target, state.temperature)
+        a = _checked(_endpoint_density(state.source, u), u, :source, state.temperature)
+        b = _checked(_endpoint_density(state.target, u), u, :target, state.temperature)
         isfinite(a) || throw(ArgumentError("SMC source density is zero at particle $i"))
         delta[i] = b-a
         isfinite(b) && !isfinite(delta[i]) &&
@@ -891,7 +905,7 @@ function PPL.smc(state::SMCState; stages::Integer=typemax(Int))
     end
     return state
 end
-PPL.smc(target::AbstractSMCTarget; stages::Integer=typemax(Int), kwargs...) =
+PPL.smc(@nospecialize(target::AbstractSMCTarget); stages::Integer=typemax(Int), kwargs...) =
     smc(initialize_smc(target; kwargs...); stages)
 
 # Compare nested signature containers without depending on Expr's embedded-array
@@ -911,7 +925,7 @@ function _compatible(a, b)
         throw(ArgumentError("SMC update changes the model or source coordinate frame; start a new cloud"))
 end
 
-function PPL.update_smc(previous::SMCState, target::AbstractSMCTarget;
+function PPL.update_smc(previous::SMCState, @nospecialize(target::AbstractSMCTarget);
         options=previous.options, stages::Integer=typemax(Int))
     _check_cloud(previous, previous.positions, :input)
     previous.temperature == 1 || throw(ArgumentError("complete the previous bridge before updating data"))
@@ -926,13 +940,15 @@ end
 
 _versions() = (; julia=VERSION, ppl=Base.pkgversion(PPL), rk=Base.pkgversion(ReactiveKernels),
     smc=Base.pkgversion(SequentialMonteCarlo), nuts=Base.pkgversion(WarmupHMC))
-_source_id(t::AbstractSMCTarget) = (; kind=:posterior, signature=t.signature)
+_source_id(@nospecialize(t::AbstractSMCTarget)) = (; kind=:posterior, signature=t.signature)
 _source_id(t::ReferenceTarget) = (; kind=:reference, reference=t.reference)
-function _scores(t, positions, endpoint, temperature)
-    return map(axes(positions, 2)) do i
+function _scores(@nospecialize(t), positions, endpoint, temperature)
+    scores = Vector{Float64}(undef, size(positions, 2))
+    for i in axes(positions, 2)
         u = positions[:, i]
-        _checked(_density(t, u), u, endpoint, temperature)
+        scores[i] = _checked(_endpoint_density(t, u), u, endpoint, temperature)
     end
+    return scores
 end
 
 function PPL.smc_checkpoint(state::SMCState)
@@ -966,7 +982,8 @@ function _checkpoint_record(cp)
 end
 
 # Every resume guard except the endpoint-score comparison, on a private copy.
-function _checked_checkpoint(target::AbstractSMCTarget, checkpoint, previous)
+function _checked_checkpoint(@nospecialize(target::AbstractSMCTarget), checkpoint,
+        @nospecialize(previous))
     cp = _checkpoint_record(deepcopy(checkpoint))
     cp.versions == _versions() || throw(ArgumentError("SMC checkpoint Julia/package versions differ"))
     _same(cp.target, target.signature) || throw(ArgumentError("SMC checkpoint target/model/binding differs"))
@@ -989,7 +1006,7 @@ end
 # Recompute both endpoint scores on this host and measure how far they moved
 # from the stored ones. A score's deviation is scaled as
 # |new - old| / max(|old|, 1), the quantity `rtol` bounds.
-function _score_drift(cp, source, target; positions=cp.positions, temperature=cp.temperature)
+function _score_drift(cp, @nospecialize(source), @nospecialize(target); positions=cp.positions, temperature=cp.temperature)
     scores = (; source=_scores(source, positions, :source, temperature),
         target=_scores(target, positions, :target, temperature))
     stored = (; source=cp.source_scores, target=cp.target_scores)
@@ -1029,7 +1046,7 @@ function _codegen_target()
     return target == "native" ? Sys.CPU_NAME : target
 end
 
-function PPL.rescore_smc_checkpoint(target::AbstractSMCTarget, checkpoint;
+function PPL.rescore_smc_checkpoint(@nospecialize(target::AbstractSMCTarget), checkpoint;
         previous=nothing, rtol::Real=_RESCORE_RTOL)
     isfinite(rtol) && rtol >= 0 ||
         throw(ArgumentError("rtol must be a finite nonnegative number"))
@@ -1045,7 +1062,7 @@ function PPL.rescore_smc_checkpoint(target::AbstractSMCTarget, checkpoint;
         target_scores=drift.scores.target, rescored))
 end
 
-function PPL.resume_smc(target::AbstractSMCTarget, checkpoint; previous=nothing, nthreads=nothing)
+function PPL.resume_smc(@nospecialize(target::AbstractSMCTarget), checkpoint; previous=nothing, nthreads=nothing)
     nthreads === nothing || (nthreads isa Integer && nthreads >= 1) ||
         throw(ArgumentError("nthreads must be a positive integer or nothing"))
     cp, source, target = _checked_checkpoint(target, checkpoint, previous)

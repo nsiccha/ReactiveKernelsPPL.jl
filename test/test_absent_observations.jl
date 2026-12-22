@@ -480,6 +480,7 @@ end
     @test g ≈ [expected[name] for name in coordinate_names(m.built.layout)]
 end
 
+_ao_log_above(v) = log.(v[v .> 0] .- 1.2)
 @testset "absent observations: values computed from an absent observation" begin
     X = _ao_x(6)
     Y = 1.0 .+ X
@@ -505,6 +506,43 @@ end
     # is the fit's program.
     @test _ao_eval(prepare_query(build_kernel(d), fit, :sampler), u) ≈
         _ao_eval(prepare_query(built, fit, :sampler), u) rtol = 1e-12
+
+    # So do those of a definition Julia rejects at one, the stand-in for the
+    # absent values: a broadcast has its operands' axes and a number none
+    # (snag bind-a-data-free-d29ed636).
+    for (rhs, read) in ((:(log.(y .- 1.2)), :(Statistics.mean(q))),
+            (:(sqrt(minimum(y) - 1.2)), :q),
+            (:(map(v -> log(v - 1.2), y)), :(q[1])),
+            (:(Int.(y ./ 2)), :(Statistics.mean(q))))
+        rejecting = quote
+            q = $rhs
+            m = $read
+            a ~ Normal(m, 1); s ~ Exponential(1)
+            mu = a .+ x
+            y .~ Normal.(mu, s)
+        end
+        data = Dict{Symbol,Any}(:x => X, :y => 2.0 .* (1:6))
+        fit = bind_data(lower_rkppl(rejecting, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(fit)
+        d = bind_data(fit, Dict{Symbol,Any}(:x => X[1:2]))
+        @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+        u = unconstrain(built.layout, (; a = 0.7, s = 1.1))
+        @test _ao_eval(_ao_prepare(built, d, (:mu,)), u) ≈ 0.7 .+ X[1:2] rtol = 1e-12
+        @test _ao_refused(() -> prepare_query(built, d, :prior), :y)
+        @test _ao_eval(prepare_query(build_kernel(d), fit, :sampler), u) ≈
+            _ao_eval(prepare_query(built, fit, :sampler), u) rtol = 1e-12
+    end
+    # refused: only the values of `y` tell how many it selects, and the
+    # program reads that size (the shape of an absent value, above)
+    opaque = quote
+        q = _ao_log_above(y)
+        a ~ Normal(0, 1)
+        z .~ Normal.(a .+ q, 1.0)
+        y .~ Normal.(a .+ x, 1.0)
+    end
+    data = Dict{Symbol,Any}(:x => X, :y => 2.0 .* (1:6), :z => X)
+    fit = bind_data(lower_rkppl(opaque, data; conditioned = (:y, :z), mod = @__MODULE__), data)
+    @test_throws "Supply `y`" bind_data(fit, Dict{Symbol,Any}(:x => X, :z => X))
 
     # A program shape read from an absent observation cannot be known.
     ordinal = quote
@@ -593,26 +631,31 @@ _ao_code(values, levels) = [findfirst(isequal(v), levels) for v in values]
             density(0.4, 1.3, design, yraw) rtol = 1e-12
     end
 
-    # A flat response computed from its raw data through another definition.
-    src = quote
-        a ~ Normal(0, 1); b ~ Normal(0, 1); s ~ Exponential(1)
-        mu = a .+ b .* x
-        ylog = log.(ypos)
-        y = ylog .- 1.0
-        y .~ Normal.(mu, s)
-    end
+    # A flat response computed from its raw data through another definition,
+    # also one Julia rejects at one, the stand-in for the absent raw data
+    # (snag bind-a-data-free-d29ed636).
     X = _ao_x(6)
-    data = Dict{Symbol,Any}(:x => X, :ypos => exp.(1 .+ 0.3 .* X))
-    fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
-    built = build_kernel(fit)
-    d = bind_data(fit, Dict{Symbol,Any}(:x => X[2:4]))
-    @test ReactiveKernelsPPL._absent_observations(d) == [:y]
-    v = unconstrain(built.layout, (; a = 0.2, b = -0.7, s = 0.9))
-    obs = _ao_eval(prepare_query(built, d, :observations), v)
-    @test obs.y.location ≈ 0.2 .- 0.7 .* X[2:4] rtol = 1e-12
-    @test _ao_refused(() -> prepare_query(built, d, :likelihood), :y)
-    @test _ao_eval(prepare_query(built, fit, :likelihood), v) ≈
-        sum(logpdf.(Normal.(0.2 .- 0.7 .* X, 0.9), 0.3 .* X)) rtol = 1e-12
+    for (rhs, lowest) in ((:(log.(ypos)), 0.0), (:(log.(ypos .- 2.5)), 2.5),
+            (:(_ao_log_above(ypos .- 1.3)), 2.5))
+        src = quote
+            a ~ Normal(0, 1); b ~ Normal(0, 1); s ~ Exponential(1)
+            mu = a .+ b .* x
+            ylog = $rhs
+            y = ylog .- 1.0
+            y .~ Normal.(mu, s)
+        end
+        data = Dict{Symbol,Any}(:x => X, :ypos => lowest .+ exp.(1 .+ 0.3 .* X))
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(fit)
+        d = bind_data(fit, Dict{Symbol,Any}(:x => X[2:4]))
+        @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+        v = unconstrain(built.layout, (; a = 0.2, b = -0.7, s = 0.9))
+        obs = _ao_eval(prepare_query(built, d, :observations), v)
+        @test obs.y.location ≈ 0.2 .- 0.7 .* X[2:4] rtol = 1e-12
+        @test _ao_refused(() -> prepare_query(built, d, :likelihood), :y)
+        @test _ao_eval(prepare_query(built, fit, :likelihood), v) ≈
+            sum(logpdf.(Normal.(0.2 .- 0.7 .* X, 0.9), 0.3 .* X)) rtol = 1e-12
+    end
 
     # Categories coded in the graph (an ordinal response's levels): the
     # absent response keeps the integer type the program declares.

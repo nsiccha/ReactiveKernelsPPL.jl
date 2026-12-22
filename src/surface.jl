@@ -3991,6 +3991,10 @@ struct _ShapeEnv
     matrices::Set{Symbol}
 end
 _ShapeEnv(aligned, values) = _ShapeEnv(aligned, values, Set{Symbol}())
+# `env` for a definition outside every cell, where an aligned name stands for
+# its whole array.
+_whole_array_env(env::_ShapeEnv) =
+    _ShapeEnv(env.aligned, union(env.values, env.aligned), env.matrices)
 const _NO_SHAPE_ENV = _ShapeEnv(Set{Symbol}(), Set{Symbol}())
 
 # One walk over shapes: the definitions it is resolving, and the shape and the
@@ -4458,11 +4462,13 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
         # failed above.
         # `v * s` equals `v .* s` only for a number `s`: the other
         # operand must be one (`_maybe_array_operand`), or this is
-        # Julia's product (`D * w` contracts `w` with `D`'s columns).
+        # Julia's product (`D * w` contracts `w` with `D`'s columns). A
+        # `@plate` vector or a scan state named whole is an array here too,
+        # though its cells are what the shape `:scalar` describes.
         if fn === :* && :matrix ∉ argshapes && :array ∉ argshapes &&
                 (argshapes[1] === :vector) != (argshapes[2] === :vector) &&
                 !_maybe_array_operand(args[argshapes[1] === :vector ? 2 : 1],
-                    detmap, env)
+                    detmap, _whole_array_env(env))
             return Expr(:call, :.*, args...)
         elseif fn === :/ && argshapes[1] === :vector &&
                 argshapes[2] === :scalar
