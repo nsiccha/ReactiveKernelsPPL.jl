@@ -95,6 +95,41 @@ end
         P._one_distribution_argument, Any[vector, :refused])
 end
 
+@testset "flatppl_source: a cell latent's packed total is its last offset" begin
+    # Binding counts a cell latent's offsets up from zero by its cells' sizes;
+    # the packed total (`_ppl_cell_latent_size`, Julia's `last`) is the
+    # offsets read at their length, and its value, their largest, sizes the
+    # packed slice FlatPPL reads. Before, the density stopped there: "no
+    # recorded source for last".
+    F = RK._FlatPPL
+    offsets = F.input("cells_offsets", [0, 3, 5])
+    total = RK._flatppl_function_call(nothing, P._ppl_cell_latent_size, (offsets,))
+    @test total.code == "cells_offsets[lengthof(cells_offsets)]"
+    @test total.element === Int && total.n === nothing && total.bounds == (5, 5)
+    # Offsets that do not start at zero are not a cell latent's: the call
+    # keeps its own translation.
+    @test RK._flatppl_function_call(nothing, P._ppl_cell_latent_size,
+        (F.input("other", [1, 3, 5]),)) === nothing
+    m = @rkppl begin
+        sigma ~ Exponential(1.0)
+        a ~ Normal(0, 1)
+        center = a .+ x
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    bound = m(; x = [0.1, 0.2], n_weeks = 3) | (; y = collect(range(-0.5, 0.5; length = 6)))
+    # The ragged sum after it is ReactiveKernels' to translate.
+    err = try
+        RK.flatppl_source(build_kernel(bound), bound); nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err !== nothing && !occursin("source for last", err)
+end
+
 @testset "write_flatppl: a complete bundle or none" begin
     plan = regression()
     built = build_kernel(plan)

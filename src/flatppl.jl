@@ -184,6 +184,22 @@ ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_blocks), args) =
     ReactiveKernels._FlatPPL.block_ranges(ctx, only(args))
 ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
     ReactiveKernels._FlatPPL.cell_block(args...)
+# A cell latent's packed total (`_ppl_cell_latent_size`) is its last offset:
+# the offsets read at their length, as ReactiveKernels translates `length` and
+# a checked index. Binding counts the offsets up from zero by the cells' sizes
+# (`_ppl_cell_latent_offsets`), so the last is the largest, the upper bound
+# ReactiveKernels reads from the data: the total is that number, which sizes
+# the latent's packed slice. Offsets in any other form keep the translation
+# of the call.
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_size), args)
+    F = ReactiveKernels._FlatPPL
+    x = only(args)
+    x isa F.Term && x.element === Int && !x.mapped && x.n !== nothing && x.n >= 1 &&
+        x.bounds !== nothing && first(x.bounds) == 0 || return nothing
+    last_offset = F.gather(x, F.Term("lengthof($x)", Int, nothing, (x.n, x.n)))
+    total = last(x.bounds)
+    return F.Term(last_offset.code, Int, nothing, (total, total))
+end
 # A response's rows of a value (`_ppl_range_values`): a number has no rows and
 # is shared, and ReactiveKernels reads a cell value or a vector per cell at
 # the positions. Any other value keeps the translation of the gather itself.

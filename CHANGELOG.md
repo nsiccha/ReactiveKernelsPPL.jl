@@ -96,6 +96,10 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   declaration (a simplex, vector, plate or level array given as data) is
   refused as a conditioned parameter, as a conditioned scalar already was:
   its density has no site in the program.
+  A cell latent's packed total, its last offset, translates as the offsets
+  read at their length, with the size of its packed slice the data's
+  largest offset; before, every density with a cell latent of array shapes
+  stopped at "no recorded source for last".
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,
