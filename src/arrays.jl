@@ -1772,6 +1772,7 @@ end
 function _validate_level_gather(plan::StructuralPlan, name::Symbol, label,
         d, g::Symbol, col::AbstractVector)
     lv = _array_axis_levels(plan, name, label, d)
+    _supplied(col) || return nothing
     codes = _declared_codes(col, lv)
     i = findfirst(==(0), codes)
     i === nothing && return nothing
@@ -1816,6 +1817,9 @@ function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
     _holds_integers(col) || _fail(label,
         "`$name[$g]` indexes $name by position, but $g does not hold " *
         "integers — declare an axis `levels($g)` to look values up by level")
+    # An absent index has no positions to check: a value gathering by it is
+    # evaluated only where the index is supplied.
+    _supplied(col) || return nothing
     _within_positions(col, K) || _fail(label,
         "`$name[$g]`: $g holds indices outside " *
         (K === nothing ? "the positive integers" : "1:$K"))
@@ -1885,7 +1889,7 @@ function _check_plate_range_ref!(ex::Expr, plan::StructuralPlan, label)
         col = plan.columns[idx]
         if col isa Integer && !(col isa Bool)
             col in r || _fail(label, "`$(repr(ex))` is out of bounds: `$idx` is $col, outside `$r`")
-        elseif col isa AbstractArray && _holds_integers(col)
+        elseif col isa AbstractArray && _supplied(col) && _holds_integers(col)
             all(in(r), col) ||
                 _fail(label, "`$name[$idx]`: `$idx` holds indices outside `$r`")
         end
@@ -2009,7 +2013,7 @@ function _validate_cell_gathers(plan::StructuralPlan)
             r = _bound_plate_output_range(plan, name)
             if r !== nothing
                 col = plan.columns[g]
-                _holds_integers(col) || continue
+                _supplied(col) && _holds_integers(col) || continue
                 active, _ = load_cells()
                 isempty(active) && continue
                 linear = vec(col)
@@ -2022,7 +2026,7 @@ function _validate_cell_gathers(plan::StructuralPlan)
             axs = _value_axes(plan, name)
             axs === nothing && continue
             col = plan.columns[g]
-            _holds_integers(col) || continue
+            _supplied(col) && _holds_integers(col) || continue
             K = prod(_array_dim_size(plan, name, d.label, a) for a in axs)
             active, _ = load_cells()
             linear = vec(col)
