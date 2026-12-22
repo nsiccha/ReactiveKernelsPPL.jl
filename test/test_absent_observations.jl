@@ -827,6 +827,51 @@ end
     end
 end
 
+# Arithmetic over a gather by the absent observation (`a .* e[y]`) has the form
+# it has in the fit, whatever stores the fit's integers (todo `0g5m5a2`). The
+# program declares `y` as an `AbstractVector`, so its storage decides nothing.
+@testset "absent observations: a gather by the absent observation" begin
+    X = _ao_x(6)
+    K = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    Y = [1, 3, 2, 4, 2, 5]
+    # The likelihood reads `e` too: a declared vector it never read would be a
+    # generated quantity, without coordinates or prior.
+    model(body...) = Expr(:block, :(a ~ Normal(0, 1)), body...,
+        :(y .~ Poisson.(exp.(a .+ e[1] .* x))), :(q = a .* e[y]), :(qs = sum(q)))
+    sources = (
+        ("a computed vector", model(:(e = 2 .* k)), (; a = 0.3), 0.0),
+        ("a declared vector", model(:(e[1:6] .~ Normal.(0, 1))), (; a = 0.3, e = K),
+            sum(logpdf.(Normal(0, 1), K))),
+    )
+    stored = (("a vector", Y), ("32-bit integers", Int32.(Y)), ("a range", 1:6),
+        ("a view", view([9; Y], 2:7)))
+    for (kind, src, values, e_prior) in sources, (label, y) in stored
+        @testset "$kind, $label" begin
+            given(; more...) = Dict{Symbol,Any}(:x => X, more...,
+                (kind == "a computed vector" ? (:k => K,) : ())...)
+            low = lower_rkppl(src, given(; y); conditioned = (:y,), mod = @__MODULE__)
+            fit = bind_data(low, given(; y))
+            built = build_kernel(fit)
+            u = unconstrain(built.layout, values)
+            prior = logpdf(Normal(0, 1), 0.3) + e_prior
+            e = kind == "a computed vector" ? 2 .* K : K
+            @test _ao_eval(_ao_prepare(built, fit, (:q,)), u) ≈ 0.3 .* e[y] rtol = 1e-12
+            for from in (low, fit)
+                d = bind_data(from, given())
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈ prior rtol = 1e-12
+                @test _ao_refused(() -> _ao_prepare(built, d, (:q,)), :y)
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+            # A graph built on a vector serves the integers in other storage.
+            for other in (label == "a vector" ? (6:-1:1, view([9; Y], 2:7)) : ())
+                rebound = bind_data(fit, given(; y = other))
+                @test _ao_eval(_ao_prepare(built, rebound, (:q,)), u) ≈
+                    0.3 .* e[other] rtol = 1e-12
+            end
+        end
+    end
+end
+
 @testset "absent observations: a second response's location reads the absent one" begin
     X = _ao_x(6)
     Y, Z = 0.3 .+ X, cos.(X)
