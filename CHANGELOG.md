@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.136
+
+A matrix the model computes may be multiplied by a vector computed from a
+`@plate` vector, however either is written. With `X = [x x .^ 2]`, the products
+`Z * (s .* be)` and `Z * v` were refused, and so was `Z * be` for matrices such
+as `Z = 2 * X`, `Z = X / 2`, `Z = exp.(X)`, `Z = s * X`, `Z = X + X` or
+`Z = X`. Only a matrix computed with dotted operators (`Z = 2 .* X`) worked, and
+only beside `be` itself. With `be[axes(X, 2)] .~ ...` all of them were accepted.
+A product of two vectors is still refused.
+
 ## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed

@@ -5311,10 +5311,14 @@ function _is_matrix_value(ex, plan::StructuralPlan, known::Dict{Symbol,Bool})
         return _definition_answer!(() -> _is_matrix_value(rhs, plan, known), known, ex)
     end
     ex isa Expr || return false
+    # A function applied to each entry keeps the matrix: `exp.(X)`.
+    _is_dotted_call(ex) &&
+        return any(a -> _is_matrix_value(a, plan, known), ex.args[2].args)
     ex.head === :call && !isempty(ex.args) || return false
     fn = ex.args[1]
     fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
-    _symbol_in(fn, (:+, :-, :*, :/, ELEMENTWISE_OPS...)) || return false
+    _symbol_in(fn, (:+, :-, :*, :/, ELEMENTWISE_OPS...)) || _base_arithmetic_head(fn) ||
+        return false
     return any(a -> _is_matrix_value(a, plan, known), ex.args[2:end])
 end
 
@@ -10351,7 +10355,8 @@ function _matrix_product_operand(ex::Expr, matrices::AbstractSet{Symbol})
     if ex.head === :call && length(ex.args) > 1
         fn = ex.args[1]
         (fn === :hcat || fn === GlobalRef(Base, :hcat)) && return true
-        _symbol_in(fn, ELEMENTWISE_OPS) || _symbol_in(fn, (:+, :-, :*, :/)) || return false
+        _symbol_in(fn, ELEMENTWISE_OPS) || _symbol_in(fn, (:+, :-, :*, :/)) ||
+            _base_arithmetic_head(fn) || return false
         return any(a -> _matrix_product_operand(a, matrices), ex.args[2:end])
     elseif _is_dotted_call(ex)
         return any(a -> _matrix_product_operand(a, matrices), ex.args[2].args)

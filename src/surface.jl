@@ -3031,6 +3031,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     shape_env = _ShapeEnv(
         union(plate_names, Set{Symbol}(st for s in scans for st in s.states)),
         sized_decls)
+    matrix_values = union(matrix_values,
+        _aligned_matrices(aligned_defs, data, detmap, shape_env))
     # A data column the definitions read only as whole values (module-call
     # arguments, gathered values) is a model-level data input at bind, so
     # a parameter-dependent call may take it. Confirm the whole-value
@@ -3510,7 +3512,9 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         rhs = canonmap[nm]
         _is_plate_column_call(rhs) &&
             (rhs = _plate_column_expr(nm, rhs, pc_dims, data; labels, defs))
-        if detshape[nm::Symbol] === :vector
+        # A matrix named again (`Z = X`) is a column alias, as a vector is.
+        if detshape[nm::Symbol] === :vector ||
+                (detshape[nm::Symbol] === :matrix && rhs isa Symbol)
             push!(derived, _lower_vector_assignment(nm, rhs, coefuse))
         else
             push!(assigns, _lower_assignment(nm, rhs, coefuse))
@@ -3998,7 +4002,8 @@ _whole_array_env(env::_ShapeEnv) =
 const _NO_SHAPE_ENV = _ShapeEnv(Set{Symbol}(), Set{Symbol}())
 
 # One walk over shapes: the definitions it is resolving, and the shape and the
-# observation axis of every subexpression it has settled. Both rules ask about
+# observation axis of every subexpression it has settled, and whether it is a
+# matrix with those rows (`_is_row_matrix`). These rules ask about
 # the same subexpressions, and the axis rule at every level of a broadcast, so
 # without these answers a sum of `n` terms, which nests `n` deep, costs `n^2`
 # steps and a walk over its parts `n^3`. The answers hold for one set of
@@ -4007,9 +4012,11 @@ struct _ShapeWalk
     active::Set{Symbol}
     shapes::IdDict{Expr,Symbol}
     axes::IdDict{Expr,Bool}
+    matrices::IdDict{Union{Symbol,Expr},Bool}
 end
 _ShapeWalk(active::Set{Symbol} = Set{Symbol}()) =
-    _ShapeWalk(active, IdDict{Expr,Symbol}(), IdDict{Expr,Bool}())
+    _ShapeWalk(active, IdDict{Expr,Symbol}(), IdDict{Expr,Bool}(),
+        IdDict{Union{Symbol,Expr},Bool}())
 
 function _def_shapes(det, data::Set{Symbol}, detmap;
         arrays::Set{Symbol} = Set{Symbol}(), env::_ShapeEnv = _NO_SHAPE_ENV)
@@ -4113,7 +4120,7 @@ function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_Sh
     # `P[:, j]`). A combination the bare rules reject stays an ordinary
     # model-level value.
     if _base_arithmetic_head(fn)
-        argshapes = [shape(a) for a in ex.args[2:end]]
+        argshapes = _call_argshapes(fn.name, ex.args[2:end], data, detmap, memo, walk, env)
         if :matrix in argshapes
             result = _shape_of_call(fn.name, argshapes)
             result === :invalid || return result
@@ -4123,7 +4130,7 @@ function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_Sh
     fn in REDUCTION_FNS && return :scalar
     fn === :_ppl_plate_column && return _plate_column_axis(ex) === nothing ?
         :vector : :array
-    argshapes = [shape(a) for a in ex.args[2:end]]
+    argshapes = _call_argshapes(fn, ex.args[2:end], data, detmap, memo, walk, env)
     if fn in ELEMENTWISE_OPS
         (:array in argshapes || :invalid in argshapes) &&
             return _elementwise_shape(argshapes)
@@ -4209,6 +4216,68 @@ end
 function _broadcast_shape(ex, data, detmap, memo, walk, env)
     _obs_axis(ex, data, detmap, memo, walk, env) && return :vector
     return :scalar
+end
+
+# The shapes of a call's arguments. A `*` reads the columns of its left
+# operand, and a sum beside a matrix those of every operand, so a matrix
+# computed entry by entry counts as one there (`_is_row_matrix`), as the
+# matrix it is computed from does.
+function _call_argshapes(fn, args, data, detmap, memo, walk, env)
+    shapes = Symbol[_shape_of(a, data, detmap, memo, walk, env) for a in args]
+    operands = fn === :* && length(args) == 2 ? (1:1) :
+        fn in (:+, :-) && :matrix in shapes ? eachindex(args) : (1:0)
+    for i in operands
+        shapes[i] === :vector && _is_row_matrix(args[i], data, detmap, memo, walk, env) &&
+            (shapes[i] = :matrix)
+    end
+    return shapes
+end
+
+# Whether `ex` is a matrix with one row per observation: one lowering knows
+# (`X = [x x .^ 2]`), or one computed from it entry by entry (`2 .* X`,
+# `exp.(X)`, `s * X`, `X + X`). The latter has the shape `:vector`, which says
+# that its rows are observations and not how many columns it has.
+function _is_row_matrix(ex, data, detmap, memo, walk::_ShapeWalk, env)
+    ex isa Union{Symbol,Expr} || return false
+    haskey(walk.matrices, ex) && return walk.matrices[ex]
+    walk.matrices[ex] = false  # cyclic: errors downstream
+    # A name is a matrix when its definition is one.
+    return walk.matrices[ex] = ex isa Expr ?
+        _is_row_matrix_expr(ex, data, detmap, memo, walk, env) :
+        _shape_of(ex, data, detmap, memo, walk, env) === :matrix ||
+        haskey(detmap, ex) && _is_row_matrix(detmap[ex], data, detmap, memo, walk, env)
+end
+function _is_row_matrix_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env)
+    sh = _shape_of(ex, data, detmap, memo, walk, env)
+    sh === :matrix && return true
+    # Base's own arithmetic (`_whole_arithmetic_calls`) has a model-level
+    # shape unless an operand is a matrix by shape: `2 * (X .+ 1)`.
+    base = ex.head === :call && !isempty(ex.args) && _base_arithmetic_head(ex.args[1])
+    sh === :vector || base || return false
+    matrix(a) = _is_row_matrix(a, data, detmap, memo, walk, env)
+    _is_dotted_call(ex) && return any(matrix, ex.args[2].args)
+    ex.head === :call && !isempty(ex.args) || return false
+    fn = base ? ex.args[1].name : ex.args[1]
+    fn isa Symbol || return false
+    (fn in ELEMENTWISE_OPS || fn in (:+, :-)) && return any(matrix, ex.args[2:end])
+    fn === :/ && return matrix(ex.args[2])
+    # `s * Z` and `Z * s` keep the columns of `Z`; `Z * v` contracts them.
+    fn === :* && length(ex.args) == 3 || return false
+    number(a) = _shape_of(a, data, detmap, memo, walk, env) === :scalar &&
+        !_maybe_array_operand(a, detmap, _whole_array_env(env))
+    a, b = ex.args[2], ex.args[3]
+    return number(a) && matrix(b) || number(b) && matrix(a)
+end
+
+# The matrices among the definitions a response reads per observation and
+# that read data alone (`Z = 2 * X`, `_aligned_module_data`). They became data
+# and left `detmap`, so no shape rule sees what computes them.
+function _aligned_matrices(aligned_defs, data, detmap, env::_ShapeEnv)
+    isempty(aligned_defs) && return Set{Symbol}()
+    names = Set{Symbol}(nm for (nm, _) in aligned_defs)
+    given, defs = setdiff(data, names), merge(detmap, Dict{Symbol,Any}(aligned_defs))
+    walk, memo = _ShapeWalk(), Dict{Symbol,Symbol}()
+    return filter(nm -> _is_row_matrix(nm, given, defs, memo, walk, env), names)
 end
 
 # `A[i]` with one index over a value (data, a definition, a call result,
@@ -4436,7 +4505,7 @@ function _canonical_expr(ex::Expr, data, detmap, detshape, env, where, strict::B
     fn === :_ppl_plate_column && return ex  # an RK plate (array cells)
     args = Any[_canonical_expr(a, data, detmap, detshape, env, where, strict, walk)
         for a in ex.args[2:end]]
-    argshapes = [_canon_shape(a, data, detmap, detshape, env, walk) for a in args]
+    argshapes = _call_argshapes(fn, args, data, detmap, detshape, walk, env)
     if :invalid in argshapes
         return Expr(ex.head, ex.args[1], args...)  # broken ref: raises at its own def
     end

@@ -199,6 +199,57 @@ plate_products() = [
         mu = a .+ V * be
         y .~ Normal.(mu, 1)
     end), (X, a, be) -> a .+ ((X .- 1) ./ 2) * be),
+    "a scaled matrix times a scaled vector" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = 2 .* X
+        mu = a .+ Z * (a .* be)
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (2 .* X) * (a .* be)),
+    "a scaled matrix times a named vector" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = 2 .* X
+        v = a .* be
+        mu = a .+ Z * v
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (2 .* X) * (a .* be)),
+    "a matrix scaled without dots" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = 2 * X
+        mu = a .+ Z * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (2 * X) * be),
+    "a function of each entry" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = exp.(X)
+        mu = a .+ Z * be
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ exp.(X) * be),
+    "a matrix scaled by a parameter without dots" => (@rkppl(begin
+        X = [x x .^ 2]
+        a ~ Normal(0, 1)
+        @plate for j in axes(X, 2)
+            be[j] ~ Normal(0, 1)
+        end
+        Z = a * X
+        mu = a .+ Z * (a .* be)
+        y .~ Normal.(mu, 1)
+    end), (X, a, be) -> a .+ (a * X) * (a .* be)),
 ]
 
 # The sampler's value and its Enzyme Reverse gradient against Julia's own
@@ -231,6 +282,51 @@ end
             X = [x x .^ 2]
             check_plate(model, (; x), y, 2, (a, be) -> location(X, a, be))
         end
+    end
+end
+
+# Naming a matrix, or writing its arithmetic with or without dots, does not
+# change the product (todo `1x6te5s`). Only `Z = 2 .* X` and its like were
+# recognized as matrices, and only beside a bare `be`. The reference is
+# Julia's own evaluation of the same definitions.
+const MATRIX_SPELLINGS = (:(2 * X), :(X * 2), :(X * a), :(X / 2), :(X / (2 + a)), :(-X),
+    :(X + X), :(exp.(X)), :(exp.(a .* X)), :(abs2.(X .- a)), :(a * X + X), :(X),
+    :(2 * (X .+ 1)), :(-(a .* X)),
+    :(begin W = 2 .* X; W + X end), :(begin W = 2 * X; W .+ X end),
+    :(begin W = a .* X; X - W end), :(begin W = X; W * 2 end))
+const VECTOR_SPELLINGS = (:(be), :(a .* be), :(begin v = exp.(be); v end))
+
+# `Z = <the last value>` after the definitions before it.
+_steps(name, ex) = Meta.isexpr(ex, :block) ?
+    (args = Base.remove_linenums!(deepcopy(ex)).args; Any[args[1:end-1]..., :($name = $(last(args)))]) :
+    Any[:($name = $ex)]
+
+@testset "every spelling of a computed matrix keeps its product" begin
+    for N in (6, 2), matrix in MATRIX_SPELLINGS, vector in VECTOR_SPELLINGS
+        x = [0.7 * sin(1.3i + 0.2) for i in 1:N]
+        y = [0.6 * cos(1.7i - 0.3) for i in 1:N]
+        # The vector is written in the product, or named before it.
+        named = Meta.isexpr(vector, :block) ? Base.remove_linenums!(deepcopy(vector)).args : Any[vector]
+        defs = Any[_steps(:Z, matrix)..., named[1:end-1]..., :(mu = a .+ Z * $(last(named)))]
+        src = quote
+            X = [x x .^ 2]
+            a ~ Normal(0, 1)
+            @plate for j in axes(X, 2)
+                be[j] ~ Normal(0, 1)
+            end
+            $(defs...)
+            y .~ Normal.(mu, 1)
+        end
+        bound = bind_data(lower_rkppl(src, (; x, y); conditioned = (:y,), mod = @__MODULE__), (; x, y))
+        built = build_kernel(bound)
+        u = [0.3 + 0.2 * sin(1.9i) for i in 1:3]
+        k = constrain(built.layout, u)
+        mu = Core.eval(@__MODULE__, :(let x = $x, X = [x x .^ 2], a = $(k.a), be = $(collect(k.be))
+            $(defs...)
+            mu
+        end))
+        value = Base.invokelatest(prepare_query(built, bound, :likelihood), u)
+        @test value ≈ sum(logpdf.(Normal.(mu, 1), y)) rtol = 1e-12
     end
 end
 
@@ -268,6 +364,19 @@ end
     @test err isa Union{ContractValidationError,ReactiveKernelsPPL.SurfaceLoweringError}
     @test occursin("`f = r * c` calls `*(::Vector{Float64}, ::Vector{Float64})`, which Julia does not define",
         sprint(showerror, err))
+    # The product of a matrix is a vector, and so is a function of one.
+    for r in (:(X * [1.0, 2.0]), :(2 .* x), :(exp.(x)), :(a * x)), f in (:(r * x), :(r * (a .* x)))
+        src = quote
+            X = [x x .^ 2]
+            a ~ Normal(0, 1)
+            r = $r
+            mu = $f
+            y .~ Normal.(mu, 1)
+        end
+        data = (; x = [0.1, 0.2, 0.3], y = [0.4, 0.5, 0.6])
+        @test_throws Union{ContractValidationError,ReactiveKernelsPPL.SurfaceLoweringError} build_kernel(
+            bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data))
+    end
 end
 
 end # module
