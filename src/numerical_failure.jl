@@ -10,11 +10,15 @@
 #
 # Only code that can see `ReactiveKernels` can construct a `NumericalFailure`.
 # Within ReactiveKernels, ReactiveKernelsPPL and ReactiveKernelsDistributionKernels,
-# two kinds of code throw one: the ODE solves (`ODESolveFailure`, from RK's ODE
-# extensions, reached through the entries in `_ODE_FUNCTIONS`), and this
-# package's multivariate laws, whose covariance or Cholesky factor may not
-# factor at a point (`FactorizationFailure`, `mv_slices.jl`), reached through
-# the functions `_fallible_entries` reads from this package's code;
+# three kinds of code throw one: the ODE solves (`ODESolveFailure`, from RK's ODE
+# extensions, reached through the entries in `_ODE_FUNCTIONS`), the trial check
+# of a distribution argument computed from the trial point
+# (`DistributionParameterFailure`, in `_TRIAL_CHECK_FUNCTIONS`; the lowering
+# calls it, `trial_parameters.jl`), and this package's multivariate laws, whose
+# covariance or Cholesky factor may not factor at a point
+# (`FactorizationFailure`, `mv_slices.jl` and the keyed rows of
+# `keyed_generation.jl`), reached through the functions
+# `_fallible_entries` reads from this package's code;
 # `test_sampler_direct_calls` pins that. Any other package that depends on RK,
 # such as the caller's model module (a helper function, a caller-owned law
 # `LogDensity.(f, …)`), may throw one. A package that does not depend on RK,
@@ -25,8 +29,8 @@
 #
 # So a program cannot fail numerically when every module, function and type it
 # references or holds belongs to one of `_numerical_failure_free_roots()`, no
-# function is an ODE entry or one of `_fallible_entries()`, and no type is a
-# `NumericalFailure`. The check walks what runs: a prepared kernel's
+# function is an ODE entry, a trial check or one of `_fallible_entries()`, and
+# no type is a `NumericalFailure`. The check walks what runs: a prepared kernel's
 # compiled body (the `RuntimeGeneratedFunction`'s expression, whose bare names
 # and `A.b` paths it resolves in the function's module), its operation table
 # and its bound constants, into embedded kernels, closures' captured values and
@@ -37,7 +41,7 @@
 # Root modules whose code throws no `NumericalFailure` of its own: Base and
 # Core, the standard libraries and packages these three packages use, none of
 # which depends on ReactiveKernels, and the three packages themselves and their
-# loaded extensions (the ODE entries and extensions aside). An extension is its
+# loaded extensions (the ODE entries and extensions and the trial check aside). An extension is its
 # own root module; Julia names it `uuid5(package uuid, extension name)`.
 function _numerical_failure_free_roots()
     roots = Base.IdSet{Module}()
@@ -79,12 +83,21 @@ const _ODE_TYPES = map(typeof, _ODE_FUNCTIONS)
 # The extensions that define their methods.
 const _ODE_EXTENSIONS = (:ReactiveKernelsSciMLODEExt, :ReactiveKernelsBDFExt,
                          :ReactiveKernelsLowOrderRKExt)
+# The trial check of ReactiveKernelsDistributionKernels: it throws
+# `DistributionParameterFailure` where an argument computed from the trial
+# point is NaN, negative infinity or a forbidden zero.
+const _TRIAL_CHECK_FUNCTIONS = (DistributionKernelSources._checked_trial_distribution_parameter,)
+# Every function of the three packages, outside this package's own code, that
+# throws a `NumericalFailure`.
+const _FAILING_FUNCTIONS = (_ODE_FUNCTIONS..., _TRIAL_CHECK_FUNCTIONS...)
+const _FAILING_NAMES = map(nameof, _FAILING_FUNCTIONS)
+const _FAILING_TYPES = map(typeof, _FAILING_FUNCTIONS)
 
 # The functions of this package and its loaded extensions whose methods may
 # throw a `NumericalFailure`, read from their lowered code: those whose code
 # builds one (the multivariate laws' factorization checks, `mv_slices.jl`) or
-# names an ODE entry, and, to a fixed point, those whose code names one of them
-# (`_ppl_mvnormal_logdensity` calls `_covariance_cholesky`). Code that only
+# names an ODE entry or a trial check, and, to a fixed point, those whose code
+# names one of them (`_ppl_mvnormal_logdensity` calls `_covariance_cholesky`). Code that only
 # catches a failure (`err isa NumericalFailure`) builds none. The check treats
 # them as it treats the ODE entries, wherever a program names or holds one, so
 # a program that factors no covariance keeps no handler. A function counts as a
@@ -132,7 +145,7 @@ function _read_fallible_entries(modules)
         grown = false
         for (T, (named, _)) in zip(callables, read)
             T in fallible && continue
-            any(v -> any(f -> v === f, _ODE_FUNCTIONS) ||
+            any(v -> any(f -> v === f, _FAILING_FUNCTIONS) ||
                      (C = _callable_type(v); C !== nothing && C in fallible), named) || continue
             push!(fallible, T)
             grown = true
@@ -334,9 +347,9 @@ function _failure_free_type(scan::_FailureScan, @nospecialize(T))
     T isa Union && return _failure_free_type(scan, T.a) && _failure_free_type(scan, T.b)
     T isa DataType || return _rejects(scan, T)
     _failure_free_module(scan, T.name.module) || return _rejects(scan, T)
-    # A failure type, an ODE entry or a fallible function of this package, also
-    # where it travels as a type (a singleton in a tuple).
-    (T <: ReactiveKernels.NumericalFailure || any(F -> T === F, _ODE_TYPES) ||
+    # A failure type, an ODE entry, a trial check or a fallible function of this
+    # package, also where it travels as a type (a singleton in a tuple).
+    (T <: ReactiveKernels.NumericalFailure || any(F -> T === F, _FAILING_TYPES) ||
      T in scan.fallible.types) && return _rejects(scan, T)
     generated = _generated_scope(T.name.module)
     !generated && isempty(T.parameters) && return true
@@ -382,7 +395,7 @@ _failure_free(scan::_FailureScan, ::Union{Nothing,Missing,Char,String,LineNumber
 _failure_free(scan::_FailureScan, @nospecialize(x::Number)) =
     isbits(x) ? _failure_free_type(scan, typeof(x)) : _rejects(scan, x)
 _failure_free(scan::_FailureScan, x::Symbol) = !_fallible_name(scan, x) || _rejects(scan, x)
-_fallible_name(scan::_FailureScan, x::Symbol) = x in _ODE_NAMES || x in scan.fallible.names
+_fallible_name(scan::_FailureScan, x::Symbol) = x in _FAILING_NAMES || x in scan.fallible.names
 _failure_free(scan::_FailureScan, x::Module) = _failure_free_module(scan, x) || _rejects(scan, x)
 _failure_free(scan::_FailureScan, x::Type) = _failure_free_type(scan, x)
 _failure_free(scan::_FailureScan, x::TypeVar) = _failure_free_type(scan, x)

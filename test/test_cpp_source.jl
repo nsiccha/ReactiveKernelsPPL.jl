@@ -91,6 +91,102 @@ end
     @test_throws r"computes nothing from its data" cpp_source(build_kernel(alone), alone; want = :data)
 end
 
+@testset "cpp_source of a built @rkppl program: a plate over a value computed from data" begin
+    # Binding counts the cells of a plate over a data-only value
+    # (`_bind_plate_extents!`); the data entry counts them from the value, so
+    # the caller passes the data alone. Before, every entry refused the
+    # program: "cannot compute `_rkppl_extent_rc` from the data in the graph".
+    m = @rkppl begin
+        rc = rate .- sum(rate) / length(rate)
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for i in eachindex(rc)
+            mu[i] = a + 0.5 * rc[i]
+        end
+        y .~ Normal.(mu, s)
+    end
+    bound = m(; rate = [1.0, 2.0, 4.5, 3.0]) | (; y = [0.1, -0.2, 0.4, 0.3])
+    built = build_kernel(bound)
+    data = entry_data(bound)
+    @test data.rate == [1.0, 2.0, 4.5, 3.0]
+    for u in ([0.0, 0.0], [0.3, -0.4])
+        @test prepare(entry_kernel(built, bound))(u, data) ≈
+            prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    end
+    @test occursin("rk_rate_data", cpp_header(built, bound))
+end
+
+@testset "cpp_source of a built @rkppl program: a plate over a value its data shape" begin
+    # A value that reads a parameter (`center = a .+ x`) has the shape its
+    # data give it: the data entry counts the plate's cells from those data,
+    # as binding does (`_value_iterator_length`). Before, every entry refused
+    # the program: "cannot compute `_rkppl_extent_center` from the data".
+    m = @rkppl begin
+        sigma ~ Exponential(1.0)
+        a ~ Normal(0, 1)
+        center = a .+ x
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    for x in ([0.1, 0.2], [0.1, 0.2, -0.3])
+        bound = m(; x, n_weeks = 2) | (; y = collect(range(-0.5, 0.5; length = 2 * length(x))))
+        built = build_kernel(bound)
+        data = entry_data(built, bound)
+        @test data._rkppl_extent_center == length(x)
+        n = built.layout.total
+        for u in (zeros(n), collect(range(-0.4, 0.5; length = n)))
+            @test prepare(entry_kernel(built, bound))(u, data) ≈
+                prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+        end
+    end
+    # A value over the levels of a column the data compute (as BRM's
+    # grouping levels are): the count reads that column.
+    levels_of = @rkppl begin
+        sigma ~ Exponential(1.0)
+        gl = g .* 10
+        b[levels(gl)] .~ Normal.(0, 1)
+        center = b .+ 0.5
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    bound = levels_of(; g = [1, 2, 1], n_weeks = 2) | (; y = [0.1, 0.2, 0.3, 0.4])
+    built = build_kernel(bound)
+    data = entry_data(built, bound)
+    @test data._rkppl_extent_center == 2
+    u = collect(range(-0.4, 0.5; length = built.layout.total))
+    @test prepare(entry_kernel(built, bound))(u, data) ≈
+        prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    # A value over rows gathered through that column (BRM's `center ~ 1 +
+    # (1 | rate | stream)` reads its level positions so): one cell per row,
+    # a repeated group included, not one per level.
+    rows_of = @rkppl begin
+        sigma ~ Exponential(1.0)
+        gl = g .* 10
+        b[levels(gl)] .~ Normal.(0, 1)
+        center = b[gl] .+ 0.5
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    for g in ([2, 1], [2, 1, 2])
+        bound = rows_of(; g, n_weeks = 2) | (; y = collect(range(-0.5, 0.5; length = 2 * length(g))))
+        built = build_kernel(bound)
+        data = entry_data(built, bound)
+        @test data._rkppl_extent_center == length(g)
+        u = collect(range(-0.4, 0.5; length = built.layout.total))
+        @test prepare(entry_kernel(built, bound))(u, data) ≈
+            prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    end
+end
+
 # Per-element array bounds, entries picked by data positions, a data entry
 # returning positions, and the binding as `plan` (snag
 # `rkppl-cpp-source-b9316b01`, from EpiNow2's model). The tests bind

@@ -13,6 +13,7 @@ Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
 ExpressionExplorer = "21656369-7473-754a-2065-74616d696c43"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LinearSolve = "7ed4a6bd-45f5-4d41-b270-4a48e9bafcae"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
@@ -59,6 +60,7 @@ Distributions = "0.25"
 Eigen_jll = "5.0.1"
 Enzyme = "0.13"
 ExpressionExplorer = "1"
+JSON = "0.21, 1"
 LinearSolve = "5.19.0"
 LogDensityProblems = "2"
 LogExpFunctions = "0.3.6, 1.0.2"
@@ -69,9 +71,23 @@ PrecompileTools = "1.2"
 # Reverse AD can retain outputs on a NonAllocatingKernel from 0.2.186.
 # From 0.2.191 printed kernels with typeof(M.f) ports and literal Symbol
 # selectors rebuild without evaluating generated Julia code.
-ReactiveKernels = "0.2.191"
-# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37).
-ReactiveKernelsDistributionKernels = "0.1.39"
+# From 0.2.200 (0.1.40 below) a distribution argument can be checked as a
+# trial: `_checked_trial_distribution_parameter`, `DistributionParameterFailure`.
+# From 0.2.202 `flatppl_source` translates a plan and `_flatppl_function_call`
+# lets RKPPL translate its own helpers (the FlatPPL entries); 0.2.204 keeps
+# packed matrices column-major and selects matrix rows in a plate; from
+# 0.2.207 it runs a cut's checks on every input and lists only the inputs
+# the cut reads in `src.inputs`; from 0.2.210 it translates a called kernel's
+# argument checks (a density term's `let`); 0.2.214 has the cell operations
+# (`_FlatPPL.block_ranges`) and integer segment records; 0.2.215 selects
+# scalar cell blocks (`cell_block`) and reads cells by position (`read_index`).
+ReactiveKernels = "0.2.215"
+# Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
+# `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
+# link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.215;
+# a two-parameter response's law at its mean, scale or logit port beside its
+# natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44.
+ReactiveKernelsDistributionKernels = "0.1.44"
 SciMLBase = "2.150, 3.46"
 SciMLSensitivity = "7.119"
 SpecialFunctions = "2"
@@ -94,11 +110,11 @@ LinearSolve = {url = "https://github.com/nsiccha/LinearSolve.jl.git", rev = "333
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
 OptimizationBase = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationBase"}
 OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev = "13c4f3c5aa70b88e212f9960a7d50a0f474fe2a2", subdir = "lib/OptimizationOptimJL"}
-OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
+OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3c8788e3aaed0a7b2ad2c73181e5af6bbb4e0b3b"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "0395b5195d49ce12b690a06ea8848a9cf05d1a6e"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "0395b5195d49ce12b690a06ea8848a9cf05d1a6e", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "73fb4b5aaaf2a5212bb02cab436cfe22ca81e754"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "73fb4b5aaaf2a5212bb02cab436cfe22ca81e754", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}

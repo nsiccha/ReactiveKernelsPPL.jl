@@ -16,6 +16,185 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.135
+
+A sampler now rejects a trial point where a distribution argument computed
+from that point is NaN or negative infinity, or zero where the argument must
+be strictly positive: the log density is `-Inf` and the gradient `NaN`, as
+for other `ReactiveKernels.NumericalFailure`s. For example, the shape
+`exp(a) / (1 + exp(a))` of `y ~ BetaBinomial(5, alpha, b)` lies strictly
+between 0 and 1, but evaluates to `NaN` at `a = 800` and to zero at
+`a = -800`; both points stopped the sampler with a `DomainError` before. The
+prepared density query throws `ReactiveKernels.DistributionParameterFailure`
+there. Every other failed check still throws a `DomainError`: a finite
+negative argument, an invalid argument that does not depend on the trial
+point (bound data, a literal), an invalid trial count, and a direct
+`sampling_distribution_graph` construction. A nonnegative argument such as a
+Poisson rate may still be zero. A program whose arguments depend on no
+sampled value keeps its checks and sampler unchanged. Emitted code rejects
+the same trials: the `jax_source` density returns `-inf`, a `cpp_source`
+entry returns status 12, and the JavaScript density throws an error named
+`DistributionParameterFailure`.
+
+FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
+
+- `ReactiveKernels.flatppl_source(built, plan; want = :sampler, name = :model)`
+  is the density program. It cuts the entry `want` as `cpp_source` does,
+  binds `entry_data` as the record `bound`, and lets ReactiveKernels translate
+  the graph over the free point `point.unconstrained` in RKPPL's sampler
+  coordinates.
+- `flatppl_model(built, plan; name = :model)` is the model in FlatPPL's own
+  idiom: a prior measure, the observation kernel, its likelihood at the data
+  and `bayesupdate`, evaluated at the sites' constrained values. FlatPPL
+  chooses the transforms. A site with an exact law is a draw from the law its
+  typed record declares, printed from the distribution kernel the lowering
+  evaluates (`ReactiveKernelsDistributionKernels.flatppl_law`). A law with
+  per-element arguments is a function broadcast
+  (`broadcast(p1 -> Exponential(1.0 / (p1)), bound.scale)`), never a dotted
+  call, which the current FlatPPL tools give real support. Half and
+  literal truncations are normalized on their window. A flat site is a value
+  of its domain under `Lebesgue`. Any other site is weighted by its own
+  density (`logweighted`), the term `density_factors` records for it.
+  A design matrix prepared at binding (`DesignMatrix`) is bound data the
+  location reads; a scale or probability predicted on the log or logit
+  scale (`ScalePredictorRef` with `LogLink` or `LogitLink`) is its
+  predictor's `exp` or `invlogit`, applied once. A location that is
+  a definition (`pmf = …; y .~ Normal.(pmf, s)`) is read from that
+  definition, one number for every row or one per row.
+  A Poisson, Bernoulli or Binomial response is drawn at the coordinate the
+  lowering evaluates its kernel at: the linear predictor at `log_rate` or
+  `logit`, whose inverse link the law applies once, or a bare parameter at
+  the natural coordinate; Bool observations are `booleans`. A Binomial with
+  zero-trial rows is drawn as FlatPPL's formulas state it, one trial that
+  never succeeds where there are none (`Binomial(max(n, 1),
+  ifelse(equal(n, 0), 0.0, p))`). A prior argument written as a literal
+  list (`[1.0, 0.4]`) is one value per element. A site with its own density
+  term is a value of its domain; a term that reads earlier sites weights
+  their joint measure (`logweighted(functionof(…), joint(…))`) and reads its
+  recording program's own data (a plate's argument vectors).
+  A Student-t response is drawn as its law, degrees of freedom first. A
+  negative binomial (`NegativeBinomial2`), Gamma (by scale or mean), Weibull
+  or Beta (by logit mean) response is drawn as its law at the coordinate the
+  lowering evaluates its kernel at, a linked predictor at `log_mu`,
+  `log_scale`, `log_theta` or `logit_mu` or a bare value at the parameter,
+  beside its auxiliary (dispersion, shape, precision) at its natural value;
+  before, these responses were density terms. A zero-inflated or hurdle
+  Poisson response is drawn as FlatPPL's own formulas state these laws, a
+  normalized superposition of a weighted zero atom and the weighted
+  Poisson law, restricted to positive counts and normalized for a hurdle
+  (`normalize(superpose(weighted(p, Dirac(0)), weighted(1.0 - p,
+  Poisson(exp(m)))))`), its probability of zero read as a parameter or a
+  logit-linked predictor. A finite mixture of Gaussian components
+  (`MixtureModel.(vcat.(Normal.(…), …), weights)`) is drawn per row as
+  `normalize(ksuperpose(Normal, weights, mu = […], sigma = […]))`, its
+  weights literal, a simplex, one probability and its complement (a
+  parameter or a computed `[1 - w, w]`), or a complement pair per row
+  (`vcat.(1 .- w, w)`). RKPPL's `logistic` of a number translates as
+  FlatPPL's `invlogit`. A
+  dotted cell's response that holds one vector of observations per index
+  (real values, or counts in nonempty cells, under any law drawn above
+  except one with trials) is drawn over its entries in cell order, an
+  argument per cell read at each entry's cell and a shared value the cell
+  reads per index as that value.
+  A law chosen by bound Bool data (`s ~ flag ? A : B`) is drawn as the arm
+  the data select. A simplex is drawn from its Dirichlet law over
+  `stdsimplex(K)`, and a categorical response from one law of that simplex.
+  An ordered vector is a value of `ordered(K)` weighted by its element
+  densities, or of constant density for flat elements. A plain vector
+  repeats its element law. An LKJ Cholesky factor (`L ~ LKJCholesky(K,
+  eta)`, lower or upper), for which FlatPPL has neither a set nor a free
+  chart, is its packed block: a value of `cartpow(reals, P)` in RKPPL's
+  chart, weighted by FlatPPL's `LKJCholesky` density at the factor it gives
+  plus that map's log-Jacobian, its shape a number or bound data. The other
+  sites and the observations read the factor computed from it. Such a field
+  is listed in `meta.packed` with its site and sampler coordinates, not in
+  `meta.sites`. In `flatppl_source`, RKPPL's LKJ chart (the factor, its log
+  diagonal, the log-Jacobian and the density at a literal shape) translates
+  for a factor whose size is known at binding. An
+  ordinal response (`Ordinal` with cumulative or stopping-ratio structure and
+  a logit, probit or cloglog link, or `OrderedLogistic`) over one vector of
+  cutpoints is one categorical law per row, `Categorical(softmax(...))` of
+  its category log masses, each cutpoint distance scaled by a literal
+  positive discrimination. A prior whose argument is a list of computed
+  entries takes the site's own density.
+  A plate over a value that reads a parameter (`@plate for s in
+  eachindex(center)` with `center = a .+ x`) has the cell count its data
+  give it: every entry (`entry_data`, `cpp_source`, `flatppl_model`)
+  counts the cells from those data, as binding does, instead of refusing
+  the program as one whose count binding computes on the host. The data
+  may be values the graph computes from its inputs, such as a grouping's
+  level positions (`center ~ 1 + (1 | rate | stream)` in BRM).
+  A density on a definition (`total ~ D` with `total = f(x)`, a dotted one
+  included) weights the prior measure by a function of the sites it reads,
+  `logweighted(r -> f(r.x), Pi)`.
+  A recurrence (`@scan`) is its packed block, a non-centered scan's seeds
+  and steps or a centered scan's states, as a value of `cartpow(reals, k)`
+  weighted by the density the lowering records for it; the observations
+  read its trajectory, which ReactiveKernels translates as a FlatPPL
+  `scan`. A scan whose blocks pack on their own scales (a positive seed) is
+  a vector of its blocks' sets, one per element
+  (`cartprod(interval(0.0, inf), reals, …)`), weighted by its density with
+  the seed's support check (from ReactiveKernels 0.2.230; earlier versions
+  refuse it).
+  A stochastic `@scan` inside a plate has one packed site per seed and per
+  step draw; the joint prior is weighted once by the scan's initial and
+  transition densities summed over the cells.
+  An observation under a law from a caller's constructor is its own density
+  term, the one the lowering states for it, weighting a point mass at zero
+  (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;
+  `meta.observations` names each weight beside the drawn responses. A
+  response with no draw (a law in neither table, censored evidence, per-index
+  data in a plate) is likewise its own term, the lowering's density for that
+  response alone, and the other responses stay drawn; before, any such
+  response made every observation one likelihood term. While
+  ReactiveKernels does not translate its density, the response is refused
+  with ReactiveKernels' reason and why it has no draw. A conditioned
+  declaration (a simplex, vector, plate or level array given as data) is
+  refused as a conditioned parameter, as a conditioned scalar already was:
+  its density has no site in the program.
+  A cell latent's packed total, its last offset, translates as the offsets
+  read at their length, with the size of its packed slice the data's
+  largest offset; before, every density with a cell latent of array shapes
+  stopped at "no recorded source for last".
+  A cell latent's index cells and shapes bind as ReactiveKernels' cell
+  operations read them, scalar shapes as their ranks, and its blocks and
+  response rows translate with those operations (`cell_block`,
+  `read_index`).
+  A truncation whose bounds are data reads each bound as an external real
+  (`x_<name> = external(reals)`), with its value in the bundle's
+  `meta.externals`, to be set one by one before compiling.
+  A plate latent (one number per index) and a dotted cell latent (the array
+  packing every index's values) are vector sites drawn elementwise.
+  Observations that have no draw (a law outside the location-scale table, a
+  link, per-index data in a plate) are one likelihood term weighting a point
+  mass the likelihood observes; while ReactiveKernels does not translate that
+  term, the response is refused with its reason. A site with no FlatPPL form
+  yet is refused with its reason.
+- `write_flatppl(built, plan, destination; program = :density | :generative,
+  want, name, cli)` writes either program as a bundle: `main.flatppl`,
+  `data.json`, `map.json` and `SHA256SUMS`. It needs the JSON package
+  (`ReactiveKernelsPPLJSONExt`).
+
+The compiled entries (`cpp_source`, `entry_kernel`, `flatppl_source`) now
+take a model with a plate over a value computed from the data
+(`@plate for i in eachindex(v)` with `v = rate .- sum(rate) / length(rate)`).
+The data entry counts the plate's cells from the value, so the caller passes
+the data alone. Such a model was refused with "the program cannot compute
+`_rkppl_extent_v` from the data in the graph".
+
+A definition that multiplies gathered rows by a model-level matrix
+(`B = Z[g, :] * M`) now has one row per observation and reads by column
+(`B[:, j]`). It was refused as scalar-valued.
+
+Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
+0.1.44, and pins both at ReactiveKernels 0.2.240's commit. A `@scan` inside
+a plate needs 0.2.229, a positive scan seed 0.2.230, a mixture weight
+written as `logistic.(...)` 0.2.232, and the packed density of a model with
+Normal, LogNormal or Exponential terms (`flatppl_source`) 0.2.240. Two or
+more coefficients declared one by one (`a ~ Normal(0, 1); b ~ Normal(0, 1)`)
+still stop there; declared as one array (`b[1:2] .~ Normal.(0, 1)`) they are
+written.
+
 ## 0.2.134
 
 `VonMises` responses, exact and circular, evaluate at any concentration. Their

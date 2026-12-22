@@ -881,7 +881,10 @@ end
 function _finish_kernel_expr(plan, def)
     def = _elide_named_location_aliases(plan, def)
     def = _pointwise_arithmetic_plates(plan, def)
-    _name_plate_cells(def, _location_value_aliases(plan, def))
+    def = _name_plate_cells(def, _location_value_aliases(plan, def))
+    # A distribution argument computed from the trial point is checked as a
+    # trial (`trial_parameters.jl`).
+    _trial_parameter_checks(plan, def)
 end
 
 # Factor and conditional queries record the separate density events and
@@ -6851,12 +6854,19 @@ end
 _gamma_rate(v) = :(1 / $v)
 _gamma_rate(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1 / v
 
-function _prior_endpoint_expr(family::Symbol, a, method::Symbol, x;
-        float64_variate::Bool = false, float64_args = ())
+# The endpoint object of a prior family and its arguments in that kernel's
+# order: Gamma takes the rate where the contract states a scale. The lowering
+# and the generative FlatPPL program (`flatppl_model`) share it.
+function _prior_endpoint(family::Symbol, a)
     ep = get(_PRIOR_ENDPOINTS, family, nothing)
     ep === nothing && throw(ContractValidationError(
         "[generator] prior family $family has no endpoint object"))
-    args = family === :gamma ? (a[1], _gamma_rate(a[2])) : Tuple(a)
+    return ep, family === :gamma ? (a[1], _gamma_rate(a[2])) : Tuple(a)
+end
+
+function _prior_endpoint_expr(family::Symbol, a, method::Symbol, x;
+        float64_variate::Bool = false, float64_args = ())
+    ep, args = _prior_endpoint(family, a)
     known = map(v -> v in float64_args, Tuple(a))
     args = map((v, k) -> k ? v : _float64_port(v), args, known)
     # These endpoints also enter authored cell expressions before module
