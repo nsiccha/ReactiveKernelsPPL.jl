@@ -444,6 +444,48 @@ end
     @test any(f -> out.data[f] == [1, 2], fields)
 end
 
+# A dotted cell's response holds one vector of observations per index: its
+# entries in cell order are drawn, with an argument per cell read at each
+# entry's cell, and a shared value the cell reads per index is that value.
+@testset "flatppl_model: a dotted cell's response is drawn over its entries" begin
+    cells = @rkppl begin
+        @plate for c in eachindex(y)
+            z[c] .~ Normal.(zloc[c], 1.0)
+            sigma[c] ~ Exponential(s[c])
+            zc = z[c]
+            y[c] .~ Normal.(zc[g[c]] .+ t[c], sigma[c])
+        end
+    end
+    data = (; zloc = [zeros(3), zeros(3)], s = [1.0, 0.75],
+        g = [[1, 2, 3, 1, 2, 3], [2, 1]], t = [[0.1, 0.5, 0.9, 1.3, 0.2, 0.8], [0.4, 1.1]])
+    y = (; y = [[0.3, -0.1, 0.4, 0.2, 0.0, 0.5], [0.1, -0.2]])
+    bound = cells(; data...) | y
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    obs = only(out.meta.observations)
+    m = match(Regex("$obs ~ broadcast\\(\\(p1, p2\\) -> Normal\\(p1, p2\\), \\w+\\(.*\\), " *
+        "$(var["sigma"])\\[bound\\.(\\w+)\\]\\)"), out.code)
+    @test m !== nothing
+    @test out.data[m[1]] == [1, 1, 1, 1, 1, 1, 2, 2]
+    @test occursin(Regex("record\\($obs = bound\\.\\w+\\.values\\)"), out.code)
+    shared = @rkppl begin
+        sigma ~ Exponential(0.8)
+        @plate for c in eachindex(y)
+            z[c] .~ Normal.(zloc[c], 1.0)
+            zc = z[c]
+            y[c] .~ Normal.(zc[g[c]] .+ t[c], sigma)
+        end
+    end
+    bound = shared(; data.zloc, data.g, data.t) | y
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(.*, $(var["sigma"])\\)\$", "m"), out.code)
+    # With as many entries as cells, an argument per cell and one per entry
+    # agree only when every cell has one entry.
+    @test P._flatppl_response_rows((; name = :y), [[0.1], [0.2]]) == (2,)
+    @test_throws "same count" P._flatppl_response_rows((; name = :y), [[0.1, 0.2], Float64[]])
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence reads its own earlier values: no draw states it yet.
     walk = @rkppl begin

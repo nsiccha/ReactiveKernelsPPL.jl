@@ -51,7 +51,10 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   term is a value of its domain; a term that reads earlier sites weights
   their joint measure (`logweighted(functionof(…), joint(…))`) and reads its
   recording program's own data (a plate's argument vectors).
-  A Student-t response is drawn as its law, degrees of freedom first.
+  A Student-t response is drawn as its law, degrees of freedom first. A
+  dotted cell's response that holds one vector of observations per index is
+  drawn over its entries in cell order, an argument per cell read at each
+  entry's cell and a shared value the cell reads per index as that value.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,

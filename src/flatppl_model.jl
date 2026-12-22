@@ -147,6 +147,20 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     recorded = _DensitySite[]
     densities = Ref{Any}(nothing)
     density_data = Ref{Any}(nothing)
+    # A response's law argument is one number for every row or one per row, as
+    # the lowering's `_ppl_rows` reads it over the rows. The rows of a dotted
+    # cell's response are its entries in cell order, and an argument with one
+    # value per cell (`sigma[c]`) is read at each entry's cell.
+    function rows(s, text, dims)
+        (s.response === nothing || isempty(dims)) && return text
+        y = data[s.response]
+        n = _flatppl_response_rows(s, y)
+        Tuple(dims) == n && return text
+        cells = _flatppl_entry_cells(y)
+        cells !== nothing && Tuple(dims) == size(y) &&
+            return "$text[$(bound!(Symbol(s.response, :_cell), cells))]"
+        _no_draw(s.name, "a law argument of $(Tuple(dims)) entries over $n observations")
+    end
     for (i, s) in enumerate(sites)
         # A site with constant density is a value of its domain (step 2).
         s.kernel === :lebesgue && (elementwise[s.name] = false; continue)
@@ -201,25 +215,24 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
                 text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
                     a.predictor, latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
                 union!(reads[s.name], used)
+                text = rows(s, text, dims)
                 f = _FLATPPL_SCALE_LINKS[a.link]
                 isempty(f) && return _FlatPPLText(text), !isempty(dims)
                 return _FlatPPLText(isempty(dims) ? "$f($text)" : "$f.($text)"), !isempty(dims)
             end
             a isa Symbol || _no_draw(s.name, "a law argument written as `$a`")
+            # A dotted cell's per-index column of one shared value is that value.
+            a = _flatppl_shared_column(plan, a)
             if a in latent
                 push!(reads[s.name], a)
-                return _FlatPPLText(var[a]), values[a] isa AbstractArray
+                return _FlatPPLText(rows(s, var[a], size(values[a]))), values[a] isa AbstractArray
             end
-            haskey(data, a) && return _FlatPPLText(bound!(a, data[a])), data[a] isa AbstractArray
+            haskey(data, a) && return _FlatPPLText(rows(s, bound!(a, data[a]), size(data[a]))),
+                data[a] isa AbstractArray
             text, used, dims = _flatppl_cut!(s.name, definitions, built, plan, a,
                 latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
             union!(reads[s.name], used)
-            # A response's law argument is one number for every row or one per
-            # row, as the lowering's `_ppl_rows` reads it over the rows.
-            s.response === nothing || isempty(dims) ||
-                Tuple(dims) == size(data[s.response]) || _no_draw(s.name,
-                    "a law argument of $(Tuple(dims)) entries over $(size(data[s.response])) observations")
-            return _FlatPPLText(text), !isempty(dims)
+            return _FlatPPLText(rows(s, text, dims)), !isempty(dims)
         end
         kernel, converted = _flatppl_endpoint(s.kernel, first.(args))
         # A law with per-element arguments is broadcast; one with scalar
@@ -270,7 +283,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
             # A law with scalar arguments repeats over the site's shape, or
             # over an observed response's data.
             dims = s.response === nothing ? _flatppl_site_dims(layout, s.name) :
-                collect(size(data[s.response]))
+                collect(_flatppl_response_rows(s, data[s.response]))
             if !isempty(dims)
                 law = "iid($law, $(length(dims) == 1 ? only(dims) : "[" * join(dims, ", ") * "]"))"
             end
@@ -281,8 +294,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         [s for s in order if s.response === nothing], reads, var, domains, terms)
     fieldsof(names) = join(("$(var[n]) = $(var[n])" for n in names), ", ")
     responses = fieldsof(s.name for s in observed)
-    given = join(("$(var[s.name]) = $(bound!(s.response, data[s.response]))"
-        for s in observed), ", ")
+    given = join(("$(var[s.name]) = $(_flatppl_observed_values(bound!(s.response,
+        data[s.response]), data[s.response]))" for s in observed), ", ")
     observation = observed_term ? likelihood :
         "K_model = kernelof(record($responses), $(fieldsof(latent)))\n" *
         "L = likelihoodof(K_model, record($given))"
@@ -607,7 +620,8 @@ end
 # weighted evidence, per-index data in a plate): the model's observations are
 # then one density term, the likelihood RKPPL's lowering states.
 _flatppl_observed(r, plan) = try
-    haskey(plan.cell_broadcasts, r.response) && return nothing
+    haskey(plan.cell_broadcasts, r.response) && !_flatppl_cell_response(r, plan) &&
+        return nothing
     _flatppl_response_site(r, plan)
 catch e
     e isa _FlatPPLNoDraw || rethrow()
@@ -724,9 +738,10 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
         improper = true)
     r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
-    (r.trials === nothing && r.range === nothing && r.thresholds === nothing &&
-        isempty(r.extra_predictors) && r.mixture_family === nothing &&
-        isempty(r.extra_responses)) || _no_draw(r.response, "a structured observation")
+    (r.trials === nothing && (r.range === nothing || _flatppl_cell_response(r, plan)) &&
+        r.thresholds === nothing && isempty(r.extra_predictors) &&
+        r.mixture_family === nothing && isempty(r.extra_responses)) ||
+        _no_draw(r.response, "a structured observation")
     scale = _flatppl_positive_argument(r, r.scale, "scale")
     location = _flatppl_location(r, plan)
     args = student ? Any[_flatppl_positive_argument(r, r.nu, "degrees of freedom"),
@@ -734,6 +749,47 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     kernel = getglobal(law.binding.mod, law.binding.name)
     return _FlatPPLSite(r.response, kernel, args, r.response, nothing)
 end
+
+# A response observed by a dotted plate cell (`y[c] .~ D.(…)`) that holds one
+# vector of observations per index: its entries, in cell order.
+_flatppl_cell_response(r, plan) = haskey(plan.cell_broadcasts, r.response) &&
+    get(plan.columns, r.response, nothing) isa AbstractVector{<:AbstractVector{Float64}}
+
+# The value a per-index plate column repeats when its body is one name the
+# index does not bind (`plate(collect(eachindex(y))) do c; sigma end`, a shared
+# scale a dotted cell reads per index), or the argument itself.
+function _flatppl_shared_column(plan, a::Symbol)
+    d = _find_definition(plan, a)
+    d === nothing && return a
+    ex = d.expr
+    _is_plate_column_expr(ex) && length(ex.args[1].args) == 2 || return a
+    lam = ex.args[2]
+    Meta.isexpr(lam, :->, 2) || return a
+    formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
+    body = filter(x -> !(x isa LineNumberNode),
+        Meta.isexpr(lam.args[2], :block) ? lam.args[2].args : Any[lam.args[2]])
+    length(body) == 1 && only(body) isa Symbol && !(only(body) in formals) || return a
+    return only(body)
+end
+
+# A response's rows: its shape, or for one vector of observations per cell
+# the count of their entries. When that count equals the count of cells, an
+# argument per cell and one per entry are told apart only when every cell has
+# one entry, where they agree.
+_flatppl_response_rows(s, y) = size(y)
+function _flatppl_response_rows(s, y::AbstractVector{<:AbstractVector})
+    m = sum(length, y; init = 0)
+    m == length(y) && any(v -> length(v) != 1, y) && _no_draw(s.name,
+        "observations in cells whose entries and cells have the same count")
+    return (m,)
+end
+# Each entry's cell, in cell order, or `nothing` for observations not in cells.
+_flatppl_entry_cells(y) = nothing
+_flatppl_entry_cells(y::AbstractVector{<:AbstractVector}) =
+    reduce(vcat, (fill(c, length(v)) for (c, v) in enumerate(y)); init = Int[])
+# The observed values: the bound data, or the entries of a segment record.
+_flatppl_observed_values(text, y) = text
+_flatppl_observed_values(text, y::AbstractVector{<:AbstractVector}) = "$text.values"
 
 # A response law's positive argument: a parameter, a number, or a predicted
 # value on a scale whose inverse link the writer applies (`_FLATPPL_SCALE_LINKS`).
