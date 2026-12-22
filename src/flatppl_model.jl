@@ -152,7 +152,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     # cell's response are its entries in cell order, and an argument with one
     # value per cell (`sigma[c]`) is read at each entry's cell.
     function rows(s, text, dims)
-        (s.response === nothing || isempty(dims)) && return text
+        (s.response === nothing || isempty(dims) || _flatppl_vector_law(s.kernel)) &&
+            return text
         y = data[s.response]
         n = _flatppl_response_rows(s, y)
         Tuple(dims) == n && return text
@@ -209,8 +210,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
             a isa Real && return _FlatPPLText(_flatppl_number(a)), false
             # Per-coefficient literals (a block whose priors differ by
             # coefficient) are bound as data, one value per element.
-            a isa AbstractVector{Float64} &&
-                return _FlatPPLText(bound!(Symbol(s.name, :_law_argument_, k), a)), true
+            a isa AbstractVector{<:Real} && return _FlatPPLText(
+                bound!(Symbol(s.name, :_law_argument_, k), Float64.(a))), true
             if a isa ScalePredictorRef
                 text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
                     a.predictor, latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
@@ -236,8 +237,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         end
         kernel, converted = _flatppl_endpoint(s.kernel, first.(args))
         # A law with per-element arguments is broadcast; one with scalar
-        # arguments is repeated over the site's shape (`iid`).
-        elementwise[s.name] = any(last, args)
+        # arguments is repeated over the site's shape (`iid`). A law over a
+        # whole vector reads its vector argument as one value.
+        elementwise[s.name] = !_flatppl_vector_law(kernel) && any(last, args)
         window = s.window === nothing ? nothing :
             map(b -> b isa Symbol ? _flatppl_external(b) : b, s.window)
         laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
@@ -281,8 +283,10 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         law = laws[s.name]
         if !elementwise[s.name]
             # A law with scalar arguments repeats over the site's shape, or
-            # over an observed response's data.
-            dims = s.response === nothing ? _flatppl_site_dims(layout, s.name) :
+            # over an observed response's data; a vector law states a latent
+            # site whole.
+            dims = s.response === nothing ?
+                (_flatppl_vector_law(s.kernel) ? Int[] : _flatppl_site_dims(layout, s.name)) :
                 collect(_flatppl_response_rows(s, data[s.response]))
             if !isempty(dims)
                 law = "iid($law, $(length(dims) == 1 ? only(dims) : "[" * join(dims, ", ") * "]"))"
@@ -544,13 +548,19 @@ end
 # A coefficient block and a plate latent (one number per index) are vectors
 # of their size; other entries state dims.
 _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
-    e.kind in (:coefficient, :plate) ? [e.size] : e.dims
+    e.kind in (:coefficient, :plate) ? [e.size] :
+        e.kind === :vector && isempty(e.dims) ? [_vector_constrained_size(e)] : e.dims
 end
 
 # A window bound named by data is the external the site's law reads; the
 # layout holds its value.
 function _flatppl_site_domain(layout, name, window = nothing)
     e = _flatppl_layout_entry(layout, name)
+    # FlatPPL's sets of n-vectors: a simplex and an ordered vector.
+    e.kind === :vector && e.transform === :simplex && window === nothing &&
+        return "stdsimplex($(_vector_constrained_size(e)))"
+    e.kind === :vector && e.transform === :ordered && window === nothing &&
+        return "ordered($(_vector_constrained_size(e)))"
     named(x, w) = w isa Symbol ? w : x
     lo, hi = window === nothing ? (e.lo, e.hi) : (named(e.lo, window[1]), named(e.hi, window[2]))
     base = e.transform === :identity ? "reals" :
@@ -580,7 +590,6 @@ _flatppl_domain_bound(x) = nothing
 function _flatppl_sites(plan::StructuralPlan)
     for (field, what) in (
             (:scans, "a recurrence"),
-            (:vector_parameters, "a constrained vector"),
             (:external_observations, "a law from a caller's constructor"),
             (:cell_geometries, "a cell latent with its own geometry"))
         isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
@@ -600,6 +609,9 @@ function _flatppl_sites(plan::StructuralPlan)
     end
     for p in plan.plate_parameters
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
+    end
+    for v in plan.vector_parameters
+        push!(sites, _flatppl_vector_site(v))
     end
     for pred in plan.predictors
         pred = _legacy_predictor(pred)
@@ -678,6 +690,33 @@ function _flatppl_branch_arm(p, plan::StructuralPlan)
     return p
 end
 
+# A constrained vector (`VectorParameter`): a simplex drawn from its Dirichlet
+# law, a plain or positive vector from its element law, and an ordered vector
+# a value of `ordered(K)` weighted by its element densities (Stan's `ordered`
+# prior: the elements' law restricted to ordered vectors, with the mass it
+# keeps there, so no law states it) or, with flat elements, of constant
+# density there.
+function _flatppl_vector_site(v::VectorParameter)
+    f = v.family
+    f === :simplex_dirichlet && return _FlatPPLSite(v.name,
+        DistributionKernelSources.dirichlet, Any[v.args.arg1], nothing, nothing)
+    f === :positive_exponential && return _FlatPPLSite(v.name, :exponential,
+        Any[v.args.arg1], nothing, nothing)
+    # FlatPPL's Cholesky correlation set is not in the pinned tools yet.
+    f === :cholesky_corr_lkj && _no_draw(v.name, "an LKJ Cholesky correlation factor")
+    element = get(_VECTOR_ELEMENT_FAMILIES, f, nothing)
+    element === nothing && _no_draw(v.name, "a `$f` vector")
+    element === :flat && return _FlatPPLSite(v.name, :lebesgue, Any[], nothing, nothing)
+    _is_ordered_parameter(f) && return _FlatPPLSite(v.name, :term, Any[], nothing, nothing)
+    haskey(_PRIOR_ENDPOINTS, element) || _no_draw(v.name, "a `$element` element law")
+    return _FlatPPLSite(v.name, element, Any[values(v.args)...], nothing, nothing)
+end
+
+# A law over a whole vector, whose one argument is a vector: drawn once, not
+# repeated or broadcast over its elements.
+_flatppl_vector_law(kernel) = kernel === DistributionKernelSources.dirichlet ||
+    kernel === DistributionKernelSources._categorical_distribution
+
 # A predictor's coefficient block (`<predictor>_coef`) with its population
 # priors, one per coefficient (`coefficient_prior_specs`): one law over the
 # block, its arguments shared or given per coefficient.
@@ -741,6 +780,7 @@ function _flatppl_linked_site(r::LikelihoodSpec, plan::StructuralPlan, law, para
 end
 
 function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
+    r.family === CategoricalFam && return _flatppl_categorical_site(r, plan)
     linked = get(_FLATPPL_LINKED_FAMILIES, r.family, nothing)
     linked === nothing || return _flatppl_linked_site(r, plan, linked...)
     law = _location_scale_law(r.family)
@@ -764,6 +804,19 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
         location, scale] : Any[location, scale]
     kernel = getglobal(law.binding.mod, law.binding.name)
     return _FlatPPLSite(r.response, kernel, args, r.response, nothing)
+end
+
+# A categorical response reads one shared simplex (`g .~ Categorical.(Ref(p))`):
+# its observations are draws of one law.
+function _flatppl_categorical_site(r::LikelihoodSpec, plan::StructuralPlan)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    any(v -> v.name === r.predictor && v.family === :simplex_dirichlet,
+        plan.vector_parameters) && r.range === nothing && r.trials === nothing ||
+        _no_draw(r.response, "a categorical observation without one shared simplex")
+    return _FlatPPLSite(r.response, DistributionKernelSources._categorical_distribution,
+        Any[r.predictor], r.response, nothing)
 end
 
 # A response observed by a dotted plate cell (`y[c] .~ D.(…)`) that holds one

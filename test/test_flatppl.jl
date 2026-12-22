@@ -509,6 +509,46 @@ end
     @test P._flatppl_branch_arm(sampled, plan) === sampled
 end
 
+# A simplex is drawn from its Dirichlet law over `stdsimplex(K)` and a
+# categorical response from one law of that simplex; an ordered vector is a
+# value of `ordered(K)` weighted by its element densities, or of constant
+# density for flat elements; a plain vector repeats its element law.
+@testset "flatppl_model: a constrained vector is a value of its FlatPPL set" begin
+    simplex = @rkppl begin
+        p ~ Dirichlet(alpha)
+        g .~ Categorical.(Ref(p))
+    end
+    bound = simplex(; alpha = [1.5, 2.0, 0.8]) | (; g = [1, 3, 2, 1, 2])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    p = var["p"]
+    @test occursin(Regex("$p ~ Dirichlet\\(bound\\.\\w+\\)"), out.code)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ iid\\(Categorical\\($p\\), 5\\)"), out.code)
+    @test out.meta.point[p] == "stdsimplex(3)"
+    ordered = @rkppl begin
+        c ~ Ordered(Normal(0.5, 2.0), 3)
+        y .~ Normal.(c[g], 0.7)
+    end
+    bound = ordered(; g = [1, 2, 3, 2, 1]) | (; y = [-0.4, 0.3, 1.2, 0.5, -1.0])
+    out = flatppl_model(build_kernel(bound), bound)
+    c = Dict(v => k for (k, v) in out.meta.sites)["c"]
+    @test occursin("$c = elementof(ordered(3))", out.code)
+    @test occursin(Regex("$c = logweighted\\(\\w+, Lebesgue\\(ordered\\(3\\)\\)\\)"), out.code)
+    flat = @rkppl begin
+        c ~ Ordered(Flat(), 3)
+        y .~ Normal.(c[g], 0.7)
+    end
+    bound = flat(; g = [1, 2, 3, 2, 1]) | (; y = [-0.4, 0.3, 1.2, 0.5, -1.0])
+    out = flatppl_model(build_kernel(bound), bound)
+    c = Dict(v => k for (k, v) in out.meta.sites)["c"]
+    @test occursin("Lebesgue(cartprod($c = ordered(3)))", out.code)
+    site(family, args) = P._flatppl_vector_site(P.VectorParameter(:t, family, args, 3, :t))
+    @test site(:vector_normal, (arg1 = 0.0, arg2 = 1.0)).kernel === :normal
+    @test site(:vector_flat, (;)).kernel === :lebesgue
+    @test site(:ordered_student_t, (arg1 = 3.0, arg2 = 0.0, arg3 = 1.0)).kernel === :term
+    @test_throws "Cholesky" site(:cholesky_corr_lkj, (arg1 = 2.0,))
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence reads its own earlier values: no draw states it yet.
     walk = @rkppl begin
