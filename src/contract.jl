@@ -2740,9 +2740,10 @@ struct _AbsentArray{T,N} <: AbstractArray{T,N}
     dims::NTuple{N,Int}
     elements::Union{Nothing,Array} # nested type/shape descriptors, never values
     dense::Bool         # it stands for an `Array`, not a range, view or sparse array
+    rows::Bool          # whether its number of rows is known; if not, one stands in
 end
-_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}, elements = nothing) where {T,N} =
-    _AbsentArray{T,N}(name, dims, elements, true)
+_AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}, elements = nothing,
+    dense::Bool = true) where {T,N} = _AbsentArray{T,N}(name, dims, elements, dense, true)
 struct _AbsentNumber{T<:Real} <: Real
     name::Symbol
 end
@@ -2811,7 +2812,13 @@ _value_type(::_AbsentNumber{T}) where {T} = T
 _absent_like(name::Symbol, ::Type{T}, dims::Tuple) where {T} =
     _AbsentArray{T,length(dims)}(name, dims)
 _absent_like(name::Symbol, ::Type{T}, ::Tuple{}) where {T<:Real} = _AbsentNumber{T}(name)
+# An absent observation whose number of rows nothing has given yet.
+_absent_unsized(name::Symbol, ::Type{T}, widths::Int...) where {T} =
+    _AbsentArray{T,1 + length(widths)}(name, (1, widths...), nothing, true, false)
 _absent_source(x::_Absent) = x.name
+# Refuse `what`, whose value only the absent observation behind `x` decides.
+_fail_absent(label, what, x::_Absent) = _fail(label, "$what failed in Julia: " *
+    sprint(showerror, AbsentObservationError(_absent_source(x))))
 
 """The values of `plan` bound absent (names of their inputs)."""
 _absent_inputs(plan::StructuralPlan) =
@@ -2843,16 +2850,16 @@ function _absent_observations!(plan::StructuralPlan, columns::AbstractDict)
         (haskey(columns, nm) || nm in derived || nm in defined) && continue
         if nm === r.response && _joint_matrix_outcomes(r)
             w = something(_joint_structural_width(r), 1)
-            columns[nm] = _absent_like(nm, Float64, (1, w))
+            columns[nm] = _absent_unsized(nm, Float64, w)
         else
-            columns[nm] = _absent_like(nm, _valueless_response_eltype(r), (1,))
+            columns[nm] = _absent_unsized(nm, _valueless_response_eltype(r))
         end
     end
     # A caller-owned law's observation (`y .~ LogDensity.(f, …)`) is absent
     # the same way.
     for p in plan.external_observations, nm in _external_observation_names(p)
         (haskey(columns, nm) || nm in derived || nm in defined) && continue
-        columns[nm] = _absent_like(nm, Float64, (1,))
+        columns[nm] = _absent_unsized(nm, Float64)
     end
     for name in _conditioned_inputs(plan)
         input = _conditioned_input(name)
@@ -2892,7 +2899,7 @@ function _absent_derived_responses!(plan::StructuralPlan, columns::AbstractDict,
         for r in plan.responses)
     for y in sort!(collect(keys(omitted)))
         any(in(live), omitted[y]) && continue
-        columns[y] = _absent_like(y, get(eltypes, y, Float64), (1,))
+        columns[y] = _absent_unsized(y, get(eltypes, y, Float64))
         for s in omitted[y]
             haskey(columns, s) && continue
             old = get(plan.columns, s, nothing)
@@ -3030,6 +3037,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             end
         end
         dims = isempty(shape) ? (1,) : map(length, shape)
+        rows_known = !isempty(shape)
         # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
         # authored range (`1:N`, `2:4`) selects its cells from the response:
         # the stand-in covers them. The range's bounds are source literals or
@@ -3042,6 +3050,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             # operand sets an outer extent. The singleton is only a fallback.
             dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(rows; init = 0)),
                 Base.tail(dims)...)
+            rows_known = true
         end
         cells = _ranked_absent_cells(plan, r.response,
             _absent_cell_shapes(plan, columns, r.response), first(dims),
@@ -3053,11 +3062,13 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             # two axes (observation rows × factor width).
             if nm === r.response && _joint_matrix_outcomes(r)
                 w = _joint_absent_width(axis_plan, r)
-                columns[nm] = _absent_like(nm, eltype(old), (first(dims), w))
+                columns[nm] = _AbsentArray{eltype(old),2}(nm, (first(dims), w), nothing,
+                    true, rows_known)
             else
                 columns[nm] = cells === nothing ?
                     _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
-                        _is_array_storage(get(plan.columns, nm, nothing))) :
+                        _is_array_storage(get(plan.columns, nm, nothing)),
+                        rows_known) :
                     _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
             end
         end
@@ -3087,6 +3098,13 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             isempty(shape) ? 1 : length(only(shape)), () -> _computed_cell_rank(axis_plan, nm))
         cells === nothing && continue
         columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
+    end
+    # A value matrix over an absent response has the rows that one now has.
+    matrices = _value_design_matrix_names(plan)
+    for m in plan.matrices
+        m.name in matrices && get(columns, m.name, nothing) isa _AbsentArray &&
+            !haskey(plan.frozen.values, m.name) &&
+            (columns[m.name] = _absent_value_matrix(m, columns))
     end
     return columns
 end
@@ -10714,6 +10732,16 @@ function _materialize_module_data!(plan::StructuralPlan,
         end
     end
     size_responses && _size_absent_responses!(plan, columns)
+    # The sizes an absent observation now has decide some definitions, which
+    # bind their values as any other does.
+    reads = isempty(deferred) ? nothing : _absent_reads(plan, columns)
+    if reads !== nothing
+        known = Dict{Symbol,Any}(nm => _known_definition(reads, nm) for nm in keys(absent))
+        filter!(p -> last(p) !== nothing, known)
+        foreach(nm -> delete!(absent, nm), keys(known))
+        isempty(known) ||
+            (lookup = _definition_lookup(plan, columns, merge(exprs, known), vector_defs, memo))
+    end
     foreach(materialize, deferred)
     _check_number_arguments(plan, columns, names)
     return names
@@ -10801,7 +10829,13 @@ function _absent_definition_sources(plan::StructuralPlan, columns::AbstractDict;
     sources = Dict{Symbol,Symbol}()
     absent = Set{Symbol}(k for (k, v) in columns if v isa _Absent)
     isempty(absent) && return sources
-    for (nm, first_absent) in _first_absent_reads(plan, absent, _sorted_names(supplied))
+    reads = _first_absent_reads(plan, absent, _sorted_names(supplied))
+    # A definition whose value the binding holds, one that reads only a known
+    # size of an absent value (`_known_definition`), reads nothing absent.
+    held = Symbol[nm for (nm, _) in reads if haskey(columns, nm) && _supplied(columns[nm])]
+    isempty(held) || (reads = _first_absent_reads(plan, absent,
+        _sorted_names(union(supplied, held))))
+    for (nm, first_absent) in reads
         sources[nm] = _absent_source(columns[first_absent::Symbol])
     end
     return sources
@@ -10997,17 +11031,21 @@ function _materialize_value_matrices!(plan::StructuralPlan,
         # A definition downstream of this matrix can itself be frozen.
         # Its exclusive inputs have shapes only, so keep the matrix's shape
         # without asking hcat to read any of their elements.
-        absent = findfirst(c -> columns[c] isa _Absent, datacols)
-        if absent === nothing
-            columns[m.name] = _value_matrix(m, c -> columns[c])
-        else
-            source = columns[datacols[absent]]
-            width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
-            columns[m.name] = _absent_like(_absent_source(source), Float64,
-                (size(source, 1), width))
-        end
+        columns[m.name] = any(c -> columns[c] isa _Absent, datacols) ?
+            _absent_value_matrix(m, columns) : _value_matrix(m, c -> columns[c])
     end
     return names
+end
+
+# The stand-in of a value matrix with an absent column. `hcat` joins columns of
+# equal length, so any column of known length gives its rows.
+function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
+    blocks = Any[columns[c] for c in m.columns if c !== nothing]
+    known = findfirst(b -> !(b isa _AbsentArray) || b.rows, blocks)
+    width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
+    return _AbsentArray{Float64,2}(_absent_source(first(b for b in blocks if b isa _Absent)),
+        (known === nothing ? 1 : size(blocks[known], 1), width), nothing, true,
+        known !== nothing)
 end
 
 # One value matrix over the values `column(c)` of its data columns.
@@ -11767,6 +11805,7 @@ function _dirichlet_size(plan, alpha, label)
     if alpha isa Symbol
         if haskey(plan.columns, alpha)
             value = plan.columns[alpha]
+            value isa _Absent && _fail_absent(label, "Dirichlet concentration $alpha", value)
             value isa AbstractVector || _fail(label, "Dirichlet concentration $alpha must be a vector")
             isempty(value) && _fail(label, "Dirichlet concentration vector $alpha must be nonempty")
             all(x -> x isa Real && isfinite(x) && x > 0, value) || _fail(label,
@@ -11809,13 +11848,15 @@ function _resolve_vector_extent(p::VectorParameter, plan, columns, responses)
         definitions = Dict(a.name => a.expr for a in
             (plan === nothing ? () : _definitions(plan)))
         active = Set{Symbol}()
+        reads = plan === nothing ? nothing : _absent_reads(plan, columns)
         function lookup(name)
             _holds_bound_value(plan, columns, name) && return _bound_value(plan, columns, name)
             haskey(definitions,name) && name ∉ active || _fail(p.label,
                 "vector $(p.name) length needs data-only value $name")
             push!(active,name)
             value = _memoized_data(plan, name) do
-                _eval_value_expr(resolve_levels(definitions[name]),lookup,p.label)
+                _eval_value_expr(resolve_levels(_readable_definition(reads, name,
+                    definitions[name])),lookup,p.label)
             end
             delete!(active,name)
             return value
@@ -11824,7 +11865,7 @@ function _resolve_vector_extent(p::VectorParameter, plan, columns, responses)
             (i == 1 && ex.head === :call && a === :levels ? GlobalRef(DataAPI,:levels) :
                 resolve_levels(a) for (i,a) in enumerate(ex.args))...) : ex
         extent = try
-            _eval_value_expr(resolve_levels(extent),lookup,p.label)
+            _eval_value_expr(resolve_levels(_readable(reads, extent)),lookup,p.label)
         catch e
             e isa ContractValidationError && rethrow()
             _fail(p.label,"vector $(p.name) length failed in Julia: " * sprint(showerror,e))

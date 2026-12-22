@@ -343,20 +343,21 @@ end
 function _bound_data_value(plan, ex, name, what)
     expressions = Dict(a.name=>a.expr for a in _definitions(plan))
     active = Set{Symbol}()
+    reads = _absent_reads(plan, plan.columns)
     function lookup(n)
         _holds_bound_value(plan, plan.columns, n) && return _bound_value(plan, plan.columns, n)
         (haskey(expressions, n) && n ∉ active) || _fail(name,
             "$what must depend only on bound data; unavailable $n")
         push!(active, n)
         v = _memoized_data(plan, n) do
-            expr = _bound_extent_indices(n, expressions[n], plan)
+            expr = _bound_extent_indices(n, _readable_definition(reads, n, expressions[n]), plan)
             _eval_value_expr(_resolve_extent_levels(expr), lookup, name)
         end
         delete!(active, n)
         return v
     end
     return try
-        _eval_value_expr(_resolve_extent_levels(ex), lookup, name)
+        _eval_value_expr(_resolve_extent_levels(_readable(reads, ex)), lookup, name)
     catch e
         e isa ContractValidationError && rethrow()
         _fail(name, "$what failed in Julia: " * sprint(showerror, e))
@@ -368,6 +369,7 @@ function _sampling_extent(plan, ex, name; what = "sampling geometry dimension")
     (_is_axis_dim(ex) || _is_levels_dim(ex) || _levels_count(ex) !== nothing) &&
         return _array_dim_size(plan, name, name, ex)
     value = _bound_data_value(plan, ex, name, what)
+    value isa _Absent && _fail_absent(name, what, value)
     value isa Integer && !(value isa Bool) && value >= 0 || _fail(name,
         "$what must be a nonnegative integer, got $(repr(value))")
     return try

@@ -26,6 +26,19 @@ as `Z = 2 * X`, `Z = X / 2`, `Z = exp.(X)`, `Z = s * X`, `Z = X + X` or
 only beside `be` itself. With `be[axes(X, 2)] .~ ...` all of them were accepted.
 A product of two vectors is still refused.
 
+A prediction design may omit an observation that the model joins to other data
+by row, as in `M = hcat(y, x)`, `M = hcat([y y .^ 2], x)` or
+`M = hcat(y .* x, x)`, when `M` sizes a parameter. While the design's rows are
+worked out, the omitted observation has an unknown number of them. It had one,
+which such a matrix joined to the rows of `x`.
+
+A definition that reads only a known size of a value computed from an omitted
+observation has its value: `K = size(M, 2)` with `be[1:K]`, and
+`al = ones(size(M, 2))` with `be ~ Dirichlet(al)`. A size along the
+observation's own rows is known when other data give the design those rows.
+A size that nothing but the omitted observation decides is still refused,
+naming it.
+
 ## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed
