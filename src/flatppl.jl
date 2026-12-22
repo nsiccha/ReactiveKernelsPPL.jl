@@ -101,8 +101,8 @@ end
         name = :model, cli = nothing)
 
 Write a FlatPPL program of `plan` as a bundle in the new directory
-`destination`: the density program [`flatppl_source`](@ref
-ReactiveKernels.flatppl_source)`(built, plan; want, name)`, or with
+`destination`: the density program
+`ReactiveKernels.flatppl_source(built, plan; want, name)`, or with
 `program = :generative` the generative one [`flatppl_model`](@ref)`(built,
 plan; name)`. The bundle holds `main.flatppl`,
 `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over those three.

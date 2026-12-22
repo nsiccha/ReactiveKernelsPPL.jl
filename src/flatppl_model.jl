@@ -145,8 +145,8 @@ is the graph value ReactiveKernels translates, cut with the sites it reads
 given. A part of the prior that reads an earlier part is a kernel of every
 earlier site (`jointchain`).
 
-Returns `(; code, data, meta)` like [`flatppl_source`](@ref
-ReactiveKernels.flatppl_source), with `meta.program = "generative"`,
+Returns `(; code, data, meta)` like `ReactiveKernels.flatppl_source`, with
+`meta.program = "generative"`,
 `meta.sites` (each point field holding a site's value, and its RKPPL site),
 `meta.packed` (each point field holding a packed block instead, with its
 `site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
