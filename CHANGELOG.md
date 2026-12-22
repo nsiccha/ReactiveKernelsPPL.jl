@@ -39,6 +39,10 @@ observation's own rows is known when other data give the design those rows.
 A size that nothing but the omitted observation decides is still refused,
 naming it.
 
+`authored_values` compiles one query for all values it lists, where it compiled
+one more per value to find which coordinates each value reads. On a model with
+372 values its first call took 98 s instead of 940 s. The records are the same.
+
 ## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed
