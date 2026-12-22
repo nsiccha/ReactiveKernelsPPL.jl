@@ -495,6 +495,18 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     @test occursin("ksuperpose(Normal, [1.0 - p, p], ", out.code)
     @test occursin(r"\w+\(port1\) = invlogit\(port1\)", out.code)
+    # A weight each row computes with `logistic.(...)` broadcasts a call of
+    # RKPPL's helper, which FlatPPL names (ReactiveKernels 0.2.232).
+    rowwise = @rkppl begin
+        a ~ Normal(0, 1)
+        w = logistic.(a .+ z)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, 1.0), Normal.(a .+ x, 2.0)), vcat.(1 .- w, w))
+    end
+    bound = rowwise(; x...) | y
+    out = flatppl_model(build_kernel(bound), bound)
+    @test occursin("ksuperpose(Normal, [1.0 - p, p], ", out.code)
+    helper = match(r"(\w+)\(\w+\) = invlogit\(\w+\)", out.code)
+    @test helper !== nothing && occursin(helper[1] * ".(", out.code)
 end
 
 @testset "flatppl_model: a Student-t response is drawn" begin
