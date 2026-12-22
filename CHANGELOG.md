@@ -83,7 +83,16 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   `stdsimplex(K)`, and a categorical response from one law of that simplex.
   An ordered vector is a value of `ordered(K)` weighted by its element
   densities, or of constant density for flat elements. A plain vector
-  repeats its element law. An LKJ Cholesky factor is still refused. An
+  repeats its element law. An LKJ Cholesky factor (`L ~ LKJCholesky(K,
+  eta)`, lower or upper), for which FlatPPL has neither a set nor a free
+  chart, is its packed block: a value of `cartpow(reals, P)` in RKPPL's
+  chart, weighted by FlatPPL's `LKJCholesky` density at the factor it gives
+  plus that map's log-Jacobian, its shape a number or bound data. The other
+  sites and the observations read the factor computed from it. Such a field
+  is listed in `meta.packed` with its site and sampler coordinates, not in
+  `meta.sites`. In `flatppl_source`, RKPPL's LKJ chart (the factor, its log
+  diagonal, the log-Jacobian and the density at a literal shape) translates
+  for a factor whose size is known at binding. An
   ordinal response (`Ordinal` with cumulative or stopping-ratio structure and
   a logit, probit or cloglog link, or `OrderedLogistic`) over one vector of
   cutpoints is one categorical law per row, `Categorical(softmax(...))` of

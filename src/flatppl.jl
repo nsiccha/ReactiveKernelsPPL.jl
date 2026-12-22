@@ -223,6 +223,85 @@ function ReactiveKernels._flatppl_function_call(ctx,
     return F.Term("invlogit($x)", Float64)
 end
 
+# RKPPL's LKJ chart in FlatPPL (`_flatppl_lkj_entries`), for a factor whose
+# size `K` is known at binding: its log diagonal (`_ppl_lkj_logdiagonal`), the
+# factor (`_ppl_lkj_lower`, `_ppl_lkj_upper`), the chart's weights and
+# log-Jacobian (`_ppl_lkj_weights`, `_ppl_lkj_logjac`) and the density on the
+# log diagonal at a literal shape (`_ppl_lkj_logdiagonal_density`). Their
+# Julia bodies are loops. A call of other sizes or a shape that is not a
+# number keeps its own translation.
+_flatppl_known_int(x) = x isa Integer ? Int(x) :
+    x isa ReactiveKernels._FlatPPL.Term && x.element === Int && x.n === nothing &&
+        x.bounds !== nothing && first(x.bounds) == last(x.bounds) ? first(x.bounds) : nothing
+_flatppl_real_vector(x, n) = x isa ReactiveKernels._FlatPPL.Term && x.element === Float64 &&
+    !x.mapped && x.n == n
+# The size of a factor of `P` packed coordinates `u`, or `nothing`.
+function _flatppl_lkj_size(u, K, P)
+    k, p = _flatppl_known_int(K), _flatppl_known_int(P)
+    (k === nothing || p === nothing || k < 1 || p != k * (k - 1) ÷ 2) && return nothing
+    _flatppl_real_vector(u, p) || return nothing
+    return k
+end
+function _flatppl_lkj_definition!(ctx, kind, formals, body)
+    id = "$(ctx.name)_lkj_$(kind)$(length(ctx.definitions) + 1)"
+    push!(ctx.definitions, "$id($(join(formals, ", "))) = $body")
+    return id
+end
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logdiagonal), args)
+    F = ReactiveKernels._FlatPPL
+    u, K, P = args
+    k = _flatppl_lkj_size(u, K, P)
+    k === nothing && return nothing
+    ld = _flatppl_lkj_logdiagonal(k, "u")
+    id = _flatppl_lkj_definition!(ctx, :logdiagonal, ("u",), "[$(join(ld.(1:k), ", "))]")
+    return F.Term("$id($u)", Float64, k)
+end
+for (f, lower) in ((_ppl_lkj_lower, true), (_ppl_lkj_upper, false))
+    @eval function ReactiveKernels._flatppl_function_call(ctx, ::typeof($f), args)
+        F = ReactiveKernels._FlatPPL
+        u, ld, K, P = args
+        k = _flatppl_lkj_size(u, K, P)
+        k === nothing || _flatppl_real_vector(ld, k) || return nothing
+        values = "[$(join(_flatppl_lkj_entries(k, $lower, "u", j -> "ld[$j]"), ", "))]"
+        id = _flatppl_lkj_definition!(ctx, :factor, ("u", "ld"), values)
+        # Column-major entries as a matrix, as ReactiveKernels stacks one.
+        return F.stack_columns(F.Term("$id($u, $ld)", Float64, k * k),
+            F.Term(string(k), Int, nothing, (k, k)), k, k, Matrix{Float64})
+    end
+end
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_weights), args)
+    F = ReactiveKernels._FlatPPL
+    k, p = _flatppl_known_int.(args)
+    (k === nothing || p === nothing || k < 2 || p != k * (k - 1) ÷ 2) && return nothing
+    w = [_flatppl_number((j - i + 1) / 2) for j in 2:k for i in 1:j - 1]
+    return F.Term("[$(join(w, ", "))]", Float64, p)
+end
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logjac), args)
+    F = ReactiveKernels._FlatPPL
+    u, w = args
+    u isa F.Term && u.n !== nothing && u.n > 0 && _flatppl_real_vector(u, u.n) &&
+        _flatppl_real_vector(w, u.n) || return nothing
+    terms = ("w[$p] * $(_flatppl_logcosh("u[$p]"))" for p in 1:u.n)
+    id = _flatppl_lkj_definition!(ctx, :logjac, ("u", "w"), "(-2.0 * ($(join(terms, " + "))))")
+    return F.Term("$id($u, $w)", Float64)
+end
+function ReactiveKernels._flatppl_function_call(ctx,
+        ::typeof(_ppl_lkj_logdiagonal_density), args)
+    F = ReactiveKernels._FlatPPL
+    ld, K, eta, normalizer = args
+    k = _flatppl_known_int(K)
+    e = eta isa Real ? Float64(eta) :
+        eta isa F.Term && eta.n === nothing ? tryparse(Float64, eta.code) : nothing
+    (k === nothing || e === nothing || !(isfinite(e) && e > 0)) && return nothing
+    _flatppl_real_vector(ld, k) || return nothing
+    c = normalizer isa Real ? _flatppl_number(normalizer) :
+        normalizer isa F.Term && normalizer.element === Float64 && normalizer.n === nothing ?
+        "c" : return nothing
+    terms = ("$(_flatppl_number(k - i + 2e - 2)) * ld[$i]" for i in 2:k)
+    id = _flatppl_lkj_definition!(ctx, :density, ("ld", "c"), "($c" * join(" + " * t for t in terms) * ")")
+    return F.Term("$id($ld, $normalizer)", Float64)
+end
+
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes
 # unchanged, and an array is refused by the message lowering wrote.

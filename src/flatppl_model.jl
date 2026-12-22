@@ -85,6 +85,17 @@ struct _FlatPPLZeroTrials
     port::Symbol
 end
 
+# A site with no FlatPPL set, stated by its packed block (step 3): an LKJ
+# Cholesky factor, `LKJCholesky(K, eta)`. FlatPPL has the law but no set of
+# Cholesky correlation factors and no free chart for it, so its field holds
+# the factor's packed coordinates in RKPPL's own chart, a value of
+# `cartpow(reals, P)` weighted by FlatPPL's density of the factor they give
+# plus that map's log-Jacobian. The factor itself, computed from them, is
+# what the other sites and the observations read.
+struct _FlatPPLPackedLKJ
+    eta::Any
+end
+
 # FlatPPL source text, so that the lowering's argument conversions
 # (`_prior_endpoint`) apply to a translated value as they do to graph code.
 struct _FlatPPLText
@@ -113,6 +124,11 @@ Each site takes the first of these that states it:
    for a flat law, else weighted by the site's own density in constrained
    values (`logweighted`), the term RKPPL records for it
    ([`density_factors`](@ref)).
+3. Its packed block, for a site whose values FlatPPL has no set for (an
+   `LKJCholesky` factor): a value of `cartpow(reals, P)`, the block's
+   coordinates in RKPPL's chart, weighted by the law's FlatPPL density at the
+   value they give plus that map's log-Jacobian. The other sites and the
+   observations read the value, computed from the coordinates.
 
 A plate latent and a dotted cell latent are vector sites drawn elementwise.
 An observed response is a draw from its law. A response with no draw
@@ -128,10 +144,12 @@ earlier site (`jointchain`).
 
 Returns `(; code, data, meta)` like [`flatppl_source`](@ref
 ReactiveKernels.flatppl_source), with `meta.program = "generative"`,
-`meta.sites` (each point field's RKPPL site), `meta.point` (each field's
-FlatPPL domain) and `meta.externals` (the value of each external real the
-program declares, a truncation bound given as data; set them one by one
-before compiling). A site with no FlatPPL form yet is refused with its reason.
+`meta.sites` (each point field holding a site's value, and its RKPPL site),
+`meta.packed` (each point field holding a packed block instead, with its
+`site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
+them), `meta.point` (each field's FlatPPL domain) and `meta.externals` (the
+value of each external real the program declares, a truncation bound given
+as data; set them one by one before compiling). A site with no FlatPPL form yet is refused with its reason.
 """
 flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
     flatppl_model(built, _bound_plan(m); kwargs...)
@@ -164,6 +182,11 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     end
     var = Dict{Symbol,String}(s.name => "s$(i)_" * _flatppl_identifier(s.name)
         for (i, s) in enumerate(sites))
+    # The value a law or a cut reads for each site: its field, or a packed
+    # site's value computed from its coordinates.
+    value = Dict{Symbol,String}(s.name => s.kernel isa _FlatPPLPackedLKJ ?
+        "$(_flatppl_lkj_factor_name(var[s.name]))($(var[s.name]))" : var[s.name]
+        for s in sites)
     fields = Pair{String,String}[]
     record = Dict{String,Any}()
     inputs = Dict{String,String}()
@@ -226,7 +249,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         if s.kernel === :observation_term
             text, used, dims = try
                 _flatppl_value!(definitions, built, plan, only(s.args),
-                    latent, values, data, var, bound!, constant!, "obs$(i)")
+                    latent, values, data, value, bound!, constant!, "obs$(i)")
             catch e
                 e isa ArgumentError || rethrow()
                 why = haskey(undrawn, s.name) ?
@@ -237,6 +260,14 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             isempty(dims) || _no_draw(s.name, "an observation density that is not one number")
             observation_terms[s.name] = text
             union!(reads[s.name], used)
+            continue
+        end
+        # A packed block (step 3) is weighted by its law's density at the value
+        # its coordinates give, plus that map's log-Jacobian.
+        if s.kernel isa _FlatPPLPackedLKJ
+            terms[s.name] = _flatppl_lkj_term!(definitions, layout, s, i, var[s.name],
+                data, bound!)
+            elementwise[s.name] = false
             continue
         end
         # A site with no exact law is a value of its domain weighted by its
@@ -252,7 +283,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
                 "a density the lowering records in $(length(found)) parts")
             text, used, dims = try
                 _flatppl_value!(definitions, densities[], plan, only(found).total,
-                    latent, values, density_data[], var, bound!, constant!, "t$(i)")
+                    latent, values, density_data[], value, bound!, constant!, "t$(i)")
             catch e
                 e isa ArgumentError || rethrow()
                 _no_draw(s.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
@@ -286,7 +317,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
                 bound!(Symbol(s.name, :_law_argument_, k), Float64.(a))), true
             if a isa ScalePredictorRef
                 text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
-                    a.predictor, latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
+                    a.predictor, latent, values, data, value, bound!, constant!, "v$(i)_$(k)")
                 union!(reads[s.name], used)
                 text = rows(s, text, dims, k)
                 f = _FLATPPL_SCALE_LINKS[a.link]
@@ -298,12 +329,12 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             a = _flatppl_shared_column(plan, a)
             if a in latent
                 push!(reads[s.name], a)
-                return _FlatPPLText(rows(s, var[a], size(values[a]), k)), values[a] isa AbstractArray
+                return _FlatPPLText(rows(s, value[a], size(values[a]), k)), values[a] isa AbstractArray
             end
             haskey(data, a) && return _FlatPPLText(rows(s, bound!(a, data[a]), size(data[a]), k)),
                 data[a] isa AbstractArray
             text, used, dims = _flatppl_cut!(s.name, definitions, built, plan, a,
-                latent, values, data, var, bound!, constant!, "v$(i)_$(k)")
+                latent, values, data, value, bound!, constant!, "v$(i)_$(k)")
             union!(reads[s.name], used)
             return _FlatPPLText(rows(s, text, dims, k)), !isempty(dims)
         end
@@ -329,7 +360,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             "a density the lowering records in $(length(found)) parts")
         text, used, dims = try
             _flatppl_value!(definitions, densities[], plan, only(found).total,
-                latent, values, density_data[], var, bound!, constant!, "f$(k)")
+                latent, values, density_data[], value, bound!, constant!, "f$(k)")
         catch e
             e isa ArgumentError || rethrow()
             _no_draw(f.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
@@ -353,7 +384,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         s.kernel === :observation_term && continue
         # A site without a draw (a constant density or its own density term)
         # is a value of its domain; the prior measure weights it.
-        if s.kernel === :lebesgue || s.kernel === :term
+        if s.kernel === :lebesgue || s.kernel === :term || s.kernel isa _FlatPPLPackedLKJ
             push!(statements, "$(var[s.name]) = elementof($(domains[s.name]))")
             continue
         end
@@ -397,6 +428,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             "L = likelihoodof(K_model, record($(join(given, ", "))))"
     end
     point = Pair{String,String}[var[n] => domains[n] for n in latent]
+    packed_sites = [s.name for s in sites if s.kernel isa _FlatPPLPackedLKJ]
     declared = (isempty(fields) ? "" :
         "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n") *
         join(("$(_flatppl_external(k)) = external(reals)\n" for (k, _) in externals))
@@ -416,7 +448,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         """
     meta = (; format = "RKPPL-FlatPPL-1", program = "generative",
         rkppl = string(pkgversion(@__MODULE__)),
-        sites = Dict(var[n] => string(n) for n in latent),
+        sites = Dict(var[n] => string(n) for n in latent if !(n in packed_sites)),
+        packed = Dict(var[n] => (; site = string(n),
+            coordinates = _flatppl_block_coordinates(layout, n)) for n in packed_sites),
         point = Dict(point), inputs,
         externals = Dict(_flatppl_external(k) => v for (k, v) in externals),
         observations = [[var[s.name] for s in drawn]; [weight(s) for s in termed]],
@@ -719,6 +753,9 @@ function _flatppl_site_domain(layout, name, window = nothing)
     e.kind === :scan && !isempty(e.scan_blocks) && return "cartprod(" * join(
         (_flatppl_element_set(name, b, b.lo, b.hi) for b in e.scan_blocks
             for _ in 1:b.size), ", ") * ")"
+    # An LKJ factor's site is its packed block (`_FlatPPLPackedLKJ`).
+    e.kind === :cholesky_corr && e.transform in (:lkj, :lkj_upper) &&
+        return "cartpow(reals, $(e.size))"
     # FlatPPL's sets of n-vectors: a simplex and an ordered vector.
     e.kind === :vector && e.transform === :simplex && window === nothing &&
         return "stdsimplex($(_vector_constrained_size(e)))"
@@ -731,6 +768,70 @@ function _flatppl_site_domain(layout, name, window = nothing)
     isempty(dims) && return base
     return length(dims) == 1 ? "cartpow($base, $(only(dims)))" :
         "cartpow($base, [$(join(dims, ", "))])"
+end
+
+# An LKJ Cholesky factor of size `k` in FlatPPL, from its packed coordinates
+# `u` as RKPPL's chart maps them (`_ppl_lkj_lower`, `_ppl_lkj_upper`,
+# `_ppl_lkj_logdiagonal`, `_ppl_lkj_logjac`): entry `i` of column block `j`
+# reads coordinate `(j - 1)(j - 2)/2 + i`, its value `tanh(u) exp(logw)` with
+# `logw` minus the `logcosh` of the block's earlier coordinates, and the
+# block's diagonal entry `exp(ld(j))`, `ld(j)` minus the sum of all of them.
+# `logcosh` is stated stably, `|x| + softplus(-2|x|) - log(2)`.
+_flatppl_logcosh(x) = "(abs($x) + softplus(-2.0 * abs($x)) - $(log(2.0)))"
+_flatppl_lkj_base(j) = (j - 1) * (j - 2) ÷ 2
+_flatppl_lkj_logdiagonal(k, u) = j -> j == 1 ? "0.0" :
+    "(-(" * join((_flatppl_logcosh("$u[$(_flatppl_lkj_base(j) + m)]") for m in 1:j - 1), " + ") * "))"
+# The factor's entries in column-major order, lower or upper triangular.
+function _flatppl_lkj_entries(k, lower::Bool, u, ld)
+    function entry(j, i)
+        w = i == 1 ? "" : " * exp(-(" * join((_flatppl_logcosh(
+            "$u[$(_flatppl_lkj_base(j) + m)]") for m in 1:i - 1), " + ") * "))"
+        return "(tanh($u[$(_flatppl_lkj_base(j) + i)])$w)"
+    end
+    return [r == c ? (r == 1 ? "1.0" : "exp($(ld(r)))") :
+        lower ? (r > c ? entry(r, c) : "0.0") : (r < c ? entry(c, r) : "0.0")
+        for c in 1:k for r in 1:k]
+end
+# The factor as a FlatPPL matrix, its columns stacked as ReactiveKernels
+# states a matrix value.
+_flatppl_lkj_matrix(k, lower::Bool, u, ld) =
+    "colstack(splitblocks([$(join(_flatppl_lkj_entries(k, lower, u, ld), ", "))], $k))"
+# The chart's log-Jacobian at `u`, `-2 w_p logcosh(u_p)` summed with weights
+# `w_p = (j - i + 1) / 2` (`_ppl_lkj_weights`).
+_flatppl_lkj_logjac(k, u) = "(-2.0 * (" * join(("$(_flatppl_number((j - i + 1) / 2)) * " *
+    _flatppl_logcosh("$u[$(_flatppl_lkj_base(j) + i)]") for j in 2:k for i in 1:j - 1), " + ") * "))"
+
+_flatppl_lkj_factor_name(field) = "lkj_$field"
+
+# The density term of a packed LKJ site: FlatPPL's `LKJCholesky` density of
+# the lower factor its coordinates give, plus the chart's log-Jacobian. Its
+# shape is a number or bound data; its size is the layout's. Returns the
+# term's function and the other sites it reads (none).
+function _flatppl_lkj_term!(definitions, layout, s, i, field, data, bound!)
+    e = _flatppl_layout_entry(layout, s.name)
+    k = first(e.dims)
+    k >= 2 && e.size == k * (k - 1) ÷ 2 ||
+        _no_draw(s.name, "an LKJ factor of $(e.size) coordinates for size $k")
+    eta = s.kernel.eta
+    shape = eta isa Real ? _flatppl_number(eta) :
+        eta isa Symbol && get(data, eta, nothing) isa Real ? bound!(eta, data[eta]) :
+        _no_draw(s.name, "an LKJ shape that is neither a number nor bound data")
+    ld = _flatppl_lkj_logdiagonal(k, "u")
+    lower = !_is_upper_lkj(e.transform)
+    factor = _flatppl_lkj_factor_name(field)
+    push!(definitions, "$factor(u) = $(_flatppl_lkj_matrix(k, lower, "u", ld))")
+    # The law's density reads the lower factor, the transpose of an upper one.
+    density_factor = lower ? factor : "lkjlower_$field"
+    lower || push!(definitions, "$density_factor(u) = $(_flatppl_lkj_matrix(k, true, "u", ld))")
+    fn = "term$(i)_" * _flatppl_identifier(s.name)
+    push!(definitions, "$fn($field) = logdensityof(LKJCholesky($k, $shape), " *
+        "$density_factor($field)) + $(_flatppl_lkj_logjac(k, field))")
+    return (fn, Symbol[])
+end
+
+# The sampler coordinates of a site's packed block, by name.
+_flatppl_block_coordinates(layout, name) = let e = _flatppl_layout_entry(layout, name)
+    [string(c) for c in coordinate_names(layout)[e.offset:e.offset + e.size - 1]]
 end
 
 # The set of one element of a coordinate block, from its transform.
@@ -774,7 +875,9 @@ function _flatppl_sites(plan::StructuralPlan)
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for a in plan.array_parameters
-        push!(sites, _flatppl_prior_site(a, a.args, a.support_override))
+        push!(sites, a.family === :lkj_cholesky ?
+            _FlatPPLSite(a.name, _FlatPPLPackedLKJ(a.args.arg1), Any[], nothing, nothing) :
+            _flatppl_prior_site(a, a.args, a.support_override))
     end
     for p in plan.plate_parameters
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))

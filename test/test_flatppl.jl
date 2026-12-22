@@ -866,6 +866,88 @@ end
     @test occursin(Regex("Pi_(\\d+) = logweighted\\(r -> factor1_total\\(r\\.$x\\), Pi_\\d+\\)\nPi_prior = Pi_\\1"), out.code)
 end
 
+@testset "flatppl_model: an LKJ factor is its packed block" begin
+    # FlatPPL has the law but no set of Cholesky correlation factors, nor a
+    # free chart for one: the site is a value of `cartpow(reals, P)` in
+    # RKPPL's chart, weighted by FlatPPL's density at the factor it gives plus
+    # the chart's log-Jacobian. Before, the site was refused ("the support of
+    # a `lkj` coordinate block").
+    m = @rkppl begin
+        L ~ LKJCholesky(3, 2.0)
+        s ~ Exponential(1.0)
+        y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, s)
+    end
+    bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
+    built = build_kernel(bound)
+    out = flatppl_model(built, bound)
+    f = only(keys(out.meta.packed))
+    @test out.meta.packed[f] == (; site = "L", coordinates = ["L.1", "L.2", "L.3"])
+    @test !haskey(out.meta.sites, f) && out.meta.point[f] == "cartpow(reals, 3)"
+    @test occursin("$f = elementof(cartpow(reals, 3))", out.code)
+    @test occursin("lkj_$f(u) = colstack(splitblocks([1.0, (tanh(u[1])), (tanh(u[2])), 0.0,", out.code)
+    @test occursin(Regex("term\\d+_L\\($f\\) = logdensityof\\(LKJCholesky\\(3, 2.0\\), " *
+        "lkj_$f\\($f\\)\\) \\+ \\(-2.0 \\* \\(1.0 \\* "), out.code)
+    # The observations read the factor, not its coordinates.
+    @test occursin(Regex("~ broadcast\\(.*lkj_$f\\($f\\)"), out.code)
+    @test occursin(Regex("$f = logweighted\\(term\\d+_L, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"),
+        out.code)
+    # An upper factor is read as such; the law's density reads its transpose,
+    # the lower factor of the same coordinates. A shape given as data is bound.
+    upper = @rkppl begin
+        U ~ LKJCholesky(3, eta, 'U')
+        y .~ Normal.(U[1, 2] .+ U[2, 3] .* x, 0.8)
+    end
+    bound = upper(; x = [-0.5, 0.5, 1.0], eta = 1.5) | (; y = [0.1, 1.3, -0.4])
+    out = flatppl_model(build_kernel(bound), bound)
+    f = only(keys(out.meta.packed))
+    @test occursin("lkj_$f(u) = colstack(splitblocks([1.0, 0.0, 0.0, (tanh(u[1])),", out.code)
+    @test occursin("lkjlower_$f(u) = colstack(splitblocks([1.0, (tanh(u[1])),", out.code)
+    @test occursin(Regex("logdensityof\\(LKJCholesky\\(3, bound\\.\\w+\\), lkjlower_$f\\($f\\)\\)"),
+        out.code)
+    # The entries in column-major order, a lower factor's above its diagonal
+    # zero; the log-Jacobian's weights are `(j - i + 1) / 2`.
+    @test P._flatppl_lkj_entries(2, true, "u", j -> "ld[$j]") ==
+        ["1.0", "(tanh(u[1]))", "0.0", "exp(ld[2])"]
+    @test P._flatppl_lkj_entries(2, false, "u", j -> "ld[$j]") ==
+        ["1.0", "0.0", "(tanh(u[1]))", "exp(ld[2])"]
+    @test occursin("1.0 * (abs(u[1])", P._flatppl_lkj_logjac(3, "u")) &&
+        occursin("1.5 * (abs(u[2])", P._flatppl_lkj_logjac(3, "u"))
+end
+
+@testset "flatppl_source: RKPPL's LKJ chart translates at a known size" begin
+    # The chart's helpers are loops in Julia, whose lowered code
+    # ReactiveKernels does not translate: before, the density stopped at
+    # `_ppl_lkj_logdiagonal`.
+    F = RK._FlatPPL
+    ctx = (; name = "m", definitions = String[])
+    known(k) = F.Term(string(k), Int, nothing, (k, k))
+    u = F.Term("u", Float64, 3, nothing, false)
+    ld = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, known(3), known(3)))
+    @test ld.n == 3 && ld.element === Float64
+    @test startswith(last(ctx.definitions), "m_lkj_logdiagonal1(u) = [0.0, (-((abs(u[1])")
+    L = RK._flatppl_function_call(ctx, P._ppl_lkj_lower, (u, ld, known(3), known(3)))
+    @test L isa F.MatrixTerm && (L.rows, L.cols) == (3, 3)
+    w = RK._flatppl_function_call(ctx, P._ppl_lkj_weights, (known(3), known(3)))
+    @test w.code == "[1.0, 1.5, 1.0]"
+    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logjac, (u, w)).element === Float64
+    d = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), 2.0, -0.5))
+    @test endswith(last(ctx.definitions), "(-0.5 + 3.0 * ld[2] + 2.0 * ld[3])")
+    # A size not known at binding keeps the call's own translation.
+    unknown = F.Term("k", Int, nothing, nothing)
+    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
+    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Term("eta", Float64), -0.5)) === nothing
+    m = @rkppl begin
+        L ~ LKJCholesky(3, 2.0)
+        y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, 1.0)
+    end
+    bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
+    built = build_kernel(bound)
+    @test occursin("_lkj_factor", RK.flatppl_source(built, bound; want = :L).code)
+    @test occursin("_lkj_logjac", RK.flatppl_source(built, bound; want = :log_jacobian).code)
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence whose seed packs on its own scale is a vector of its
     # blocks' sets, one per element. The seed's density checks its support,
