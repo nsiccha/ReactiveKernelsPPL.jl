@@ -569,6 +569,23 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
     @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(.*, $(var["sigma"])\\)\$", "m"), out.code)
+    # Counts in cells are drawn too, from an integer segment record. Such a
+    # record has no empty cell, so counts with an empty cell stay the
+    # response's own density term.
+    counts = @rkppl begin
+        @plate for c in eachindex(y)
+            z[c] .~ Normal.(zloc[c], 1.0)
+            zc = z[c]
+            y[c] .~ Poisson.(exp.(zc[g[c]] .+ t[c]))
+        end
+    end
+    bound = counts(; data.zloc, data.g, data.t) | (; y = [[1, 0, 2, 3, 0, 1], [2, 4]])
+    out = flatppl_model(build_kernel(bound), bound)
+    obs = only(out.meta.observations)
+    @test occursin(Regex("$obs ~ broadcast\\(x -> Poisson\\(exp\\(x\\)\\), "), out.code)
+    @test occursin(Regex("record\\($obs = bound\\.\\w+\\.values\\)"), out.code)
+    @test P._flatppl_cell_observations([[1, 2], [0]])
+    @test !P._flatppl_cell_observations([[1, 2], Int[]])
     # With as many entries as cells, an argument per cell and one per entry
     # agree only when every cell has one entry.
     @test P._flatppl_response_rows((; name = :y), [[0.1], [0.2]]) == (2,)

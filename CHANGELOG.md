@@ -58,9 +58,11 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   `log_scale`, `log_theta` or `logit_mu` or a bare value at the parameter,
   beside its auxiliary (dispersion, shape, precision) at its natural value;
   before, these responses were density terms. A
-  dotted cell's response that holds one vector of observations per index is
-  drawn over its entries in cell order, an argument per cell read at each
-  entry's cell and a shared value the cell reads per index as that value.
+  dotted cell's response that holds one vector of observations per index
+  (real values, or counts in nonempty cells, under any law drawn above
+  except one with trials) is drawn over its entries in cell order, an
+  argument per cell read at each entry's cell and a shared value the cell
+  reads per index as that value.
   A law chosen by bound Bool data (`s ~ flag ? A : B`) is drawn as the arm
   the data select. A simplex is drawn from its Dirichlet law over
   `stdsimplex(K)`, and a categorical response from one law of that simplex.

@@ -927,7 +927,9 @@ function _flatppl_linked_site(r::LikelihoodSpec, plan::StructuralPlan, law, para
     r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
         improper = true)
     r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
-    (r.range === nothing && r.thresholds === nothing && isempty(r.extra_predictors) &&
+    # A dotted cell's observations are drawn over their entries; trials
+    # read per cell are not yet.
+    (_flatppl_unranged(r, plan) && r.thresholds === nothing && isempty(r.extra_predictors) &&
         r.mixture_family === nothing && isempty(r.extra_responses) &&
         (trials || r.trials === nothing)) || _no_draw(r.response, "a structured observation")
     kernel = getglobal(DistributionKernelSources, law)
@@ -970,7 +972,7 @@ function _flatppl_auxiliary_site(r::LikelihoodSpec, plan::StructuralPlan, law, p
     r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
         improper = true)
     r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
-    (r.range === nothing && r.thresholds === nothing && isempty(r.extra_predictors) &&
+    (_flatppl_unranged(r, plan) && r.thresholds === nothing && isempty(r.extra_predictors) &&
         r.mixture_family === nothing && isempty(r.extra_responses) &&
         r.trials === nothing) || _no_draw(r.response, "a structured observation")
     kernel = getglobal(DistributionKernelSources, law)
@@ -1001,7 +1003,7 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
         improper = true)
     r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
-    (r.trials === nothing && (r.range === nothing || _flatppl_cell_response(r, plan)) &&
+    (r.trials === nothing && _flatppl_unranged(r, plan) &&
         r.thresholds === nothing && isempty(r.extra_predictors) &&
         r.mixture_family === nothing && isempty(r.extra_responses)) ||
         _no_draw(r.response, "a structured observation")
@@ -1055,7 +1057,16 @@ end
 # A response observed by a dotted plate cell (`y[c] .~ D.(…)`) that holds one
 # vector of observations per index: its entries, in cell order.
 _flatppl_cell_response(r, plan) = haskey(plan.cell_broadcasts, r.response) &&
-    get(plan.columns, r.response, nothing) isa AbstractVector{<:AbstractVector{Float64}}
+    _flatppl_cell_observations(get(plan.columns, r.response, nothing))
+# A response with no range of rows, or a dotted cell's observations without
+# trials, whose entries it is drawn over.
+_flatppl_unranged(r, plan) = r.range === nothing ||
+    r.trials === nothing && _flatppl_cell_response(r, plan)
+# Observations in cells FlatPPL data hold as a segment record: real values,
+# or counts in nonempty cells (an integer segment record has no empty cell).
+_flatppl_cell_observations(y) = false
+_flatppl_cell_observations(y::AbstractVector{<:AbstractVector{Float64}}) = true
+_flatppl_cell_observations(y::AbstractVector{<:AbstractVector{Int}}) = !any(isempty, y)
 
 # The value a per-index plate column repeats when its body is one name the
 # index does not bind (`plate(collect(eachindex(y))) do c; sigma end`, a shared
