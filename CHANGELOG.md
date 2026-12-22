@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.126
+
+A named definition may multiply a matrix the model computes by a `@plate`
+vector with one entry per column. After `Z = 2 .* X` with `X = [x x .^ 2]`,
+`mu = a .+ Z * be` was computed as `a .+ Z .* be`: a wrong density, without an
+error, where `X` has as many rows as columns, and a refusal elsewhere.
+`mu = a .+ X * be` itself was refused with "cannot broadcast with the rows of
+`y`". Both now have Julia's value. The same product written in the response,
+over a matrix bound as data, or with `be[axes(X, 2)] .~ ...` was correct.
+
 ## 0.2.125
 
 One entry of a `@plate` output over a stepped range bounded by data can be
