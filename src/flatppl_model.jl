@@ -52,6 +52,31 @@ struct _FlatPPLOrdinal
     discrimination::Float64
 end
 
+# A finite mixture of `k` components of one FlatPPL law (`Normal`), drawn per
+# row as its superposition normalized (`normalize(ksuperpose(Normal, w, mu =
+# …, sigma = …))`; its weights sum to one, so normalizing changes no
+# density). The law reads each component's location and scale, then its
+# weights: `:first`/`:second` one probability `p` that weighs the first or
+# second of two components (`[p, 1 - p]`, `[1 - p, p]`), `:vector` one vector
+# of `k` weights, or `:literal` the weights in `literal`.
+struct _FlatPPLMixture
+    law::String
+    k::Int
+    weights::Symbol
+    literal::Vector{Float64}
+end
+
+# A count law with an extra probability of zero, drawn per row as FlatPPL's
+# own formulas state it: a superposition of a weighted zero atom and the
+# weighted count law (`normalize(superpose(weighted(p, Dirac(0)), weighted(1 -
+# p, Poisson(…))))`). Zero-inflated, the count law is the Poisson itself; a
+# hurdle's is the Poisson restricted to positive counts and normalized. The
+# law reads the count's location at `port`, then the probability.
+struct _FlatPPLZeroCount
+    hurdle::Bool
+    port::Symbol
+end
+
 # FlatPPL source text, so that the lowering's argument conversions
 # (`_prior_endpoint`) apply to a translated value as they do to graph code.
 struct _FlatPPLText
@@ -800,7 +825,8 @@ catch e
 end
 
 # A predicted scale is its link's inverse applied once to the predictor.
-const _FLATPPL_SCALE_LINKS = Dict{LinkFunction,String}(IdentityLink => "", LogLink => "exp")
+const _FLATPPL_SCALE_LINKS = Dict{LinkFunction,String}(IdentityLink => "", LogLink => "exp",
+    LogitLink => "invlogit")
 
 _flatppl_first_name(x::AbstractDict) = first(keys(x))
 _flatppl_first_name(x) = let r = first(x)
@@ -877,6 +903,39 @@ function _flatppl_vector_site(v::VectorParameter)
     return _FlatPPLSite(v.name, element, Any[values(v.args)...], nothing, nothing)
 end
 
+# A mixture over rows: one normalized superposition per row, its components'
+# arguments and weights passed to the row's function.
+function _flatppl_site_law(k::_FlatPPLMixture, args, ::Nothing, broadcast, ::Nothing)
+    args = String[a for a in args]
+    locs, scales = args[1:k.k], args[k.k + 1:2k.k]
+    weights = k.weights === :literal ? String[] :
+        k.weights === :vector ? ["$(args[end])[$j]" for j in 1:k.k] : [args[end]]
+    params = [["m$j" for j in 1:k.k]; ["s$j" for j in 1:k.k];
+        k.weights === :vector ? ["w$j" for j in 1:k.k] :
+        k.weights === :literal ? String[] : ["p"]]
+    law(m, s, w) = "normalize(ksuperpose($(k.law), $(_flatppl_mixture_weights(k, w)), " *
+        "mu = [$(join(m, ", "))], sigma = [$(join(s, ", "))]))"
+    broadcast || return law(locs, scales, weights)
+    return "broadcast(($(join(params, ", "))) -> " *
+        "$(law(params[1:k.k], params[k.k + 1:2k.k], params[2k.k + 1:end])), " *
+        "$(join([locs; scales; weights], ", ")))"
+end
+function _flatppl_site_law(k::_FlatPPLZeroCount, args, ::Nothing, broadcast, ::Nothing)
+    function law(m, p)
+        count = flatppl_law(DistributionKernelSources.poisson, (m,); ports = (k.port,))
+        k.hurdle && (count = "normalize(truncate($count, interval(1, inf)))")
+        return "normalize(superpose(weighted($p, Dirac(0)), weighted(1.0 - $p, $count)))"
+    end
+    location, probability = args
+    broadcast || return law("($location)", "($probability)")
+    return "broadcast((m, p) -> $(law("m", "p")), $location, $probability)"
+end
+_flatppl_mixture_weights(k::_FlatPPLMixture, w) =
+    k.weights === :literal ? "[$(join(_flatppl_number.(k.literal), ", "))]" :
+    k.weights === :vector ? "[$(join(w, ", "))]" :
+    k.weights === :first ? "[$(only(w)), 1.0 - $(only(w))]" :
+        "[1.0 - $(only(w)), $(only(w))]"
+
 # A law over a whole vector, whose one argument is a vector: drawn once, not
 # repeated or broadcast over its elements.
 _flatppl_vector_law(kernel) = kernel === DistributionKernelSources.dirichlet ||
@@ -885,6 +944,7 @@ _flatppl_vector_law(kernel) = kernel === DistributionKernelSources.dirichlet ||
 # probabilities, an ordinal's cutpoints), not one value per element or row.
 _flatppl_whole_argument(kernel, k) = k == 1 && _flatppl_vector_law(kernel)
 _flatppl_whole_argument(::_FlatPPLOrdinal, k) = k == 2
+_flatppl_whole_argument(m::_FlatPPLMixture, k) = m.weights === :vector && k == 2m.k + 1
 
 # A predictor's coefficient block (`<predictor>_coef`) with its population
 # priors, one per coefficient (`coefficient_prior_specs`): one law over the
@@ -987,6 +1047,9 @@ end
 
 function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     r.family === CategoricalFam && return _flatppl_categorical_site(r, plan)
+    r.family === MixtureFam && return _flatppl_mixture_site(r, plan)
+    r.family in (ZeroInflatedPoissonFam, HurdlePoissonFam) &&
+        return _flatppl_zero_count_site(r, plan)
     r.family in (OrdinalFam, OrderedLogisticFam) && return _flatppl_ordinal_site(r, plan)
     linked = get(_FLATPPL_LINKED_FAMILIES, r.family, nothing)
     linked === nothing || return _flatppl_linked_site(r, plan, linked...)
@@ -1052,6 +1115,108 @@ function _flatppl_ordinal_site(r::LikelihoodSpec, plan::StructuralPlan)
         _no_draw(r.response, "an ordinal observation of $(r.n_levels) levels")
     return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, r.n_levels - 1, d),
         Any[_flatppl_location(r, plan), r.thresholds], r.response, nothing)
+end
+
+# A zero-inflated or hurdle Poisson response: its rate at the coordinate the
+# lowering's plate reads, and its probability of zero (`zi`, or the hurdle's
+# `p_zero` in the scale slot).
+function _flatppl_zero_count_site(r::LikelihoodSpec, plan::StructuralPlan)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    (_flatppl_unranged(r, plan) && r.thresholds === nothing && isempty(r.extra_predictors) &&
+        r.mixture_family === nothing && isempty(r.extra_responses) && r.trials === nothing) ||
+        _no_draw(r.response, "a structured observation")
+    hurdle = r.family === HurdlePoissonFam
+    link = _is_bare_param_location(r, plan) ? IdentityLink : r.link
+    port = _law_coordinate(DistributionKernelSources.poisson, :rate, link)
+    port === :rate && link !== IdentityLink && _no_draw(r.response,
+        "a `$(r.family)` observation whose link ($(link)) is no coordinate of its law")
+    probability = _flatppl_positive_argument(r, hurdle ? r.scale : r.zi,
+        "probability of zero")
+    return _FlatPPLSite(r.response, _FlatPPLZeroCount(hurdle, port),
+        Any[_flatppl_location(r, plan), probability], r.response, nothing)
+end
+
+# A finite-mixture response of Gaussian components (`y .~ MixtureModel.(…)`):
+# each component's location (a predictor, a parameter or a number) and
+# scale, and its weights as the lowering records them.
+function _flatppl_mixture_site(r::LikelihoodSpec, plan::StructuralPlan)
+    r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
+        improper = true)
+    r.evidence.kind === :none || _no_draw(r.response, "censored or bounded evidence")
+    (r.range === nothing && r.thresholds === nothing && isempty(r.extra_predictors) &&
+        isempty(r.extra_responses) && r.trials === nothing && isempty(r.mixture_trials)) ||
+        _no_draw(r.response, "a structured observation")
+    isempty(r.mixture_components) || _no_draw(r.response,
+        "a mixture of components with their own constructors")
+    r.mixture_family === GaussianFam || _no_draw(r.response,
+        "a mixture of `$(r.mixture_family)` components")
+    k = length(r.mixture_locs)
+    k >= 1 && length(r.mixture_scales) == k ||
+        _no_draw(r.response, "a mixture of $k components with $(length(r.mixture_scales)) scales")
+    any(isnothing, r.mixture_scales) &&
+        _no_draw(r.response, "a mixture component without a scale")
+    scales = Any[_flatppl_positive_argument(r, s, "scale") for s in r.mixture_scales]
+    w = r.mixture_weights
+    form, arg, literal = if w isa MixtureComplementWeights
+        k == 2 || _no_draw(r.response, "complement weights for $k components")
+        (w.param_first ? :first : :second), w.param, Float64[]
+    elseif w isa MixtureWeightRows
+        k == 2 || _no_draw(r.response, "per-row weights for $k components")
+        side, p = _flatppl_complement_rows(plan, w.name)
+        p === nothing && _no_draw(r.response,
+            "per-row mixture weights other than a complement pair")
+        side, p, Float64[]
+    elseif w isa Vector{Float64}
+        length(w) == k || _no_draw(r.response, "$(length(w)) weights for $k components")
+        :literal, nothing, w
+    elseif w isa Symbol
+        :vector, w, Float64[]
+    else
+        _no_draw(r.response, "mixture weights given as a `$(typeof(w))`")
+    end
+    args = Any[Any[_flatppl_mixture_location(plan, l) for l in r.mixture_locs]; scales]
+    arg === nothing || push!(args, arg)
+    return _FlatPPLSite(r.response, _FlatPPLMixture("Normal", k, form, literal), args,
+        r.response, nothing)
+end
+
+# A component's location: a number, a parameter, or a predictor, read as the
+# value it names when it is that value alone (as the lowering reads a
+# response's location, `_location_node`).
+_flatppl_mixture_location(plan, loc) = loc
+function _flatppl_mixture_location(plan, loc::Symbol)
+    i = findfirst(p -> p.name === loc, plan.predictors)
+    i === nothing && return loc
+    pred = plan.predictors[i]
+    length(pred.terms) == 1 || return loc
+    term = only(pred.terms)
+    term.kind === ComposedTerm && term.options.tree isa Symbol || return loc
+    value = term.options.tree
+    (any(a -> a.name === value, plan.assignments) ||
+        any(d -> d.name === value, plan.derived)) || return loc
+    _composed_needs_rows(plan, pred, term, value) && return loc
+    return value
+end
+
+# Per-row weights the lowering writes as a complement pair of one probability
+# per row (`vcat.(1 .- p, p)` or `vcat.(p, 1 .- p)`): which component `p`
+# weighs and `p`, or `(nothing, nothing)`.
+function _flatppl_complement_rows(plan, name)
+    d = _find_definition(plan, name)
+    d === nothing && return nothing, nothing
+    ex = d.expr
+    Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple, 2) || return nothing, nothing
+    f = ex.args[1]
+    (f === :vcat || f isa GlobalRef && f.name === :vcat &&
+        isdefined(f.mod, :vcat) && getglobal(f.mod, :vcat) === vcat) || return nothing, nothing
+    a, b = ex.args[2].args
+    complement(x, p) = Meta.isexpr(x, :call, 3) && x.args[1] === :.- &&
+        x.args[2] isa Real && isone(x.args[2]) && x.args[3] === p
+    b isa Symbol && complement(a, b) && return :second, b
+    a isa Symbol && complement(b, a) && return :first, a
+    return nothing, nothing
 end
 
 # A response observed by a dotted plate cell (`y[c] .~ D.(…)`) that holds one

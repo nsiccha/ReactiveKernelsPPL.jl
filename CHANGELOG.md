@@ -38,8 +38,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   of its domain under `Lebesgue`. Any other site is weighted by its own
   density (`logweighted`), the term `density_factors` records for it.
   A design matrix prepared at binding (`DesignMatrix`) is bound data the
-  location reads; a scale predicted on the log scale (`ScalePredictorRef`
-  with `LogLink`) is its predictor's `exp`, applied once. A location that is
+  location reads; a scale or probability predicted on the log or logit
+  scale (`ScalePredictorRef` with `LogLink` or `LogitLink`) is its
+  predictor's `exp` or `invlogit`, applied once. A location that is
   a definition (`pmf = …; y .~ Normal.(pmf, s)`) is read from that
   definition, one number for every row or one per row.
   A Poisson, Bernoulli or Binomial response is drawn at the coordinate the
@@ -57,7 +58,17 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   lowering evaluates its kernel at, a linked predictor at `log_mu`,
   `log_scale`, `log_theta` or `logit_mu` or a bare value at the parameter,
   beside its auxiliary (dispersion, shape, precision) at its natural value;
-  before, these responses were density terms. A
+  before, these responses were density terms. A zero-inflated or hurdle
+  Poisson response is drawn as FlatPPL's own formulas state these laws, a
+  normalized superposition of a weighted zero atom and the weighted
+  Poisson law, restricted to positive counts and normalized for a hurdle
+  (`normalize(superpose(weighted(p, Dirac(0)), weighted(1.0 - p,
+  Poisson(exp(m)))))`), its probability of zero read as a parameter or a
+  logit-linked predictor. A finite mixture of Gaussian components
+  (`MixtureModel.(vcat.(Normal.(…), …), weights)`) is drawn per row as
+  `normalize(ksuperpose(Normal, weights, mu = […], sigma = […]))`, its
+  weights literal, a simplex, one probability and its complement, or a
+  complement pair per row (`vcat.(1 .- w, w)`). A
   dotted cell's response that holds one vector of observations per index
   (real values, or counts in nonempty cells, under any law drawn above
   except one with trials) is drawn over its entries in cell order, an

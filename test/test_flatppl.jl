@@ -435,6 +435,55 @@ end
         law(beta, x, (; y = [0.2, 0.7, 0.45])))
 end
 
+@testset "flatppl_model: zero-inflated, hurdle and mixture responses are drawn" begin
+    law(m, data, y) = let bound = m(; data...) | y
+        out = flatppl_model(build_kernel(bound), bound)
+        only(l for l in split(out.code, '\n') if startswith(l, "$(only(out.meta.observations)) ~"))
+    end
+    x = (; x = [-0.5, 0.5, 1.0], z = [0.2, -0.1, 0.4])
+    counts = (; yc = [0, 2, 1])
+    # A predicted probability of zero is its linear predictor's `invlogit`,
+    # applied once; the rate is drawn at its log coordinate.
+    zip = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        yc .~ ZeroInflatedPoisson.(exp.(a .+ x), logistic.(b .+ z))
+    end
+    text = law(zip, x, counts)
+    @test occursin("(m, p) -> normalize(superpose(weighted(p, Dirac(0)), " *
+        "weighted(1.0 - p, Poisson(exp(m)))))", text)
+    @test occursin(r", invlogit\.\(", text)
+    hurdle = @rkppl begin
+        a ~ Normal(0, 1)
+        hu ~ Beta(2.0, 2.0)
+        yc .~ HurdlePoisson.(exp.(a .+ x), hu)
+    end
+    @test occursin("weighted(1.0 - p, normalize(truncate(Poisson(exp(m)), interval(1, inf))))",
+        law(hurdle, x, counts))
+    y = (; y = [0.1, 1.3, -0.4])
+    rows = @rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        s ~ Exponential(1.0); tau ~ Exponential(1.0)
+        w = 0.5 .+ 0.4 .* tanh.(c .+ z)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, s), Normal.(a .+ x, tau)), vcat.(1 .- w, w))
+    end
+    @test occursin("(m1, m2, s1, s2, p) -> normalize(ksuperpose(Normal, [1.0 - p, p], " *
+        "mu = [m1, m2], sigma = [s1, s2]))", law(rows, x, y))
+    literal = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0); tau ~ Exponential(1.0)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, s), Normal.(a .+ x .+ 1.0, tau)), Ref([0.3, 0.7]))
+    end
+    @test occursin("ksuperpose(Normal, [0.3, 0.7], ", law(literal, x, y))
+    simplex = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0); tau ~ Exponential(1.0)
+        w ~ Dirichlet(2, 2.0)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, s), Normal.(a .+ x .+ 1.0, tau)), Ref(w))
+    end
+    @test occursin(r"ksuperpose\(Normal, \[w1, w2\], .*, s\d+_w\[1\], s\d+_w\[2\]\)$",
+        law(simplex, x, y))
+end
+
 @testset "flatppl_model: a Student-t response is drawn" begin
     model = @rkppl begin
         a ~ Normal(0.0, 1.0)
