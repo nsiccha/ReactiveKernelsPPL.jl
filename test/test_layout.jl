@@ -212,7 +212,7 @@ end
         :(_ppl_int_q::Float64 = log(q + 1.0) - log(-q)),
     ]
     @test jacobian_term(uentry01) ==
-        :(0.0 + (-abs(unconstrained[3]) - 2 * log1pexp(-abs(unconstrained[3]))))
+        :(-abs(unconstrained[3]) - 2 * log1pexp(-abs(unconstrained[3])))
     fentry = LayoutEntry(:sampled, nothing, :s, [:s], 2, 1, :floored, 0.0, NaN)
     @test transform_statements(fentry) == Expr[
         :(_ppl_fl_s::Float64 = unconstrained[2]),

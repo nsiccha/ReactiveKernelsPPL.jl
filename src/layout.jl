@@ -2446,8 +2446,8 @@ function _interval_logjac(lo, hi, u; dot::Bool = false, elementwise::Bool = fals
     w = _bound_sub(hi, lo; dot = elementwise)
     logw = _literal_bound(w) && isone(w) ? 0.0 : elementwise ? :(log.($w)) : :(log($w))
     slope = _logistic_logslope_expr(u; dot)
-    dot || return :($logw + $slope)
-    return :(sum($logw .+ $slope))
+    total = _bound_add(logw, slope; dot)
+    return dot ? :(sum($total)) : total
 end
 
 """

@@ -189,15 +189,20 @@ end
 # matching Julia's dotted constructor semantics (`MvNormal.(eachrow(M), Ref(S))`
 # constructs zero laws on zero rows).
 function _prepare_mvnormal_shared_impl(obs_sw::Tuple, mu_sw::Tuple, S::AbstractMatrix{<:Real},
-        pres_info, ::Val{cholesky}) where {cholesky}
-    obs_axes, obs_width = obs_sw
-    mu_axes, mu_width = mu_sw
-    bshape = pres_info === nothing ?
-        Base.Broadcast.broadcast_shape(obs_axes, mu_axes) :
-        Base.Broadcast.broadcast_shape(obs_axes, mu_axes, pres_info[1])
-    if !_mv_has_active_cell(bshape, pres_info)
+        pres_info, cholesky::Val)
+    _mv_active((first(obs_sw), first(mu_sw)), pres_info) ||
         return _empty_prepared_mvnormal_factor(eltype(S))
-    end
+    return _prepare_mvnormal_checked(last(obs_sw), last(mu_sw), S, cholesky)
+end
+
+# Whether the broadcast over `lanes`' axes, and the presence mask's, has a cell.
+_mv_active(lanes, pres_info) = _mv_has_active_cell(
+    Base.Broadcast.broadcast_shape(lanes..., (pres_info === nothing ? () : (pres_info[1],))...),
+    pres_info)
+
+# The factor of the one matrix every cell reads, for observations and means of
+# the given widths.
+function _prepare_mvnormal_checked(obs_width, mu_width, S, ::Val{cholesky}) where {cholesky}
     family = cholesky ? "MvNormalCholesky" : "MvNormal"
     matrix = cholesky ? "factor" : "covariance"
     (obs_width < 0 || mu_width < 0) &&
@@ -222,36 +227,15 @@ _ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple, F::AbstractMa
     _prepare_mvnormal_shared_impl(obs_sw, mu_sw, F, pres_info, Val(true))
 _ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple, F, pres_info = nothing) = F
 
-function _prepare_mvnormal_broadcast_cov_impl(obs_sw::Tuple, mu_sw::Tuple,
-        cov::Base.RefValue{<:AbstractMatrix{<:Real}}, pres_info, ::Val{cholesky}) where {cholesky}
-    return _prepare_mvnormal_shared_impl(obs_sw, mu_sw, cov[], pres_info, Val(cholesky))
-end
+_prepare_mvnormal_broadcast_cov_impl(obs_sw::Tuple, mu_sw::Tuple,
+        cov::Base.RefValue{<:AbstractMatrix{<:Real}}, pres_info, cholesky::Val) =
+    _prepare_mvnormal_shared_impl(obs_sw, mu_sw, cov[], pres_info, cholesky)
 
 function _prepare_mvnormal_broadcast_cov_impl(obs_sw::Tuple, mu_sw::Tuple,
-        cov::AbstractArray{<:AbstractMatrix{<:Real}}, pres_info, ::Val{cholesky}) where {cholesky}
-    obs_axes, obs_width = obs_sw
-    mu_axes, mu_width = mu_sw
-    cov_axes = axes(cov)
-    bshape = pres_info === nothing ?
-        Base.Broadcast.broadcast_shape(obs_axes, mu_axes, cov_axes) :
-        Base.Broadcast.broadcast_shape(obs_axes, mu_axes, cov_axes, pres_info[1])
-    E = eltype(eltype(cov))
-    if !_mv_has_active_cell(bshape, pres_info) || length(cov) != 1
-        return _empty_prepared_mvnormal_factor(E)
-    end
-    S = first(cov)
-    family = cholesky ? "MvNormalCholesky" : "MvNormal"
-    matrix = cholesky ? "factor" : "covariance"
-    (obs_width < 0 || mu_width < 0) &&
-        _broadcast_mvnormal_shape_error(family,
-            cholesky ? "lower Cholesky factor" : "covariance matrix")
-    mu_width == obs_width || throw(DimensionMismatch("$family observes a vector of " *
-        "length $obs_width, but its mean has length $mu_width"))
-    size(S) == (obs_width, obs_width) || throw(DimensionMismatch("$family observes a vector of " *
-        "length $obs_width, but its $matrix has size $(size(S))"))
-    return cholesky ?
-        _prepare_mvnormal_cholesky_factor(S, obs_width) :
-        _prepare_mvnormal_factor(S, obs_width)
+        cov::AbstractArray{<:AbstractMatrix{<:Real}}, pres_info, cholesky::Val)
+    _mv_active((first(obs_sw), first(mu_sw), axes(cov)), pres_info) && length(cov) == 1 ||
+        return _empty_prepared_mvnormal_factor(eltype(eltype(cov)))
+    return _prepare_mvnormal_checked(last(obs_sw), last(mu_sw), first(cov), cholesky)
 end
 
 _ppl_prepare_mvnormal_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple,

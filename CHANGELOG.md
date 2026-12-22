@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.134
+
+`VonMises` responses, exact and circular, evaluate at any concentration. Their
+density used the unscaled Bessel function, which overflows above a
+concentration of about 700, so the value and the gradient stopped there with an
+`AmosException`. `cpp_source` now translates that density. It refused every
+model with a `VonMises` response.
+
+`jax_source` works for a marginalized integer array that observations share
+through an index and that no parameter reaches, such as `z[1:G] .~
+Bernoulli(0.3)` with `y .~ Normal.(z[g], 1.0)`. `prepare_data` stopped with a
+Python `NameError`.
+
 ## 0.2.133
 
 Rebuilding a printed density kernel with function ports such as `typeof(M.f)`

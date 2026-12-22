@@ -1,15 +1,16 @@
 """
     ReactiveKernelsPPL
 
-Thin PPL compiler for ReactiveKernels: consumes a typed structural plan (slice
-1: emitted by the BRM-side RK backend) and generates fittable `@kernel`
-programs — packed unconstrained layout, transforms, in-graph preprocessing,
-posterior density — addressable through the canonical sampler-query surface.
+A probabilistic language on ReactiveKernels. A model, written with
+[`@rkppl`](@ref) or lowered by an emitter such as BayesianRegressionModels, is a
+typed [`StructuralPlan`](@ref) (`src/contract.jl`). [`build_kernel`](@ref)
+generates one ordinary `@kernel` program from it: the packed unconstrained
+layout, the transforms, the values computed from data, and the density with its
+prior, likelihood and pointwise terms. Queries, samplers and the JAX, C++ and
+JavaScript exports read that program; the Wren translation reads the model.
 
-External-example style nested package: ReactiveKernels core never depends on
-it. Slice-1 scope (population GLMs, density+gradient only) is set by the joint
-BRM–RK backend plan; the emitter→layer input contract lives in
-`src/contract.jl` once agreed.
+ReactiveKernels owns the general numerical and compiler machinery and never
+depends on this package.
 """
 module ReactiveKernelsPPL
 
@@ -35,7 +36,7 @@ import SpecialFunctions
 using SpecialFunctions: erfc, loggamma
 import LogExpFunctions
 using LogExpFunctions: logaddexp, log1pexp, logit, logsumexp
-import Statistics, LinearAlgebra
+import Statistics
 using Statistics: mean, std, var
 using SparseArrays: sparsevec
 using PrecompileTools: @setup_workload, @compile_workload
