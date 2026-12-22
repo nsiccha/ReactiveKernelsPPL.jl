@@ -66,9 +66,9 @@ end
     @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends)
     @test_throws "is empty" P._flatppl_data(:x, Float64[])
     @test_throws "not finite" P._flatppl_data(:x, [1.0, NaN])
-    # A cell latent's index cells and one-dimensional shapes, as RK's cell
-    # operations read them: the integer segment record with each entry's
-    # cell, and the widths.
+    # A cell latent's index cells and shapes, as RK's cell operations read
+    # them: the integer segment record with each entry's cell, the widths of
+    # one-dimensional shapes and the ranks (zeros) of scalar ones.
     domain, value = P._flatppl_data(:pos, [[1, 2], [1]])
     s = RK.flatppl_segments([[1, 2], [1]])
     @test domain == "cartprod(values = cartpow(integers, 3), starts = cartpow(integers, 3), " *
@@ -77,6 +77,7 @@ end
         "cells" => s.cells)
     @test_throws "empty index cell" P._flatppl_data(:pos, [[1, 2], Int[]])
     @test P._flatppl_data(:dims, [(2,), (3,)]) == ("cartpow(integers, 2)", [2, 3])
+    @test P._flatppl_data(:dims, [(), (), ()]) == ("cartpow(nonnegintegers, 3)", [0, 0, 0])
     @test P._flatppl_data(:y, [true, false]) == ("cartpow(booleans, 2)", [true, false])
     @test P._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
 end
@@ -353,6 +354,23 @@ end
 
 # A prior argument written as a literal list (`[1.0, 0.4]`, as BRM writes
 # coefficient priors that differ) is one value per element of the site.
+# A Student-t response is its law, degrees of freedom first: the kernel's
+# branch for infinite degrees of freedom stays out of the program.
+@testset "flatppl_model: a Student-t response is drawn" begin
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        nu ~ Gamma(2.0, 0.1)
+        s ~ Exponential(1.0)
+        y .~ StudentT.(nu, a .+ x, s)
+    end
+    bound = model(; x = [0.1, -0.4, 0.9]) | (; y = [0.2, -0.6, 1.7])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(p1, p2, p3\\) -> " *
+        "locscale\\(StudentT\\(p1\\), p2, p3\\), $(var["nu"]), \\w+\\(.*\\), $(var["s"])\\)"), out.code)
+    @test !occursin("logweighted", out.code)
+end
+
 @testset "flatppl_model: a literal list argument is per-element data" begin
     model = @rkppl begin
         b[1:2] .~ Normal.(0.0, [1.0, 0.4])

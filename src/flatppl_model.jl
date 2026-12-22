@@ -715,7 +715,10 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     linked === nothing || return _flatppl_linked_site(r, plan, linked...)
     law = _location_scale_law(r.family)
     law === nothing && _no_draw(r.response, "a `$(r.family)` observation")
-    law.ports == (:location, :scale) ||
+    # A Student-t law also reads its degrees of freedom, first in its
+    # constructor's order.
+    student = r.family === StudentTFam
+    law.ports == (student ? (:nu, :location, :scale) : (:location, :scale)) ||
         _no_draw(r.response, "an observation law with ports $(law.ports)")
     r.link === IdentityLink || _no_draw(r.response, "a linked location ($(r.link))")
     r.weights === nothing || _no_draw(r.response, "a power-weighted observation";
@@ -724,13 +727,22 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     (r.trials === nothing && r.range === nothing && r.thresholds === nothing &&
         isempty(r.extra_predictors) && r.mixture_family === nothing &&
         isempty(r.extra_responses)) || _no_draw(r.response, "a structured observation")
-    scale = r.scale isa Union{Symbol,Real} ? r.scale :
-        r.scale isa ScalePredictorRef && haskey(_FLATPPL_SCALE_LINKS, r.scale.link) ?
-            r.scale : _no_draw(r.response, "a predicted scale with $(r.scale.link)")
+    scale = _flatppl_positive_argument(r, r.scale, "scale")
+    location = _flatppl_location(r, plan)
+    args = student ? Any[_flatppl_positive_argument(r, r.nu, "degrees of freedom"),
+        location, scale] : Any[location, scale]
     kernel = getglobal(law.binding.mod, law.binding.name)
-    return _FlatPPLSite(r.response, kernel, Any[_flatppl_location(r, plan), scale],
-        r.response, nothing)
+    return _FlatPPLSite(r.response, kernel, args, r.response, nothing)
 end
+
+# A response law's positive argument: a parameter, a number, or a predicted
+# value on a scale whose inverse link the writer applies (`_FLATPPL_SCALE_LINKS`).
+_flatppl_positive_argument(r, value::Union{Symbol,Real}, what) = value
+_flatppl_positive_argument(r, value::ScalePredictorRef, what) =
+    haskey(_FLATPPL_SCALE_LINKS, value.link) ? value :
+        _no_draw(r.response, "a predicted $what with $(value.link)")
+_flatppl_positive_argument(r, value, what) =
+    _no_draw(r.response, "a $what given as a `$(typeof(value))`")
 
 # The node holding a response's location. A location that is a definition
 # (`pmf = …; y .~ Normal.(pmf, s)`) is that definition: the lowering reads it

@@ -164,19 +164,37 @@ function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Int}})
 end
 # A cell latent's one-dimensional shape per index is its width.
 _flatppl_data(input, x::AbstractVector{Tuple{Int}}) = _flatppl_data(input, first.(x))
+# A scalar cell latent's shapes are their ranks, zeros: ReactiveKernels selects
+# one value from each block (`_FlatPPL.cell_block`).
+function _flatppl_data(input, x::AbstractVector{Tuple{}})
+    isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
+    ("cartpow(nonnegintegers, $(length(x)))", length.(x))
+end
 _flatppl_data(input, x) = throw(ContractValidationError(
     "[flatppl] input $input is a `$(typeof(x))`; FlatPPL data are Float64, Int or " *
     "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
-    "vectors, or one-dimensional shapes"))
+    "vectors, or cell shapes of rank zero or one"))
 
 # Every index's block of a cell latent's packed vector (`_ppl_cell_blocks`)
-# and a vector latent's value at an index from its block
-# (`_ppl_cell_latent_block`) are ReactiveKernels' cell operations: the block
-# ranges from bound offsets, and the block itself for a one-dimensional shape.
+# and a latent's value at an index from its block (`_ppl_cell_latent_block`)
+# are ReactiveKernels' cell operations: the block ranges from bound offsets,
+# and the block's one value for a scalar shape or the block itself for a
+# one-dimensional one.
 ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_blocks), args) =
     ReactiveKernels._FlatPPL.block_ranges(ctx, only(args))
 ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
-    ReactiveKernels._FlatPPL.cell_vector(args...)
+    ReactiveKernels._FlatPPL.cell_block(args...)
+# A response's rows of a value (`_ppl_range_values`): a number has no rows and
+# is shared, and ReactiveKernels reads a cell value or a vector per cell at
+# the positions. Any other value keeps the translation of the gather itself.
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values), args)
+    F = ReactiveKernels._FlatPPL
+    x, i = args
+    (x isa Number || x isa F.Term && x.n === nothing) && return x
+    (x isa F.CellOperand || i isa F.CellOperand ||
+        x isa F.Term && x.element === Vector{Float64}) || return nothing
+    F.read_index(ctx, x, i)
+end
 
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes

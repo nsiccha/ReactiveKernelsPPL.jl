@@ -51,8 +51,11 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   term is a value of its domain; a term that reads earlier sites weights
   their joint measure (`logweighted(functionof(…), joint(…))`) and reads its
   recording program's own data (a plate's argument vectors).
+  A Student-t response is drawn as its law, degrees of freedom first.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
-  operations read them.
+  operations read them, scalar shapes as their ranks, and its blocks and
+  response rows translate with those operations (`cell_block`,
+  `read_index`).
   A truncation whose bounds are data reads each bound as an external real
   (`x_<name> = external(reals)`), with its value in the bundle's
   `meta.externals`, to be set one by one before compiling.
@@ -79,7 +82,7 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B = Z[g, :] * M`) now has one row per observation and reads by column
 (`B[:, j]`). It was refused as scalar-valued.
 
-Requires ReactiveKernels 0.2.214 and ReactiveKernelsDistributionKernels
+Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
 0.1.43.
 
 ## 0.2.134
