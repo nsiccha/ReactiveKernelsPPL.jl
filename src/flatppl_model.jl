@@ -752,7 +752,8 @@ end
 # A coefficient block and a plate latent (one number per index) are vectors
 # of their size; other entries state dims.
 _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
-    e.kind in (:coefficient, :plate) || e.kind === :scan && isempty(e.dims) ? [e.size] :
+    e.kind in (:coefficient, :plate, :external_plate) ||
+        e.kind === :scan && isempty(e.dims) ? [e.size] :
         e.kind === :vector && isempty(e.dims) ? [_vector_constrained_size(e)] : e.dims
 end
 
@@ -858,6 +859,16 @@ function _flatppl_element_set(name, e, lo, hi)
     e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
         _flatppl_domain_bound(hi) !== nothing &&
         return "interval($(_flatppl_domain_bound(lo)), $(_flatppl_domain_bound(hi)))"
+    # A caller's law declares its own support and maps its own coordinates.
+    # FlatPPL chooses a site's coordinates itself, so the site needs the
+    # support alone: `:real` with one coordinate per value is every real value
+    # of its shape. Fewer coordinates than values lie on a smaller set.
+    if e.kind === :external || e.kind === :external_plate
+        support = e.sampling.geometry.support
+        support === :real && (e.kind === :external_plate || e.size == prod(e.dims; init = 1)) &&
+            return "reals"
+        _no_draw(name, "a caller's law with $(e.size) coordinates and support `$(repr(support))`")
+    end
     _no_draw(name, "the support of a `$(e.transform)` coordinate block")
 end
 

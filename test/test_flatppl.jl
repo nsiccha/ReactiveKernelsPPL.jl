@@ -900,6 +900,76 @@ end
     @test "o_s2_b" in out.meta.observations || "o_s3_b" in out.meta.observations
 end
 
+# A caller's law for a parameter declares its support and its own coordinates.
+# The program states the support, FlatPPL chooses the coordinates, and the
+# law's density weights the value.
+RK.@kernel field_density(value, x, location) = begin
+    return -sum((value .- location) .^ 2) / 2 - 0.1 * sum(x .* value)
+end
+RK.@kernel field_coordinates(u, shape, x, location) = begin
+    shared::Float64 = sum(u)
+    return u .+ shared
+end
+RK.@kernel field_inverse(value, shape, x, location) = begin
+    total::Float64 = sum(value)
+    return value .- total / (length(value) + 1)
+end
+RK.@kernel field_logjac(u, shape, x, location) = begin
+    return log1p(length(u))
+end
+struct FieldLaw{S} end
+for S in (:real, :lower_bounded)
+    @eval P.sampling_geometry(::Type{FieldLaw{$(QuoteNode(S))}}, args, shape) =
+        P.ParameterGeometry(shape,
+            :(length($(args[1]))); support = $(QuoteNode(S)), constrain = field_coordinates,
+            unconstrain = field_inverse, logjac = field_logjac)
+    @eval P.sampling_distribution_graph(::Type{FieldLaw{$(QuoteNode(S))}}, args::Tuple) = field_density
+end
+const RealField, BoundedField = FieldLaw{:real}, FieldLaw{:lower_bounded}
+RK.@kernel level_density(value, location) = begin
+    return -(value - location)^2 / 2
+end
+struct LevelLaw end
+P.sampling_geometry(::Type{LevelLaw}, args, shape) = P.ParameterGeometry(shape, 1;
+    support = :real, constrain = (u, shape, a) -> 2.0 * u[1],
+    unconstrain = (v, shape, a) -> [v / 2.0], logjac = (u, shape, a) -> log(2.0))
+P.sampling_distribution_graph(::Type{LevelLaw}, args::Tuple) = level_density
+
+@testset "flatppl_model: a caller's law for a parameter weights its declared support" begin
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w[1:3] ~ RealField(x, a)
+        y .~ Normal.(w, 1.0)
+    end
+    bound = model(; x = [0.1, 0.2, 0.4]) | (; y = [0.3, -0.5, 0.2])
+    out = flatppl_model(build_kernel(bound), bound)
+    w = only(k for (k, v) in out.meta.sites if v == "w")
+    @test out.meta.point[w] == "cartpow(reals, 3)"
+    @test occursin("$w = elementof(cartpow(reals, 3))", out.code)
+    # The law's own coordinates do not enter the program.
+    @test !occursin("log1p", out.code)
+    # In a plate the site holds one value per cell.
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        @plate for i in eachindex(y)
+            w[i] ~ LevelLaw(a)
+            y[i] ~ Normal(w[i], 1.0)
+        end
+    end
+    bound = model() | (; y = [0.3, -0.5, 0.2])
+    out = flatppl_model(build_kernel(bound), bound)
+    w = only(k for (k, v) in out.meta.sites if v == "w")
+    @test out.meta.point[w] == "cartpow(reals, 3)"
+    # Another declared support names no FlatPPL set.
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w[1:3] ~ BoundedField(x, a)
+        y .~ Normal.(w, 1.0)
+    end
+    bound = model(; x = [0.1, 0.2, 0.4]) | (; y = [0.3, -0.5, 0.2])
+    @test_throws r"`w`: a caller's law with 3 coordinates and support `:lower_bounded` has no FlatPPL form" flatppl_model(build_kernel(bound), bound)
+end
+
 # A recurrence is its packed block, a value of its domain weighted by the
 # density the lowering records for it; the observations read its trajectory,
 # which ReactiveKernels translates as a FlatPPL `scan`.
