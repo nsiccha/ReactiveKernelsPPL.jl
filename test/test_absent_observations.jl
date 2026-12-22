@@ -433,6 +433,45 @@ end
     @test _ao_refused(() -> prepare_query(built, d, :sampler), :k)
 end
 
+# Binding checks the positions an index column holds. An absent observation
+# used as an index has none to check (snag bind-a-data-free-bf6cce0f).
+@testset "absent observations: an index into another array" begin
+    x, y = _ao_x(5), [1, 3, 2, 4, 2]
+    k = [0.1, 0.2, 0.3, 0.4]
+    for (label, defs) in ("a data array" => :(w = cumsum(k)),
+            "a plate output" => :(@plate for j in 1:4; w[j] = a * k[j]; end))
+        @testset "$label" begin
+            src = quote
+                a ~ Normal(0, 1); b ~ Normal(0, 1)
+                y .~ Poisson.(exp.(a .+ b .* x))
+                $defs
+                q = sum(w[y])
+            end
+            plan = lower_rkppl(src, (; x, k, y); conditioned = (:y,), mod = @__MODULE__)
+            fit = bind_data(plan, (; x, k, y))
+            d = bind_data(plan, (; x, k))
+            @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+            built, alone = build_kernel(fit), build_kernel(d)
+            @test alone.program == built.program
+            u = unconstrain(built.layout, (; a = 0.7, b = -0.4))
+            @test _ao_eval(prepare_query(built, d, :prior), u) ≈
+                logpdf(Normal(0, 1), 0.7) + logpdf(Normal(0, 1), -0.4) rtol = 1e-12
+            @test _ao_refused(() -> prepare_query(built, d, (:q,)), :y)
+            w = label == "a data array" ? cumsum(k) : 0.7 .* k
+            @test only(_ao_eval(prepare_query(alone, fit, (:q,)), u)) ≈ sum(w[y]) rtol = 1e-12
+        end
+    end
+    # refused: a supplied index outside the plate's range, as Julia refuses it
+    outside = quote
+        a ~ Normal(0, 1)
+        y .~ Poisson.(exp.(a .+ x))
+        @plate for j in 1:4; w[j] = a * j; end
+        q = sum(w[y])
+    end
+    plan = lower_rkppl(outside, (; x, y); conditioned = (:y,), mod = @__MODULE__)
+    @test_throws "`y` holds indices outside `1:4`" bind_data(plan, (; x, y = [1, 9, 2, 4, 2]))
+end
+
 @testset "absent observations: slices have the axes inferred from the law" begin
     function check_slice(stmts...; n = 7, rows = nothing)
         body = Expr(:block, :(a ~ Normal(0, 1)), :(c ~ Normal(0, 1)),
@@ -784,6 +823,51 @@ end
             d = bind_data(fit, Dict{Symbol,Any}(k => v for (k, v) in data if k !== :y))
             @test _ao_eval(prepare_query(build_kernel(d), fit, :sampler), u) ≈
                 _ao_eval(prepare_query(built, fit, :sampler), u) rtol = 1e-12
+        end
+    end
+end
+
+# Arithmetic over a gather by the absent observation (`a .* e[y]`) has the form
+# it has in the fit, whatever stores the fit's integers (todo `0g5m5a2`). The
+# program declares `y` as an `AbstractVector`, so its storage decides nothing.
+@testset "absent observations: a gather by the absent observation" begin
+    X = _ao_x(6)
+    K = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    Y = [1, 3, 2, 4, 2, 5]
+    # The likelihood reads `e` too: a declared vector it never read would be a
+    # generated quantity, without coordinates or prior.
+    model(body...) = Expr(:block, :(a ~ Normal(0, 1)), body...,
+        :(y .~ Poisson.(exp.(a .+ e[1] .* x))), :(q = a .* e[y]), :(qs = sum(q)))
+    sources = (
+        ("a computed vector", model(:(e = 2 .* k)), (; a = 0.3), 0.0),
+        ("a declared vector", model(:(e[1:6] .~ Normal.(0, 1))), (; a = 0.3, e = K),
+            sum(logpdf.(Normal(0, 1), K))),
+    )
+    stored = (("a vector", Y), ("32-bit integers", Int32.(Y)), ("a range", 1:6),
+        ("a view", view([9; Y], 2:7)))
+    for (kind, src, values, e_prior) in sources, (label, y) in stored
+        @testset "$kind, $label" begin
+            given(; more...) = Dict{Symbol,Any}(:x => X, more...,
+                (kind == "a computed vector" ? (:k => K,) : ())...)
+            low = lower_rkppl(src, given(; y); conditioned = (:y,), mod = @__MODULE__)
+            fit = bind_data(low, given(; y))
+            built = build_kernel(fit)
+            u = unconstrain(built.layout, values)
+            prior = logpdf(Normal(0, 1), 0.3) + e_prior
+            e = kind == "a computed vector" ? 2 .* K : K
+            @test _ao_eval(_ao_prepare(built, fit, (:q,)), u) ≈ 0.3 .* e[y] rtol = 1e-12
+            for from in (low, fit)
+                d = bind_data(from, given())
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈ prior rtol = 1e-12
+                @test _ao_refused(() -> _ao_prepare(built, d, (:q,)), :y)
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+            # A graph built on a vector serves the integers in other storage.
+            for other in (label == "a vector" ? (6:-1:1, view([9; Y], 2:7)) : ())
+                rebound = bind_data(fit, given(; y = other))
+                @test _ao_eval(_ao_prepare(built, rebound, (:q,)), u) ≈
+                    0.3 .* e[other] rtol = 1e-12
+            end
         end
     end
 end

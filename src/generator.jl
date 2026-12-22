@@ -1482,7 +1482,9 @@ end
 
 # The integer positions a gather `v[name]` in an arithmetic cell may read through
 # a borrowed view, with their value metadata: a bound integer column with
-# one-based axes, or a level-code vector. A level-code vector is the
+# one-based axes, or a level-code vector. The column's storage does not decide:
+# the program declares it an `AbstractVector`, so a `Vector`, a range, a view and
+# the stand-in of an absent observation share one program. A level-code vector is the
 # compiler-owned data-only value `_ppl_lvx_… = _declared_codes(g, labels)`
 # (`_array_level_index_statements`): one `Int` position per entry of the bound
 # column `g`, optionally shifted to address a leading zero coefficient.
@@ -1490,8 +1492,9 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
     indices = Dict{Symbol,_OS.ValueInfo}()
     for name in _column_names(plan)
         T = _column_type(plan, name)
-        T <: Vector{<:Integer} && !(eltype(T) <: Bool) || continue
-        indices[name] = _column_metadata(plan, name)
+        T <: AbstractVector{<:Integer} && !(eltype(T) <: Bool) &&
+            _one_based_column(plan, name) || continue
+        indices[name] = _index_info(plan, name, eltype(T))
     end
     for st in stmts
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
@@ -1502,10 +1505,16 @@ function _pointwise_index_infos(plan::StructuralPlan, stmts, bound_names)
             !_symbol_in(rhs.args[1], bound_names) && rhs.args[2] isa Symbol || continue
         column = rhs.args[2]
         _column_type(plan, column) <: AbstractVector || continue
-        indices[name] = _OS.vector_info(Int, _data_fact(
-            plan -> length(plan.columns[column]), plan, (:column_length, column)))
+        indices[name] = _index_info(plan, column, Int)
     end
     return indices
+end
+
+# A vector of `T` with one entry per entry of the bound column `name`.
+_index_info(plan::StructuralPlan, name::Symbol, ::Type{T}) where {T} =
+    _OS.vector_info(T, _data_fact(plan -> length(plan.columns[name]), plan, (:column_length, name)))
+_one_based_column(plan::StructuralPlan, name::Symbol) = _data_fact(plan, (:one_based, name)) do plan
+    axes(plan.columns[name]) isa Tuple{Vararg{Base.OneTo}}
 end
 
 # A name of the compiler's own: lowering's (`_generated_value_name`) or this

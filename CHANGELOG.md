@@ -16,6 +16,36 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.133
+
+Rebuilding a printed density kernel with function ports such as `typeof(M.f)`
+or literal `Symbol` arguments to graph selectors no longer evaluates generated
+Julia code. This requires ReactiveKernels 0.2.191 or later. The package, tests
+and documentation pin ReactiveKernels 0.2.199 and ReactiveKernelsDistributionKernels
+0.1.39 at commit `0395b519`, which also keeps model construction free of
+invalidation when a package extends `Symbol` equality on Julia 1.10.
+
+## 0.2.132
+
+A prediction design may omit an integer observation that per-row arithmetic
+gathers by, and the fit's build serves it. With `e = 2 .* k` and
+`q = a .* e[y]`, a fit on a `Vector` wrote the gather in another form than a
+binding without `y`, and every query of it on the fit's build was refused,
+`:prior` included. The generated program no longer depends on how the integers
+are stored: a `Vector`, a range, a view and an omitted observation share one,
+so a build also serves the same column in another storage. Values that read `y`
+are still refused, naming it.
+
+## 0.2.131
+
+`bind_data(plan, design; frozen)` binds without an index column that only
+frozen values read, such as `r_fit` in `e = cw[r_fit]` with
+`cw = cumsum(w_fit)`, below a frozen `mean(e)`. A design that omits an
+observation used as an index (`w[y]`) binds too. Binding checked the positions
+such a column holds, and stopped with "AbsentObservationError: `r_fit` is
+absent in this binding". An omitted index now has no positions to check. An
+index the design supplies is checked as before.
+
 ## 0.2.130
 
 A named definition may multiply a matrix the model computes by a `@plate`
