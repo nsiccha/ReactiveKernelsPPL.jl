@@ -390,6 +390,16 @@ end
     end
     bound = model(; g = [1, 2, 2]) | (; y = [0.1, 0.5, -0.2])
     @test_throws "1 literals for 2 elements" flatppl_model(build_kernel(bound), bound)
+    # A list of computed entries (BRM's R2D2 prior scales) is not a value the
+    # program reads: the site takes its own density.
+    model = @rkppl begin
+        R2 ~ Beta(1.0, 1.0)
+        b[1:2] .~ Normal.(0.0, [1.0, 0.5 * sqrt(R2 / v)])
+        y .~ Normal.(b[g], 1.0)
+    end
+    bound = model(; g = [1, 2, 2], v = 0.3) | (; y = [0.1, 0.5, -0.2])
+    sites, _ = P._flatppl_sites(P._bound_plan(bound))
+    @test only(s for s in sites if s.name === :b).kernel === :term
 end
 
 @testset "flatppl_model: a plate latent is a vector site" begin
@@ -579,12 +589,64 @@ end
     t = Dict(v => k for (k, v) in out.meta.sites)["t"]
     @test occursin("$t ~ iid(Normal(0.0, 1.0), 3)", out.code)
     @test occursin("totalmass(truncate(Normal(0.0, 1.0), interval(-inf, (c1 - e))))", out.code)
-    # A discrimination scales the cutpoint distances: no draw yet.
-    r = only(P._bound_plan(bound).responses)
-    scaled = P.LikelihoodSpec(r.family, r.link, r.response, r.predictor, r.scale, r.weights,
+    # A literal discrimination scales every cutpoint distance (BRM states an
+    # omitted one as 1.0); one read from data varies by row: no draw yet.
+    plan = P._bound_plan(bound)
+    r = only(plan.responses)
+    with(d) = P.LikelihoodSpec(r.family, r.link, r.response, r.predictor, r.scale, r.weights,
         r.evidence, r.label, r.trials, r.range; r.n_levels, r.thresholds,
-        r.ordinal_structure, discrimination = 2.0)
-    @test_throws "structured ordinal" P._flatppl_ordinal_site(scaled, P._bound_plan(bound))
+        r.ordinal_structure, discrimination = d)
+    lawof(d) = P._flatppl_ordinal_law(P._flatppl_ordinal_site(with(d), plan).kernel,
+        "e", ["c1", "c2", "c3"])
+    @test lawof(1.0) == lawof(nothing)
+    @test occursin("interval(-inf, (1.5 * (c1 - e)))", lawof(1.5))
+    @test !occursin("(c1 - e)))", replace(lawof(1.5), "(1.5 * (c1 - e))" => ""))
+    @test_throws "discrimination `w`" P._flatppl_ordinal_site(with(:w), plan)
+    @test_throws "discrimination `0.0`" P._flatppl_ordinal_site(with(0.0), plan)
+    cumulative_plan = P._bound_plan(cumulative(; x) | (; yo))
+    rc = only(cumulative_plan.responses)
+    scaled = P.LikelihoodSpec(rc.family, rc.link, rc.response, rc.predictor, rc.scale,
+        rc.weights, rc.evidence, rc.label, rc.trials, rc.range; rc.n_levels, rc.thresholds,
+        rc.ordinal_structure, discrimination = 1.5)
+    @test occursin("log(-expm1((1.5 * (c1 - c2))))", P._flatppl_ordinal_law(
+        P._flatppl_ordinal_site(scaled, cumulative_plan).kernel, "e", ["c1", "c2", "c3"]))
+end
+
+# A law from a caller's constructor has no FlatPPL law: each of its
+# observations is the density term the lowering states for it, weighting a
+# point mass at zero that the likelihood observes beside the drawn responses.
+const CALLER_LPDF = RK.@kernel caller_normal_lpdf(y, mu) = begin
+    value = -0.9189385332046728 - 0.5 * (y - mu) * (y - mu)
+    return value
+end
+
+@testset "flatppl_model: a caller's law observes its own density term" begin
+    mixed = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        s ~ Exponential(1.0)
+        y .~ Normal.(a, s)
+        z .~ LogDensity.(CALLER_LPDF, a .+ x)
+    end
+    bound = mixed(; x = [0.2, -0.1]) | (; y = [0.3, -0.5], z = [0.1, 0.4])
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.inputs)
+    y, z = "s3_y", "o_s4_z"
+    @test occursin("$y ~ iid(Normal(", out.code)
+    @test occursin("K_draws = kernelof(record($y = $y), ", out.code)
+    @test occursin(r"K_model = functionof\(joint\(K_draws\(.+\), joint\(o_s4_z = logweighted\(\w+\(.+\), Dirac\(0\)\)\)\), ", out.code)
+    @test occursin("L = likelihoodof(K_model, record($y = bound.$(var["y"]), $z = 0))", out.code)
+    @test out.meta.observations == [y, z]
+    @test sort(collect(values(out.meta.sites))) == ["a", "s"]
+    # With no drawn response the likelihood observes the weights alone.
+    caller = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        z .~ LogDensity.(CALLER_LPDF, a .+ x)
+    end
+    bound = caller(; x = [0.2, -0.1]) | (; z = [0.1, 0.4])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test !occursin("K_draws", out.code)
+    @test occursin(r"K_model = functionof\(joint\(o_s2_z = logweighted\(", out.code)
+    @test out.meta.observations == ["o_s2_z"]
 end
 
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
@@ -604,14 +666,14 @@ end
     @test_throws "has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     # Observations without a draw (a law in neither table) are one likelihood
     # term; while ReactiveKernels does not translate it, the response is
-    # refused with ReactiveKernels' reason.
+    # refused with ReactiveKernels' reason and why the response has no draw.
     counts = @rkppl begin
         a ~ Normal(0.0, 1.0)
         phi ~ Exponential(1.0)
         y .~ NegativeBinomial2.(exp.(a .+ x), phi)
     end
     bound = counts(; x = [-0.5, 0.5]) | (; y = [1, 2])
-    @test_throws r"`y`: a likelihood ReactiveKernels does not translate yet \(.+\) has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    @test_throws r"`y`: a likelihood ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: .+ has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

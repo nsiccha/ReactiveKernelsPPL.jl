@@ -42,12 +42,14 @@ _FlatPPLSite(name, kernel, args, response, window) =
 # An ordered categorical law the lowering states by its category masses
 # (`Ordinal`, `OrderedLogistic`): `structure` is `:cumulative` or `:stopping`,
 # `link` maps a scaled cutpoint distance to a probability, and the law has
-# `cutpoints + 1` categories. FlatPPL states it exactly as a categorical law
-# whose probabilities are those masses.
+# `cutpoints + 1` categories. A literal `discrimination` scales each
+# distance (1 when the response states none). FlatPPL states it exactly as a
+# categorical law whose probabilities are those masses.
 struct _FlatPPLOrdinal
     structure::Symbol
     link::LinkFunction
     cutpoints::Int
+    discrimination::Float64
 end
 
 # FlatPPL source text, so that the lowering's argument conversions
@@ -101,7 +103,7 @@ flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
     flatppl_model(built, _bound_plan(m); kwargs...)
 function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :model)
     built = _entry_build(built, plan, "flatppl_model")
-    sites, observed_term = _flatppl_sites(plan)
+    sites, undrawn = _flatppl_sites(plan)
     # The arguments' cuts read each site's value, never a view of its packed
     # coordinates (an affine coefficient block, a correlation factor's raw
     # coordinates): build, cut and query a program with every coordinate
@@ -110,11 +112,14 @@ function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :
     # (`_check_built_program`).
     unviewed = Tuple(e.name for e in (built.layout::LayoutTable).entries)
     return _with_unviewed_coordinates(unviewed) do
-        _flatppl_model(build_kernel(plan), plan, sites, observed_term, name)
+        _flatppl_model(build_kernel(plan), plan, sites, undrawn, name)
     end
 end
 
-function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool, name::Symbol)
+function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbol)
+    # The observations are one likelihood term when a response has no draw;
+    # `undrawn` says why.
+    observed_term = undrawn !== nothing
     latent = Symbol[s.name for s in sites if s.response === nothing]
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
@@ -173,9 +178,26 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
             return "$text[$(bound!(Symbol(s.response, :_cell), cells))]"
         _no_draw(s.name, "a law argument of $(Tuple(dims)) entries over $n observations")
     end
+    observation_terms = Dict{Symbol,String}()
     for (i, s) in enumerate(sites)
         # A site with constant density is a value of its domain (step 2).
         s.kernel === :lebesgue && (elementwise[s.name] = false; continue)
+        # An observation stated by its log density, translated with every
+        # site given (`_external_density_statements` names its total).
+        if s.kernel === :observation_term
+            text, used, dims = try
+                _flatppl_value!(definitions, built, plan, Symbol(:_ppl_prior_, s.name),
+                    latent, values, data, var, bound!, constant!, "obs$(i)")
+            catch e
+                e isa ArgumentError || rethrow()
+                _no_draw(s.name, "an observation density ReactiveKernels does not " *
+                    "translate yet ($(e.msg))")
+            end
+            isempty(dims) || _no_draw(s.name, "an observation density that is not one number")
+            observation_terms[s.name] = text
+            union!(reads[s.name], used)
+            continue
+        end
         # A site with no exact law is a value of its domain weighted by its
         # own density in constrained values (step 2), cut from the recorded
         # program with every site given.
@@ -274,8 +296,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         catch e
             # ReactiveKernels names what its translation does not cover yet.
             e isa ArgumentError || rethrow()
-            _no_draw(first(plan.responses).response,
-                "a likelihood ReactiveKernels does not translate yet ($(e.msg))")
+            _no_draw(undrawn.site, "a likelihood ReactiveKernels does not translate yet " *
+                "($(e.msg)), stated because the response has no draw: $(undrawn.reason)")
         end
         isempty(dims) || throw(ContractValidationError(
             "[flatppl] the likelihood is not one number"))
@@ -286,6 +308,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n, windows[n]) for n in latent)
     statements = String[]
     for s in order
+        s.kernel === :observation_term && continue
         # A site without a draw (a constant density or its own density term)
         # is a value of its domain; the prior measure weights it.
         if s.kernel === :lebesgue || s.kernel === :term
@@ -309,12 +332,30 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
     prior = _flatppl_prior_measure(
         [s for s in order if s.response === nothing], reads, var, domains, terms)
     fieldsof(names) = join(("$(var[n]) = $(var[n])" for n in names), ", ")
-    responses = fieldsof(s.name for s in observed)
-    given = join(("$(var[s.name]) = $(_flatppl_observed_values(bound!(s.response,
-        data[s.response]), data[s.response]))" for s in observed), ", ")
-    observation = observed_term ? likelihood :
+    drawn = [s for s in observed if s.kernel !== :observation_term]
+    termed = [s for s in observed if s.kernel === :observation_term]
+    responses = fieldsof(s.name for s in drawn)
+    given = String["$(var[s.name]) = $(_flatppl_observed_values(bound!(s.response,
+        data[s.response]), data[s.response]))" for s in drawn]
+    # Observations stated by their log densities weight point masses at zero
+    # that the likelihood observes, beside the drawn observations' kernel.
+    weight(s) = "o_" * var[s.name]
+    observation = if observed_term
+        likelihood
+    elseif isempty(termed)
         "K_model = kernelof(record($responses), $(fieldsof(latent)))\n" *
-        "L = likelihoodof(K_model, record($given))"
+            "L = likelihoodof(K_model, record($(join(given, ", "))))"
+    else
+        weights = "joint($(join(("$(weight(s)) = logweighted($(observation_terms[s.name]), Dirac(0))"
+            for s in termed), ", ")))"
+        parts = isempty(drawn) ? weights :
+            "joint(K_draws($(fieldsof(latent))), $weights)"
+        append!(given, ("$(weight(s)) = 0" for s in termed))
+        (isempty(drawn) ? "" :
+            "K_draws = kernelof(record($responses), $(fieldsof(latent)))\n") *
+            "K_model = functionof($parts, $(fieldsof(latent)))\n" *
+            "L = likelihoodof(K_model, record($(join(given, ", "))))"
+    end
     point = Pair{String,String}[var[n] => domains[n] for n in latent]
     declared = (isempty(fields) ? "" :
         "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n") *
@@ -339,8 +380,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, observed_term::Bool,
         point = Dict(point), inputs,
         externals = Dict(_flatppl_external(k) => v for (k, v) in externals),
         observations = observed_term ?
-            [f for (f, input) in inputs if any(r -> String(r.response) == input, plan.responses)] :
-            [var[s.name] for s in observed],
+            [f for (f, input) in inputs if any(r -> String(r.response) == input, plan.responses) ||
+                any(p -> String(p.name) == input, plan.external_observations)] :
+            [[var[s.name] for s in drawn]; [weight(s) for s in termed]],
         correlation_factors = String[])
     return (; code, data = record, meta)
 end
@@ -378,9 +420,11 @@ end
 # at its stage after surviving every earlier one.
 function _flatppl_ordinal_law(k::_FlatPPLOrdinal, e, c)
     logF, logCC, interior = _flatppl_ordinal_logmasses(k.link)
-    z = ["($(c[j]) - $e)" for j in eachindex(c)]
+    d = k.discrimination
+    scaled(x) = d == 1 ? "($x)" : "($(_flatppl_number(d)) * ($x))"
+    z = [scaled("$(c[j]) - $e") for j in eachindex(c)]
     logmasses = if k.structure === :cumulative
-        [logF(z[1]); [interior(z[j - 1], z[j], "($(c[j - 1]) - $(c[j]))") for j in 2:length(c)];
+        [logF(z[1]); [interior(z[j - 1], z[j], scaled("$(c[j - 1]) - $(c[j])")) for j in 2:length(c)];
             logCC(z[end])]
     else
         survived(j) = join((logCC(z[i]) for i in 1:j - 1), " + ")
@@ -656,7 +700,6 @@ _flatppl_domain_bound(x) = nothing
 function _flatppl_sites(plan::StructuralPlan)
     for (field, what) in (
             (:scans, "a recurrence"),
-            (:external_observations, "a law from a caller's constructor"),
             (:cell_geometries, "a cell latent with its own geometry"))
         isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
     end
@@ -688,23 +731,28 @@ function _flatppl_sites(plan::StructuralPlan)
     responses = _FlatPPLSite[]
     for r in plan.responses
         site = _flatppl_observed(r, plan)
-        site === nothing && return sites, true
+        site isa _FlatPPLNoDraw && return sites, site
         push!(responses, site)
     end
-    return append!(sites, responses), false
+    # An observation under a law from a caller's constructor has no FlatPPL
+    # law: it is its own density term, the one the lowering states for it.
+    for p in plan.external_observations
+        push!(responses, _FlatPPLSite(p.name, :observation_term, Any[], p.name, nothing))
+    end
+    return append!(sites, responses), nothing
 end
 
-# An observed response drawn from its law, or `nothing` when the response has
-# no draw (a law outside the location-scale table, a link, structured or
-# weighted evidence, per-index data in a plate): the model's observations are
-# then one density term, the likelihood RKPPL's lowering states.
+# An observed response drawn from its law, or why it has no draw (a law with
+# no FlatPPL form, structured or weighted evidence, per-index data in a
+# plate): the model's observations are then one density term, the likelihood
+# RKPPL's lowering states.
 _flatppl_observed(r, plan) = try
     haskey(plan.cell_broadcasts, r.response) && !_flatppl_cell_response(r, plan) &&
-        return nothing
+        _no_draw(r.response, "per-index observations in a plate cell")
     _flatppl_response_site(r, plan)
 catch e
     e isa _FlatPPLNoDraw || rethrow()
-    nothing
+    e
 end
 
 # A predicted scale is its link's inverse applied once to the predictor.
@@ -715,6 +763,10 @@ _flatppl_first_name(x) = let r = first(x)
     hasproperty(r, :name) ? r.name : hasproperty(r, :predictor) ? r.predictor : :model
 end
 
+# A vector of entries that are not all literals.
+_flatppl_computed_argument(a) = a isa Expr && a.head === :vect &&
+    !all(x -> x isa Real && isfinite(x), a.args)
+
 function _flatppl_prior_site(p, args, support)
     # A flat law is constant density on the site's domain (step 2); its
     # support comes from the site's coordinate transform.
@@ -723,9 +775,12 @@ function _flatppl_prior_site(p, args, support)
     # A site whose law the table cannot state exactly takes its own density
     # (step 2): a flat law on a window, a law chosen by a condition on a
     # sampled value (`_flatppl_branch_arm`), a restriction that keeps its mass,
-    # a truncation with computed bounds and a family outside the table.
+    # a truncation with computed bounds, a family outside the table, and a
+    # law argument the program does not read as a value (a vector computed
+    # entry by entry, as BRM writes R2D2's prior scales).
     term = _FlatPPLSite(p.name, :term, Any[], nothing, nothing)
     (p.family === :flat || p.family === :branch) && return term
+    any(_flatppl_computed_argument, values(args)) && return term
     support isa Tuple && support[1] in (:restricted, :restricted_half) && return term
     # A half law at a literal-zero location and a truncation with literal or
     # named bounds normalize the law on its window; a named bound that is not
@@ -900,14 +955,19 @@ function _flatppl_ordinal_site(r::LikelihoodSpec, plan::StructuralPlan)
     link = r.family === OrderedLogisticFam ? LogitLink : r.link
     link in (LogitLink, ProbitLink, CloglogLink) ||
         _no_draw(r.response, "an ordinal observation with link $link")
-    (r.range === nothing && r.discrimination === nothing && isempty(r.extra_predictors) &&
+    # A literal discrimination scales the distances; one read from data or a
+    # predictor varies by row.
+    d = something(r.discrimination, 1.0)
+    d isa Real && isfinite(d) && d > 0 ||
+        _no_draw(r.response, "an ordinal observation with discrimination `$d`")
+    (r.range === nothing && isempty(r.extra_predictors) &&
         isempty(r.threshold_columns) && r.threshold_coefs === nothing &&
         r.threshold_effects === nothing && r.thresholds isa Symbol &&
         !_group_thresholds(plan, r) && !_computed_thresholds(plan, r)) ||
         _no_draw(r.response, "a structured ordinal observation")
     r.n_levels isa Int && r.n_levels >= 2 ||
         _no_draw(r.response, "an ordinal observation of $(r.n_levels) levels")
-    return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, r.n_levels - 1),
+    return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, r.n_levels - 1, d),
         Any[_flatppl_location(r, plan), r.thresholds], r.response, nothing)
 end
 

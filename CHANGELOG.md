@@ -64,7 +64,15 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   ordinal response (`Ordinal` with cumulative or stopping-ratio structure and
   a logit, probit or cloglog link, or `OrderedLogistic`) over one vector of
   cutpoints is one categorical law per row, `Categorical(softmax(...))` of
-  its category log masses.
+  its category log masses, each cutpoint distance scaled by a literal
+  positive discrimination. A prior whose argument is a list of computed
+  entries takes the site's own density.
+  An observation under a law from a caller's constructor is its own density
+  term, the one the lowering states for it, weighting a point mass at zero
+  (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;
+  `meta.observations` names each weight beside the drawn responses. A
+  response with no draw, which makes the observations one likelihood term,
+  is now named with the reason it has no draw.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,
