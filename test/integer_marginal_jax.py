@@ -147,7 +147,7 @@ for array_model in ("array_guide", "array_counts", "array_matrix", "array_joint"
                     "shared_cols", "shared_rows_binom", "shared_one",
                     "shared_group", "shared_group_loop",
                     "shared_group_poisson", "shared_prior",
-                    "shared_prior_group"):
+                    "shared_prior_group", "data_group", "data_cols"):
     checks[array_model] = lambda name=array_model: check_array(name)
 for name in sys.argv[2:] or checks:
     checks[name]()

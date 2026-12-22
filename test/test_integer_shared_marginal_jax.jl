@@ -52,16 +52,32 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
         t[1:N] .~ Normal.(mu[z[g]], 1.0)
         y .~ Normal.(t, 1.0)
     end
+    # No parameter reaches `z` or its terms here, so `prepare_data` computes
+    # the whole marginal, in NumPy.
+    data_group = @rkppl begin
+        a ~ Normal(0, 1)
+        z[1:G] .~ Bernoulli(0.3)
+        y .~ Normal.(z[g], 1.0)
+        w .~ Normal.(a, 1.0)
+    end
+    # Each element is read by a column of `y`: the cells broadcast over them.
+    data_cols = @rkppl begin
+        a ~ Normal(0, 1)
+        z[1:1, axes(y, 2)] .~ Bernoulli(0.3)
+        y .~ Normal.(z, 1.0)
+        w .~ Normal.(a, 1.0)
+    end
     mktempdir() do dir
         for (name, model) in (("shared_cols", cols), ("shared_rows_binom", rows_binom),
                 ("shared_one", one_z), ("shared_group", grouped),
                 ("shared_group_loop", grouped_loop),
                 ("shared_group_poisson", grouped_poisson), ("shared_prior", prior_one),
-                ("shared_prior_group", prior_group))
+                ("shared_prior_group", prior_group), ("data_group", data_group),
+                ("data_cols", data_cols))
             @testset "$name" begin
                 program = nothing
                 for n in (2, 13, 0)
-                    y = if name == "shared_cols"
+                    y = if name in ("shared_cols", "data_cols")
                         reshape(collect(range(-0.2, 0.8; length = 3n)), 3, n)
                     elseif name == "shared_rows_binom"
                         reshape(collect(range(-0.2, 0.8; length = 3n)), n, 3)
@@ -78,15 +94,20 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
                         (; N = n)
                     elseif name == "shared_prior_group"
                         (; K = 3, G = 4, N = n, g = Int[mod1(i, 4) for i in 1:n])
+                    elseif name == "data_group"
+                        (; G = 4, g = Int[mod1(i, 4) for i in 1:n])
                     else
                         (;)
                     end
-                    plan = marginalize(model(; inputs...), :z) | (; y)
+                    seen = startswith(name, "data") ? (; y, w = [0.1, -0.4]) : (; y)
+                    plan = marginalize(model(; inputs...), :z) | seen
                     built = build_kernel(plan)
                     if program === nothing
                         program = built.program
                         source = jax_source(built, plan; values = (:pointwise, :_ppl_latents))
                         @test occursin("def log_density", source.text)
+                        @test startswith(name, "data") ==
+                            occursin("def _rkppl_integer_shared_pointwise_np", source.text)
                         write(joinpath(dir, name * ".py"), source)
                     else
                         @test built.program == program
@@ -100,7 +121,7 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
                     pw = prepare_query(built, plan, :pointwise)(u).y
                     open(joinpath(dir, name * string(n) * "_reference.py"), "w") do io
                         println(io, "raw = {", join([repr(string(k)) * ": " * _rk_py_input(v)
-                            for (k, v) in pairs((; inputs..., y))], ", "), "}")
+                            for (k, v) in pairs((; inputs..., seen...))], ", "), "}")
                         for (key, v) in pairs((; u, density = density(u), gradient, pw,
                                 values = element.values, probabilities = element.probabilities))
                             println(io, key, " = ", _rk_py_input(v))
