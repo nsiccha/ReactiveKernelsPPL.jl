@@ -163,6 +163,13 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     recorded = _DensitySite[]
     densities = Ref{Any}(nothing)
     density_data = Ref{Any}(nothing)
+    function record_densities()
+        if densities[] === nothing
+            densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout)
+            density_data[] = entry_data(densities[], plan)
+        end
+        return recorded
+    end
     # A response's law argument is one number for every row or one per row, as
     # the lowering's `_ppl_rows` reads it over the rows. The rows of a dotted
     # cell's response are its entries in cell order, and an argument with one
@@ -206,11 +213,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             _flatppl_site_domain(layout, s.name, s.window)
             # The recording program computes its own binding-derived inputs (a
             # plate's argument vectors), which its data entry holds.
-            if densities[] === nothing
-                densities[] = (; spec = _density_factor_spec(plan, layout, recorded), layout)
-                density_data[] = entry_data(densities[], plan)
-            end
-            found = [d for d in recorded if d.kind === :prior && d.site === s.name]
+            found = [d for d in record_densities() if d.kind === :prior && d.site === s.name]
             length(found) == 1 || _no_draw(s.name,
                 "a density the lowering records in $(length(found)) parts")
             text, used, dims = try
@@ -282,6 +285,28 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             window, elementwise[s.name], s.ports)
     end
     order = _flatppl_draw_order(sites, reads)
+    # A density on a definition (`total ~ D` with `total = f(x)`) weights the
+    # prior measure by a function of the sites it reads, cut from the
+    # recorded program with every site given.
+    factors = Tuple{String,Vector{Symbol}}[]
+    for (k, f) in enumerate(plan.factors)
+        found = [d for d in record_densities() if d.kind === :prior && d.site === f.name]
+        length(found) == 1 || _no_draw(f.name,
+            "a density the lowering records in $(length(found)) parts")
+        text, used, dims = try
+            _flatppl_value!(definitions, densities[], plan, only(found).total,
+                latent, values, density_data[], var, bound!, constant!, "f$(k)")
+        catch e
+            e isa ArgumentError || rethrow()
+            _no_draw(f.name, "a density ReactiveKernels does not translate yet ($(e.msg))")
+        end
+        isempty(dims) || _no_draw(f.name, "a density on a definition that is not one number")
+        args = [n for n in latent if n in used]
+        isempty(args) && _no_draw(f.name, "a density on a definition that reads no site")
+        fn = "factor$(k)_" * _flatppl_identifier(f.name)
+        push!(definitions, "$fn($(join((var[a] for a in args), ", "))) = $text")
+        push!(factors, (fn, args))
+    end
     observed = [s for s in sites if s.response !== nothing]
     observed_term || !isempty(observed) || throw(ContractValidationError(
         "[flatppl] the model observes no response; a generative program needs data"))
@@ -332,7 +357,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         push!(statements, "$(var[s.name]) ~ $law")
     end
     prior = _flatppl_prior_measure(
-        [s for s in order if s.response === nothing], reads, var, domains, terms)
+        [s for s in order if s.response === nothing], reads, var, domains, terms, factors)
     fieldsof(names) = join(("$(var[n]) = $(var[n])" for n in names), ", ")
     drawn = [s for s in observed if s.kernel !== :observation_term]
     termed = [s for s in observed if s.kernel === :observation_term]
@@ -562,7 +587,7 @@ end
 # their Lebesgue measures and weighted by the terms as a function of every
 # field (`logweighted(functionof(…), joint(…))`). `terms` holds each term
 # site's function and the other sites it reads.
-function _flatppl_prior_measure(latent, reads, var, domain, terms)
+function _flatppl_prior_measure(latent, reads, var, domain, terms, factors = ())
     kind(s) = s.kernel === :lebesgue ? :lebesgue : haskey(terms, s.name) ? :term : :draw
     kinds = Dict(s.name => kind(s) for s in latent)
     placed = Set{Symbol}()
@@ -629,6 +654,14 @@ function _flatppl_prior_measure(latent, reads, var, domain, terms)
                 "joint($(join(("$(var[n]) = Lebesgue($(domain[n]))" for n in term), ", ")))))")
             append!(earlier, term)
         end
+    end
+    # Densities on definitions weight the whole prior by a function of its
+    # record: a lambda reads the fields, where a `functionof` of one input
+    # would take a one-field record whole.
+    if !isempty(factors)
+        step += 1
+        weight = join(("$fn($(join(("r.$(var[a])" for a in args), ", ")))" for (fn, args) in factors), " + ")
+        push!(statements, "Pi_$step = logweighted(r -> $weight, Pi_$(step - 1))")
     end
     push!(statements, "Pi_prior = Pi_$step")
     return (; statements)
@@ -706,8 +739,6 @@ _flatppl_domain_bound(x) = nothing
 function _flatppl_sites(plan::StructuralPlan)
     isempty(plan.cell_geometries) || _no_draw(_flatppl_first_name(plan.cell_geometries),
         "a cell latent with its own geometry")
-    isempty(plan.factors) || _no_draw(_flatppl_first_name(plan.factors),
-        "a density on a definition"; improper = true)
     isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
         "a marginalized integer"; improper = true)
     sites = _FlatPPLSite[]

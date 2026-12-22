@@ -689,6 +689,25 @@ end
     @test occursin("$h = elementof(cartpow(reals, 3))", out.code)
 end
 
+# A density on a definition weights the prior measure by a function of the
+# sites the definition reads.
+@testset "flatppl_model: a density on a definition weights the prior" begin
+    field = @rkppl begin
+        x[1:n] .~ Normal.(0, scale)
+        total = sum(x)
+        total ~ Normal(0, sum_scale)
+        y .~ Normal.(x[g], 0.5)
+    end
+    bound = field(; n = 3, scale = 1.0, sum_scale = 0.5, g = [1, 2, 3, 2]) |
+        (; y = [0.2, -0.3, 0.5, 0.1])
+    out = flatppl_model(build_kernel(bound), bound)
+    x = Dict(v => k for (k, v) in out.meta.sites)["x"]
+    @test occursin("$x ~ iid(Normal(0, 1.0), 3)", out.code) ||
+        occursin(Regex("$x ~ .*Normal"), out.code)
+    @test occursin(Regex("factor1_total\\($x\\) = "), out.code)
+    @test occursin(Regex("Pi_(\\d+) = logweighted\\(r -> factor1_total\\(r\\.$x\\), Pi_\\d+\\)\nPi_prior = Pi_\\1"), out.code)
+end
+
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
     # A recurrence whose seed packs on its own scale is a value of no one
     # FlatPPL set yet.

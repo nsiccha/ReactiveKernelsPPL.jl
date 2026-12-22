@@ -67,6 +67,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   its category log masses, each cutpoint distance scaled by a literal
   positive discrimination. A prior whose argument is a list of computed
   entries takes the site's own density.
+  A density on a definition (`total ~ D` with `total = f(x)`, a dotted one
+  included) weights the prior measure by a function of the sites it reads,
+  `logweighted(r -> f(r.x), Pi)`.
   A recurrence (`@scan`) is its packed block, a non-centered scan's seeds
   and steps or a centered scan's states, as a value of `cartpow(reals, k)`
   weighted by the density the lowering records for it; the observations
