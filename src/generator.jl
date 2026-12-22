@@ -5428,23 +5428,21 @@ function _hurdle_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symb
     return Expr[pre..., _plate_sum_stmts(pw, node, inputs, cell)...]
 end
 
-# Von-Mises likelihood (SB `brm_von_mises_lpdf` mirror): the branch
-# structure spelled exactly — `kappa <= 0 → -Inf` outermost, then the
-# support guard (exact: `y` outside inclusive `[mu - pi, mu + pi]`;
-# circular: `y` outside half-open `[lo, hi)`), then the Stan-native
-# in-support value `-log2π - log(I0(κ)) + κ*cos(y - mu)` with the SB
-# `log2π` literal `1.8378770664093456` and the SB pi literal
-# `3.141592653589793`. The circular mu wrap is the SB fmod spelling
-# `lo + rem(rem(mu - lo, w) + w, w)`. The identity link needs no mu
-# precompute (the lp node IS mu); kappa threads via `_scale_plate_arg`
+# Von Mises likelihood: `kappa <= 0 → -Inf` outermost, then the support
+# guard (exact: `y` outside inclusive `[mu - pi, mu + pi]`; circular: `y`
+# outside half-open `[lo, hi)`), then the density
+# `-log(2pi) - log(I0(kappa)) + kappa * cos(y - mu)`. It is written with the
+# scaled Bessel function, `log(I0(kappa)) = rk_logbesselix(0, kappa) + kappa`,
+# and `cos(d) - 1 = -2 sin(d/2)^2`: `I0` itself overflows above a
+# concentration of about 713. `sin(d/2)^2` has period 2pi, the width of the
+# circular support, so that law reads mu unwrapped. The identity link needs no
+# mu precompute (the lp node IS mu); kappa threads via `_scale_plate_arg`
 # (scalar sampled/literal/assignment/column, or a log-link predictor —
 # the hurdle precedent, linked per use at the contract gate). All guards are
 # lazy `?:` (never eager `ifelse`); bound-data conditions (circular
 # support, literal/column kappa) split the plate per taken arm at
 # prepare, while live conditions (sampled/predictor kappa, exact
-# moving support) keep their authored branch to the backend. Weights
-# multiply the cell (the NB2 precedent). Evidence uses the shared wrapper algebra. No whole-vector fusion yet —
-# a perf-lane follow-up, not this slice.
+# moving support) keep their authored branch to the backend.
 function _vonmises_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
     y = r.response
     pre = Expr[]
@@ -5453,19 +5451,17 @@ function _vonmises_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sy
     inputs = Any[y, lp]
     yv, muv = _dovar(1), _dovar(2)
     kapv = _thread_ref!(inputs, sarg)
+    density = :(-1.8378770664093456 - rk_logbesselix(0, $kapv) -
+        2 * $kapv * sin(0.5 * ($yv - $muv))^2)
     if r.interval === nothing
-        base = :(-1.8378770664093456 - log(besseli(0, $kapv)) +
-            $kapv * cos($yv - $muv))
-        inner = :($yv > $muv + 3.141592653589793 ? -Inf : $base)
+        inner = :($yv > $muv + 3.141592653589793 ? -Inf : $density)
         sup = :($yv < $muv - 3.141592653589793 ? -Inf : $inner)
     else
         lo = _thread_ref!(inputs, r.interval[1])
         hi = _thread_ref!(inputs, r.interval[2])
         w = :($hi - $lo)
-        wmu = :($lo + rem(rem($muv - $lo, $w) + $w, $w))
-        base = :(-1.8378770664093456 - log(besseli(0, $kapv)) +
-            $kapv * cos($yv - $wmu))
-        inner = :($yv >= $hi ? -Inf : $base)
+        # The exact support excludes an infinite mu; Julia's `sin` throws on one.
+        inner = :($yv >= $hi ? -Inf : isfinite($muv) ? $density : NaN)
         support = :($yv < $lo ? -Inf : $inner)
         valid = :(isfinite($lo) && isfinite($hi) && $lo < $hi &&
             abs($w - $(2 * Float64(pi))) <= $(8eps(Float64) * 2 * Float64(pi)))

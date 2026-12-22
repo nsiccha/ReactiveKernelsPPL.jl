@@ -12,7 +12,9 @@ using ReactiveKernels
 using ReactiveKernelsPPL
 using ReactiveKernelsPPL: IdentityLink, LogLink
 using SpecialFunctions
+using Libdl
 using Test
+include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # Lower + bind + build + query a VM program; return
 # `(bound, built, kern, layout)`.
@@ -234,6 +236,91 @@ end
                 lk = c
                 y .~ CircularVonMises.(mu, exp.(lk), -pi, pi)
             end, _vm_cols(), (a = 0.5, b = -0.25, c = 0.3))
+    end
+end
+
+# `besseli(0, kappa)` overflows above a concentration of about 713, so the
+# density is written with its exponentially scaled form. Above that the law is
+# close to a normal with variance `1 / kappa`: the value stays finite, and
+# every export computes the same number. `_vm_scaled_ref` is the reference
+# from SpecialFunctions.
+_vm_scaled_ref(y::Real, mu::Real, kap::Real) =
+    -2 * kap * sin((y - mu) / 2)^2 - log(besselix(0, kap)) - log(2pi)
+
+@testset "vm concentrations past the overflow of besseli" begin
+    y = [0.3, 0.31, 0.29]
+    exact = @rkppl begin
+        a ~ Normal(0, 1)
+        l ~ Normal(0, 10)
+        y .~ VonMises.(a, exp(l))
+    end
+    circular = @rkppl begin
+        a ~ Normal(0, 1)
+        l ~ Normal(0, 10)
+        y .~ CircularVonMises.(a, exp(l), -pi, pi)
+    end
+    for (name, model) in (("exact", exact), ("circular", circular))
+        @testset "$name" begin
+            bound = model() | (; y)
+            built = build_kernel(bound)
+            kern = prepare_query(built, bound, :sampler)
+            want(u) = sum(_vm_scaled_ref(v, u[1], exp(u[2])) for v in y) +
+                logpdf(Normal(0, 1), u[1]) + logpdf(Normal(0, 10), u[2])
+            @test coordinate_names(built.layout) == [:a, :l]
+            prep = prepare_sampler(built, bound, [0.3, 0.0]; backend = _GEN_BACKEND)
+            points = [[0.29, log(k)] for k in (0.5, 29.0, 31.0, 700.0, 720.0, 1.0e3, 1.0e6)]
+            # The circular law has period 2pi in its mean; an infinite mean
+            # is a value the sampler can reject, not an error.
+            name == "circular" && push!(points, [0.29 - 14pi, log(29.0)])
+            @test !isfinite(kern([Inf, 0.0]))
+            for u in points
+                @test kern(u) ≈ want(u) rtol = 1e-11
+                g = similar(u)
+                value, _ = sampler_value_and_gradient!(prep, g, u)
+                @test value ≈ want(u) rtol = 1e-11
+                # d/da sums kappa * sin(y - a); d/dl is kappa times the
+                # derivative in kappa, I1 / I0 the one of log(I0).
+                k = exp(u[2])
+                ratio = besselix(1, k) / besselix(0, k)
+                @test g[1] ≈ k * sum(sin.(y .- u[1])) - u[1] rtol = 1e-9
+                @test g[2] ≈ k * sum(cos.(y .- u[1]) .- ratio) - u[2] / 100 rtol = 1e-6
+            end
+            source = jax_source(built, bound)
+            if rk_jax_available()
+                for u in (points[1], points[end])
+                    got = rk_jax_evaluate(source, :log_density, (u, y); grad = true, prepare = :arguments)
+                    g = similar(u)
+                    sampler_value_and_gradient!(prep, g, u)
+                    @test got.value ≈ want(u) rtol = 1e-11
+                    @test got.grad ≈ g rtol = 1e-6
+                end
+            else
+                @test_skip "RK_JAX_PYTHON not set"
+            end
+            unit = cpp_source(built, bound; name = :vm_lp)
+            compiler = Sys.which("c++")
+            if compiler === nothing
+                @test_skip "a C++17 compiler is needed to call the emitted entry"
+            else
+                mktempdir() do dir
+                    file, library = joinpath(dir, "vm.cpp"), joinpath(dir, "vm." * Libdl.dlext)
+                    write(file, unit)
+                    run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+                    handle = Libdl.dlopen(library)
+                    try
+                        for u in points
+                            value = Ref(NaN)
+                            @test ccall(Libdl.dlsym(handle, :vm_lp), Cint,
+                                (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                u, length(u), y, length(y), value) == 0
+                            @test value[] ≈ want(u) rtol = 1e-11
+                        end
+                    finally
+                        Libdl.dlclose(handle)
+                    end
+                end
+            end
+        end
     end
 end
 
