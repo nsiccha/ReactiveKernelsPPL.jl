@@ -2740,10 +2740,12 @@ struct _AbsentArray{T,N} <: AbstractArray{T,N}
     dims::NTuple{N,Int}
     elements::Union{Nothing,Array} # nested type/shape descriptors, never values
     dense::Bool         # it stands for an `Array`, not a range, view or sparse array
-    rows::Bool          # whether its number of rows is known; if not, one stands in
+    # Whether its number of rows is `:known`. If not, `:one` stands in, and
+    # `:unknown` tells the rules that work out sizes so (`_unknown_rows`).
+    rows::Symbol
 end
 _AbsentArray{T,N}(name::Symbol, dims::NTuple{N,Int}, elements = nothing,
-    dense::Bool = true) where {T,N} = _AbsentArray{T,N}(name, dims, elements, dense, true)
+    dense::Bool = true) where {T,N} = _AbsentArray{T,N}(name, dims, elements, dense, :known)
 struct _AbsentNumber{T<:Real} <: Real
     name::Symbol
 end
@@ -2814,7 +2816,15 @@ _absent_like(name::Symbol, ::Type{T}, dims::Tuple) where {T} =
 _absent_like(name::Symbol, ::Type{T}, ::Tuple{}) where {T<:Real} = _AbsentNumber{T}(name)
 # An absent observation whose number of rows nothing has given yet.
 _absent_unsized(name::Symbol, ::Type{T}, widths::Int...) where {T} =
-    _AbsentArray{T,1 + length(widths)}(name, (1, widths...), nothing, true, false)
+    _AbsentArray{T,1 + length(widths)}(name, (1, widths...), nothing, true, :one)
+# `columns` for the rules that work out sizes: a number of rows nothing has
+# given is unknown to them. The program is generated from the one row that
+# stands in, whose form every number of rows has.
+_unknown_rows(columns::AbstractDict) = Dict{Symbol,ColumnData}(
+    k => _unknown_rows(v) for (k, v) in columns)
+_unknown_rows(v) = v
+_unknown_rows(v::_AbsentArray{T,N}) where {T,N} = v.rows === :one ?
+    _AbsentArray{T,N}(v.name, v.dims, v.elements, v.dense, :unknown) : v
 _absent_source(x::_Absent) = x.name
 # Refuse `what`, whose value only the absent observation behind `x` decides.
 _fail_absent(label, what, x::_Absent) = _fail(label, "$what failed in Julia: " *
@@ -2952,7 +2962,7 @@ end
 function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
     absent = Set{Symbol}(k for (k, v) in columns if v isa _AbsentArray && v.name === k)
     isempty(absent) && return columns
-    axis_plan = _with(plan; columns = Dict{Symbol,ColumnData}(columns))
+    axis_plan = _with(plan; columns = _unknown_rows(columns))
     perobs = _structural_set(axis_plan, (:absent_response_operands,); columns = :types,
             fresh = false) do
         modelvals, managed = _axis_exempt_columns(axis_plan)
@@ -3037,7 +3047,7 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             end
         end
         dims = isempty(shape) ? (1,) : map(length, shape)
-        rows_known = !isempty(shape)
+        rows = isempty(shape) ? :one : :known
         # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
         # authored range (`1:N`, `2:4`) selects its cells from the response:
         # the stand-in covers them. The range's bounds are source literals or
@@ -3045,12 +3055,12 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         if r.range isa Expr && (_authored_response_range(r) ||
                 _response_range_source(r) !== r.response &&
                 get(columns, _response_range_source(r), nothing) isa AbstractArray)
-            rows = _response_range_indices(columns, r)
+            indices = _response_range_indices(columns, r)
             # An empty selection supplies zero indices when no independent
             # operand sets an outer extent. The singleton is only a fallback.
-            dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(rows; init = 0)),
+            dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(indices; init = 0)),
                 Base.tail(dims)...)
-            rows_known = true
+            rows = :known
         end
         cells = _ranked_absent_cells(plan, r.response,
             _absent_cell_shapes(plan, columns, r.response), first(dims),
@@ -3063,12 +3073,11 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             if nm === r.response && _joint_matrix_outcomes(r)
                 w = _joint_absent_width(axis_plan, r)
                 columns[nm] = _AbsentArray{eltype(old),2}(nm, (first(dims), w), nothing,
-                    true, rows_known)
+                    true, rows)
             else
                 columns[nm] = cells === nothing ?
                     _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
-                        _is_array_storage(get(plan.columns, nm, nothing)),
-                        rows_known) :
+                        _is_array_storage(get(plan.columns, nm, nothing)), rows) :
                     _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
             end
         end
@@ -3885,12 +3894,16 @@ function _value_iterator_length(plan::StructuralPlan, label,
         "$(repr(iterator)) has no extent established by bound data; " *
         "the shape of $source cannot be inferred without evaluating " *
         "sampled values")
-    # Julia numbers and zero-dimensional arrays have one index too.
-    sizes = Int[d isa Integer ? d : _array_dim_size(plan, source, label, d)
-        for d in shape]
-    iterator.args[1] === :eachindex && return prod(sizes)
-    k = iterator.args[3]
-    return k <= length(sizes) ? sizes[k] : 1
+    # `axes(v, k)` reads one axis, whatever the others are. Julia numbers and
+    # zero-dimensional arrays have one index too.
+    iterator.args[1] === :eachindex ||
+        (shape = Any[get(shape, iterator.args[3], 1)])
+    # While an absent response's rows are being worked out, a length that needs
+    # them stays unknown, written with its name.
+    any(d -> _unknown_extent(plan, d), shape) &&
+        return required ? foldl(_read_mul, shape; init = 1) : nothing
+    return prod(Int[d isa Integer ? d : _array_dim_size(plan, source, label, d)
+        for d in shape])
 end
 
 # Whether a definition's cell read `_ppl_axis_codes(g, X, j, n)` looks `g`'s
@@ -11041,11 +11054,11 @@ end
 # equal length, so any column of known length gives its rows.
 function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
     blocks = Any[columns[c] for c in m.columns if c !== nothing]
-    known = findfirst(b -> !(b isa _AbsentArray) || b.rows, blocks)
+    known = findfirst(b -> !(b isa _AbsentArray) || b.rows === :known, blocks)
     width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
     return _AbsentArray{Float64,2}(_absent_source(first(b for b in blocks if b isa _Absent)),
         (known === nothing ? 1 : size(blocks[known], 1), width), nothing, true,
-        known !== nothing)
+        known === nothing ? :one : :known)
 end
 
 # One value matrix over the values `column(c)` of its data columns.

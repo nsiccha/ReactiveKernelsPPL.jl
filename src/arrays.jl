@@ -768,10 +768,11 @@ _column_value_info(v) = _OS.value_info(v)
 # from OutputSignatures and changes which predictors can add terms by row.
 function _column_value_info(v::_AbsentArray{T,N}) where {T<:Real,N}
     N == 0 && return _OS.value_info(v)
-    # Until its operands give its rows, their number is unknown, not one. The
+    # Where sizes are worked out, rows nothing has given are not one row. The
     # observation's name stands for it: two reads of one unknown length agree,
     # and a size written with it needs the observation (`_known_size_read`).
-    dims = v.rows ? size(v) : (_OS.SymbolicAxis(v.name), Base.tail(size(v))...)
+    dims = v.rows === :unknown ?
+        (_OS.SymbolicAxis(v.name), Base.tail(size(v))...) : size(v)
     return _OS.array_info(T, dims...; container_type = AbstractArray{T,N})
 end
 # An absent number represents a number of its type. The stand-in's own type

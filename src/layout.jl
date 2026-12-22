@@ -2026,9 +2026,8 @@ function _absent_reads(plan::StructuralPlan, columns::AbstractDict)
     computed = union!(Set{Symbol}(keys(_absent_definition_sources(plan, columns;
         supplied = keys(plan.frozen.values)))),
         (m.name for m in plan.matrices if m.name in absent && m.name ∉ values))
-    shapes = columns === plan.columns && !any(in(computed), absent) ? plan :
-        _with(plan; columns = Dict{Symbol,ColumnData}(
-            k => v for (k, v) in columns if !(k in computed)))
+    shapes = _with(plan; columns = _unknown_rows(
+        filter(kv -> first(kv) ∉ computed, columns)))
     return _AbsentReads(shapes, columns, union!(absent, computed), Dict{Symbol,Any}())
 end
 
