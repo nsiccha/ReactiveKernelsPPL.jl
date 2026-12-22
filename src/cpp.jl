@@ -438,8 +438,11 @@ function _cpp_extent_spec(spec, extents, plan, data_inputs)
             # from those data, as the JAX data definitions do.
             n = _cpp_data_extent(plan, it)
             n === nothing && continue
+            # The data the count reads are inputs or values the data compute
+            # (a level column derived from a raw one).
             reads = _cpp_extent_reads(n)
-            all(r -> haskey(ports, r) && r in data_inputs, reads) || continue
+            all(r -> haskey(ports, r) && (r in data_inputs || _cpp_plans(spec, data_inputs, r)),
+                reads) || continue
             for r in reads
                 args[r] = ReactiveKernels.valtype(ports[r])
             end

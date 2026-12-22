@@ -142,6 +142,49 @@ end
                 prepare_query(built, bound, :sampler)(u) rtol = 1e-13
         end
     end
+    # A value over the levels of a column the data compute (as BRM's
+    # grouping levels are): the count reads that column.
+    levels_of = @rkppl begin
+        sigma ~ Exponential(1.0)
+        gl = g .* 10
+        b[levels(gl)] .~ Normal.(0, 1)
+        center = b .+ 0.5
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    bound = levels_of(; g = [1, 2, 1], n_weeks = 2) | (; y = [0.1, 0.2, 0.3, 0.4])
+    built = build_kernel(bound)
+    data = entry_data(built, bound)
+    @test data._rkppl_extent_center == 2
+    u = collect(range(-0.4, 0.5; length = built.layout.total))
+    @test prepare(entry_kernel(built, bound))(u, data) ≈
+        prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    # A value over rows gathered through that column (BRM's `center ~ 1 +
+    # (1 | rate | stream)` reads its level positions so): one cell per row,
+    # a repeated group included, not one per level.
+    rows_of = @rkppl begin
+        sigma ~ Exponential(1.0)
+        gl = g .* 10
+        b[levels(gl)] .~ Normal.(0, 1)
+        center = b[gl] .+ 0.5
+        @plate for s in eachindex(center)
+            e[s] .~ Normal.(zeros(n_weeks), 1.0)
+            week[s] = center[s] .+ e[s]
+        end
+        y .~ Normal.(reduce(vcat, week), sigma)
+    end
+    for g in ([2, 1], [2, 1, 2])
+        bound = rows_of(; g, n_weeks = 2) | (; y = collect(range(-0.5, 0.5; length = 2 * length(g))))
+        built = build_kernel(bound)
+        data = entry_data(built, bound)
+        @test data._rkppl_extent_center == length(g)
+        u = collect(range(-0.4, 0.5; length = built.layout.total))
+        @test prepare(entry_kernel(built, bound))(u, data) ≈
+            prepare_query(built, bound, :sampler)(u) rtol = 1e-13
+    end
 end
 
 # Per-element array bounds, entries picked by data positions, a data entry
