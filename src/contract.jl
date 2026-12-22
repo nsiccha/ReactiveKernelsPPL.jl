@@ -2821,7 +2821,7 @@ _absent_unsized(name::Symbol, ::Type{T}, widths::Int...) where {T} =
 # given is unknown to them. The program is generated from the one row that
 # stands in, whose form every number of rows has.
 _unknown_rows(columns::AbstractDict) = Dict{Symbol,ColumnData}(
-    k => _unknown_rows(v) for (k, v) in columns)
+    k::Symbol => _unknown_rows(v) for (k, v) in columns)
 _unknown_rows(v) = v
 _unknown_rows(v::_AbsentArray{T,N}) where {T,N} = v.rows === :one ?
     _AbsentArray{T,N}(v.name, v.dims, v.elements, v.dense, :unknown) : v
@@ -10845,7 +10845,8 @@ function _absent_definition_sources(plan::StructuralPlan, columns::AbstractDict;
     reads = _first_absent_reads(plan, absent, _sorted_names(supplied))
     # A definition whose value the binding holds, one that reads only a known
     # size of an absent value (`_known_definition`), reads nothing absent.
-    held = Symbol[nm for (nm, _) in reads if haskey(columns, nm) && _supplied(columns[nm])]
+    held = Symbol[nm::Symbol for (nm, _) in reads
+        if haskey(columns, nm::Symbol) && _supplied(columns[nm::Symbol])]
     isempty(held) || (reads = _first_absent_reads(plan, absent,
         _sorted_names(union(supplied, held))))
     for (nm, first_absent) in reads

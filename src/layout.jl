@@ -2017,7 +2017,10 @@ end
 
 # `nothing` when the binding leaves no value absent.
 function _absent_reads(plan::StructuralPlan, columns::AbstractDict)
-    absent = Set{Symbol}(k for (k, v) in columns if v isa _Absent)
+    # `k::Symbol`: looking up a key of unknown type compares it with a Symbol
+    # untyped, which a package's `==` with a Symbol invalidates (snag
+    # absent-size-read-314ae988).
+    absent = Set{Symbol}(k::Symbol for (k, v) in columns if v isa _Absent)
     isempty(absent) && return nothing
     # Every definition computed from an absent value, one RK computes and the
     # binding holds no column of included. A value matrix is none: its stand-in
@@ -2026,8 +2029,8 @@ function _absent_reads(plan::StructuralPlan, columns::AbstractDict)
     computed = union!(Set{Symbol}(keys(_absent_definition_sources(plan, columns;
         supplied = keys(plan.frozen.values)))),
         (m.name for m in plan.matrices if m.name in absent && m.name ∉ values))
-    shapes = _with(plan; columns = _unknown_rows(
-        filter(kv -> first(kv) ∉ computed, columns)))
+    shapes = _with(plan; columns = Dict{Symbol,ColumnData}(
+        k::Symbol => _unknown_rows(v) for (k, v) in columns if (k::Symbol) ∉ computed))
     return _AbsentReads(shapes, columns, union!(absent, computed), Dict{Symbol,Any}())
 end
 

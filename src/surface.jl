@@ -4224,8 +4224,10 @@ end
 # matrix it is computed from does.
 function _call_argshapes(fn, args, data, detmap, memo, walk, env)
     shapes = Symbol[_shape_of(a, data, detmap, memo, walk, env) for a in args]
+    # `===`: `fn in (:+, :-)` compares a Symbol with a callee of unknown type,
+    # which a package's `==` with a Symbol invalidates.
     operands = fn === :* && length(args) == 2 ? (1:1) :
-        fn in (:+, :-) && :matrix in shapes ? eachindex(args) : (1:0)
+        (fn === :+ || fn === :-) && :matrix in shapes ? eachindex(args) : (1:0)
     for i in operands
         shapes[i] === :vector && _is_row_matrix(args[i], data, detmap, memo, walk, env) &&
             (shapes[i] = :matrix)
