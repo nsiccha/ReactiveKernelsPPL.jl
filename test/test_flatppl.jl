@@ -121,13 +121,28 @@ end
         y .~ Normal.(reduce(vcat, week), sigma)
     end
     bound = m(; x = [0.1, 0.2], n_weeks = 3) | (; y = collect(range(-0.5, 0.5; length = 6)))
-    # The ragged sum after it is ReactiveKernels' to translate.
+    # What follows it (a ragged sum) is ReactiveKernels' to translate.
     err = try
         RK.flatppl_source(build_kernel(bound), bound); nothing
     catch e
         sprint(showerror, e)
     end
-    @test err !== nothing && !occursin("source for last", err)
+    @test err === nothing || !occursin("source for last", err)
+end
+
+@testset "flatppl_source: the packed density of a regression" begin
+    # Its Normal and Exponential kernels guard their value (`s > 0 ? ... : -Inf`),
+    # which ReactiveKernels translates from 0.2.240.
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        y .~ Normal.(a .+ b .* x, s)
+    end
+    bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
+    out = RK.flatppl_source(build_kernel(bound), bound)
+    @test occursin("point.unconstrained", out.code)
+    @test occursin("bound.", out.code)
 end
 
 @testset "write_flatppl: a complete bundle or none" begin
