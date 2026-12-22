@@ -176,7 +176,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
     # bound, and the sites' constrained values at the origin.
-    data = entry_data(built, plan)
+    data = _flatppl_entry_data(built, plan)
     sites, externals = _flatppl_externals(sites, data)
     values = isempty(latent) ? (;) : let r = Base.invokelatest(
             prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
@@ -227,7 +227,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             # only the remaining priors, keeping all the cell definitions.
             declarations = isempty(plan.cell_priors) ? plan : _with(plan; cell_priors = Symbol[])
             densities[] = (; spec = _density_factor_spec(declarations, layout, recorded), layout)
-            density_data[] = entry_data(densities[], declarations)
+            density_data[] = _flatppl_entry_data(densities[], declarations)
         end
         found = [d for d in recorded if d.kind === :prior && d.site === site]
         length(found) == 1 || _no_draw(site,
@@ -877,27 +877,30 @@ function _flatppl_sites(plan::StructuralPlan)
         "a cell latent with its own geometry")
     isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
         "a marginalized integer"; improper = true)
-    # A conditioned declaration's density is a term of the likelihood the
-    # lowering states, not of any observation's: it has no site here.
-    for c in (plan.array_parameters, plan.plate_parameters, plan.vector_parameters,
-            plan.factors), d in c
-        d.name in plan.conditioned && _no_draw(d.name, "a conditioned parameter")
+    # A conditioned declaration has no coordinates: it is data, and its density
+    # is an observation's (below).
+    given(d) = d.name in plan.conditioned
+    for d in plan.factors
+        given(d) && _no_draw(d.name, "a conditioned definition")
     end
     sites = _FlatPPLSite[]
     for p in plan.parameters
-        p.name in plan.conditioned && _no_draw(p.name, "a conditioned parameter")
+        given(p) && continue
         p = _flatppl_branch_arm(p, plan)
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for a in plan.array_parameters
+        given(a) && continue
         push!(sites, a.family === :lkj_cholesky ?
             _FlatPPLSite(a.name, _FlatPPLPackedLKJ(a.args.arg1), Any[], nothing, nothing) :
             _flatppl_prior_site(a, a.args, a.support_override))
     end
     for p in plan.plate_parameters
+        given(p) && continue
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for v in plan.vector_parameters
+        given(v) && continue
         push!(sites, _flatppl_vector_site(v))
     end
     # A recurrence is its packed block (a non-centered scan's seeds and
@@ -933,6 +936,11 @@ function _flatppl_sites(plan::StructuralPlan)
     for p in plan.external_observations
         push!(responses, _FlatPPLSite(p.name, :observation_term,
             Any[Symbol(:_ppl_prior_, p.name)], p.name, nothing))
+    end
+    for c in (plan.parameters, plan.array_parameters, plan.plate_parameters,
+            plan.vector_parameters), d in c
+        given(d) && push!(responses, _FlatPPLSite(d.name, :observation_term,
+            Any[Symbol(:_ppl_prior_, d.name)], d.name, nothing))
     end
     return append!(sites, responses), undrawn
 end

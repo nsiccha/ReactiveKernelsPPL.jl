@@ -82,6 +82,17 @@ end
     @test P._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
 end
 
+# A range is data by its values, as in native execution.
+@testset "a range is bound as its values" begin
+    y = (; y = [0.3, -0.2, 0.9])
+    ranged, plain = (REGRESSION(; x) | y for x in (0.0:0.5:1.0, [0.0, 0.5, 1.0]))
+    for write in (flatppl_model, (b, m) -> RK.flatppl_source(b, m; want = :mu))
+        a, b = write(build_kernel(ranged), ranged), write(build_kernel(plain), plain)
+        @test a.code == b.code
+        @test a.data == b.data
+    end
+end
+
 @testset "flatppl_source: a scalar law's argument is a number" begin
     Term = RK._FlatPPL.Term
     scalar = Term("x", Float64, nothing, nothing, false)
@@ -851,6 +862,44 @@ end
     @test out.meta.observations == ["o_s2_z"]
 end
 
+# A declaration given a value has no coordinates. The lowering states its
+# density in the likelihood, so the program observes it as its density term
+# and binds the value.
+@testset "flatppl_model: a parameter given a value is an observation" begin
+    given = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        s ~ Exponential(1.0)
+        m ~ Normal(a, s)
+        y .~ Normal.(m, s)
+    end
+    bound = given() | (; m = 0.4, y = [0.1, 0.2])
+    built = build_kernel(bound)
+    out = flatppl_model(built, bound)
+    @test sort(collect(values(out.meta.sites))) == ["a", "s"]
+    @test only(filter(startswith("o_"), out.meta.observations)) == "o_s4_m"
+    @test occursin(r"o_s4_m = logweighted\(\w+\(.*s1_a.*s2_s.*\), Dirac\(0\)\)", out.code)
+    @test 0.4 in values(out.data)
+    # The value alone is an observation too.
+    alone = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        m ~ Normal(a, 1.0)
+    end
+    bound = alone() | (; m = 0.4)
+    out = flatppl_model(build_kernel(bound), bound)
+    @test out.meta.observations == ["o_s2_m"]
+    @test !occursin("K_draws", out.code)
+    # So is a vector declared with elementwise priors.
+    levels = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        b[1:3] .~ Normal.(a, 1.0)
+        y .~ Normal.(b[g], 1.0)
+    end
+    bound = levels(; g = [1, 2, 3, 3]) | (; b = [0.2, 0.3, 0.5], y = [0.1, 0.2, 0.3, 0.4])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test collect(values(out.meta.sites)) == ["a"]
+    @test "o_s2_b" in out.meta.observations || "o_s3_b" in out.meta.observations
+end
+
 # A recurrence is its packed block, a value of its domain weighted by the
 # density the lowering records for it; the observations read its trajectory,
 # which ReactiveKernels translates as a FlatPPL `scan`.
@@ -1077,15 +1126,6 @@ end
     end
     bound = censored_y(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
     @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
-    # A conditioned declaration's density is a term of the likelihood alone:
-    # with no site for it, the program would leave it out.
-    simplex_given = @rkppl begin
-        mu ~ Normal(0, 1)
-        v ~ Dirichlet(3, 2.0)
-        y .~ Normal.(mu, 1.0)
-    end
-    bound = simplex_given() | (; y = [0.1, 0.2], v = [0.2, 0.3, 0.5])
-    @test_throws "`v`: a conditioned parameter" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

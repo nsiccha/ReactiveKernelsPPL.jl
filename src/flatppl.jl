@@ -49,7 +49,7 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
     # only those the entry reads: the sampler cut also takes data it does not
     # read (a factor's raw labels beside the positions prepared from them).
     entry, _, _ = _cpp_entry_plan(built, plan, want, (), ())
-    data = entry_data(built, plan)
+    data = _flatppl_entry_data(built, plan)
     src = ReactiveKernels.flatppl_source(entry,
         merge((; unconstrained = zeros(layout.total)), data); name)
     observed = plan.draw_source === nothing ? Set{Symbol}() :
@@ -113,6 +113,11 @@ absolute path. Requires the JSON package to be loaded.
 function write_flatppl end
 
 _flatppl_record(fields) = join(("$k = $v" for (k, v) in fields), ", ")
+
+# The data an entry reads, a range as the vector of its values:
+# ReactiveKernels translates the arrays a program can bind.
+_flatppl_entry_data(built, plan) =
+    map(v -> v isa AbstractRange ? collect(v) : v, entry_data(built, plan))
 
 # A FlatPPL identifier for an entry input: input names include generated
 # ones (`##plate_argument#…`), and two can sanitize alike.
@@ -211,6 +216,11 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values)
         x isa F.Term && x.element === Vector{Float64}) || return nothing
     F.read_index(ctx, x, i)
 end
+
+# A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
+# to it.
+ReactiveKernels._flatppl_function_call(ctx, ::typeof(_conditioned_scalar_value), args) =
+    only(args)
 
 # RKPPL's `logistic` (`_ppl_logistic`), which picks a stable form by the
 # sign of its argument, is FlatPPL's `invlogit` of a real number. Any other
