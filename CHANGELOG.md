@@ -115,8 +115,9 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   read its trajectory, which ReactiveKernels translates as a FlatPPL
   `scan`. A scan whose blocks pack on their own scales (a positive seed) is
   a vector of its blocks' sets, one per element
-  (`cartprod(interval(0.0, inf), reals, …)`); while ReactiveKernels does not
-  translate a seed density's support check, it is refused for that.
+  (`cartprod(interval(0.0, inf), reals, …)`), weighted by its density with
+  the seed's support check (from ReactiveKernels 0.2.230; earlier versions
+  refuse it).
   A stochastic `@scan` inside a plate has one packed site per seed and per
   step draw; the joint prior is weighted once by the scan's initial and
   transition densities summed over the cells.
@@ -168,8 +169,8 @@ A definition that multiplies gathered rows by a model-level matrix
 (`B[:, j]`). It was refused as scalar-valued.
 
 Requires ReactiveKernels 0.2.215 and ReactiveKernelsDistributionKernels
-0.1.44, and pins both at ReactiveKernels 0.2.229's commit, the first that
-translates a `@scan` inside a plate.
+0.1.44, and pins both at ReactiveKernels 0.2.230's commit. A `@scan` inside
+a plate needs 0.2.229, and a positive scan seed 0.2.230.
 
 ## 0.2.134
 

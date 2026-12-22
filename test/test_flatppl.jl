@@ -845,6 +845,29 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     h = Dict(v => k for (k, v) in out.meta.sites)["h"]
     @test occursin("$h = elementof(cartpow(reals, 3))", out.code)
+    # A recurrence whose seed packs on its own scale is a vector of its
+    # blocks' sets, one per element.
+    positive = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Exponential(1.0)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    bound = positive(; T = 3) | (; y = [0.1, 0.2, -0.1])
+    out = flatppl_model(build_kernel(bound), bound)
+    z = Dict(v => k for (k, v) in out.meta.sites)["_ppl_scan_z_h"]
+    domain = "cartprod(interval(0.0, inf), reals, reals)"
+    @test out.meta.point[z] == domain
+    @test occursin("$z = elementof($domain)", out.code)
+    # The function its term calls keeps the seed density's support check:
+    # -inf where the first element is below zero.
+    fn = only(match(r"^term\d+__ppl_scan_z_h\(.*\) = (t\d+)\("m, out.code).captures)
+    @test occursin(Regex("^$fn\\(.*\\) = \\(ifelse\\(.*port\\d+\\[1\\].* <= 0.*, \\(-inf\\), ", "m"), out.code)
 end
 
 @testset "flatppl_model: a plate scan weights the joint prior once" begin
@@ -999,25 +1022,6 @@ end
 end
 
 @testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
-    # A recurrence whose seed packs on its own scale is a vector of its
-    # blocks' sets, one per element. The seed's density checks its support,
-    # a branch ReactiveKernels does not translate yet.
-    walk = @rkppl begin
-        phi ~ Normal(0, 0.5)
-        @scan begin
-            h[1] ~ Exponential(1.0)
-            for t in 2:T
-                innovation ~ Normal(0, 1)
-                h[t] = phi * h[t - 1] + innovation
-            end
-        end
-        y .~ Normal.(h, 0.3)
-    end
-    bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
-    built = build_kernel(bound)
-    @test ReactiveKernelsPPL._flatppl_site_domain(built.layout, :_ppl_scan_z_h) ==
-        "cartprod(interval(0.0, inf), reals, reals)"
-    @test_throws r"`_ppl_scan_z_h`: a density ReactiveKernels does not translate yet \(.*lazy branch\)" flatppl_model(built, bound)
     # A response without a draw (a law in neither table) is its own density
     # term, beside the drawn responses; while ReactiveKernels does not
     # translate it, that response is refused with ReactiveKernels' reason and
