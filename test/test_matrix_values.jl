@@ -488,6 +488,11 @@ end
     @test count("X * B", code) == 1
 end
 
+function _ma_gradient_bytes(q, g, u)
+    sampler_value_and_gradient!(q, g, u)
+    return @allocated sampler_value_and_gradient!(q, g, u)
+end
+
 @testset "matrix values: column reads read the product in place" begin
     # A column read of a parameter-dependent value is a view of it, so native
     # reverse mode neither copies the column nor adds the copy's adjoint back
@@ -522,9 +527,9 @@ end
         built = build_kernel(bound)
         u = [0.1sin(i) for i in 1:built.layout.total]
         q = prepare_sampler(built, bound, u; backend = _GEN_BACKEND, nonallocating = mode)
-        g = similar(u)
-        sampler_value_and_gradient!(q, g, u)
-        @allocated sampler_value_and_gradient!(q, g, u)
+        # Measured in a function: called from here, where the types of `q` and
+        # `g` are not inferred, Julia 1.10 boxes the result in 32 bytes.
+        Base.invokelatest(_ma_gradient_bytes, q, similar(u), u)
     end
     column = sizeof(Float64) * 200
     @test bytes[1, 1] < 2 * 2column + column
