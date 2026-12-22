@@ -2,7 +2,7 @@
 # WarmupHMC's public checkpoint representation, never a second sampler state.
 const _TUNING_CHECKPOINT_FILE = "tuning_latest.jls"
 
-function _tuning_source(target, previous, reference)
+function _tuning_source(@nospecialize(target), @nospecialize(previous), reference)
     if previous === nothing
         return _reference(target, reference)
     end
@@ -29,7 +29,7 @@ function _write_tuning_checkpoint(directory, checkpoint)
     return nothing
 end
 
-function _capture_tuning(cp, source, target; warmup=cp.warmup)
+function _capture_tuning(cp, bridge::BridgeTarget; warmup=cp.warmup)
     position = warmup === nothing ? cp.position : warmup.position_and_gradient.q
     positions = [cp.config.init, position]
     if cp.config.grid_start === :independent && cp.phase !== :reference
@@ -40,8 +40,8 @@ function _capture_tuning(cp, source, target; warmup=cp.warmup)
     end
     probes = reduce(hcat, positions)
     return deepcopy(merge(cp, (; warmup, probes,
-        source_scores=_scores(source, probes, :source, _tuning_temperature(cp)),
-        target_scores=_scores(target, probes, :target, _tuning_temperature(cp)))))
+        source_scores=_scores(bridge.source, probes, :source, _tuning_temperature(cp)),
+        target_scores=_scores(bridge.target, probes, :target, _tuning_temperature(cp)))))
 end
 
 _tuning_temperature(cp) = cp.phase === :reference || cp.phase === :complete ?
@@ -61,7 +61,7 @@ function _record_tuning(cp, event)
 end
 
 # Shared resume/re-anchoring guards, without the exact score comparison.
-function _checked_tuning_checkpoint(cp, target, previous, config)
+function _checked_tuning_checkpoint(cp, @nospecialize(target), @nospecialize(previous), config)
     cp isa NamedTuple && hasproperty(cp, :kind) && cp.kind === :smc_tuning &&
         hasproperty(cp, :schema_version) &&
         cp.schema_version == (config.grid_start === :independent ? 2 : 1) ||
@@ -94,10 +94,10 @@ function _checked_tuning_checkpoint(cp, target, previous, config)
     return source
 end
 
-_tuning_score_drift(cp, source, target) = _score_drift(cp, source, target;
+_tuning_score_drift(cp, @nospecialize(source), @nospecialize(target)) = _score_drift(cp, source, target;
     positions=cp.probes, temperature=_tuning_temperature(cp))
 
-function _validate_tuning_checkpoint(cp, target, previous, config)
+function _validate_tuning_checkpoint(cp, @nospecialize(target), @nospecialize(previous), config)
     source = _checked_tuning_checkpoint(cp, target, previous, config)
     drift = _tuning_score_drift(cp, source, target)
     if drift.changed > 0
@@ -112,7 +112,7 @@ function _validate_tuning_checkpoint(cp, target, previous, config)
     return source
 end
 
-function _rescore_tuning_checkpoint(target, checkpoint, previous, rtol)
+function _rescore_tuning_checkpoint(@nospecialize(target), checkpoint, @nospecialize(previous), rtol)
     isfinite(rtol) && rtol >= 0 ||
         throw(ArgumentError("rtol must be a finite nonnegative number"))
     cp = deepcopy(checkpoint)
@@ -122,8 +122,9 @@ function _rescore_tuning_checkpoint(target, checkpoint, previous, rtol)
     drift.max_rel <= rtol || throw(ArgumentError(_drift_message(
         "SMC tuning checkpoint endpoint densities differ by more than rtol=$(Float64(rtol)); " *
         "use the original code and data", drift; point="probe")))
+    bridge = BridgeTarget(source, target, _tuning_temperature(cp), _dimension(target))
     reanchor(payload, beta) = WarmupHMC.rescore_warmup_checkpoint(
-        BridgeTarget(source, target, beta, _dimension(target)), payload; rtol)
+        _at(bridge, beta), payload; rtol)
     warmup = cp.warmup === nothing ? nothing : reanchor(cp.warmup, _tuning_temperature(cp))
     pilots = map(enumerate(cp.pilots)) do (i, pilot)
         pilot.warmup === nothing && return pilot
@@ -136,13 +137,13 @@ function _rescore_tuning_checkpoint(target, checkpoint, previous, rtol)
         target_scores=drift.scores.target, rescored))
 end
 
-function PPL.rescore_smc_tuning_checkpoint(target::AbstractSMCTarget, partial::SMCTuningPartial;
+function PPL.rescore_smc_tuning_checkpoint(@nospecialize(target::AbstractSMCTarget), partial::SMCTuningPartial;
         previous=nothing, rtol::Real=_RESCORE_RTOL)
     cp = _rescore_tuning_checkpoint(target, partial.checkpoint, previous, rtol)
     return SMCTuningPartial(cp, deepcopy(partial.progress))
 end
 
-function PPL.rescore_smc_tuning_checkpoint(target::AbstractSMCTarget, directory::AbstractString;
+function PPL.rescore_smc_tuning_checkpoint(@nospecialize(target::AbstractSMCTarget), directory::AbstractString;
         output_dir::AbstractString=directory, previous=nothing, rtol::Real=_RESCORE_RTOL)
     path = joinpath(directory, _TUNING_CHECKPOINT_FILE)
     isfile(path) || throw(ArgumentError("directory must contain tuning_latest.jls"))
@@ -152,7 +153,7 @@ function PPL.rescore_smc_tuning_checkpoint(target::AbstractSMCTarget, directory:
     return SMCTuningPartial(cp, deepcopy(progress))
 end
 
-function _tuning_schedule(cp, source)
+function _tuning_schedule(cp, @nospecialize(source))
     c = cp.config
     return SMCTuningSchedule(deepcopy(_source_id(source)), deepcopy(cp.target),
         source isa ReferenceTarget ? deepcopy(source.reference) : nothing,
@@ -192,7 +193,7 @@ function _run_tuning_pilot(bridge, cp, progress, callback)
     end
 end
 
-function _tune_adaptive(target; rng, init, reference, previous,
+function _tune_adaptive(@nospecialize(target); rng, init, reference, previous,
         reference_inflation, grid, pilot_steps, max_reflections,
         recording_target, pilot_evaluations, options, scale,
         progress, callback, checkpoint_dir, resume, overwrite, grid_start)
@@ -243,30 +244,31 @@ function _tune_adaptive(target; rng, init, reference, previous,
     source = resume === false ? _tuning_source(target, previous, cp.reference) :
         _validate_tuning_checkpoint(cp, target, previous, config)
     _options(options, _dimension(target), source, target)
+    bridge = BridgeTarget(source, target, 0.0, _dimension(target))
     observing = callback !== nothing || progress !== nothing ||
         checkpoint_dir !== nothing || resume !== false
     return with_progress(progress; description="SMC tuning") do tuning_progress
         while cp.phase !== :complete
             if interrupt_requested(tuning_progress)
                 event = _tuning_event(cp, :pending)
-                cp = _capture_tuning(_record_tuning(cp, event), source, target)
+                cp = _capture_tuning(_record_tuning(cp, event), bridge)
                 _write_tuning_checkpoint(checkpoint_dir, cp)
                 update_progress!(tuning_progress; result=:partial)
                 return SMCTuningPartial(cp, event)
             end
             if cp.seed === nothing
                 if cp.phase === :grid && grid_start === :independent
-                    return _tune_independent_grid(cp, source, target, options,
-                        tuning_progress, callback, checkpoint_dir, observing)
+                    return _tune_independent_grid(cp, bridge, options, tuning_progress,
+                        callback, checkpoint_dir, observing)
                 end
                 cp = merge(cp, (; seed=rand(cp.rng, UInt64)))
             end
             if observing
-                cp = _capture_tuning(cp, source, target)
+                cp = _capture_tuning(cp, bridge)
                 _write_tuning_checkpoint(checkpoint_dir, cp)
             end
             beta = _tuning_temperature(cp)
-            bridge = BridgeTarget(source, target, beta, _dimension(target))
+            pilot_bridge = _at(bridge, beta)
             label = cp.phase === :reference ? "Reference pilot" :
                 "Grid pilot $(cp.knot)/$(length(grid)) (temperature=$beta)"
             stopped = Ref(false)
@@ -276,8 +278,7 @@ function _tune_adaptive(target; rng, init, reference, previous,
                     event = _tuning_event(cp, boundary; window=payload.outer_counter,
                         retained_draws=size(payload.posterior_position, 2),
                         evaluations=payload.total_evaluation_counter)
-                    cp = _capture_tuning(_record_tuning(cp, event), source, target;
-                        warmup=payload)
+                    cp = _capture_tuning(_record_tuning(cp, event), bridge; warmup=payload)
                     _write_tuning_checkpoint(checkpoint_dir, cp)
                     update_progress!(tuning_progress; phase=label, boundary,
                         window=event.window, evaluations=event.evaluations,
@@ -286,7 +287,7 @@ function _tune_adaptive(target; rng, init, reference, previous,
                     stopped[] = requested || interrupt_requested(pilot_progress)
                     return stopped[]
                 end
-                value = _run_tuning_pilot(bridge, cp, pilot_progress, observing ? hook : nothing)
+                value = _run_tuning_pilot(pilot_bridge, cp, pilot_progress, observing ? hook : nothing)
                 stopped[] |= interrupt_requested(pilot_progress)
                 return value
             end
@@ -304,11 +305,13 @@ function _tune_adaptive(target; rng, init, reference, previous,
             if cp.phase === :reference
                 cp = merge(cp, (; reference=SMCReference(learned.location, learned.reference_scale),
                     reference_work=learned.work, phase=:grid, seed=nothing, warmup=nothing))
-                source = _tuning_source(target, previous, cp.reference)
+                # Only an initial bridge learns its reference from a pilot.
+                bridge = BridgeTarget(_reference(bridge.target, cp.reference),
+                    bridge.target, 0.0, bridge.dimension)
             else
                 push!(cp.kernels, _validate_kernel((; stepsize=learned.stepsize,
                     metric=learned.scale, moves=options.moves,
-                    max_tree_depth=options.max_tree_depth), _dimension(target)))
+                    max_tree_depth=options.max_tree_depth), bridge.dimension))
                 push!(cp.work, learned.work)
                 knot = cp.knot + 1
                 cp = merge(cp, (; knot, phase=knot > length(grid) ? :complete : :grid,
@@ -317,7 +320,7 @@ function _tune_adaptive(target; rng, init, reference, previous,
             event = merge(event, (; completed_knots=length(cp.kernels)))
             _record_tuning(cp, event)
             if observing
-                cp = _capture_tuning(cp, source, target)
+                cp = _capture_tuning(cp, bridge)
                 _write_tuning_checkpoint(checkpoint_dir, cp)
             end
             update_progress!(tuning_progress; completed_knots=length(cp.kernels),
@@ -329,6 +332,6 @@ function _tune_adaptive(target; rng, init, reference, previous,
             end
         end
         update_progress!(tuning_progress; result=:ready)
-        return _tuning_schedule(cp, source)
+        return _tuning_schedule(cp, bridge.source)
     end
 end
