@@ -2301,14 +2301,15 @@ end
 """Per-observation columns (of `perobs`) a response reads: the names its
 own fields hold, then — transitively — the names every predictor, derived
 column and definition among them holds. A gather's source and a reduction's
-argument are whole reads, never aligned ones. `whole_values=true` also
+argument are whole reads, never aligned ones, and so is the vector of a
+matrix product (`_matrix_operand_names`). `whole_values=true` also
 follows composed expressions for latent-domain validation. Once per
-structure: it reads the plan's fields and the names it is given, never a
-column."""
+structure and column names: it reads the plan's fields and the names it is
+given, never a column."""
 _response_reads(plan::StructuralPlan, r, perobs::Set{Symbol};
         whole_values::Bool = false, stop::Set{Symbol} = Set{Symbol}()) =
     _structural_set(plan, (:response_reads, r, _names_id(plan, perobs), whole_values,
-            _names_id(plan, stop)); columns = :none) do
+            _names_id(plan, stop)); columns = :names) do
         _uncached_response_reads(plan, r, perobs; whole_values, stop)
     end
 
@@ -2317,6 +2318,7 @@ function _uncached_response_reads(plan::StructuralPlan, r,
         stop::Set{Symbol}=Set{Symbol}())
     nodes = _observation_nodes(plan)
     cands = union(perobs, keys(nodes))
+    matrices = _matrix_operand_names(plan)
     function record_reads(x)
         free = copy(cands)
         _drop_held_names!(free, x)
@@ -2327,8 +2329,9 @@ function _uncached_response_reads(plan::StructuralPlan, r,
             whole, aligned = Set{Symbol}(), Set{Symbol}()
             # A gather and a reduction consume their source whole.
             # Module-call arguments also carry their own axes rather than
-            # the result's axis.
-            _classify_reads!(whole, aligned, x, cands, false)
+            # the result's axis, and the vector of a matrix product has the
+            # matrix's columns.
+            _classify_reads!(whole, aligned, x, cands, false; matrices)
             return aligned
         end
         return record_reads(x)
@@ -10156,6 +10159,15 @@ function _product_matrix_names(plan::StructuralPlan, raw::AbstractSet{Symbol},
     end
     return out
 end
+
+# Every name that can hold the matrix of a product in `plan`, definitions of
+# such a value included (`Z = a .* X`). Once per structure and column names.
+_matrix_operand_names(plan::StructuralPlan) =
+    _structural_set(plan, (:matrix_operand_names,); columns = :names) do
+        _product_matrix_closure((d.name => d.expr for d in _definitions(plan)),
+            _product_matrix_names(plan, Set{Symbol}(keys(plan.columns)),
+                _value_design_matrix_names(plan)))
+    end
 
 """Whole-value reads over `defs` (`name => expr`): the columns of `raw`
 read only as whole values, and the whole-context definitions — every use
