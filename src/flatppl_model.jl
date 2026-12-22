@@ -202,6 +202,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         # own density in constrained values (step 2), cut from the recorded
         # program with every site given.
         if s.kernel === :term
+            # The site's set comes first: a block it cannot state needs no cut.
+            _flatppl_site_domain(layout, s.name, s.window)
             # The recording program computes its own binding-derived inputs (a
             # plate's argument vectors), which its data entry holds.
             if densities[] === nothing
@@ -658,7 +660,7 @@ end
 # A coefficient block and a plate latent (one number per index) are vectors
 # of their size; other entries state dims.
 _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
-    e.kind in (:coefficient, :plate) ? [e.size] :
+    e.kind in (:coefficient, :plate) || e.kind === :scan && isempty(e.dims) ? [e.size] :
         e.kind === :vector && isempty(e.dims) ? [_vector_constrained_size(e)] : e.dims
 end
 
@@ -666,6 +668,10 @@ end
 # layout holds its value.
 function _flatppl_site_domain(layout, name, window = nothing)
     e = _flatppl_layout_entry(layout, name)
+    # A recurrence's blocks with their own transforms (a positive seed) are
+    # values of several sets.
+    e.kind === :scan && !isempty(e.scan_blocks) &&
+        _no_draw(name, "a recurrence whose blocks have their own transforms")
     # FlatPPL's sets of n-vectors: a simplex and an ordered vector.
     e.kind === :vector && e.transform === :simplex && window === nothing &&
         return "stdsimplex($(_vector_constrained_size(e)))"
@@ -698,11 +704,8 @@ _flatppl_domain_bound(x) = nothing
 # packing every index's values; both are drawn elementwise. Returns the sites
 # and whether the observations are one density term (`_flatppl_observed`).
 function _flatppl_sites(plan::StructuralPlan)
-    for (field, what) in (
-            (:scans, "a recurrence"),
-            (:cell_geometries, "a cell latent with its own geometry"))
-        isempty(getfield(plan, field)) || _no_draw(_flatppl_first_name(getfield(plan, field)), what)
-    end
+    isempty(plan.cell_geometries) || _no_draw(_flatppl_first_name(plan.cell_geometries),
+        "a cell latent with its own geometry")
     isempty(plan.factors) || _no_draw(_flatppl_first_name(plan.factors),
         "a density on a definition"; improper = true)
     isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
@@ -721,6 +724,15 @@ function _flatppl_sites(plan::StructuralPlan)
     end
     for v in plan.vector_parameters
         push!(sites, _flatppl_vector_site(v))
+    end
+    # A recurrence is its packed block (a non-centered scan's seeds and
+    # steps, or a centered scan's states), a value weighted by the density
+    # the lowering records for it; its trajectory is a value the observations
+    # read, which ReactiveKernels translates as a FlatPPL `scan`.
+    for raw in plan.scans
+        sc = _resolve_scan(plan, raw)
+        name = _is_noncentered_scan(sc) ? _scan_innovation_name(sc) : only(sc.states)
+        push!(sites, _FlatPPLSite(name, :term, Any[], nothing, nothing))
     end
     for pred in plan.predictors
         pred = _legacy_predictor(pred)

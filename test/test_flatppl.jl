@@ -649,8 +649,10 @@ end
     @test out.meta.observations == ["o_s2_z"]
 end
 
-@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
-    # A recurrence reads its own earlier values: no draw states it yet.
+# A recurrence is its packed block, a value of its domain weighted by the
+# density the lowering records for it; the observations read its trajectory,
+# which ReactiveKernels translates as a FlatPPL `scan`.
+@testset "flatppl_model: a recurrence is its packed block" begin
     walk = @rkppl begin
         phi ~ Normal(0, 0.5)
         @scan begin
@@ -663,7 +665,46 @@ end
         y .~ Normal.(h, 0.3)
     end
     bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
-    @test_throws "has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    out = flatppl_model(build_kernel(bound), bound)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    z = var["_ppl_scan_z_h"]
+    @test occursin("$z = elementof(cartpow(reals, 3))", out.code)
+    @test occursin(Regex("$z = logweighted\\(term\\d+__ppl_scan_z_h, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"), out.code)
+    @test occursin("scan(", out.code)
+    @test out.meta.point[z] == "cartpow(reals, 3)"
+    # A centered recurrence is its states.
+    centered = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Normal(0, 1)
+            for t in 2:T
+                h[t] ~ Normal(phi * h[t - 1], 1.0)
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    bound = centered(; T = 3) | (; y = [0.1, 0.2, -0.1])
+    out = flatppl_model(build_kernel(bound), bound)
+    h = Dict(v => k for (k, v) in out.meta.sites)["h"]
+    @test occursin("$h = elementof(cartpow(reals, 3))", out.code)
+end
+
+@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
+    # A recurrence whose seed packs on its own scale is a value of no one
+    # FlatPPL set yet.
+    walk = @rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Exponential(1.0)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end
+    bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
+    @test_throws "a recurrence whose blocks have their own transforms" flatppl_model(build_kernel(bound), bound)
     # Observations without a draw (a law in neither table) are one likelihood
     # term; while ReactiveKernels does not translate it, the response is
     # refused with ReactiveKernels' reason and why the response has no draw.

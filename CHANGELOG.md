@@ -67,6 +67,12 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   its category log masses, each cutpoint distance scaled by a literal
   positive discrimination. A prior whose argument is a list of computed
   entries takes the site's own density.
+  A recurrence (`@scan`) is its packed block, a non-centered scan's seeds
+  and steps or a centered scan's states, as a value of `cartpow(reals, k)`
+  weighted by the density the lowering records for it; the observations
+  read its trajectory, which ReactiveKernels translates as a FlatPPL
+  `scan`. A scan whose blocks pack on their own scales (a positive seed) is
+  still refused.
   An observation under a law from a caller's constructor is its own density
   term, the one the lowering states for it, weighting a point mass at zero
   (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;
