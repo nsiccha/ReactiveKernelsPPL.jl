@@ -82,10 +82,11 @@ Each site takes the first of these that states it:
    ([`density_factors`](@ref)).
 
 A plate latent and a dotted cell latent are vector sites drawn elementwise.
-An observed response is a draw from its location-scale law; when one has no
-draw (another law, a link, per-index data in a plate), the observations are
-one term, the likelihood the lowering states weighting a point mass the
-likelihood observes (`likelihoodof(functionof(logweighted(…, Dirac(0)), …), 0)`).
+An observed response is a draw from its law. A response with no draw
+(another law, a link, per-index data in a plate), and an observation under a
+caller's law, is its own term: the density the lowering states for it,
+weighting a point mass at zero that the likelihood observes
+(`o_y = logweighted(…, Dirac(0))` beside the drawn responses, observed at 0).
 
 A law argument or density that is neither a literal, a site nor bound data
 is the graph value ReactiveKernels translates, cut with the sites it reads
@@ -117,9 +118,6 @@ function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :
 end
 
 function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbol)
-    # The observations are one likelihood term when a response has no draw;
-    # `undrawn` says why.
-    observed_term = undrawn !== nothing
     latent = Symbol[s.name for s in sites if s.response === nothing]
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
@@ -190,15 +188,18 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         # A site with constant density is a value of its domain (step 2).
         s.kernel === :lebesgue && (elementwise[s.name] = false; continue)
         # An observation stated by its log density, translated with every
-        # site given (`_external_density_statements` names its total).
+        # site given: the node the lowering names its total (a response's
+        # `_ppl_lik_` term, `_external_density_statements`' prior).
         if s.kernel === :observation_term
             text, used, dims = try
-                _flatppl_value!(definitions, built, plan, Symbol(:_ppl_prior_, s.name),
+                _flatppl_value!(definitions, built, plan, only(s.args),
                     latent, values, data, var, bound!, constant!, "obs$(i)")
             catch e
                 e isa ArgumentError || rethrow()
+                why = haskey(undrawn, s.name) ?
+                    ", stated because the response has no draw: $(undrawn[s.name].reason)" : ""
                 _no_draw(s.name, "an observation density ReactiveKernels does not " *
-                    "translate yet ($(e.msg))")
+                    "translate yet ($(e.msg))$why")
             end
             isempty(dims) || _no_draw(s.name, "an observation density that is not one number")
             observation_terms[s.name] = text
@@ -308,29 +309,10 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         push!(factors, (fn, args))
     end
     observed = [s for s in sites if s.response !== nothing]
-    observed_term || !isempty(observed) || throw(ContractValidationError(
+    isempty(observed) && throw(ContractValidationError(
         "[flatppl] the model observes no response; a generative program needs data"))
     isempty(latent) && throw(ContractValidationError(
         "[flatppl] the model samples no site; a generative program needs one"))
-    # Observations without a draw are one density term: the likelihood the
-    # lowering states, translated with every site given, weighting a point
-    # mass at zero that the likelihood observes (FlatPPL's idiom for a
-    # likelihood stated by its log density).
-    likelihood = if observed_term
-        text, _, dims = try
-            _flatppl_value!(definitions, built, plan, :likelihood, latent,
-                values, data, var, bound!, constant!, "lik")
-        catch e
-            # ReactiveKernels names what its translation does not cover yet.
-            e isa ArgumentError || rethrow()
-            _no_draw(undrawn.site, "a likelihood ReactiveKernels does not translate yet " *
-                "($(e.msg)), stated because the response has no draw: $(undrawn.reason)")
-        end
-        isempty(dims) || throw(ContractValidationError(
-            "[flatppl] the likelihood is not one number"))
-        "L = likelihoodof(functionof(logweighted($text, Dirac(0)), " *
-            "$(join(("$(var[n]) = $(var[n])" for n in latent), ", "))), 0)"
-    end
     windows = Dict(s.name => s.window for s in sites if s.response === nothing)
     domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n, windows[n]) for n in latent)
     statements = String[]
@@ -367,9 +349,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     # Observations stated by their log densities weight point masses at zero
     # that the likelihood observes, beside the drawn observations' kernel.
     weight(s) = "o_" * var[s.name]
-    observation = if observed_term
-        likelihood
-    elseif isempty(termed)
+    observation = if isempty(termed)
         "K_model = kernelof(record($responses), $(fieldsof(latent)))\n" *
             "L = likelihoodof(K_model, record($(join(given, ", "))))"
     else
@@ -406,10 +386,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         sites = Dict(var[n] => string(n) for n in latent),
         point = Dict(point), inputs,
         externals = Dict(_flatppl_external(k) => v for (k, v) in externals),
-        observations = observed_term ?
-            [f for (f, input) in inputs if any(r -> String(r.response) == input, plan.responses) ||
-                any(p -> String(p.name) == input, plan.external_observations)] :
-            [[var[s.name] for s in drawn]; [weight(s) for s in termed]],
+        observations = [[var[s.name] for s in drawn]; [weight(s) for s in termed]],
         correlation_factors = String[])
     return (; code, data = record, meta)
 end
@@ -735,12 +712,19 @@ _flatppl_domain_bound(x) = nothing
 # A plate latent is a vector site whose law reads one argument value per
 # index, and a dotted cell latent (`v[i] .~ D.(…)`) the array parameter
 # packing every index's values; both are drawn elementwise. Returns the sites
-# and whether the observations are one density term (`_flatppl_observed`).
+# and why each response that is its own density term has no draw
+# (`_flatppl_observed`).
 function _flatppl_sites(plan::StructuralPlan)
     isempty(plan.cell_geometries) || _no_draw(_flatppl_first_name(plan.cell_geometries),
         "a cell latent with its own geometry")
     isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
         "a marginalized integer"; improper = true)
+    # A conditioned declaration's density is a term of the likelihood the
+    # lowering states, not of any observation's: it has no site here.
+    for c in (plan.array_parameters, plan.plate_parameters, plan.vector_parameters,
+            plan.factors), d in c
+        d.name in plan.conditioned && _no_draw(d.name, "a conditioned parameter")
+    end
     sites = _FlatPPLSite[]
     for p in plan.parameters
         p.name in plan.conditioned && _no_draw(p.name, "a conditioned parameter")
@@ -771,24 +755,32 @@ function _flatppl_sites(plan::StructuralPlan)
         shape.width == 0 && continue
         push!(sites, _flatppl_coefficient_site(pred, shape, plan))
     end
+    # A response without a draw, and an observation under a law from a
+    # caller's constructor, is its own density term: the one the lowering
+    # states for it (its argument), the other responses drawn beside it.
+    # `undrawn` says why each response has no draw.
     responses = _FlatPPLSite[]
+    undrawn = Dict{Symbol,_FlatPPLNoDraw}()
     for r in plan.responses
         site = _flatppl_observed(r, plan)
-        site isa _FlatPPLNoDraw && return sites, site
+        if site isa _FlatPPLNoDraw
+            undrawn[r.response] = site
+            site = _FlatPPLSite(r.response, :observation_term, Any[_lik_name(r.label)],
+                r.response, nothing)
+        end
         push!(responses, site)
     end
-    # An observation under a law from a caller's constructor has no FlatPPL
-    # law: it is its own density term, the one the lowering states for it.
     for p in plan.external_observations
-        push!(responses, _FlatPPLSite(p.name, :observation_term, Any[], p.name, nothing))
+        push!(responses, _FlatPPLSite(p.name, :observation_term,
+            Any[Symbol(:_ppl_prior_, p.name)], p.name, nothing))
     end
-    return append!(sites, responses), nothing
+    return append!(sites, responses), undrawn
 end
 
 # An observed response drawn from its law, or why it has no draw (a law with
 # no FlatPPL form, structured or weighted evidence, per-index data in a
-# plate): the model's observations are then one density term, the likelihood
-# RKPPL's lowering states.
+# plate): the response is then its own density term, the one RKPPL's
+# lowering states.
 _flatppl_observed(r, plan) = try
     haskey(plan.cell_broadcasts, r.response) && !_flatppl_cell_response(r, plan) &&
         _no_draw(r.response, "per-index observations in a plate cell")

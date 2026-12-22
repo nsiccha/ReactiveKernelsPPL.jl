@@ -724,16 +724,27 @@ end
     end
     bound = walk(; T = 3) | (; y = [0.1, 0.2, -0.1])
     @test_throws "a recurrence whose blocks have their own transforms" flatppl_model(build_kernel(bound), bound)
-    # Observations without a draw (a law in neither table) are one likelihood
-    # term; while ReactiveKernels does not translate it, the response is
-    # refused with ReactiveKernels' reason and why the response has no draw.
+    # A response without a draw (a law in neither table) is its own density
+    # term, beside the drawn responses; while ReactiveKernels does not
+    # translate it, that response is refused with ReactiveKernels' reason and
+    # why it has no draw. The drawn response does not enter the refusal.
     counts = @rkppl begin
         a ~ Normal(0.0, 1.0)
         phi ~ Exponential(1.0)
+        w .~ Normal.(a, 1.0)
         y .~ NegativeBinomial2.(exp.(a .+ x), phi)
     end
-    bound = counts(; x = [-0.5, 0.5]) | (; y = [1, 2])
-    @test_throws r"`y`: a likelihood ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: .+ has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    bound = counts(; x = [-0.5, 0.5]) | (; w = [0.1, 0.3], y = [1, 2])
+    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: a `NegativeBinomial2Fam` observation has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    # A conditioned declaration's density is a term of the likelihood alone:
+    # with no site for it, the program would leave it out.
+    simplex_given = @rkppl begin
+        mu ~ Normal(0, 1)
+        v ~ Dirichlet(3, 2.0)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = simplex_given() | (; y = [0.1, 0.2], v = [0.2, 0.3, 0.5])
+    @test_throws "`v`: a conditioned parameter" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

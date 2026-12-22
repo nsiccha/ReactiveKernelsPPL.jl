@@ -87,8 +87,15 @@ FlatPPL programs of a bound model, beside `cpp_source` and `jax_source`:
   term, the one the lowering states for it, weighting a point mass at zero
   (`logweighted(term, Dirac(0))`) jointly with the drawn responses' kernel;
   `meta.observations` names each weight beside the drawn responses. A
-  response with no draw, which makes the observations one likelihood term,
-  is now named with the reason it has no draw.
+  response with no draw (a law in neither table, censored evidence, per-index
+  data in a plate) is likewise its own term, the lowering's density for that
+  response alone, and the other responses stay drawn; before, any such
+  response made every observation one likelihood term. While
+  ReactiveKernels does not translate its density, the response is refused
+  with ReactiveKernels' reason and why it has no draw. A conditioned
+  declaration (a simplex, vector, plate or level array given as data) is
+  refused as a conditioned parameter, as a conditioned scalar already was:
+  its density has no site in the program.
   A cell latent's index cells and shapes bind as ReactiveKernels' cell
   operations read them, scalar shapes as their ranks, and its blocks and
   response rows translate with those operations (`cell_block`,
