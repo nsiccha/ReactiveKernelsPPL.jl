@@ -1229,11 +1229,18 @@ end
     d = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), 2.0, -0.5))
     @test endswith(last(ctx.definitions), "(-0.5 + 3.0 * ld[2] + 2.0 * ld[3])")
+    # The shape of a program is a named constant, not a number.
+    named = (; ctx..., constants = ["m_c1" => 2.0])
+    RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Term("bound.m_c1", Float64), F.Term("bound.m_c2", Float64)))
+    @test endswith(last(ctx.definitions), "(c + 3.0 * ld[2] + 2.0 * ld[3])")
     # A size not known at binding keeps the call's own translation.
     unknown = F.Term("k", Int, nothing, nothing)
     @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
     @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), F.Term("eta", Float64), -0.5)) === nothing
+    @test RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Term("bound.eta", Float64), -0.5)) === nothing
     m = @rkppl begin
         L ~ LKJCholesky(3, 2.0)
         y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, 1.0)
@@ -1242,6 +1249,35 @@ end
     built = build_kernel(bound)
     @test occursin("_lkj_factor", RK.flatppl_source(built, bound; want = :L).code)
     @test occursin("_lkj_logjac", RK.flatppl_source(built, bound; want = :log_jacobian).code)
+    # The whole density: before, the prior's sum over the diagonal was a loop
+    # in the program itself and stopped at `a for loop`.
+    @test occursin("_lkj_density", RK.flatppl_source(built, bound).code)
+end
+
+@testset "flatppl_source: a scalar integer is a number in the text" begin
+    # FlatPPL needs array sizes when it compiles. Read from `data.json`, a
+    # group count stopped its compiler at `zeros requires a static size`.
+    m = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        z[1:J] .~ Normal.(0.0, 1.0)
+        y .~ Normal.(a .+ z[g], 1.0)
+    end
+    for J in (3, 4)
+        bound = m(; J, g = [1, 2, 3, 1]) | (; y = [0.1, 1.3, -0.4, 0.2])
+        out = RK.flatppl_source(build_kernel(bound), bound)
+        call = match(r"outputs = model\((.*)\)", out.code)
+        @test call !== nothing && string(J) in split(call[1], ", ")
+        @test !any(v -> v isa Int, values(out.data)) && "J" ∉ values(out.meta.inputs)
+    end
+    # An observed count is data, not a size.
+    count = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        n ~ Poisson(exp(a))
+    end
+    bound = count() | (; n = 3)
+    out = RK.flatppl_source(build_kernel(bound), bound)
+    field = only(out.meta.observations)
+    @test out.data[field] == 3 && occursin("bound.$field", out.code)
 end
 
 # ReactiveKernels refuses a loop on purpose.

@@ -9,8 +9,9 @@
 # instead, in which the checks that depend on that argument are trial checks. A
 # check that reads only other arguments keeps the ordinary check. The caller's
 # kernel is never changed, and the program keeps naming it: the call reads
-# `_trial_kernel(f, :mu)(value, mu, sigma)`, so programs still compare and print
-# by the kernel the caller gave.
+# `_trial_kernel(f, :mu)(value, mu, sigma)`, or for a law
+# `_trial_distribution_endpoint(Law, (:mu, :sigma), :mu)(value, mu, sigma)`, so
+# programs still compare and print by the kernel or law the caller gave.
 #
 # In the copy, a recipe that applies such a check is authored again from its own
 # source, with the same names, module and captured values. A plate or scan keeps
@@ -19,6 +20,7 @@
 
 const _DISTRIBUTION_ENDPOINT = GlobalRef(@__MODULE__, :_sampling_distribution_endpoint)
 const _TRIAL_KERNEL = GlobalRef(@__MODULE__, :_trial_kernel)
+const _TRIAL_DISTRIBUTION_ENDPOINT = GlobalRef(@__MODULE__, :_trial_distribution_endpoint)
 
 _is_distribution_endpoint(head) =
     Meta.isexpr(head, :call) && !isempty(head.args) && head.args[1] == _DISTRIBUTION_ENDPOINT
@@ -70,6 +72,10 @@ end
 function _trial_kernel_head(head, child::KernelSpec, args, reaches)
     ports = _trial_ports(child, args, reaches)
     (isempty(ports) || !_applies_parameter_check(child.graph)) && return head
+    # RK builds a head that is one call without evaluating generated code, but
+    # not a call inside that call.
+    _is_distribution_endpoint(head) && return Expr(:call, _TRIAL_DISTRIBUTION_ENDPOINT,
+        head.args[2:end]..., map(QuoteNode, ports)...)
     return Expr(:call, _TRIAL_KERNEL, head, map(QuoteNode, ports)...)
 end
 
@@ -111,6 +117,17 @@ function ReactiveKernels._kernel_resolve_graph_constructor(
     child = ReactiveKernels._kernel_resolve_binding(mod, first(arguments))
     child isa KernelSpec || return nothing
     return _trial_kernel(child, (a.value::Symbol for a in arguments[2:end])...)
+end
+
+# The copy of the density kernel of a caller-owned law, as one call.
+_trial_distribution_endpoint(constructor, arguments::Tuple, ports::Symbol...) =
+    _trial_kernel(_sampling_distribution_endpoint(constructor, arguments), ports...)
+function ReactiveKernels._kernel_resolve_graph_constructor(
+        ::typeof(_trial_distribution_endpoint), arguments, mod::Module)
+    length(arguments) >= 2 || return nothing
+    return _trial_distribution_endpoint(
+        (_sampling_read_literal(a, mod) for a in arguments[1:2])...,
+        (a.value::Symbol for a in arguments[3:end])...)
 end
 
 function _copy_trial_kernel(child::KernelSpec, ports)

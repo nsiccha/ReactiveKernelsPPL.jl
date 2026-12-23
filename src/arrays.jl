@@ -2955,13 +2955,19 @@ function _lkj_array_transform_statements(e::LayoutEntry)
     ]
 end
 
+# The sum over a sampled factor's log diagonal at a literal shape, from `start`.
+# A call of the helper the stacked factors use, whose loop FlatPPL, which has
+# none, writes out (`flatppl.jl`).
+_lkj_logdiagonal_density(diagonal::Symbol, K, eta::Float64, start::Float64) =
+    :($(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal_density))($diagonal, $K, $eta, $start))
+
 # The normalization constant is preparation-only metadata. The diagonal sum
 # remains a retained recipe loop even for a conditioned, caller-owned factor.
 function _lkj_array_prior_terms(L::Symbol, K::Int, eta::Float64;
         diagonal::Union{Nothing,Symbol} = nothing)
     c = lkj_logconst(K, eta)
-    entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
+    diagonal === nothing || return _lkj_logdiagonal_density(diagonal, K, eta, c)
+    term = _lkj_prior_diagonal(:(log($L[i, i])), K, :i, eta)
     return :(let
         total = $c
         for i in 2:$K
@@ -3002,8 +3008,8 @@ _lkj_array_normalizer_terms(K::Symbol, eta::Float64) = _lkj_normalizer_loop(K, e
 
 function _lkj_array_logdiagonal_terms(L::Symbol, K::Symbol, eta::Float64;
         intrinsic_pair::Bool = false, diagonal::Union{Nothing,Symbol} = nothing)
-    entry = diagonal === nothing ? :($L[i, i]) : :($diagonal[i])
-    term = _lkj_prior_diagonal(diagonal === nothing ? :(log($entry)) : entry, K, :i, eta)
+    diagonal === nothing || return _lkj_logdiagonal_density(diagonal, K, eta, 0.0)
+    term = _lkj_prior_diagonal(:(log($L[i, i])), K, :i, eta)
     return :(let
         total = 0.0
         for i in 2:$K
