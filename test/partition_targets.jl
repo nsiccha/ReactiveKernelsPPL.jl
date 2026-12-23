@@ -1,6 +1,7 @@
 # The kernels of `partition_kernels` in C++ and in JAX against the same kernels
 # natively (test_jax_partition.jl). `cases` lists data sets of one program:
 # `(; data, labels, points)`, a record, its units and points of its layout.
+# `native` is `_native_partition(k)`, prepared once for both targets.
 
 # What a generated C entry takes: a vector is its data and length, a tuple or
 # record the struct of its fields, in the order `cpp_header` declares them.
@@ -39,7 +40,9 @@ function _partition_library(dir, name, source, headers, static)
 end
 
 # One library per kernel serves every data set.
-function _test_partition_cpp(k, cases, unknown)
+function _test_partition_cpp(k, native, cases, unknown)
+    # A record of another program has other fields, which C would misread.
+    @test all(case -> case.data isa typeof(k.data), cases) || return
     boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
     headers = isempty(boost) ? `` : `-isystem $boost`
     # A Dirichlet's or Beta's `loggamma` needs Boost.Math's digamma header.
@@ -55,7 +58,6 @@ function _test_partition_cpp(k, cases, unknown)
     static = isempty(tools.plugin) || tools.clang === nothing || tools.opt === nothing ? nothing : tools
     types = (; unconstrained = Vector{Float64}, data = typeof(k.data))
     source(spec, name, types; options...) = cpp_source(spec; name, types, runtime = :portable, options...)
-    native = _native_partition(k)
     mktempdir() do dir
         unit = _partition_library(dir, :unit, source(k.unit_log_density, :unit, (; types..., label = Int);
             (static === nothing ? (;) : (; gradient = :unconstrained))...), headers, static)
@@ -98,13 +100,12 @@ function _test_partition_cpp(k, cases, unknown)
 end
 
 # One module per kernel serves every data set; it prepares each record once.
-function _test_partition_jax(k, cases, unknown)
+function _test_partition_jax(k, native, cases, unknown)
     if !rk_jax_available()
         @test_skip "set RK_JAX_PYTHON to run the kernels in JAX"
         return
     end
     types = (; unconstrained = Vector{Float64}, data = typeof(k.data))
-    native = _native_partition(k)
     expected = map(cases) do (; data, labels, points)
         (; data, labels, points = Tuple((; u, unit = [native.unit(u, l, data) for l in labels],
             gradient = Tuple(native.gradient(u, l, data)[2] for l in labels),

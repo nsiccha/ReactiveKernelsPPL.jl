@@ -127,11 +127,15 @@ end
     original, built = build_kernel(plan), build_kernel(bound)
     catalogue = density_factors(original, plan)
     shared = select_factors(catalogue; site = :location)
-    units = Dict(i => select_factors(catalogue,
-            [f for f in catalogue if f.site in (:z, :bounded) && f.entry == j])
-        for (j, i) in enumerate([10, 21, 42]))
-    units[-5] = select_factors(catalogue; site = :joint)
-    units[99] = select_factors(catalogue, [])
+    function owned(catalogue)
+        units = Dict(i => select_factors(catalogue,
+                [f for f in catalogue if f.site in (:z, :bounded) && f.entry == j])
+            for (j, i) in enumerate([10, 21, 42]))
+        units[-5] = select_factors(catalogue; site = :joint)
+        units[99] = select_factors(catalogue, [])
+        units
+    end
+    units = owned(catalogue)
     @test length(units[-5]) == 2  # one joint prior and one whole simplex Jacobian
     kwargs = (; by = :station, global_factors = shared, unit_factors = units,
         expected_layout = original.layout)
@@ -169,18 +173,18 @@ end
     @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs...,
         values = (:absent,))
 
-    # In C++ and in JAX one program per kernel serves data sets of any size.
+    # In C++ and in JAX one program per kernel serves data sets of any size
+    # whose units own events of the same sites.
     larger = partition_kernels(build_kernel(more_bound), more_bound, :y; by = :station,
         global_factors = select_factors(more_catalogue; site = :location),
-        unit_factors = Dict(10 => select_factors(more_catalogue; site = :z, entries = 1),
-            99 => select_factors(more_catalogue, [])),
-        expected_layout = more_original.layout)
+        unit_factors = owned(more_catalogue), expected_layout = more_original.layout)
     two_points(n) = [collect(range(-0.2, 0.3; length = n)), [0.1 * (-1)^i * mod1(i, 7) for i in 1:n]]
-    cases = ((; kernels.data, labels = [-5, 10, 21, 42, 99],
-            points = two_points(original.layout.total)),
-        (; larger.data, labels = [10, 21, 99], points = two_points(more_original.layout.total)))
-    _test_partition_cpp(kernels, cases, 7)
-    _test_partition_jax(kernels, cases, 7)
+    cases = map((kernels => original, larger => more_original)) do (k, built)
+        (; k.data, labels = [-5, 10, 21, 42, 99], points = two_points(built.layout.total))
+    end
+    native = _native_partition(kernels)
+    _test_partition_cpp(kernels, native, cases, 7)
+    _test_partition_jax(kernels, native, cases, 7)
 
     if rk_jax_available()
         sampler = prepare_query(original, plan, :sampler)
@@ -192,7 +196,7 @@ end
         # The derivative kernel, of the density and through a caller's kernel.
         gradient(spec, want) = ReactiveKernels.ad_value_and_gradient_kernel(
             spec, AutoEnzyme(); active = :unconstrained, want)
-        unit_gradient = gradient(kernels.unit_log_density, :unit_log_density)
+        unit_gradient = native.gradient
         tilted = gradient(_tilted_unit(kernels), :tilted_log_density)
         by_kernel = [unit_gradient(p, k, kernels.data) for (p, k) in zip(points, batch_labels)]
         for (p, k, (value, slope)) in zip(points, batch_labels, by_kernel)

@@ -67,4 +67,5 @@ nothing # hide
   `jax.jit`, `jax.grad` and `jax.vmap` over labels. A label that names no unit
   raises an error at run time.
 
-One translation serves every data set of the model.
+One translation serves data sets of any size, as long as the same priors are
+selected: a record with other fields belongs to other kernels.
