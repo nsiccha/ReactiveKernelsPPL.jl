@@ -11,6 +11,9 @@ using ReactiveKernelsPPL, Test
 # after RK and RKPPL; loading Enzyme first still recompiles (snag
 # `downstream-workl-75f8cba4`).
 @testset "a process that loads Enzyme after RKPPL keeps RKPPL's construction cached" begin
+    # Nothing is cached to keep unless the environment switches the workloads
+    # on, as test/Project.toml does.
+    @test ReactiveKernelsPPL._WORKLOADS
     fixture = """
         using ReactiveKernels, ReactiveKernelsPPL, Enzyme
         ext = Base.get_extension(ReactiveKernelsPPL, :ReactiveKernelsPPLEnzymeExt) !== nothing

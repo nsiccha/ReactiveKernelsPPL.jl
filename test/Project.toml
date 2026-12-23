@@ -105,6 +105,12 @@ WrenCore = "0.1.1, 0.2"
 WrenDists = "0.1"
 julia = "1.10"
 
+# The suite guards the code that the precompile workloads keep in the images
+# (test_construction_invalidation.jl, test_enzyme_cached_construction.jl), so
+# its environment switches them on. test/environment.jl copies this table.
+[preferences.ReactiveKernelsPPL]
+precompile_workload = true
+
 # Keep the dependency forks used by tests here, including those WarmupHMC and
 # ReactiveKernels declare in their own [sources]: Julia 1.10 reads neither, and
 # test/environment.jl adds each one listed here. LinearSolve's fork allows the

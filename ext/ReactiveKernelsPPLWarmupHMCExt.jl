@@ -86,7 +86,7 @@ function _centering_reparametrization(kernel, records, chains = ())
         WH.IndexedReparametrization(pairs; chains)
 end
 
-@compile_workload begin
+PPL._WORKLOADS && @compile_workload begin
     PPL._construction_workload()
 end
 

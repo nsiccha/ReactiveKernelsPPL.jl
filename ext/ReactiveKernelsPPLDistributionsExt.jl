@@ -439,7 +439,7 @@ _evidence(::Val{:censored}, law, c) = Distributions.censored(law;
 _evidence(::Val{:truncated}, law, c) = Distributions.truncated(law;
     lower = get(c, :lower, nothing), upper = get(c, :upper, nothing))
 
-@compile_workload begin
+ReactiveKernelsPPL._WORKLOADS && @compile_workload begin
     ReactiveKernelsPPL._construction_workload()
 end
 

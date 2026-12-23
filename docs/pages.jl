@@ -12,6 +12,7 @@ const SITE_PAGES = [
         "Wren program constructs" => "wren-constructs.md",
         "Integer parameters" => "integer-parameters.md",
         "Coordinate updates" => "coordinate-updates.md",
+        "One unit's density as a kernel" => "unit-densities.md",
         "C++ of a probabilistic program" => "cpp-rkppl.md",
         "Cell latents in C++" => "cpp-rkppl-cells.md",
         "Cuts of a probabilistic program" => "cpp-rkppl-cuts.md",

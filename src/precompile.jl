@@ -8,6 +8,21 @@
 # The Distributions, WarmupHMC, Enzyme and joint WarmupHMC/Enzyme extensions
 # rerun this workload while their images are built. Each caches construction
 # with the methods that its dependencies add.
+#
+# The workloads run only where the preference `precompile_workload = true` is
+# set for ReactiveKernelsPPL. On one CPU they add about eight minutes to every
+# build of the package's images and save a fresh process about two and a half
+# minutes, most of it on its first model, so they pay from the third process
+# per build on. The images are rebuilt whenever this package or one of its
+# dependencies changes.
+#
+# `_WORKLOADS` is that preference, read while this package's image is built.
+# The extension workloads ask it: PrecompileTools looks its own switch up for
+# the module a workload is written in, and an extension module has no
+# preferences, so a preference for this package never reached them. The
+# extension images are rebuilt whenever this image is.
+const _WORKLOADS = @load_preference("precompile_workload", false)::Bool
+
 function _construction_workload()
     body = :(begin
         a ~ Normal(0, 5)
@@ -89,7 +104,7 @@ function _precompile_lowering_calls()
     end
 end
 
-@setup_workload begin
+_WORKLOADS && @setup_workload begin
     @compile_workload begin
         built, plan = _construction_workload()
         prepare_coordinate_conditional(built, plan, zeros(built.layout.total))
