@@ -18,11 +18,15 @@ using ReactiveKernelsPPL, Test
         @eval ReactiveKernelsPPL _guard_call(f, xs::Vector{Any}) = f(first(xs))
         predicate(x::Int) = x > 0
         ReactiveKernelsPPL._guard_call(predicate, Any[1])
+        # And one for this package's own hooks: a direct call on a value
+        # inference cannot type, as lowering made before.
+        @eval ReactiveKernelsPPL _guard_hook(xs::Vector{Any}) = sampling_fragment(first(xs))
+        ReactiveKernelsPPL._guard_hook(Any[1])
 
         # Watch the construction methods that reached Base here. Counting
         # every caller would also count invalidations inherited from older
         # ReactiveKernels versions and broadcasts in numerical transforms.
-        const watched = (:_guard_call,
+        const watched = (:_guard_call, :_guard_hook,
             :_name_plate_cell, :_converted_cell_arguments, :_shape_walk!, :_integer_cell_expr,
             :_marginalize_cell_latent, :_gibbs_reads, :_observation_rows_compatible,
             :_sampling_graph_arguments, :StructuralPlan,
@@ -52,7 +56,20 @@ using ReactiveKernelsPPL, Test
             # the entry functions of lowering and binding, through these.
             :_range_reads, :_trial_rewrite, :_expand_plates, :_absent_typed_as,
             :_absent_value_matrix, :_live_names, :_shape_child_call,
-            :_law_value_arguments, :_prepare_model_source)
+            :_law_value_arguments, :_prepare_model_source,
+            # What a package that gives its own RHS types a geometry dropped
+            # in that environment: lowering, from its entry down.
+            :_plan_rkppl, :_lower_rkppl_once, :_partition_statements,
+            :_lower_parameters, :_lower_plate_parameter, :_external_parameter,
+            :_lower_response, :_lower_mixture_response,
+            :_lower_graph_mixture_response, :_expand_cell_joint_latents,
+            :_cell_joint_geometry, :_law_value, :_external_graph_density,
+            :_sampling_fragment,
+            # Binding's entry, which that environment still compiled again:
+            # through the bind-time shape check, which calls the numeric
+            # transforms, and through `summary` in the refusals.
+            :_bind_data_latest, :_check_julia_shapes, :_shape_stand_ins,
+            :_checked_columns, :_dirichlet_size, :_data_threshold_extent)
         # A function with keywords runs its body under the name `#name#N`.
         function watched_name(name::Symbol)
             m = match(r"^#(.+)#\d+$", String(name))
@@ -77,6 +94,7 @@ using ReactiveKernelsPPL, Test
         struct GuardLevel{T} end
         struct GuardArray{T,N} <: AbstractArray{T,N} end
         struct GuardComponent <: Function end
+        struct GuardLaw end
         probe(:control, :(predicate(::GuardSet) = false))
         # DataStructures
         probe(:zip, :(Base.zip(a::GuardSet, s::GuardSet...; kwargs...) = a))
@@ -120,16 +138,29 @@ using ReactiveKernelsPPL, Test
         probe(:fill, :(Base.fill(v::GuardLevel{T}, dims::NTuple{N,Integer}) where {T,N} =
             Array{GuardLevel{T},N}(undef, dims)))
         probe(:reduce_first, :(Base.reduce_first(::typeof(+), x::GuardArray) = x))
+        # AbstractFFTs' `ScaledPlan`.
+        probe(:summary, :(Base.summary(::GuardSet) = "guard"))
         # The package's own Distributions extension names the functions of
         # a law this way.
         probe(:law_function, :(ReactiveKernelsPPL._law_function_endpoint(::GuardComponent) = :logpdf))
+        # BayesianRegressionModels gives its own RHS types a geometry and a
+        # density graph, as the hooks are documented for. The first such
+        # method dropped 55 cached instances of lowering.
+        probe(:hook_control, :(ReactiveKernelsPPL.sampling_fragment(::GuardSet) = nothing))
+        probe(:sampling_geometry, :(ReactiveKernelsPPL.sampling_geometry(
+            ::Type{<:GuardLaw}, args, shape) = nothing))
+        probe(:sampling_distribution_graph, :(ReactiveKernelsPPL.sampling_distribution_graph(
+            ::Type{<:GuardLaw}, args::Tuple) = nothing))
+        probe(:sampling_fragment, :(ReactiveKernelsPPL.sampling_fragment(::GuardLaw) = nothing))
         """
     out = read(`$(Base.julia_cmd()) --startup-file=no
                --project=$(Base.active_project()) -e $fixture`, String)
     rows = split(chomp(out), '\n')
-    @test length(rows) == 20
+    @test length(rows) == 25
     @test first(rows) == "control _guard_call"
+    @test "hook_control _guard_hook" in rows
     for row in rows[2:end]
+        startswith(row, "hook_control ") && continue
         @test endswith(row, " ok")
     end
 end
