@@ -371,8 +371,8 @@ end
 # its class's logit minus the log-sum-exp, over the logits after the zero
 # reference. The classes are bound data, so the range check is settled here for
 # every observation and no index is clamped; FlatPPL refuses an index beyond the
-# vector if the data change. FlatPPL's own `Categorical` takes probabilities,
-# which underflow at large logits.
+# vector if the data change. In a broadcast, FlatPPL's own
+# `Categorical(softmax(logits))` gives -Inf once a probability underflows.
 function ReactiveKernels._flatppl_function_call(ctx,
         ::typeof(_ppl_categorical_logit_logdensity), args)
     F = ReactiveKernels._FlatPPL
