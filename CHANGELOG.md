@@ -36,9 +36,13 @@ More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):
   Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit terms.
   `y ~ BetaBinomial(n, exp(a), b)` is still refused: its shapes are checked at
   each trial point, and FlatPPL has no exceptions.
+- Both programs accept the operations ReactiveKernels 0.2.256 translates:
+  censored, truncated and interval observations of a Normal response,
+  `transpose` of a matrix, a plate over `eachrow(m)`, and `fill(s, n)` with a
+  length from the data.
 
-Requires ReactiveKernels 0.2.253, and pins it and
-ReactiveKernelsDistributionKernels 0.1.44 at that commit.
+Requires ReactiveKernels 0.2.257, and pins it and
+ReactiveKernelsDistributionKernels 0.1.45 at that commit.
 
 ## 0.2.135
 
