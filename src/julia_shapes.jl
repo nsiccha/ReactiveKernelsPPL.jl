@@ -1294,7 +1294,7 @@ end
 # produced by the cell itself can depend on sampled stand-ins. They stay
 # live, just as they do when invoking the original kernel positionally.
 function _shape_child_call(ex, cell::_ShapeCellLookup{_ShapeLookup})
-    Meta.isexpr(ex, :call) && length(ex.args) > 2 || return nothing
+    ex isa Expr && ex.head === :call && length(ex.args) > 2 || return nothing
     spec = _sr_kernel_spec(first(ex.args))
     spec === nothing && return nothing
     args = ex.args[2:end]
@@ -1303,7 +1303,7 @@ function _shape_child_call(ex, cell::_ShapeCellLookup{_ShapeLookup})
     data === nothing && return nothing
     fixed(n) = n === cell.index ||
         (!haskey(cell.locals, n) && _shape_fixed(cell.outer, n))
-    mask = [all(fixed, _expr_value_symbols(a)) for a in args]
+    mask = Bool[all(fixed, _expr_value_symbols(a)) for a in args]
     any(mask) && !all(mask) || return nothing
     values = Any[_eval_value_expr(a, cell, "shape") for a in args]
     bound = NamedTuple{Tuple(spec.have_names[mask])}(Tuple(values[mask]))

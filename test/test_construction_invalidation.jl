@@ -47,7 +47,12 @@ using ReactiveKernelsPPL, Test
             :_ActivityStatement, :_AbsentCells, :SampleStmt, :JointSampleStmt,
             :_canonical_response_ranges, :_needed_cell_local_indices,
             :_same_binding_field, :_active_plate_cells, :_shape_prepare_stmts,
-            :_validate_response_data, :_static_scan_bound)
+            :_validate_response_data, :_static_scan_bound,
+            # What the same environment still dropped once those were kept:
+            # the entry functions of lowering and binding, through these.
+            :_range_reads, :_trial_rewrite, :_expand_plates, :_absent_typed_as,
+            :_absent_value_matrix, :_live_names, :_shape_child_call,
+            :_law_value_arguments, :_prepare_model_source)
         # A function with keywords runs its body under the name `#name#N`.
         function watched_name(name::Symbol)
             m = match(r"^#(.+)#\d+$", String(name))
@@ -107,11 +112,22 @@ using ReactiveKernelsPPL, Test
         probe(:convert_text, :(Base.convert(::Type{S}, ::GuardLevel) where
             {S<:Union{AbstractChar,AbstractString,Number}} = S("")))
         probe(:convert_string, :(Base.convert(::Type{String}, ::GuardSet) = ""))
+        # LLVM's `GenericValue`: Base reads the alignment of an element type
+        # stored inline through a `convert` to a pointer type that it cannot
+        # type, when `append!` copies a vector of this package's tuples.
+        probe(:convert_pointer, :(Base.convert(::Type{Ptr{T}}, ::GuardSet) where {T} = Ptr{T}(0)))
+        # CategoricalArrays' `CategoricalValue` and FillArrays' `AbstractOnes`.
+        probe(:fill, :(Base.fill(v::GuardLevel{T}, dims::NTuple{N,Integer}) where {T,N} =
+            Array{GuardLevel{T},N}(undef, dims)))
+        probe(:reduce_first, :(Base.reduce_first(::typeof(+), x::GuardArray) = x))
+        # The package's own Distributions extension names the functions of
+        # a law this way.
+        probe(:law_function, :(ReactiveKernelsPPL._law_function_endpoint(::GuardComponent) = :logpdf))
         """
     out = read(`$(Base.julia_cmd()) --startup-file=no
                --project=$(Base.active_project()) -e $fixture`, String)
     rows = split(chomp(out), '\n')
-    @test length(rows) == 16
+    @test length(rows) == 20
     @test first(rows) == "control _guard_call"
     for row in rows[2:end]
         @test endswith(row, " ok")

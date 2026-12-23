@@ -354,7 +354,7 @@ Base.@nospecializeinfer _structural_set(@nospecialize(f), plan::StructuralPlan, 
         kwargs...) =
     _symbol_set(_structural(f, plan, tag; kwargs...))
 _symbol_set(x::Set{Symbol}) = x
-_symbol_set(x) = ReactiveKernels._push_each!(Set{Symbol}(), x)
+_symbol_set(x) = _push_each!(Set{Symbol}(), x)
 
 # A cached analysis of names in order, as a `Vector{Symbol}`. A declared return
 # type would convert the cached value with `convert(Vector{Symbol}, x)` on a

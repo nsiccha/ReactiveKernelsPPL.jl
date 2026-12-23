@@ -29,6 +29,13 @@ using ReactiveKernels: _history_generator_env, _history_interval,
 # _untyped(f)(args...) dispatches f at run time, preserving those methods
 # without tying the surrounding construction code to the method table.
 using ReactiveKernels: _symbol_in, _symbol_haskey, _symbol_get, _untyped, _symbol_dict
+# `append!(out, rows)`, `rows[i:j]` and `sort!(rows)` copy through a pointer when
+# `rows` holds a struct or tuple type of this package inline, and Base then
+# reads that type's alignment through a `convert` to a pointer type that it
+# cannot type. A package that adds a `convert` to its own pointer type (LLVM,
+# StaticArrays) invalidates the caller. `_push_each!(out, rows)` appends one
+# element at a time and reads no alignment.
+using ReactiveKernels: _push_each!
 # `convert(T, x)` for a value inference cannot type. Written directly, or left
 # to a declared return type, a typed field or a default constructor, it records
 # a dependency on the few `convert` methods that match an abstract argument,

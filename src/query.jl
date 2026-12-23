@@ -728,7 +728,7 @@ function _absent_typed_as(plan::StructuralPlan, program::Expr)
             # The graph observes one array per index: one cell per index,
             # each of one entry (shapes are not part of the program).
             columns[k] = _absent_cells(v.name, eltype(T),
-                fill(ntuple(_ -> 1, ndims(eltype(T))), length(v)))
+                _untyped(fill)(ntuple(_ -> 1, ndims(eltype(T))), length(v)))
         elseif v isa _AbsentCells && T <: AbstractVector{<:AbstractArray}
             columns[k] = _AbsentCells{eltype(T)}(v.name, v.cells)
         elseif v isa _AbsentArray && T <: AbstractArray && ndims(T) == ndims(v)

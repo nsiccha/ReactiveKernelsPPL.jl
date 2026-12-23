@@ -11081,7 +11081,7 @@ end
 function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
     blocks = Any[columns[c] for c in m.columns if c !== nothing]
     known = findfirst(b -> !(b isa _AbsentArray) || b.rows === :known, blocks)
-    width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
+    width = sum(c -> c === nothing ? 1 : size(columns[c], 2)::Int, m.columns)
     return _AbsentArray{Float64,2}(_absent_source(first(b for b in blocks if b isa _Absent)),
         (known === nothing ? 1 : size(blocks[known], 1), width), nothing, true,
         known === nothing ? :one : :known)
