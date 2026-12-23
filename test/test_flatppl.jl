@@ -1276,7 +1276,8 @@ end
     end
     bound = count() | (; n = 3)
     out = RK.flatppl_source(build_kernel(bound), bound)
-    @test only(values(out.data)) == 3 && only(out.meta.observations) == only(keys(out.data))
+    field = only(out.meta.observations)
+    @test out.data[field] == 3 && occursin("bound.$field", out.code)
 end
 
 # ReactiveKernels refuses a loop on purpose.
