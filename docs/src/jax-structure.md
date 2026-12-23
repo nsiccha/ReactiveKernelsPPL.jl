@@ -4,10 +4,12 @@
 distribution parameters and the parameter elements each observation reads.
 Consumers can derive reparametrizations without manual model descriptions.
 `prepare_data` computes indices and weights from bound data; one module serves
-every data set.
+every data set. `jax_source` needs `ReactiveKernelsJAX`, the package that writes
+the Python.
 
 ```@example jax_structure
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 
 model = @rkppl begin
     mu_a ~ Normal(0, 1)

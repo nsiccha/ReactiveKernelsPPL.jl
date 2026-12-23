@@ -27,6 +27,7 @@ portions that execute in the original dependency order.
 
 ```@example jax_submodels
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 
 @rkppl effect(loc, scale, spread_rate, n) = begin
     "Mean of the effect."

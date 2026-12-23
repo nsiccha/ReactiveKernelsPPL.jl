@@ -5,6 +5,7 @@ module TrialParameterRejectionTests
 # ReactiveKernels:snag.evaluate-the-pub-0812f0b1 2026-12-21T17-21-35-222-10lkpsv,
 # "reject nonfinite failures and forbidden zeros" (`src/trial_parameters.jl`).
 using Test, Libdl, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX, ReactiveKernelsJS
 using ReactiveKernels: DistributionParameterFailure
 import Distributions as D, Enzyme
 using DifferentiationInterface: AutoEnzyme
@@ -475,7 +476,7 @@ end
         source = ReactiveKernels.js_source(density; types = (; unconstrained = Vector{Float64}),
                                            name = :density)
         @test occursin("DistributionParameterFailure", source)
-        if ReactiveKernels._js_default_node() === nothing
+        if ReactiveKernelsJS.default_node() === nothing
             @test_skip "no node on the PATH"
         else
             good, rejected... = ReactiveKernels.js_run(source, :density, [([0.2],), map(tuple, failing)...])

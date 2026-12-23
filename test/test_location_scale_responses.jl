@@ -1,5 +1,6 @@
 module LocationScaleResponses
 using Test, Random, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 import Distributions as D
 import Enzyme
@@ -219,7 +220,7 @@ end
         plan = model() | (; y = [-1.0, 0.2, 1.0])
         density = prepare_query(build_kernel(plan), plan, :sampler)
         source = ReactiveKernels.js_source(density; types = (; unconstrained = Vector{Float64}), name = :density)
-        if ReactiveKernels._js_default_node() !== nothing
+        if ReactiveKernelsJS.default_node() !== nothing
             args = [([0.3],), ([-1.5],)]
             for (arg, r) in zip(args, ReactiveKernels.js_run(source, :density, args))
                 @test r.error === nothing

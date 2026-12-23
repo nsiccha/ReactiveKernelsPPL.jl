@@ -1,5 +1,6 @@
 module PPLJaxWorldAgeTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 
 # `jax_source(built, plan)` translates a program whose functions are newer
 # than its caller's world, as a driver that builds a program and translates it

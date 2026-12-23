@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
+using ReactiveKernelsCpp
 using DifferentiationInterface, Enzyme
 import Eigen_jll
 using ReactiveKernels: cpp_source, cpp_header

@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.144
+
+- **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of
+  a built model need their back end loaded: `using ReactiveKernelsJAX` or
+  `using ReactiveKernelsCpp` before the first call. Without it the call stops and names
+  the package to add. Both packages are in the ReactiveKernels.jl repository, under
+  `packages/`. The calls themselves, their arguments and the code they return are unchanged.
+  A change to one of these code printers no longer rebuilds ReactiveKernelsPPL.
+- The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
+  gradient, the shared density and the named values. A label that names no unit is
+  refused there too. The guide "One unit's density as a kernel" shows how.
+- Needs ReactiveKernels 0.2.286.
+
 ## 0.2.142
 
 - A location that adds a number the model computes (`s = exp(b)`) to a value

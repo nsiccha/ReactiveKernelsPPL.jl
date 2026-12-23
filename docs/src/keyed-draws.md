@@ -17,6 +17,7 @@ be split into chunks or reordered.
 
 ```@example keyed
 using ReactiveKernelsPPL, ReactiveKernels, Distributions
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 model = @rkppl begin
     mu ~ Normal(0, 5)
     sigma ~ Exponential(1)

@@ -8,6 +8,9 @@ lengths and the number of coordinates.
 
 ## Emit the entries
 
+Load `ReactiveKernelsCpp` first: it is the package that writes the C++, and
+ReactiveKernelsPPL does not load it itself.
+
 `cpp_source(built, plan; want, name, runtime)` translates one entry of a
 `build_kernel` output. `plan` is a binding of the program,
 `model(; data...) | (; y)`, or the plan `bind_data` lowers it to
@@ -16,6 +19,7 @@ the inputs.
 
 ```@example cppppl
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp
 
 model = @rkppl begin
     sigma ~ restricted(Normal(0, 1), 0, Inf)

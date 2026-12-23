@@ -1,5 +1,6 @@
 module SamplerNumericalFailureTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme, LinearAlgebra
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import LogDensityProblems
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

@@ -1,6 +1,7 @@
 module CellSubmodelFactors
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme,
     DifferentiationInterface
+using ReactiveKernelsJAX
 
 @rkppl return_scale(n, width) = begin
     s ~ Exponential(1)

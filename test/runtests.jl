@@ -1,4 +1,6 @@
 using ReactiveKernelsPPL
+# The back ends the tests ask for code; their extensions hold this package's translations.
+using ReactiveKernelsCpp, ReactiveKernelsJAX, ReactiveKernelsJS
 # The link enum is public but not exported. Importing it here keeps its values
 # printing unqualified in every file's output and golden.
 using ReactiveKernelsPPL: LinkFunction, IdentityLink, LogitLink, LogLink, ProbitLink,
@@ -127,6 +129,7 @@ const _PPL_TEST_FILES = (
     "test_jax_compact_observations.jl",
     "test_jax_cell_verdicts.jl",
     "test_jax_partition.jl",
+    "test_backends.jl",
     "test_jax_capture.jl",
     "test_jax_world_age.jl",
     "test_program_check_world_age.jl",

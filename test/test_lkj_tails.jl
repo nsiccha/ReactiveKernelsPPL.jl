@@ -1,5 +1,6 @@
 module LKJTailTests
 using Test, LinearAlgebra, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 

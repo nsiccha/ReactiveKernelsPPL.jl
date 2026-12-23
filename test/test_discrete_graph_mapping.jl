@@ -1,5 +1,6 @@
 module DiscreteGraphMappingTests
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 import Distributions as D
 import Enzyme, DifferentiationInterface as DI
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

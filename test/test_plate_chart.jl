@@ -1,6 +1,7 @@
 module PlateChartTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 const PPL = ReactiveKernelsPPL
 

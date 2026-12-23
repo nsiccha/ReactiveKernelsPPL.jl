@@ -1,4 +1,5 @@
 using Test, Distributions, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using ReactiveKernels: JAXSource, JAXEmissionError
 using ReactiveKernelsPPL: RetainedRows
 isdefined(@__MODULE__, :rk_jax_available) ||

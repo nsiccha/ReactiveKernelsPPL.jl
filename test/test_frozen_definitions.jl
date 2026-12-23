@@ -1,4 +1,5 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Serialization, Statistics, Test
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 
 # Data-only definitions frozen by value (snag rkppl-bind-froze-da223711; user
 # no-preference pick on design decision `07xnou7`: a `frozen` keyword on

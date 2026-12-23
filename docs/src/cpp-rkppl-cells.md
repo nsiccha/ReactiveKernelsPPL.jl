@@ -7,6 +7,7 @@ after it. Then emit the [data and sampler entries](cpp-rkppl.md):
 
 ```@example cppcells
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp
 
 model = @rkppl begin
     @plate for i in eachindex(y)

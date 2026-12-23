@@ -1,6 +1,7 @@
 module CellLatentShapeTests
 using ReactiveKernels, ReactiveKernelsPPL, Distributions, DifferentiationInterface, Enzyme,
     LinearAlgebra, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # A dotted cell latent `v[i] .~ D.(args…)` holds, at each index, the Julia

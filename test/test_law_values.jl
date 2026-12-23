@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using ReactiveKernels: cpp_source, cpp_header
 using Distributions: Distributions, Normal, LogNormal, Gamma, Weibull, logpdf, cdf
 using DifferentiationInterface: AutoEnzyme

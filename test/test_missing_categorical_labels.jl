@@ -12,6 +12,7 @@ module MissingCategoricalLabelsTests
 # is refused at binding, never evaluated at `missing`.
 
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 using ReactiveKernelsPPL: ContractValidationError
 
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

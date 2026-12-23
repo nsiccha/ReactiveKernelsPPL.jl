@@ -1,5 +1,6 @@
 module ObservedScanMarginTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions
+using ReactiveKernelsJAX
 import DifferentiationInterface as DI
 import Enzyme
 

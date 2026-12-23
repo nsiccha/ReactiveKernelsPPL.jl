@@ -1,4 +1,5 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Statistics, Libdl
+using ReactiveKernelsCpp
 using Serialization, LinearAlgebra
 import Eigen_jll
 

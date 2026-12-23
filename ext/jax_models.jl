@@ -4,184 +4,17 @@
 # functions take the same inputs as the native queries. Data stay inputs:
 # one module serves every binding of the same program.
 
-"""
-    jax_source(built, plan; values = (), doc = nothing, float_type = Float64, plate_layout = nothing,
-               cells = nothing, structure = false, runtime_checks = :raise, have = ()) -> JAXSource
-
-A Python module for the `build_kernel` output `built`, evaluating the program
-with `jax.numpy` over the sampler boundary: the packed unconstrained
-parameters, then the prepared data. Its functions:
-
-- `prepare_data(data...)`: the functions' data inputs, computed in host NumPy
-  from the data the model is bound with, by the names the model reads them
-  (sorted, or by name; a name Python reserves, such as `class`, only by name,
-  through `**data`), including the data-only definitions `bind_data`
-  evaluates; frozen definitions are inputs too;
-
-- `log_density(unconstrained, data...)`: the `:sampler` value (prior,
-  likelihood and log Jacobian), the log density a NumPyro or BlackJAX
-  sampler targets as `-log_density` potential;
-- `log_prior`, `log_likelihood` and `log_jacobian`: its parts;
-- `constrain(unconstrained, data...)`: a `dict` of every declared
-  parameter's constrained value (an empty parameter has none), plus each value
-  named in `values` (a definition such as `:mu`; a parameter named there is
-  returned once). A submodel's values are nested under its name, as native
-  `constrain(layout, u)` nests them, and the value of a submodel call `e` whose
-  name holds other values is under `return` there: `constrain(u, **p)["e"]["return"]`.
-
-`cells` makes a model's partial centering a runtime argument. It takes the
-cells of `adaptive_centering_problem` (`(z = (location = :z_location,
-log_scale = :z_log_scale, target = 0.0),)`, without `source`), and every
-function then takes `(q, chart, **prepared)`, where `chart` is a dict of one
-chart value `c` per cell. The cells' packed coordinates are chart
-coordinates `q = c·loc + exp(c·ls)·(m − t·loc)·exp(−t·ls)` of their model
-values `m`, with the cell's location `loc`, log-scale `ls` and authored
-target `t`. The density adds `Σ (t − c)·ls` over each cell's elements, so
-`c = t` gives the module without `cells`. The chart is computed in the
-program: the endpoints are evaluated once and shared with the model's own
-terms, nested cells read their parents' model values, and one compiled
-function serves every chart value. `to_model` returns the packed model
-coordinates, `endpoints` each cell's location and log-scale at the model
-point, and the constant `CELLS` the cells' names, targets and levels.
-Optional Boolean `coupled` sampler metadata is accepted without changing
-the emitted module.
-
-`structure = true` adds the model's structure read-out, and leaves the module
-otherwise as it is. The constant `STRUCTURE` lists, under `statements`, each
-observed statement by its observed name with its family, link and, per role
-(`location`, `scale`, `trials`, ...), what feeds it (`parameter`, `data`,
-`constant` or `computed`), the parameters it reads, those it is linear in, and
-per parameter array the form of each read term; under `values`, each named
-value the read-out found linear in some parameter (a linear predictor).
-`observation_reads(prepared)` returns the terms' tables, which `prepare_data`
-computes from the data: `index` (observation `i` reads element `index[i]`,
-1-based in the array's column-major order, with weight `weight[i]`), `shared`
-(observation `i` reads every element `j` with weight `rows[i] * columns[j]`: a
-scalar parameter, or a sum over an array), `matrix` (weight `matrix[i, j]`) and
-`everything` (a dependence the read-out did not follow). A weight that is not
-data is `None`, and `STRUCTURE` names the parameters it reads.
-Every observed statement is listed, and its roles together read every
-parameter its density depends on. A statement of a caller-owned law
-(`y .~ LogDensity.(f, x)`, a caller's own distribution type) has the law's
-name as its family, no link (`None`) and one role per argument that is a
-value of the model, named by its position as written (`argument_2` is `x`
-above) or by its keyword. A parameter the density reads through no such role
-(the cutpoints of an ordinal family, a zero-inflation probability) is read by
-the statement's role `other`, which has no value and is not followed
-(`everything` for an array, `shared` without weights for a scalar); a
-statement the read-out does not describe (a declaration given an observed
-value) has no family (`None`) and that role alone.
-`structure_values(u, **prepared)` (with `cells`, `(q, chart, **prepared)`)
-returns the role values at a point under `statements`, and the linear named
-values under `values`. The read-out follows broadcast arithmetic, gathers by a
-data index (one index, or one per axis of a declared matrix, as in `b[g, 2]`),
-sums, products with a data matrix and elementwise functions (which keep the
-index and drop the weight).
-
-`plate_layout = :groups` lets the Python caller group a plate's prepared
-ragged rows by length. In a module with eligible plates, pass
-`prepare_plate_layout(prepared, groups=4)` to the density functions in place
-of `prepared`.
-
-For independent chains, `plate_layout = :chains` selects sequential plate evaluation
-and packed variable-length vector rows at export time. Prepare the data once
-and batch gradients over the unconstrained parameter vectors, for example
-`jax.vmap(jax.grad(lambda u: log_density(u, **prepared)))`. Row-local
-variable-length loops use Equinox for reverse-mode differentiation.
-
-With explicit integer parameters, each function takes their named state
-between `unconstrained` and the data: `log_density(u, {"k": 2}, **prepared)`.
-Nested parameters use nested dictionaries. Integer arrays retain their
-declared shape; these values occupy no continuous coordinates. Differentiate
-with respect to `u`, keeping the integer state fixed.
-
-`have` cuts the program, as `cpp_source(built, plan; have)` does. It names
-values of the program, such as a parameter, a definition or a submodel's
-value by its path (`Symbol("lv.tau")`), that every function takes as given
-instead of computing them. They follow `unconstrained` (and the integer state
-and `chart`) in the order `have` names them, `log_density(u, k, **prepared)`,
-under the Python names `INPUTS` lists (`lv_tau`). Each has the type the
-program declares for it, or else the type of its value at the binding.
-`prepare_query(built, plan, :sampler; have)` is the same cut natively. `have`
-refuses what `cpp_source`'s refuses, each by name: `unconstrained`, a datum
-or a value the binding computes from the data, a name the program does not
-define and a name given twice. Bind a cut's gradient over a closure,
-`bind_gradient(lambda u, **d: log_density(u, k, **d), prepared)`.
-
-By default (`runtime_checks = :raise`), ordinary runtime checks raise.
-Use `runtime_checks = :nan` to handle them on the device in `log_density`,
-`log_prior`, `log_likelihood` and `log_jacobian`. The first failure in a
-call determines its result. An ordinary check gives NaN in this mode.
-A numerical failure first (such as an ODE solve exceeding its step
-budget) gives `-inf` in either mode, as the native sampler returns `-Inf`.
-A failed plate cell or scan step affects only its own chain under
-`jax.vmap`. Gradients at failures are unspecified. `prepare_data` and
-`constrain` still raise.
-
-With `:nan`, pass the uncompiled function to
-`model.explain(model.log_density, u, **prepared)` to raise the first error
-at that point or return `None` on success. Device checks require the JAX
-fork with `checkify.Error.has_error` and the differentiation fixes described
-in `ReactiveKernels.jax_source`. Independent callbacks, including Equinox
-checks in Diffrax, are unaffected.
-
-Module constants describe the inputs: `DIMENSION` (the length of
-`unconstrained`), `PARAMETERS` (each parameter's 0-based `start`/`stop` in
-`unconstrained`, its transform and dimensions), `INPUTS` (the parameter names
-in order), `DATA` (each `prepare_data` parameter's dtype and rank) and
-`UNTRANSLATED` (each data-only definition `prepare_data` takes as an input
-instead of computing it, with the reason; `{}` when none).
-
-`float_type = Float32` emits floating-point values in float32
-(`ReactiveKernels.jax_source`'s `float_type`), and the module does not turn on
-JAX's 64-bit mode. Integer state and index data retain integer dtypes. The
-default `Float64` module is its reference.
-
-The module docstring starts with the generated line naming
-`ReactiveKernelsPPL.jax_source`, then `Data:` (the names `prepare_data` takes)
-and `Model documentation:` (each statement's docstring, by name). `doc` adds
-the author's description of the model between the generated line and `Data:`:
-a string, or a Julia docstring such as `@doc TOY_MODEL` (its Markdown text). A
-docstring written above `const TOY_MODEL = @rkppl …` belongs to the binding,
-not to the model value, so the caller passes it.
-
-`plan` is any binding that generates the same program as `built`, as for
-[`prepare_query`](@ref); its values only type the inputs. Data arrays keep
-Julia's dimension order and integer index data stay 1-based. See
-`ReactiveKernels.jax_source` for the translation. Like it, this method reads
-the program in Julia's latest world: a function that builds a model and
-translates it needs no `Base.invokelatest`.
-"""
-ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
-                           float_type = Float64, plate_layout = nothing, cells = nothing,
-                           structure::Bool = false, runtime_checks = :raise, have = ()) =
+ReactiveKernels.Emission.emission(::ReactiveKernelsJAX.JAXTarget, ::typeof(ReactiveKernels.jax_source),
+        built::NamedTuple, plan::StructuralPlan; values = (), doc = nothing,
+        float_type = Float64, plate_layout = nothing, cells = nothing,
+        structure::Bool = false, runtime_checks = :raise, have = ()) =
     # Translation can inspect bindings just installed by the caller.
-    ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
-        ReactiveKernels._jax_with_float_type(float_type) do
+    ReactiveKernels.Emission.in_latest_world(ReactiveKernels.JAXSource) do
+        ReactiveKernelsJAX.with_float_type(float_type) do
             _jax_module_of(built, plan; values, doc, float_type, plate_layout, cells, structure,
                            runtime_checks, cut = have)
         end
     end
-# A binding is the plan `bind_data` lowers it to (`_bound_plan`), here and for
-# the partitioned form in `jax_partition.jl`.
-ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
-    ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
-
-# The values a program's `constrain` returns: every parameter the program has a
-# value of, then `values`. An empty parameter whose size reads data
-# (`b[axes(X, 2)]` with no columns) has one, so one program serves every
-# binding; a structurally empty one (the thresholds of a two-category ordinal
-# response) has none. A joint cell latent packs free coordinates under an
-# internal name; the authored plate output holds its constrained values, one per
-# cell. A name in `values` that is a parameter (`:mu`, `Symbol("lv.sigma")`) is
-# returned once, as the parameter.
-function _constrained_values(built, values)
-    geometries = built.layout.cell_geometries
-    parameters = [haskey(geometries, entry.name) ? geometries[entry.name].name : entry.name
-                  for entry in built.layout.entries
-                  if entry.size > 0 || haskey(built.spec.ports, entry.name)]
-    unique!(Symbol[parameters; collect(Symbol, values)])
-end
 
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false, runtime_checks = :raise,
@@ -261,9 +94,9 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
     # the module states no binding's sizes. A layout that reads no data is
     # also stated as the constants `DIMENSION` and `PARAMETERS`.
     sizes = _jax_layout_names(built.layout)
-    data_meta = (DATA = [String(name) => (dtype = ReactiveKernels._jax_dtype_name(typeof(value)),
+    data_meta = (DATA = [String(name) => (dtype = ReactiveKernelsJAX.dtype_name(typeof(value)),
                                           ndim = value isa AbstractArray ? ndims(value) : 0,
-                                          ragged = ReactiveKernels._jax_ragged(typeof(value)))
+                                          ragged = ReactiveKernelsJAX.is_ragged(typeof(value)))
                          for (name, value) in pairs(data)],)
     # A sampler looks up the packed range of every CELLS entry by name.
     # Keep the existing keys for unselected sites and uncharted modules.
@@ -328,7 +161,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
               for d in authored if !isempty(d.path)), "\n")
     # The caller's description of the model (`doc`) follows the generated
     # line; the data names and the statements' docstrings stay.
-    module_doc = ReactiveKernels._jax_compose_docstring(
+    module_doc = ReactiveKernelsJAX.module_docstring(
         "Generated by ReactiveKernelsPPL.jax_source from a built @rkppl program; do not edit.",
         doc,
         "Data: " * join((k for k in keys(data) if !(k in defined)), ", ") * ".",
@@ -425,18 +258,18 @@ end
 
 # A charted cell's chart value (`chart.jl`): the caller's dict by cell name,
 # or RK's positional form of the chart's named tuple.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_chart_value), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_chart_value), args::Vector{ReactiveKernelsJAX.Operand})
     chart, name = args
-    key = ReactiveKernels._jax_static_symbol(ctx, name)
+    key = ReactiveKernelsJAX.static_symbol(ctx, name)
     i = findfirst(==(key), fieldnames(chart.T))
-    i === nothing && ReactiveKernels._jax_error("the chart has no cell `", key, "`")
-    positional = ReactiveKernels._jax_call(ctx, getproperty,
-        [chart, ReactiveKernels._jax_literal(key)])
+    i === nothing && ReactiveKernelsJAX.refuse("the chart has no cell `", key, "`")
+    positional = ReactiveKernelsJAX.call(ctx, getproperty,
+        [chart, ReactiveKernelsJAX.literal(key)])
     code = "(" * chart.code * "[" * repr(String(key)) * "] if isinstance(" *
         chart.code * ", dict) else " * positional.code * ")"
-    ReactiveKernels._jax_bind!(ctx, :chart_value,
-        ReactiveKernels._PyVal(code, fieldtype(chart.T, i), chart.static))
+    ReactiveKernelsJAX.bind!(ctx, :chart_value,
+        ReactiveKernelsJAX.Operand(code, fieldtype(chart.T, i), chart.static))
 end
 
 _integer_namedtuple_type(T::Type) = T
@@ -445,67 +278,67 @@ _integer_namedtuple_type(fields::NamedTuple) =
 
 # Shape reads remain static while tracing. An empty element axis skips every
 # shared component, including components that would index an empty table.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_used_support), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_used_support), args::Vector{ReactiveKernelsJAX.Operand})
     s, sizes = args
-    code = "(" * ReactiveKernels._py_atom(s.code) * "[:0] if 0 in " * sizes.code *
+    code = "(" * ReactiveKernelsJAX.atom(s.code) * "[:0] if 0 in " * sizes.code *
         " else " * s.code * ")"
-    return ReactiveKernels._PyVal(code, s.T, s.static)
+    return ReactiveKernelsJAX.Operand(code, s.T, s.static)
 end
 
 # Julia broadcasts missing trailing axes. Preserve that order before the
 # matrix (or higher-rank array) becomes a column-major vector of elements.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_flat_operand), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_flat_operand), args::Vector{ReactiveKernelsJAX.Operand})
     v, dims = args
-    ReactiveKernels._jax_is_array(v.T) || return v
+    ReactiveKernelsJAX.is_array(v.T) || return v
     rank = fieldcount(dims.T)
-    a = ReactiveKernels._jax_bind!(ctx, :operand, v).code
+    a = ReactiveKernelsJAX.bind!(ctx, :operand, v).code
     shape = "jnp.shape(" * a * ") + (1,) * " * string(max(0, rank - ndims(v.T)))
     code = "jnp.ravel(jnp.broadcast_to(jnp.reshape(" * a * ", " * shape * "), " *
         dims.code * "), order='F')"
-    return ReactiveKernels._PyVal(code, Vector{eltype(v.T)}, v.static)
+    return ReactiveKernelsJAX.Operand(code, Vector{eltype(v.T)}, v.static)
 end
 
 # Both array overloads apply the scalar support rule to each set of bounds.
 # Keep Julia's trailing singleton axes when broadcasting the bounds.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_binomial_support),typeof(_discrete_uniform_support)},
-        args::Vector{ReactiveKernels._PyVal})
-    rank(a) = ReactiveKernels._jax_is_array(a.T) ? ndims(a.T) : 0
+        args::Vector{ReactiveKernelsJAX.Operand})
+    rank(a) = ReactiveKernelsJAX.is_array(a.T) ? ndims(a.T) : 0
     dims = maximum(rank, args)
     dims > 0 && ctx.host !== nothing ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
-    items = [ReactiveKernels._jax_fresh(ctx, :bound_at_element) for a in args]
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
+    items = [ReactiveKernelsJAX.fresh(ctx, :bound_at_element) for a in args]
     operands = map(args) do a
-        code = ReactiveKernels._jax_bind!(ctx, :bound, a).code
+        code = ReactiveKernelsJAX.bind!(ctx, :bound, a).code
         0 < rank(a) < dims || return code
         return "np.reshape(" * code * ", np.shape(" * code * ") + (1,) * " *
             string(dims - rank(a)) * ")"
     end
     domain = "np.broadcast_arrays(" * join(operands, ", ") * ")"
-    rows = ReactiveKernels._jax_fresh(ctx, :supports)
-    ReactiveKernels._jax_emit!(ctx, rows * " = []")
-    ReactiveKernels._jax_emit!(ctx, "for (" * join(items, ", ") *
+    rows = ReactiveKernelsJAX.fresh(ctx, :supports)
+    ReactiveKernelsJAX.emit!(ctx, rows * " = []")
+    ReactiveKernelsJAX.emit!(ctx, "for (" * join(items, ", ") *
         ",) in zip(*(np.ravel(a, order='F') for a in " * domain * ")):")
     ctx.scope.indent += 1
     try
-        cells = [ReactiveKernels._PyVal(item, eltype(a.T), true) for (item, a) in zip(items, args)]
-        row = ReactiveKernels._jax_traceable_or_lowered(ctx, f, cells)
-        ReactiveKernels._jax_emit!(ctx, rows * ".append(" * row.code * ")")
+        cells = [ReactiveKernelsJAX.Operand(item, eltype(a.T), true) for (item, a) in zip(items, args)]
+        row = ReactiveKernelsJAX.source_call(ctx, f, cells)
+        ReactiveKernelsJAX.emit!(ctx, rows * ".append(" * row.code * ")")
     finally
         ctx.scope.indent -= 1
     end
-    return ReactiveKernels._PyVal(rows, Vector{UnitRange{Int}}, true)
+    return ReactiveKernelsJAX.Operand(rows, Vector{UnitRange{Int}}, true)
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_categorical_support), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_categorical_support), args::Vector{ReactiveKernelsJAX.Operand})
     weights = only(args)
-    ctx.host !== nothing && ReactiveKernels._jax_ragged(weights.T) ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _categorical_support, args)
+    ctx.host !== nothing && ReactiveKernelsJAX.is_ragged(weights.T) ||
+        return ReactiveKernelsJAX.source_call(ctx, _categorical_support, args)
     code = "[np.arange(1, len(w) + 1, dtype=np.int64) for w in " * weights.code * "]"
-    return ReactiveKernels._PyVal(code, Vector{UnitRange{Int}}, true)
+    return ReactiveKernelsJAX.Operand(code, Vector{UnitRange{Int}}, true)
 end
 
 # A host plate holds rows. Transpose the fixed tuple schema, stacking each
@@ -522,29 +355,29 @@ end
 # Native conditional records append a joint-state axis to every numeric leaf.
 # A host plate holds rows of records. vmap already stacked the leaves, with
 # its mapped axis first. Both keep the authored record structure.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_conditional_columns), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_conditional_columns), args::Vector{ReactiveKernelsJAX.Operand})
     cells = only(args)
-    T = ReactiveKernels._jax_return_type(_integer_conditional_columns, Any[cells.T])
+    T = ReactiveKernelsJAX.return_type(_integer_conditional_columns, Any[cells.T])
     code = if ctx.host === nothing
         "jax.tree_util.tree_map(lambda a: jnp.moveaxis(a, 0, -1), " * cells.code * ")"
     else
         _integer_host_stack(eltype(cells.T), "", cells.code)
     end
-    return ReactiveKernels._PyVal(code, T, ctx.host !== nothing)
+    return ReactiveKernelsJAX.Operand(code, T, ctx.host !== nothing)
 end
 
 # The bound supports are host-side arrays of ranges in column-major order.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_checked_support), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_checked_support), args::Vector{ReactiveKernelsJAX.Operand})
     support, dims = args
     support.T <: AbstractRange && return support
-    ctx.host === nothing && ReactiveKernels._jax_error(
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
         "per-element integer supports require host data preparation")
-    rows = ReactiveKernels._jax_bind!(ctx, :supports, support)
-    ReactiveKernels._jax_emit!(ctx, "if len(" * rows.code * ") != np.prod(" * dims.code *
+    rows = ReactiveKernelsJAX.bind!(ctx, :supports, support)
+    ReactiveKernelsJAX.emit!(ctx, "if len(" * rows.code * ") != np.prod(" * dims.code *
         "): raise ValueError('integer array dimensions and number of element supports differ')")
-    ReactiveKernels._jax_emit!(ctx, "if any(len(r) == 0 for r in " * rows.code *
+    ReactiveKernelsJAX.emit!(ctx, "if any(len(r) == 0 for r in " * rows.code *
         ") and any(len(r) > 0 for r in " * rows.code *
         "): raise ValueError('an element of a marginalized integer array has an empty support')")
     return rows
@@ -552,61 +385,61 @@ end
 
 # A shared support already is the candidate axis. For individual supports,
 # prepare their sorted union on the host, preserving holes between ranges.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_array_values), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_array_values), args::Vector{ReactiveKernelsJAX.Operand})
     support = only(args)
     support.T <: AbstractRange && return support
-    ctx.host === nothing && ReactiveKernels._jax_error(
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
         "per-element integer support values require host data preparation")
-    rows = ReactiveKernels._jax_bind!(ctx, :supports, support).code
+    rows = ReactiveKernelsJAX.bind!(ctx, :supports, support).code
     code = "np.unique(np.concatenate([np.empty(0, dtype=np.int64), *" * rows * "]))"
-    return ReactiveKernels._PyVal(code, Vector{Int}, true)
+    return ReactiveKernelsJAX.Operand(code, Vector{Int}, true)
 end
 
 # ── Shared-element integer array marginalization helpers ─────────────────
 
 for (f, pick, fallback) in ((_integer_support_lo, "0", "1"),
                             (_integer_support_hi, "-1", "0"))
-    @eval function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-            ::typeof($f), args::Vector{ReactiveKernels._PyVal})
+    @eval function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+            ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand})
         supports, dims = args
         R = fieldcount(dims.T)
         if supports.T <: AbstractRange
-            s = ReactiveKernels._jax_bind!(ctx, :support, supports).code
+            s = ReactiveKernelsJAX.bind!(ctx, :support, supports).code
             code = "jnp.full(" * dims.code * ", " * s * "[" * $pick * "] if len(" * s *
                 ") > 0 else " * $fallback * ", dtype=jnp.int64)"
-            return ReactiveKernels._PyVal(code, Array{Int,R}, ctx.host !== nothing)
+            return ReactiveKernelsJAX.Operand(code, Array{Int,R}, ctx.host !== nothing)
         end
-        ctx.host === nothing && ReactiveKernels._jax_error(
+        ctx.host === nothing && ReactiveKernelsJAX.refuse(
             "per-element integer supports require host data preparation")
-        rows = ReactiveKernels._jax_bind!(ctx, :supports, supports).code
+        rows = ReactiveKernelsJAX.bind!(ctx, :supports, supports).code
         code = "np.array([int(r[" * $pick * "]) if len(r) > 0 else " * $fallback *
             " for r in " * rows * "], dtype=np.int64).reshape(" * dims.code * ", order='F')"
-        return ReactiveKernels._PyVal(code, Array{Int,R}, true)
+        return ReactiveKernelsJAX.Operand(code, Array{Int,R}, true)
     end
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_bounds_mask), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_bounds_mask), args::Vector{ReactiveKernelsJAX.Operand})
     values, lo, hi = args
-    v = ReactiveKernels._jax_bind!(ctx, :values, values).code
-    l = ReactiveKernels._jax_bind!(ctx, :lo, lo).code
-    h = ReactiveKernels._jax_bind!(ctx, :hi, hi).code
+    v = ReactiveKernelsJAX.bind!(ctx, :values, values).code
+    l = ReactiveKernelsJAX.bind!(ctx, :lo, lo).code
+    h = ReactiveKernelsJAX.bind!(ctx, :hi, hi).code
     code = "((jnp.ravel(" * l * ", order='F')[None, :] <= jnp.asarray(" * v *
         ")[:, None]) & (jnp.asarray(" * v * ")[:, None] <= jnp.ravel(" * h *
         ", order='F')[None, :]))"
-    return ReactiveKernels._PyVal(code, Matrix{Bool}, ctx.host !== nothing)
+    return ReactiveKernelsJAX.Operand(code, Matrix{Bool}, ctx.host !== nothing)
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_candidate_from_bounds), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_candidate_from_bounds), args::Vector{ReactiveKernelsJAX.Operand})
     value, lo, hi = args
-    s = ReactiveKernels._jax_bind!(ctx, :cand, value).code
-    l = ReactiveKernels._jax_bind!(ctx, :lo, lo).code
-    h = ReactiveKernels._jax_bind!(ctx, :hi, hi).code
+    s = ReactiveKernelsJAX.bind!(ctx, :cand, value).code
+    l = ReactiveKernelsJAX.bind!(ctx, :lo, lo).code
+    h = ReactiveKernelsJAX.bind!(ctx, :hi, hi).code
     code = "jnp.where((" * l * " <= " * s * ") & (" * s * " <= " * h * "), " *
         "jnp.asarray(" * s * ", dtype=jnp.int64), " * l * ")"
-    return ReactiveKernels._PyVal(code, lo.T, ctx.host !== nothing)
+    return ReactiveKernelsJAX.Operand(code, lo.T, ctx.host !== nothing)
 end
 
 # The module-level helpers below are written once, in `jnp`: for
@@ -614,29 +447,29 @@ end
 # (`_jax_helper!`) and returns the twin's name, so a helper calls another by
 # the name its own `_jax_helper!` returned. Only an array written in place and
 # a scan are spelled per target.
-_jax_integer_result(ctx, code, T) = ReactiveKernels._PyVal(code, T, ctx.host !== nothing)
+_jax_integer_result(ctx, code, T) = ReactiveKernelsJAX.Operand(code, T, ctx.host !== nothing)
 _jax_integer_call(ctx, helper, args, T) =
-    _jax_integer_result(ctx, helper * "(" * ReactiveKernels._jax_args(args) * ")", T)
-_jax_integer_logsumexp(ctx) = ReactiveKernels._jax_helper!(ctx, "_rk_logsumexp",
-    ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+    _jax_integer_result(ctx, helper * "(" * ReactiveKernelsJAX.arguments(args) * ")", T)
+_jax_integer_logsumexp(ctx) = ReactiveKernelsJAX.helper!(ctx, "_rk_logsumexp",
+    ReactiveKernelsJAX.PRELUDE["_rk_logsumexp"])
 
 # Every entry of `index` lies in `1:n`, unless the Python condition `unread`
 # says that none is read.
 function _jax_integer_index_check!(ctx, index, n; unread = nothing)
     valid = "jnp.all((jnp.asarray(" * index * ") >= 1) & (jnp.asarray(" * index * ") <= " * n * "))"
     unread === nothing || (valid = "(" * unread * " or " * valid * ")")
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
-        [ReactiveKernels._PyVal(valid, Bool),
-         ReactiveKernels._PyVal(repr("integer array index out of bounds"), BoundsError)])
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check,
+        [ReactiveKernelsJAX.Operand(valid, Bool),
+         ReactiveKernelsJAX.Operand(repr("integer array index out of bounds"), BoundsError)])
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_linear_index), args::Vector{ReactiveKernels._PyVal})
-    dims, idxs... = [ReactiveKernels._jax_bind!(ctx, :idx, a) for a in args]
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_linear_index), args::Vector{ReactiveKernelsJAX.Operand})
+    dims, idxs... = [ReactiveKernelsJAX.bind!(ctx, :idx, a) for a in args]
     for (d, a) in enumerate(idxs)
         _jax_integer_index_check!(ctx, a.code, dims.code * "[" * string(d - 1) * "]")
     end
-    helper = ReactiveKernels._jax_helper!(ctx, "_rkppl_linear_index", """
+    helper = ReactiveKernelsJAX.helper!(ctx, "_rkppl_linear_index", """
 def _rkppl_linear_index(dims, *idxs):
     idxs = [jnp.asarray(i, dtype=jnp.int64) for i in idxs]
     rank = sum(i.ndim for i in idxs)
@@ -648,11 +481,11 @@ def _rkppl_linear_index(dims, *idxs):
         before += i.ndim
     return out
 """)
-    rank = sum(a -> ReactiveKernels._jax_is_array(a.T) ? ndims(a.T) : 0, idxs; init = 0)
+    rank = sum(a -> ReactiveKernelsJAX.is_array(a.T) ? ndims(a.T) : 0, idxs; init = 0)
     return _jax_integer_call(ctx, helper, [dims; idxs], rank == 0 ? Int : Array{Int,rank})
 end
 
-_jax_integer_reduce_broadcast(ctx) = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_broadcast", """
+_jax_integer_reduce_broadcast(ctx) = ReactiveKernelsJAX.helper!(ctx, "_rkppl_reduce_broadcast", """
 def _rkppl_reduce_broadcast(cells, dims):
     cells = jnp.asarray(cells)
     dims = tuple(int(d) for d in dims)
@@ -664,23 +497,23 @@ def _rkppl_reduce_broadcast(cells, dims):
     axes = tuple(k for k, s in enumerate(shape) if s != 1 and (k >= len(dims) or dims[k] == 1))
     return jnp.ravel(jnp.sum(cells, axis=axes) if axes else cells, order="F")
 """)
-ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_reduce_broadcast), args::Vector{ReactiveKernels._PyVal}) =
+ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_reduce_broadcast), args::Vector{ReactiveKernelsJAX.Operand}) =
     _jax_integer_call(ctx, _jax_integer_reduce_broadcast(ctx), args, Vector{Float64})
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_reduce_indexed), args::Vector{ReactiveKernels._PyVal})
-    cells = ReactiveKernels._jax_bind!(ctx, :cells, args[1])
-    owner = ReactiveKernels._jax_bind!(ctx, :owner, args[2])
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_reduce_indexed), args::Vector{ReactiveKernelsJAX.Operand})
+    cells = ReactiveKernelsJAX.bind!(ctx, :cells, args[1])
+    owner = ReactiveKernelsJAX.bind!(ctx, :owner, args[2])
     n = args[3]
     # As natively, one owner is checked whatever the cells, and an array of
     # owners where a cell reads it.
     _jax_integer_index_check!(ctx, owner.code, n.code;
-        unread = ReactiveKernels._jax_is_array(owner.T) ? "jnp.size(" * cells.code * ") == 0" : nothing)
+        unread = ReactiveKernelsJAX.is_array(owner.T) ? "jnp.size(" * cells.code * ") == 0" : nothing)
     broadcast = _jax_integer_reduce_broadcast(ctx)
     add = ctx.host === nothing ? "return out.at[rows].add(values)" :
         "np.add.at(out, rows, values)\n    return out"
-    helper = ReactiveKernels._jax_helper!(ctx, "_rkppl_reduce_indexed", """
+    helper = ReactiveKernelsJAX.helper!(ctx, "_rkppl_reduce_indexed", """
 def _rkppl_reduce_indexed(cells, owner, n):
     cells = jnp.asarray(cells)
     owner = jnp.asarray(owner, dtype=jnp.int64)
@@ -696,28 +529,28 @@ end
 
 # A host plate over the candidates holds a list of rows; `vmap` has stacked
 # them, candidates first.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_score_matrix), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_score_matrix), args::Vector{ReactiveKernelsJAX.Operand})
     scores, n = args
-    s = ReactiveKernels._jax_bind!(ctx, :scores, scores).code
+    s = ReactiveKernelsJAX.bind!(ctx, :scores, scores).code
     ctx.host === nothing && return _jax_integer_result(ctx, s, Matrix{Float64})
     return _jax_integer_result(ctx, "(np.stack(" * s * ", axis=0) if len(" * s *
         ") > 0 else np.zeros((0, int(" * n.code * ")), dtype=" *
-        ReactiveKernels._jax_dtype(Float64) * "))", Matrix{Float64})
+        ReactiveKernelsJAX.dtype(Float64) * "))", Matrix{Float64})
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_pw_stack), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_pw_stack), args::Vector{ReactiveKernelsJAX.Operand})
     pw_cells, shapes = args
     E = eltype(pw_cells.T)
-    rows = ReactiveKernels._jax_bind!(ctx, :pw_cells, pw_cells).code
-    sh = ReactiveKernels._jax_bind!(ctx, :pw_shapes, shapes).code
+    rows = ReactiveKernelsJAX.bind!(ctx, :pw_cells, pw_cells).code
+    sh = ReactiveKernelsJAX.bind!(ctx, :pw_shapes, shapes).code
     fields = map(1:fieldcount(E)) do r
         at = "[" * string(r - 1) * "]"
         stacked, count = ctx.host === nothing ? (rows * at, rows * at * ".shape[0]") :
             ("np.stack([row" * at * " for row in " * rows * "], axis=0)", "len(" * rows * ")")
         "(" * stacked * " if " * count * " > 0 else jnp.zeros((0,) + tuple(int(d) for d in " *
-            sh * at * "), dtype=" * ReactiveKernels._jax_dtype(Float64) * ")),"
+            sh * at * "), dtype=" * ReactiveKernelsJAX.dtype(Float64) * ")),"
     end
     T = Tuple{(Array{Float64,ndims(fieldtype(E, r)) + 1} for r in 1:fieldcount(E))...}
     return _jax_integer_result(ctx, "(" * join(fields, " ") * ")", T)
@@ -727,17 +560,17 @@ end
 _jax_integer_masked(scores, mask) = mask.T === Nothing ? scores.code :
     "jnp.where(" * mask.code * ", " * scores.code * ", -jnp.inf)"
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_shared_logmass), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_shared_logmass), args::Vector{ReactiveKernelsJAX.Operand})
     scores, mask, _ = args
     return _jax_integer_result(ctx, _jax_integer_logsumexp(ctx) * "(" *
         _jax_integer_masked(scores, mask) * ", axis=0)[0]", Vector{Float64})
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_shared_probabilities), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_shared_probabilities), args::Vector{ReactiveKernelsJAX.Operand})
     scores, mask, mass, dims = args
-    helper = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_probabilities", """
+    helper = ReactiveKernelsJAX.helper!(ctx, "_rkppl_integer_shared_probabilities", """
 def _rkppl_integer_shared_probabilities(scores, mass, dims):
     finite = jnp.isfinite(mass)
     logs = jnp.where(finite, scores - jnp.where(finite, mass, 0.0), -jnp.inf)
@@ -766,11 +599,11 @@ def _rkppl_cell_owners(owner, cell_dims):
     shape = grid.shape + (1,) * (len(cell_dims) - grid.ndim)
     return jnp.ravel(jnp.broadcast_to(jnp.reshape(grid, shape[:len(cell_dims)]), cell_dims), order="F")
 """
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_shared_pointwise), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_shared_pointwise), args::Vector{ReactiveKernelsJAX.Operand})
     prior_scores, mask, n, pw_stack, owners = args
-    stack = ReactiveKernels._jax_bind!(ctx, :pw_stack, pw_stack)
-    owner = ReactiveKernels._jax_bind!(ctx, :owners, owners)
+    stack = ReactiveKernelsJAX.bind!(ctx, :pw_stack, pw_stack)
+    owner = ReactiveKernelsJAX.bind!(ctx, :owners, owners)
     for r in 1:fieldcount(owners.T)
         fieldtype(owners.T, r) <: Tuple && continue
         at = "[" * string(r - 1) * "]"
@@ -778,12 +611,12 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
             unread = "0 in " * stack.code * at * ".shape")
     end
     logsumexp = _jax_integer_logsumexp(ctx)
-    cell_owners = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_owners", _JAX_INTEGER_CELL_OWNERS)
+    cell_owners = ReactiveKernelsJAX.helper!(ctx, "_rkppl_cell_owners", _JAX_INTEGER_CELL_OWNERS)
     set_column, set_mass, scan = ctx.host === nothing ?
         ("scores = scores.at[:, e].set(column)", "prev = prev.at[e].set(mass)", "jax.lax.scan") :
         ("scores[:, e] = column", "prev[e] = mass",
-         ReactiveKernels._jax_helper!(ctx, "_rkppl_scan", _HOST_SCAN))
-    helper = ReactiveKernels._jax_helper!(ctx, "_rkppl_integer_shared_pointwise", """
+         ReactiveKernelsJAX.helper!(ctx, "_rkppl_scan", _HOST_SCAN))
+    helper = ReactiveKernelsJAX.helper!(ctx, "_rkppl_integer_shared_pointwise", """
 def _rkppl_integer_shared_pointwise(scores, mask, pw_stack, owners):
     v, n = scores.shape
     prev = $logsumexp(scores, axis=0)[0]
@@ -816,47 +649,47 @@ def _rkppl_integer_shared_pointwise(scores, mask, pw_stack, owners):
         mask.code * ", " * stack.code * ", " * owner.code * ")", T)
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_integer_value), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_integer_value), args::Vector{ReactiveKernelsJAX.Operand})
     values, name, dims = args
     path = if name.T === Symbol
-        (ReactiveKernels._jax_static_symbol(ctx, name),)
+        (ReactiveKernelsJAX.static_symbol(ctx, name),)
     else
         literal = Meta.parse(name.code)
         name.static && Meta.isexpr(literal, :tuple) && all(x -> x isa String, literal.args) ||
-            ReactiveKernels._jax_error("integer parameter paths must be structural names")
+            ReactiveKernelsJAX.refuse("integer parameter paths must be structural names")
         Tuple(Symbol.(literal.args))
     end
     value = values
     for key in path
         i = findfirst(==(key), fieldnames(value.T))
-        i === nothing && ReactiveKernels._jax_error("missing integer parameter field ", key)
+        i === nothing && ReactiveKernelsJAX.refuse("missing integer parameter field ", key)
         # Public Python state may use named dictionaries. Also retain RK's
         # tuple representation for a state frozen into a prepared graph.
-        positional = ReactiveKernels._jax_call(ctx, getproperty,
-            [value, ReactiveKernels._jax_literal(key)])
+        positional = ReactiveKernelsJAX.call(ctx, getproperty,
+            [value, ReactiveKernelsJAX.literal(key)])
         code = "(" * value.code * "[" * repr(String(key)) * "] if isinstance(" *
             value.code * ", dict) else " * positional.code * ")"
-        value = ReactiveKernels._jax_bind!(ctx, :integer_value,
-            ReactiveKernels._PyVal(code, fieldtype(value.T, i), value.static))
+        value = ReactiveKernelsJAX.bind!(ctx, :integer_value,
+            ReactiveKernelsJAX.Operand(code, fieldtype(value.T, i), value.static))
     end
     dtype = "jnp.asarray(" * value.code * ").dtype"
-    ReactiveKernels._jax_emit!(ctx, "if not (jnp.issubdtype(" * dtype *
+    ReactiveKernelsJAX.emit!(ctx, "if not (jnp.issubdtype(" * dtype *
         ", jnp.integer) or jnp.issubdtype(" * dtype *
         ", jnp.bool_)): raise TypeError('integer parameters require an integer dtype')")
-    if ReactiveKernels._jax_is_array(value.T) && dims.T <: Tuple && Nothing in fieldtypes(dims.T)
+    if ReactiveKernelsJAX.is_array(value.T) && dims.T <: Tuple && Nothing in fieldtypes(dims.T)
         # An extent the program does not read (`_entry_reads!`): the rank only.
-        ReactiveKernels._jax_emit!(ctx, "if jnp.ndim(" * value.code * ") != " *
+        ReactiveKernelsJAX.emit!(ctx, "if jnp.ndim(" * value.code * ") != " *
             string(fieldcount(dims.T)) *
             ": raise ValueError('integer parameter has a different rank than its declaration')")
-    elseif ReactiveKernels._jax_is_array(value.T)
-        shape = ReactiveKernels._jax_call(ctx, size, [value])
-        same = ReactiveKernels._jax_call(ctx, ==, [shape, dims])
-        message = ReactiveKernels._PyVal(repr("integer parameter has a different shape than its declaration"),
+    elseif ReactiveKernelsJAX.is_array(value.T)
+        shape = ReactiveKernelsJAX.call(ctx, size, [value])
+        same = ReactiveKernelsJAX.call(ctx, ==, [shape, dims])
+        message = ReactiveKernelsJAX.Operand(repr("integer parameter has a different shape than its declaration"),
             ArgumentError)
-        ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [same, message])
+        ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [same, message])
     else
-        ReactiveKernels._jax_emit!(ctx, "if jnp.ndim(" * value.code *
+        ReactiveKernelsJAX.emit!(ctx, "if jnp.ndim(" * value.code *
             ") != 0: raise ValueError('scalar integer parameters require a scalar')")
     end
     return value
@@ -866,7 +699,7 @@ end
 # constrained coordinates stay outside a submodel's value/density function;
 # the native graph, its layout and all ordinary queries remain transparent.
 function _jax_submodel_regions(built, plan)
-    regions = ReactiveKernels._JaxSourceRegion[]
+    regions = ReactiveKernelsJAX.SourceRegion[]
     ports = built.spec.ports
     for scope in plan.submodel_scopes
         scope.source === nothing && continue
@@ -914,7 +747,7 @@ function _jax_submodel_regions(built, plan)
         documentation = join((isempty(d.path) ? d.markdown :
             "`" * join(String.(d.path), ".") * "`: " * d.markdown for d in sm.documentation), "\n\n")
         isempty(documentation) && (documentation = "Values and density terms of `$(sm.name)`.")
-        push!(regions, ReactiveKernels._JaxSourceRegion(sm.name, unique(inputs),
+        push!(regions, ReactiveKernelsJAX.SourceRegion(sm.name, unique(inputs),
             unique(filter(n -> haskey(ports, n), outputs)), names, documentation))
     end
     regions
@@ -982,43 +815,6 @@ def parameters(prepared: dict) -> dict:
          ReactiveKernels.JAXFunction("dimension", ["prepared" => Dict], ["dimension" => Int]);
          ReactiveKernels.JAXFunction("parameters", ["prepared" => Dict], ["parameters" => Dict])],
         src.prepared)
-end
-
-# Each data-only definition the program `spec` computes that the binding does
-# not hold yet, evaluated from the binding's data as `frozen_values` evaluates
-# it; the binding then holds its value. `bind_data` leaves a definition a
-# parameter-dependent call reads to a query's preparation
-# (`_preparation_data_names`; BRM's `calibration = opaque(x_fit)` read through
-# `X_mu` by `pop_mu ~ brm_population_effects(X_mu, …)`), so without this it was
-# one of `jax_source`'s definitions after a query but not before one: a recipe
-# of it neither side translates then raised instead of becoming a
-# `prepare_data` input (snag jax-source-raise-32cad379). A definition reading
-# an input this binding leaves absent (a rebinding's frozen fit data) has no
-# value here.
-function _hold_data_definitions!(plan::StructuralPlan, spec, names; given = ())
-    plan.data_values === nothing && return nothing
-    exprs, vector_defs = _definition_exprs(plan)
-    known = _all_name_set(plan)
-    absent = _absent_definition_sources(plan, plan.columns;
-        supplied = keys(plan.frozen.values))
-    # A cut's given value (`have`) is no data, nor is what reads it.
-    given_reads = Dict{Symbol,Bool}(nm => false for nm in given)
-    pending = Symbol[nm for nm in sort!(collect(keys(exprs)))
-        if _symbol_haskey(spec.ports, nm) && !(nm in names) && !haskey(absent, nm) &&
-            !_is_bound_value_call(exprs[nm]) && !_holds_bound_value(plan, plan.columns, nm) &&
-            _reads_data_only(plan, nm, known, Set{Symbol}(), given_reads)]
-    isempty(pending) && return nothing
-    lookup = _definition_lookup(plan, plan.columns, exprs, vector_defs)
-    for nm in pending
-        try
-            lookup(nm)
-        catch e
-            e isa ContractValidationError && rethrow()
-            throw(ContractValidationError("[jax] data definition $nm failed to " *
-                "evaluate: " * sprint(showerror, e)))
-        end
-    end
-    return nothing
 end
 
 # The data-only definitions `bind_data` evaluated, as `prepare_data`
@@ -1152,28 +948,21 @@ function _jax_data_definitions(plan::StructuralPlan, names, callees)
                      missing_responses;
                      [translate(nm) for nm in order if !(nm in raw)]]
 end
-
-# A response whose type admits `missing`, as `prepare_data` reads the raw
-# value the caller passes (missing entries `None`): its presence, and its
-# values with each missing entry `filler`, as binding stores them
-# (`_prepare_missing_responses!`, which fills with `one(T)`).
-_rkppl_presence(y::AbstractArray) = Array(.!ismissing.(y))
-_rkppl_fill_missing(y::AbstractArray, filler) = map(x -> ismissing(x) ? filler : x, y)
 const _JAX_PRESENCE = "np.vectorize(lambda v: v is not None, otypes=[bool])"
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_rkppl_presence), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing && ReactiveKernels._jax_error(
-        "a response's presence mask outside `prepare_data`", ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._PyVal(_JAX_PRESENCE * "(np.asarray(" * only(args).code * ", dtype=object))",
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_rkppl_presence), args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
+        "a response's presence mask outside `prepare_data`", ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.Operand(_JAX_PRESENCE * "(np.asarray(" * only(args).code * ", dtype=object))",
                            Any, true)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_rkppl_fill_missing), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing && ReactiveKernels._jax_error(
-        "a response's stored values outside `prepare_data`", ReactiveKernels._jax_where(ctx))
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_rkppl_fill_missing), args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
+        "a response's stored values outside `prepare_data`", ReactiveKernelsJAX.location(ctx))
     y, filler = args
     raw = "np.asarray(" * y.code * ", dtype=object)"
-    ReactiveKernels._PyVal("np.where(" * _JAX_PRESENCE * "(" * raw * "), " * raw * ", " *
+    ReactiveKernelsJAX.Operand("np.where(" * _JAX_PRESENCE * "(" * raw * "), " * raw * ", " *
                            filler.code * ")", Any, true)
 end
 
@@ -1181,8 +970,8 @@ end
 # steps (`_rkppl_marginal_event_rows` and kin, marginalize.jl), as
 # `prepare_data` computes them from the raw steps: 1-based, as in Julia.
 function _jax_marginal_events(ctx, what, args)
-    ctx.host === nothing && ReactiveKernels._jax_error(
-        "a marginalized recurrence's events outside `prepare_data`", ReactiveKernels._jax_where(ctx))
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
+        "a marginalized recurrence's events outside `prepare_data`", ReactiveKernelsJAX.location(ctx))
     step, T = args
     s = "np.asarray(" * step.code * ", dtype=np.int64)"
     rank = "(np.argsort(np.argsort(" * s * ", kind=\"stable\"), kind=\"stable\") + 1)"
@@ -1195,24 +984,24 @@ function _jax_marginal_events(ctx, what, args)
         what === :event_steps ? "np.cumsum(" * event_rows * " == 0).astype(np.int64)" :
         "(np.arange(1, " * n * " + 1) + np.searchsorted(np.sort(" * s *
             "), np.arange(1, " * n * " + 1), side=\"right\")).astype(np.int64)"
-    return ReactiveKernels._PyVal(code, Vector{Int}, true)
+    return ReactiveKernelsJAX.Operand(code, Vector{Int}, true)
 end
 for (f, what) in ((:_rkppl_marginal_event_rows, :event_rows),
         (:_rkppl_marginal_event_steps, :event_steps),
         (:_rkppl_marginal_row_events, :row_events), (:_rkppl_marginal_step_ends, :step_ends))
-    @eval ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof($f), args::Vector{ReactiveKernels._PyVal}) = _jax_marginal_events(ctx, $(QuoteNode(what)), args)
+    @eval ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand}) = _jax_marginal_events(ctx, $(QuoteNode(what)), args)
 end
 
 # The positions of a merge of observed data with other values
 # (`_rkppl_merged_rows` and kin, merged_observations.jl), as `prepare_data`
 # computes them from the raw index and the parts' lengths: 1-based, as in Julia.
 function _jax_merged_positions(ctx, what, args)
-    ctx.host === nothing && ReactiveKernels._jax_error(
-        "a merge's positions outside `prepare_data`", ReactiveKernels._jax_where(ctx))
+    ctx.host === nothing && ReactiveKernelsJAX.refuse(
+        "a merge's positions outside `prepare_data`", ReactiveKernelsJAX.location(ctx))
     lengths(a) = "np.asarray([" * join(("int(" * x.code * ")" for x in a), ", ") *
         "], dtype=np.int64)"
-    what === :identity && return ReactiveKernels._PyVal(
+    what === :identity && return ReactiveKernelsJAX.Operand(
         "np.arange(1, int(np.sum(" * lengths(args) * ")) + 1, dtype=np.int64)", Vector{Int}, true)
     order, key, n = args[1], args[2], lengths(args[3:end])
     o = "(np.asarray(" * order.code * ", dtype=np.int64) - 1)"
@@ -1233,12 +1022,12 @@ function _jax_merged_positions(ctx, what, args)
                 "[None, :], axis=1)).astype(np.int64)"
         end
     end
-    return ReactiveKernels._PyVal(code, Vector{Int}, true)
+    return ReactiveKernelsJAX.Operand(code, Vector{Int}, true)
 end
 for (f, what) in ((:_rkppl_merged_identity, :identity), (:_rkppl_merged_rows, :rows),
         (:_rkppl_merged_rest_rows, :rest_rows), (:_rkppl_merged_rest_parts, :rest_parts))
-    @eval ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof($f), args::Vector{ReactiveKernels._PyVal}) =
+    @eval ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand}) =
             _jax_merged_positions(ctx, $(QuoteNode(what)), args)
 end
 
@@ -1249,66 +1038,66 @@ end
 # is its log density, `f(y[g], args...)`, translated where it is read.
 struct _JaxLogDensity
     f::Any
-    args::Vector{ReactiveKernels._PyVal}
+    args::Vector{ReactiveKernelsJAX.Operand}
 end
-ReactiveKernels._jax_call_positional(ctx::ReactiveKernels._JaxContext, ::Type{LogDensity},
-        args::Vector{ReactiveKernels._PyVal}) =
-    ReactiveKernels._PyVal("None", _JaxLogDensity(ReactiveKernels._jax_function_of(args[1]),
+ReactiveKernelsJAX.translate_positional(ctx::ReactiveKernelsJAX.Context, ::Type{LogDensity},
+        args::Vector{ReactiveKernelsJAX.Operand}) =
+    ReactiveKernelsJAX.Operand("None", _JaxLogDensity(ReactiveKernelsJAX.function_of(args[1]),
                                                   args[2:end]), true)
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(sampling_logdensity), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(sampling_logdensity), args::Vector{ReactiveKernelsJAX.Operand})
     d = args[1].T
     d isa _JaxLogDensity && length(args) == 2 ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, sampling_logdensity, args)
-    ReactiveKernels._jax_call(ctx, d.f, ReactiveKernels._PyVal[args[2]; d.args])
+        return ReactiveKernelsJAX.source_call(ctx, sampling_logdensity, args)
+    ReactiveKernelsJAX.call(ctx, d.f, ReactiveKernelsJAX.Operand[args[2]; d.args])
 end
 
 # A preconstructed observation carries the same law marker as a cell law.
 # Its Julia wrapper only reverses the arguments; that marker is not a Julia
 # type that the ordinary lowered-code fallback can infer through.
-ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_preconstructed_logdensity), args::Vector{ReactiveKernels._PyVal}) =
-    ReactiveKernels._jax_call(ctx, sampling_logdensity, reverse(args))
+ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_preconstructed_logdensity), args::Vector{ReactiveKernelsJAX.Operand}) =
+    ReactiveKernelsJAX.call(ctx, sampling_logdensity, reverse(args))
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_observation), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error(
-        "`_ppl_mvnormal_observation` in host code", ReactiveKernels._jax_where(ctx))
-    length(args) == 2 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_observation, args)
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_observation), args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse(
+        "`_ppl_mvnormal_observation` in host code", ReactiveKernelsJAX.location(ctx))
+    length(args) == 2 && all(a -> ReactiveKernelsJAX.is_array(a.T), args) ||
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_observation, args)
     mu, S = args
-    k = ReactiveKernels._jax_call(ctx, length, [mu])
-    F = ReactiveKernels._jax_call(ctx, _covariance_cholesky, [S, k])
-    ReactiveKernels._PyVal("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
+    k = ReactiveKernelsJAX.call(ctx, length, [mu])
+    F = ReactiveKernelsJAX.call(ctx, _covariance_cholesky, [S, k])
+    ReactiveKernelsJAX.Operand("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_cholesky_observation), args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error(
-        "`_ppl_mvnormal_cholesky_observation` in host code", ReactiveKernels._jax_where(ctx))
-    length(args) == 2 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_observation, args)
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_cholesky_observation), args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse(
+        "`_ppl_mvnormal_cholesky_observation` in host code", ReactiveKernelsJAX.location(ctx))
+    length(args) == 2 && all(a -> ReactiveKernelsJAX.is_array(a.T), args) ||
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_cholesky_observation, args)
     mu, F = args
-    k = ReactiveKernels._jax_call(ctx, length, [mu])
-    ReactiveKernels._jax_call(ctx, _cholesky_factor_logdet, [F, k])
-    ReactiveKernels._PyVal("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
+    k = ReactiveKernelsJAX.call(ctx, length, [mu])
+    ReactiveKernelsJAX.call(ctx, _cholesky_factor_logdet, [F, k])
+    ReactiveKernelsJAX.Operand("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_broadcast_shape_and_width),
                  typeof(_ppl_shared_shape_and_width),
                  typeof(_ppl_broadcast_present_info),
                  typeof(_ppl_prepare_mvnormal_broadcast_cov),
                  typeof(_ppl_prepare_mvnormal_cholesky_broadcast_cov)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error(
-        "`", nameof(f), "` in host code", ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._PyVal("None", Nothing, true)
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse(
+        "`", nameof(f), "` in host code", ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.Operand("None", Nothing, true)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_prepare_mvnormal_shared),
                  typeof(_ppl_prepare_mvnormal_cholesky_shared)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error(
-        "`", nameof(f), "` in host code", ReactiveKernels._jax_where(ctx))
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse(
+        "`", nameof(f), "` in host code", ReactiveKernelsJAX.location(ctx))
     args[3]
 end
 
@@ -1351,52 +1140,52 @@ def _rkppl_mvnormal_logpdf(x, mu, S, n, factor, shape=None):
 # A matrix that does not factor fails the check as the native law throws:
 # a `FactorizationFailure`, which a density function `jax_source` emits as
 # rejecting answers with `-inf` (`FactorizationFailure`, `mv_slices.jl`).
-function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, what)
+function _jax_mvnormal(ctx::ReactiveKernelsJAX.Context, args, factor::Bool, what)
     if length(args) == 4 && args[4].T === Nothing
         args = args[1:3]
     end
-    length(args) == 3 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
+    length(args) == 3 && all(a -> ReactiveKernelsJAX.is_array(a.T), args) ||
         return nothing
     x, mu, S = args
-    ctx.host === nothing || ReactiveKernels._jax_error("`", what, "` in host code",
-                                                        ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
+    ctx.host === nothing || ReactiveKernelsJAX.refuse("`", what, "` in host code",
+                                                        ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
     shape = ""
-    if ReactiveKernels._jax_packed_matrix(S)
+    if ReactiveKernelsJAX.is_packed_matrix(S)
         # Its sizes are checked here, as `_check_observed_mvnormal` checks them
         # natively; the helper reads its entries.
-        k = ReactiveKernels._py_atom(ReactiveKernels._jax_call(ctx, length, [x]).code)
-        rows, cols = ReactiveKernels._jax_length_pair(S.extent)
-        ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
-            [ReactiveKernels._PyVal("((" * rows * " == " * k * ") & (" * cols * " == " * k * "))", Bool),
-             ReactiveKernels._PyVal(repr("DimensionMismatch: " * what *
+        k = ReactiveKernelsJAX.atom(ReactiveKernelsJAX.call(ctx, length, [x]).code)
+        rows, cols = ReactiveKernelsJAX.length_pair(S.extent)
+        ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check,
+            [ReactiveKernelsJAX.Operand("((" * rows * " == " * k * ") & (" * cols * " == " * k * "))", Bool),
+             ReactiveKernelsJAX.Operand(repr("DimensionMismatch: " * what *
                                          " observes a vector whose length differs from " *
                                          "the sizes of its " * (factor ? "factor" : "covariance")),
                                     DimensionMismatch)])
-        shape = ", " * ReactiveKernels._py_atom(S.extent)
-        S = ReactiveKernels._PyVal(ReactiveKernels._jax_row_array(ctx, ReactiveKernels._jax_packed_vector(S)).code, S.T)
+        shape = ", " * ReactiveKernelsJAX.atom(S.extent)
+        S = ReactiveKernelsJAX.Operand(ReactiveKernelsJAX.row_array(ctx, ReactiveKernelsJAX.packed_vector(S)).code, S.T)
     end
     n = something(findfirst(!isempty, (x.extent, mu.extent, S.extent)), 0)
     count = n == 0 ? "None" : (x.extent, mu.extent, S.extent)[n]
-    pair = ReactiveKernels._jax_bind!(ctx, :mvnormal, ReactiveKernels._PyVal(
+    pair = ReactiveKernelsJAX.bind!(ctx, :mvnormal, ReactiveKernelsJAX.Operand(
         "_rkppl_mvnormal_logpdf(" * x.code * ", " * mu.code * ", " * S.code * ", " * count *
         ", " * (factor ? "True" : "False") * shape * ")", Tuple{Float64,Bool}))
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
-        [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
-         ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check,
+        [ReactiveKernelsJAX.Operand(pair.code * "[1]", Bool),
+         ReactiveKernelsJAX.Operand(repr(what * ": the " * (factor ? "factor" : "covariance") *
                                      " is not positive definite"), FactorizationFailure)])
-    ReactiveKernels._PyVal(pair.code * "[0]", Float64)
+    ReactiveKernelsJAX.Operand(pair.code * "[0]", Float64)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_logdensity), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_logdensity), args::Vector{ReactiveKernelsJAX.Operand})
     v = _jax_mvnormal(ctx, args, false, "MvNormal")
-    v === nothing ? ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_logdensity, args) : v
+    v === nothing ? ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_logdensity, args) : v
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_cholesky_logdensity), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_cholesky_logdensity), args::Vector{ReactiveKernelsJAX.Operand})
     v = _jax_mvnormal(ctx, args, true, "MvNormalCholesky")
     v === nothing ?
-        ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_logdensity, args) : v
+        ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_cholesky_logdensity, args) : v
 end
 
 const _JAX_MVNORMAL_BROADCAST_SUM = """
@@ -1433,40 +1222,40 @@ def _rkppl_mvnormal_broadcast_sum(obs, mu, cov, present, lengths, factor):
         oks = jnp.where(pres_b, oks, True)
     return jnp.sum(vals), jnp.all(oks)
 """
-function _jax_mvnormal_broadcast_sum(ctx::ReactiveKernels._JaxContext, args, factor::Bool, what)
+function _jax_mvnormal_broadcast_sum(ctx::ReactiveKernelsJAX.Context, args, factor::Bool, what)
     length(args) in (4, 5) || return nothing
     obs, mu, cov = args[1], args[2], args[3]
     pres = length(args) == 5 ? args[5] : nothing
-    all(a -> ReactiveKernels._jax_is_array(ReactiveKernels._jax_unref(a.T)),
+    all(a -> ReactiveKernelsJAX.is_array(ReactiveKernelsJAX.unwrapped_type(a.T)),
         pres === nothing ? (obs, mu, cov) : (obs, mu, cov, pres)) || return nothing
     pres === nothing || isempty(pres.extent) || return nothing
-    ctx.host === nothing || ReactiveKernels._jax_error("`", what, "` in host code",
-                                                        ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
-    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_broadcast_sum", _JAX_MVNORMAL_BROADCAST_SUM)
+    ctx.host === nothing || ReactiveKernelsJAX.refuse("`", what, "` in host code",
+                                                        ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
+    ReactiveKernelsJAX.helper!(ctx, "_rkppl_mvnormal_broadcast_sum", _JAX_MVNORMAL_BROADCAST_SUM)
     pres_code = pres === nothing ? "None" : pres.code
     n_idx = something(findfirst(!isempty, (obs.extent, mu.extent, cov.extent)), 0)
     len_code = n_idx == 0 ? "None" : (obs.extent, mu.extent, cov.extent)[n_idx]
-    pair = ReactiveKernels._jax_bind!(ctx, :mvnormal_sum, ReactiveKernels._PyVal(
+    pair = ReactiveKernelsJAX.bind!(ctx, :mvnormal_sum, ReactiveKernelsJAX.Operand(
         "_rkppl_mvnormal_broadcast_sum(" * obs.code * ", " * mu.code * ", " * cov.code *
         ", " * pres_code * ", " * len_code * ", " * (factor ? "True" : "False") * ")",
         Tuple{Float64,Bool}))
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
-        [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
-         ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check,
+        [ReactiveKernelsJAX.Operand(pair.code * "[1]", Bool),
+         ReactiveKernelsJAX.Operand(repr(what * ": the " * (factor ? "factor" : "covariance") *
                                      " is not positive definite"), FactorizationFailure)])
-    ReactiveKernels._PyVal(pair.code * "[0]", Float64)
+    ReactiveKernelsJAX.Operand(pair.code * "[0]", Float64)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_broadcast_sum), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_broadcast_sum), args::Vector{ReactiveKernelsJAX.Operand})
     v = _jax_mvnormal_broadcast_sum(ctx, args, false, "MvNormal")
-    v === nothing ? ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_broadcast_sum, args) : v
+    v === nothing ? ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_broadcast_sum, args) : v
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_mvnormal_cholesky_broadcast_sum), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_mvnormal_cholesky_broadcast_sum), args::Vector{ReactiveKernelsJAX.Operand})
     v = _jax_mvnormal_broadcast_sum(ctx, args, true, "MvNormalCholesky")
     v === nothing ?
-        ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_broadcast_sum, args) : v
+        ReactiveKernelsJAX.source_call(ctx, _ppl_mvnormal_cholesky_broadcast_sum, args) : v
 end
 
 const _JAX_MVN_CHOLESKY_INV = """
@@ -1482,13 +1271,13 @@ def _rkppl_mvn_matrix_pointwise(Y, M, G, logdet):
     Z = (Y - M) @ G.T
     return (-0.5 * Y.shape[1] * jnp.log(2.0 * jnp.pi) - logdet) - 0.5 * jnp.sum(Z * Z, axis=1)
 """
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_mvn_cholesky_inv_row),typeof(_ppl_mvn_cholesky_inv_col),
                  typeof(_ppl_mvn_cholesky_inv_scalar),typeof(_ppl_mvn_cholesky_inv_unit)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
-                                                        ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_cholesky_inv", _JAX_MVN_CHOLESKY_INV)
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse("`", nameof(f), "` in host code",
+                                                        ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.helper!(ctx, "_rkppl_mvn_cholesky_inv", _JAX_MVN_CHOLESKY_INV)
     L_code = if f === _ppl_mvn_cholesky_inv_unit
         "jnp.asarray(" * args[1].code * ")"
     elseif f === _ppl_mvn_cholesky_inv_scalar
@@ -1498,47 +1287,47 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     else
         "jnp.asarray(" * args[1].code * ")[:, None] * jnp.asarray(" * args[2].code * ")"
     end
-    return ReactiveKernels._PyVal("_rkppl_mvn_cholesky_inv(" * L_code * ")", Matrix{Float64})
+    return ReactiveKernelsJAX.Operand("_rkppl_mvn_cholesky_inv(" * L_code * ")", Matrix{Float64})
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_mvn_cholesky_logdet_vec),typeof(_ppl_mvn_cholesky_logdet_scalar),
                  typeof(_ppl_mvn_cholesky_logdet_unit)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
-                                                        ReactiveKernels._jax_where(ctx))
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse("`", nameof(f), "` in host code",
+                                                        ReactiveKernelsJAX.location(ctx))
     code = if f === _ppl_mvn_cholesky_logdet_unit
         "jnp.sum(jnp.log(jnp.diag(jnp.asarray(" * args[1].code * "))))"
     else
         "jnp.sum(jnp.log(jnp.asarray(" * args[1].code * ") * jnp.diag(jnp.asarray(" * args[2].code * "))))"
     end
-    return ReactiveKernels._PyVal(code, Float64)
+    return ReactiveKernelsJAX.Operand(code, Float64)
 end
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_mvn_matrix_pointwise),typeof(_ppl_mvn_matrix_sum)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
-                                                        ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_matrix_pointwise", _JAX_MVN_MATRIX_POINTWISE)
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse("`", nameof(f), "` in host code",
+                                                        ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.helper!(ctx, "_rkppl_mvn_matrix_pointwise", _JAX_MVN_MATRIX_POINTWISE)
     pw = "_rkppl_mvn_matrix_pointwise(" * args[1].code * ", " * args[2].code * ", " *
          args[3].code * ", " * args[4].code * ")"
     return f === _ppl_mvn_matrix_sum ?
-        ReactiveKernels._PyVal("jnp.sum(" * pw * ")", Float64) :
-        ReactiveKernels._PyVal(pw, Vector{Float64})
+        ReactiveKernelsJAX.Operand("jnp.sum(" * pw * ")", Float64) :
+        ReactiveKernelsJAX.Operand(pw, Vector{Float64})
 end
 
-ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         ::Union{typeof(_bound_value),typeof(_bound_array_value)},
-        args::Vector{ReactiveKernels._PyVal}) = only(args)
+        args::Vector{ReactiveKernelsJAX.Operand}) = only(args)
 
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`). The emitter reads
 # the value's type, so an array is refused here, by the message lowering wrote
 # for the statement.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_one_distribution_argument), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_one_distribution_argument), args::Vector{ReactiveKernelsJAX.Operand})
     value = first(args)
     value.T isa Type && value.T <: Number && return value
-    refusal = length(args) == 2 ? ReactiveKernels._jax_symbols(args[2]) : nothing
+    refusal = length(args) == 2 ? ReactiveKernelsJAX.known_symbols(args[2]) : nothing
     refusal !== nothing && refusal.value isa Symbol && throw(ContractValidationError(
         string(refusal.value, " (it is a `", value.T, "`)")))
     throw(ContractValidationError(
@@ -1547,8 +1336,8 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         "Broadcast the constructor (`D.(args...)`) to read it per element"))
 end
 
-ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_logistic)) = "jax.nn.sigmoid"
-ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "jsp.ndtr"
+ReactiveKernelsJAX.elementwise(::typeof(PPLGeneratedModels._ppl_logistic)) = "jax.nn.sigmoid"
+ReactiveKernelsJAX.elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "jsp.ndtr"
 
 # Row remainders are sums of log(sech(u)). Exponentiate only when building
 # factor entries, keeping the prior and Jacobian in log space even when a
@@ -1556,9 +1345,9 @@ ReactiveKernels._jax_elementwise(::typeof(PPLGeneratedModels._ppl_normcdf)) = "j
 # coordinates come from the shape; one cumulative sum handles every row.
 function _jax_lkj_rows(ctx)
     RK = ReactiveKernels
-    logcosh = RK._jax_helper!(ctx, "_rk_logcosh", RK._JAX_PRELUDE["_rk_logcosh"])
+    logcosh = ReactiveKernelsJAX.helper!(ctx, "_rk_logcosh", ReactiveKernelsJAX.PRELUDE["_rk_logcosh"])
     scatter = ctx.host === nothing ? "grid = grid.at[row, col].set(u)" : "grid[row, col] = u"
-    RK._jax_helper!(ctx, "_ppl_lkj_rows", """
+    ReactiveKernelsJAX.helper!(ctx, "_ppl_lkj_rows", """
 def _ppl_lkj_rows(u, K):
     row, col = np.tril_indices(K, -1)
     grid = jnp.zeros((K, K - 1), dtype=u.dtype)
@@ -1572,30 +1361,30 @@ end
 # A compact vector determines the matrix shape even when the caller passes
 # K as a traced integer. Check the caller's K through RK so conditional calls
 # keep their guards. Unlike a model, this call needs both row results at once.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::typeof(lkj_chol_constrain), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        f::typeof(lkj_chol_constrain), args::Vector{ReactiveKernelsJAX.Operand})
     RK = ReactiveKernels
     length(args) == 2 && isempty(args[1].extent) &&
         args[1].T isa Type && args[1].T <: AbstractVector{<:Real} && args[2].T === Int ||
-        return RK._jax_traceable_or_lowered(ctx, f, args)
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
     u, K = args
-    u = RK._jax_bind!(ctx, :partials, u)
-    n = RK._jax_call(ctx, length, [u])
-    dim = RK._jax_helper!(ctx, "_ppl_lkj_dim", """
+    u = ReactiveKernelsJAX.bind!(ctx, :partials, u)
+    n = ReactiveKernelsJAX.call(ctx, length, [u])
+    dim = ReactiveKernelsJAX.helper!(ctx, "_ppl_lkj_dim", """
 def _ppl_lkj_dim(n):
     from math import isqrt
     return (1 + isqrt(1 + 8 * n)) // 2
 """)
-    width = RK._jax_bind!(ctx, :width, RK._PyVal(dim * "(" * n.code * ")", Int, true))
+    width = ReactiveKernelsJAX.bind!(ctx, :width, ReactiveKernelsJAX.Operand(dim * "(" * n.code * ")", Int, true))
     k = width.code
-    valid = RK._PyVal("((" * k * " == " * RK._py_atom(K.code) * ") & (" *
+    valid = ReactiveKernelsJAX.Operand("((" * k * " == " * ReactiveKernelsJAX.atom(K.code) * ") & (" *
         k * " * (" * k * " - 1) // 2 == " * n.code * "))", Bool, K.static)
-    msg = RK._PyVal(repr("LKJ margin count must be positive and match the packed length"),
+    msg = ReactiveKernelsJAX.Operand(repr("LKJ margin count must be positive and match the packed length"),
                     ContractValidationError)
-    RK._jax_call(ctx, RK._runtime_check, [valid, msg])
+    ReactiveKernelsJAX.call(ctx, RK._runtime_check, [valid, msg])
     rows = _jax_lkj_rows(ctx)
-    dtype = RK._jax_dtype(Float64)
-    factor = RK._jax_helper!(ctx, "_ppl_lkj_chol_constrain", """
+    dtype = ReactiveKernelsJAX.dtype(Float64)
+    factor = ReactiveKernelsJAX.helper!(ctx, "_ppl_lkj_chol_constrain", """
 def _ppl_lkj_chol_constrain(u, K):
     # An untaken branch may be traced with a non-triangular input. Only
     # scatter complete rows. The length check guards every active call.
@@ -1603,63 +1392,63 @@ def _ppl_lkj_chol_constrain(u, K):
     diagonal, lower = $rows(u, K)
     return lower + jnp.diag(jnp.exp(diagonal))
 """)
-    RK._PyVal(factor * "(" * u.code * ", " * k * ")", Matrix{Float64})
+    ReactiveKernelsJAX.Operand(factor * "(" * u.code * ", " * k * ")", Matrix{Float64})
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_lkj_lower),typeof(_ppl_lkj_upper),typeof(_ppl_lkj_logdiagonal)},
-        args::Vector{ReactiveKernels._PyVal})
+        args::Vector{ReactiveKernelsJAX.Operand})
     K = args[end - 1]
     (ctx.host !== nothing || !K.static) &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
     rows = _jax_lkj_rows(ctx)
     if f === _ppl_lkj_logdiagonal
         expr = rows * "(" * args[1].code * ", " * K.code * ")[0]"
-        return ReactiveKernels._PyVal(expr, Vector{Float64})
+        return ReactiveKernelsJAX.Operand(expr, Vector{Float64})
     end
     name = string(nameof(f))
     body = "def " * name * "(z, diagonal, K, P):\n" *
            "    lower = " * rows * "(z, K)[1] + jnp.diag(jnp.exp(jnp.asarray(diagonal)).at[0].set(1.0))\n" *
            "    return " * (f === _ppl_lkj_upper ? "lower.T" : "lower")
-    helper = ReactiveKernels._jax_helper!(ctx, name, body)
-    ReactiveKernels._PyVal(helper * "(" * ReactiveKernels._jax_args(args) * ")", Matrix{Float64})
+    helper = ReactiveKernelsJAX.helper!(ctx, name, body)
+    ReactiveKernelsJAX.Operand(helper * "(" * ReactiveKernelsJAX.arguments(args) * ")", Matrix{Float64})
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::typeof(_ppl_lkj_weights), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        f::typeof(_ppl_lkj_weights), args::Vector{ReactiveKernelsJAX.Operand})
     (ctx.host !== nothing || !all(a -> a.static, args)) &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
     # A submodel can build the weights inside log_density. Both dimensions
     # are available to Python here, so run the authored recipe on the host
     # while tracing instead of recording its triangular loops on the device.
-    names, body, mod, inputs = ReactiveKernels._jax_traceable_body(ctx, f, args)
-    weights = ReactiveKernels._host_function_call(ctx, f, names, body, mod, args, inputs)
-    ReactiveKernels._PyVal("jnp.asarray(" * weights.code * ")", weights.T)
+    names, body, mod, inputs = ReactiveKernelsJAX.source_body(ctx, f, args)
+    weights = ReactiveKernelsJAX.host_call(ctx, f, names, body, mod, args, inputs)
+    ReactiveKernelsJAX.Operand("jnp.asarray(" * weights.code * ")", weights.T)
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::typeof(_ppl_lkj_logjac), args::Vector{ReactiveKernels._PyVal})
-    ctx.host !== nothing && return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
-    u, weights = (ReactiveKernels._py_atom(v.code) for v in args)
-    lc = ReactiveKernels._jax_helper!(ctx, "_rk_logcosh", ReactiveKernels._JAX_PRELUDE["_rk_logcosh"])
-    ReactiveKernels._PyVal("jnp.sum(-2 * " * weights * " * " * lc * "(" * u * "))", Float64)
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        f::typeof(_ppl_lkj_logjac), args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host !== nothing && return ReactiveKernelsJAX.source_call(ctx, f, args)
+    u, weights = (ReactiveKernelsJAX.atom(v.code) for v in args)
+    lc = ReactiveKernelsJAX.helper!(ctx, "_rk_logcosh", ReactiveKernelsJAX.PRELUDE["_rk_logcosh"])
+    ReactiveKernelsJAX.Operand("jnp.sum(-2 * " * weights * " * " * lc * "(" * u * "))", Float64)
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        f::typeof(_ppl_lkj_logdiagonal_logprior), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        f::typeof(_ppl_lkj_logdiagonal_logprior), args::Vector{ReactiveKernelsJAX.Operand})
     diagonal, K, eta = args
     (ctx.host !== nothing || !K.static) &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
     terms = "(" * K.code * " - jnp.arange(2, " * K.code * " + 1) + 2 * " *
-            ReactiveKernels._py_atom(eta.code) * " - 2) * " *
-            ReactiveKernels._py_atom(diagonal.code) * "[1:" * K.code * "]"
-    ReactiveKernels._PyVal("jnp.sum(" * terms * ")", Float64)
+            ReactiveKernelsJAX.atom(eta.code) * " - 2) * " *
+            ReactiveKernelsJAX.atom(diagonal.code) * "[1:" * K.code * "]"
+    ReactiveKernelsJAX.Operand("jnp.sum(" * terms * ")", Float64)
 end
 
-ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_range_values), args::Vector{ReactiveKernels._PyVal}) =
-    ReactiveKernels._jax_is_array(args[1].T) ?
-    ReactiveKernels._jax_index_values(ctx, args[1], args[2:end]) : args[1]
+ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_range_values), args::Vector{ReactiveKernelsJAX.Operand}) =
+    ReactiveKernelsJAX.is_array(args[1].T) ?
+    ReactiveKernelsJAX.index_values(ctx, args[1], args[2:end]) : args[1]
 
 # The labels of a level axis (`_ppl_levels`, `_ppl_unique`, `_ppl_values`;
 # `preprocessing.jl`), as host NumPy over a plain column: a `jax_source`
@@ -1681,71 +1470,71 @@ def _rk_unique(x):
 """
 for (f, helper, code) in ((_ppl_levels, "_rk_levels", _JAX_LEVELS),
                           (_ppl_unique, "_rk_unique", _JAX_UNIQUE))
-    @eval function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-            ::typeof($f), args::Vector{ReactiveKernels._PyVal})
-        name = ReactiveKernels._jax_helper!(ctx, $helper, $code)
-        ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+    @eval function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+            ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand})
+        name = ReactiveKernelsJAX.helper!(ctx, $helper, $code)
+        ReactiveKernelsJAX.Operand(name * "(" * ReactiveKernelsJAX.arguments(args) * ")",
                                only(args).T, only(args).static)
     end
 end
-ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_values), args::Vector{ReactiveKernels._PyVal}) =
-    ReactiveKernels._PyVal("np.array(" * only(args).code * ")", only(args).T,
+ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_values), args::Vector{ReactiveKernelsJAX.Operand}) =
+    ReactiveKernelsJAX.Operand("np.array(" * only(args).code * ")", only(args).T,
                            only(args).static)
 
 # `_ppl_rows(x, n)`: a number filled over `n` rows, or a vector broadcast
 # against them, as Julia's `ones(n) .* x` (a vector of the rows' length is
 # itself; a mismatched one fails the broadcast while JAX traces).
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_rows), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_rows), args::Vector{ReactiveKernelsJAX.Operand})
     x, n = args
     # The module's float type (`float_type`): float64 unless it is float32.
-    dtype = ReactiveKernels._jax_dtype(Float64)
-    ones = ReactiveKernels._jax_float_type() === Float64 ? "" : ", dtype=" * dtype
-    code = ReactiveKernels._jax_is_array(x.T) ?
-        "jnp.ones(" * n.code * ones * ") * " * ReactiveKernels._py_atom(x.code) :
+    dtype = ReactiveKernelsJAX.dtype(Float64)
+    ones = ReactiveKernelsJAX.float_type() === Float64 ? "" : ", dtype=" * dtype
+    code = ReactiveKernelsJAX.is_array(x.T) ?
+        "jnp.ones(" * n.code * ones * ") * " * ReactiveKernelsJAX.atom(x.code) :
         "jnp.full((" * n.code * ",), " * x.code * ", dtype=" * dtype * ")"
-    ReactiveKernels._PyVal(code, Vector{Float64}, false, x.extent)
+    ReactiveKernelsJAX.Operand(code, Vector{Float64}, false, x.extent)
 end
 
 # A cell scan's step count (`_ppl_cell_scan_nsteps`): the steps after its `m`
 # seeds, none when the bound is below them. Its bound is an integer by type.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_scan_nsteps), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_scan_nsteps), args::Vector{ReactiveKernelsJAX.Operand})
     T, m = args
-    T.T isa Type && T.T <: Integer || ReactiveKernels._jax_error(
+    T.T isa Type && T.T <: Integer || ReactiveKernelsJAX.refuse(
         "a cell scan's upper bound of type `", T.T, "` has no JAX translation",
-        ReactiveKernels._jax_where(ctx))
-    steps = ReactiveKernels._py_infix("-", [T.code, m.code])
-    ReactiveKernels._PyVal((ctx.host === nothing ? "jnp.maximum(" : "max(") * steps * ", 0)",
+        ReactiveKernelsJAX.location(ctx))
+    steps = ReactiveKernelsJAX.infix("-", [T.code, m.code])
+    ReactiveKernelsJAX.Operand((ctx.host === nothing ? "jnp.maximum(" : "max(") * steps * ", 0)",
                            Int, T.static && m.static)
 end
 
 # A cell's position in the plate's domain (`_ppl_cell_scan_position`): in a
 # unit range, the index's offset from its first entry, plus one.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_scan_position), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_scan_position), args::Vector{ReactiveKernelsJAX.Operand})
     r, i = args
-    r.T isa Type && r.T <: AbstractUnitRange || ReactiveKernels._jax_error(
+    r.T isa Type && r.T <: AbstractUnitRange || ReactiveKernelsJAX.refuse(
         "a cell position in a domain of type `", r.T, "` has no JAX translation",
-        ReactiveKernels._jax_where(ctx))
-    first_entry = ReactiveKernels._py_atom(r.code) * "[0]"
-    ReactiveKernels._PyVal(ReactiveKernels._py_infix("+",
-        [ReactiveKernels._py_infix("-", [i.code, first_entry]), "1"]), Int, false)
+        ReactiveKernelsJAX.location(ctx))
+    first_entry = ReactiveKernelsJAX.atom(r.code) * "[0]"
+    ReactiveKernelsJAX.Operand(ReactiveKernelsJAX.infix("+",
+        [ReactiveKernelsJAX.infix("-", [i.code, first_entry]), "1"]), Int, false)
 end
 
 # The bound of a cell's observed `@scan`: the cell's series must hold one
 # entry per scan index, checked when the module runs (a `DimensionMismatch`
 # natively, a raising runtime check here); the bound itself is `hi`.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_observed_scan_cell_bound), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_observed_scan_cell_bound), args::Vector{ReactiveKernelsJAX.Operand})
     name, _, value, hi = args
     value.T isa Type && value.T <: _Absent && return hi
-    n = ReactiveKernels._jax_call(ctx, length, [value])
-    same = ReactiveKernels._jax_call(ctx, ==, [n, hi])
-    message = ReactiveKernels._PyVal(repr("observed `@scan` array " * strip(name.code, ['"', '\'']) *
+    n = ReactiveKernelsJAX.call(ctx, length, [value])
+    same = ReactiveKernelsJAX.call(ctx, ==, [n, hi])
+    message = ReactiveKernelsJAX.Operand(repr("observed `@scan` array " * strip(name.code, ['"', '\'']) *
         " has a different number of entries than the scan writes"), DimensionMismatch)
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [same, message])
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [same, message])
     hi
 end
 
@@ -1754,18 +1543,18 @@ end
 # density: the closure's body in line, the stated scalar density an undotted
 # statement translates to. An entry holding one value per margin has no JAX
 # translation yet.
-function ReactiveKernels._jax_lambda_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_lambda_call(ctx::ReactiveKernelsJAX.Context,
         ::typeof(_observed_scan_margins), positional)
     length(positional) >= 3 && Meta.isexpr(positional[1], :->) || return nothing
     lambda, what = positional[1], positional[2]
     params = lambda.args[1]
     names = Symbol[p for p in (Meta.isexpr(params, :tuple) ? params.args : Any[params])]
-    values = ReactiveKernels._PyVal[ReactiveKernels._jax_expr(ctx, _observed_scan_margin_operand(a))
+    values = ReactiveKernelsJAX.Operand[ReactiveKernelsJAX.expression(ctx, _observed_scan_margin_operand(a))
         for a in positional[3:end]]
-    all(v -> v.T isa Type && v.T <: Real, values) || ReactiveKernels._jax_error(
+    all(v -> v.T isa Type && v.T <: Real, values) || ReactiveKernelsJAX.refuse(
         "@scan: ", what isa QuoteNode ? what.value : what, " observes an entry holding ",
-        "one value per margin, which has no JAX translation yet", ReactiveKernels._jax_where(ctx))
-    return ReactiveKernels._jax_inline_lambda(ctx, names, lambda.args[2], values)
+        "one value per margin, which has no JAX translation yet", ReactiveKernelsJAX.location(ctx))
+    return ReactiveKernelsJAX.inline_lambda(ctx, names, lambda.args[2], values)
 end
 # A shared law's argument is `Ref(a)` for the broadcast: `a` itself here.
 _observed_scan_margin_operand(a) =
@@ -1775,41 +1564,41 @@ _observed_scan_margin_operand(a) =
 # it entry by entry, so its value passes through. With the scan's length, the
 # array holds one entry per scan index, or one entry (an absent array's
 # stand-in), checked when the module runs as the native check does.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_observed_scan_values), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_observed_scan_values), args::Vector{ReactiveKernelsJAX.Operand})
     name, value, len = args
     value.T isa Type && value.T <: _Absent && return value
-    n = ReactiveKernels._jax_call(ctx, length, [value])
-    one = ReactiveKernels._PyVal("1", Int, true)
-    held = ReactiveKernels._jax_call(ctx, |, [ReactiveKernels._jax_call(ctx, ==, [n, len]),
-        ReactiveKernels._jax_call(ctx, ==, [n, one])])
-    message = ReactiveKernels._PyVal(repr("observed `@scan` array " * strip(name.code, ['"', '\'']) *
+    n = ReactiveKernelsJAX.call(ctx, length, [value])
+    one = ReactiveKernelsJAX.Operand("1", Int, true)
+    held = ReactiveKernelsJAX.call(ctx, |, [ReactiveKernelsJAX.call(ctx, ==, [n, len]),
+        ReactiveKernelsJAX.call(ctx, ==, [n, one])])
+    message = ReactiveKernelsJAX.Operand(repr("observed `@scan` array " * strip(name.code, ['"', '\'']) *
         " has a different number of entries than the scan writes"), DimensionMismatch)
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [held, message])
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [held, message])
     value
 end
 
 # The program's check of its packed point (`_ppl_check_packed`): the
 # `unconstrained` input holds the binding's packed total, checked when the
 # module runs.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_check_packed), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_check_packed), args::Vector{ReactiveKernelsJAX.Operand})
     point, total = args
-    n = ReactiveKernels._jax_call(ctx, length, [point])
-    same = ReactiveKernels._jax_call(ctx, ==, [n, total])
-    message = ReactiveKernels._PyVal(repr("[layout] packed length ≠ layout total: a " *
+    n = ReactiveKernelsJAX.call(ctx, length, [point])
+    same = ReactiveKernelsJAX.call(ctx, ==, [n, total])
+    message = ReactiveKernelsJAX.Operand(repr("[layout] packed length ≠ layout total: a " *
         "packed point holds the coordinates of the binding whose layout packed it"),
         ContractValidationError)
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [same, message])
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [same, message])
 end
 
 # The broadcast row count of bound columns: their first-axis lengths are
 # shapes, known while JAX traces, and compatible (one, or a common length).
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_observation_rows), args::Vector{ReactiveKernels._PyVal})
-    rows = [ReactiveKernels._jax_is_array(a.T) ?
-        ReactiveKernels._py_atom(a.code) * ".shape[0]" : "1" for a in args]
-    ReactiveKernels._PyVal(length(rows) == 1 ? only(rows) : "max(" * join(rows, ", ") * ")",
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_observation_rows), args::Vector{ReactiveKernelsJAX.Operand})
+    rows = [ReactiveKernelsJAX.is_array(a.T) ?
+        ReactiveKernelsJAX.atom(a.code) * ".shape[0]" : "1" for a in args]
+    ReactiveKernelsJAX.Operand(length(rows) == 1 ? only(rows) : "max(" * join(rows, ", ") * ")",
                            Int, true)
 end
 
@@ -1831,33 +1620,33 @@ end
 
 _jax_cell_dims_rank(ctx, @nospecialize(D), what) =
     D isa Type && D <: Tuple && isconcretetype(D) && all(T -> T === Int, fieldtypes(D)) ?
-    fieldcount(D) : ReactiveKernels._jax_error(what, " of dimensions `", D,
-        "` has no host translation", ReactiveKernels._jax_where(ctx))
+    fieldcount(D) : ReactiveKernelsJAX.refuse(what, " of dimensions `", D,
+        "` has no host translation", ReactiveKernelsJAX.location(ctx))
 
 # sampling_geometry selects code from the constructor and its authored
 # argument expressions. These are the same literals used for source replay.
 # The singleton endpoints have no runtime state. Their types select the two
 # calls in the cell, while its shape and packed coordinates remain inputs.
-function ReactiveKernels._jax_structural_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_structural_call(ctx::ReactiveKernelsJAX.Context,
         ::typeof(_ppl_cell_joint_endpoints), positional)
     length(positional) == 2 && Meta.isexpr(positional[2], :tuple) || return nothing
-    constructor = ReactiveKernels._jax_resolve(ctx, positional[1])
+    constructor = ReactiveKernelsJAX.resolve(ctx, positional[1])
     arguments = _sampling_read_literal(positional[2], ctx.source_module)
     endpoints = _ppl_cell_joint_endpoints(constructor, arguments)
     all(f -> Base.issingletontype(typeof(f)), endpoints) || return nothing
-    return ReactiveKernels._PyVal("(None, None)", typeof(endpoints), true)
+    return ReactiveKernelsJAX.Operand("(None, None)", typeof(endpoints), true)
 end
 
-function ReactiveKernels._jax_call_keywords(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_keywords(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_cell_joint_constrain),typeof(_ppl_cell_joint_logjac)},
-        args::Vector{ReactiveKernels._PyVal}, kw)
+        args::Vector{ReactiveKernelsJAX.Operand}, kw)
     endpoints, block, shape, pos = args
     constrain = f === _ppl_cell_joint_constrain
-    field = ReactiveKernels._jax_literal(constrain ? 1 : 2)
-    endpoint = ReactiveKernels._jax_function_of(
-        ReactiveKernels._jax_tuple_element(ctx, endpoints, field))
-    value = ReactiveKernels._jax_call(ctx, endpoint, [block, shape, args[5:end]...], kw)
-    return constrain ? ReactiveKernels._jax_call(ctx, _ppl_cell_joint_checked,
+    field = ReactiveKernelsJAX.literal(constrain ? 1 : 2)
+    endpoint = ReactiveKernelsJAX.function_of(
+        ReactiveKernelsJAX.tuple_element(ctx, endpoints, field))
+    value = ReactiveKernelsJAX.call(ctx, endpoint, [block, shape, args[5:end]...], kw)
+    return constrain ? ReactiveKernelsJAX.call(ctx, _ppl_cell_joint_checked,
         [value, shape, pos]) : value
 end
 
@@ -1871,142 +1660,142 @@ def _rk_cell_extent(n, name, position):
 
 # Validate each authored extent while binding, before padding or converting
 # the rows. A joint law declares its packed size separately from its shape.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_cell_joint_shapes),typeof(_ppl_cell_joint_offsets)},
-        args::Vector{ReactiveKernels._PyVal})
-    ctx.host === nothing && return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing && return ReactiveKernelsJAX.source_call(ctx, f, args)
     name, cells = args
-    extent = ReactiveKernels._jax_helper!(ctx, "_rk_cell_extent", _JAX_JOINT_EXTENTS)
+    extent = ReactiveKernelsJAX.helper!(ctx, "_rk_cell_extent", _JAX_JOINT_EXTENTS)
     rows = " for k, row in enumerate(" * cells.code * ", 1)"
     if f === _ppl_cell_joint_offsets
         sizes = "[" * extent * "(row, " * name.code * ", k)" * rows * "]"
         code = "np.cumsum([0] + " * sizes * ", dtype=np.int64)"
-        return ReactiveKernels._jax_bind!(ctx, :offsets, ReactiveKernels._PyVal(code, Vector{Int}, true))
+        return ReactiveKernelsJAX.bind!(ctx, :offsets, ReactiveKernelsJAX.Operand(code, Vector{Int}, true))
     end
-    D = ReactiveKernels._jax_eltype(cells.T)
+    D = ReactiveKernelsJAX.element_type(cells.T)
     D isa DataType && D <: Tuple && isconcretetype(D) ||
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, f, args)
+        return ReactiveKernelsJAX.source_call(ctx, f, args)
     rank = fieldcount(D)
     code = "[tuple(" * extent * "(n, " * name.code * ", k) for n in row)" * rows * "]"
-    return ReactiveKernels._jax_bind!(ctx, :shapes,
-        ReactiveKernels._PyVal(code, Vector{NTuple{rank,Int}}, true))
+    return ReactiveKernelsJAX.bind!(ctx, :shapes,
+        ReactiveKernelsJAX.Operand(code, Vector{NTuple{rank,Int}}, true))
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_joint_checked), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_joint_checked), args::Vector{ReactiveKernelsJAX.Operand})
     value, shape, _ = args
     rank = _jax_cell_dims_rank(ctx, shape.T, "a joint cell latent")
-    rank_matches = rank == 0 ? ReactiveKernels._jax_is_scalar(value.T) :
-        ReactiveKernels._jax_is_array(value.T) && ndims(value.T) == rank
-    matches = ReactiveKernels._jax_literal(rank_matches)
+    rank_matches = rank == 0 ? ReactiveKernelsJAX.is_scalar(value.T) :
+        ReactiveKernelsJAX.is_array(value.T) && ndims(value.T) == rank
+    matches = ReactiveKernelsJAX.literal(rank_matches)
     if rank_matches
         for axis in 1:rank
-            d = ReactiveKernels._jax_literal(axis)
-            actual = ReactiveKernels._jax_call(ctx, size, [value, d])
-            expected = ReactiveKernels._jax_tuple_element(ctx, shape, d)
-            same = ReactiveKernels._jax_call(ctx, ==, [actual, expected])
-            matches = ReactiveKernels._jax_call(ctx, &, [matches, same])
+            d = ReactiveKernelsJAX.literal(axis)
+            actual = ReactiveKernelsJAX.call(ctx, size, [value, d])
+            expected = ReactiveKernelsJAX.tuple_element(ctx, shape, d)
+            same = ReactiveKernelsJAX.call(ctx, ==, [actual, expected])
+            matches = ReactiveKernelsJAX.call(ctx, &, [matches, same])
         end
     end
-    message = ReactiveKernels._PyVal(repr("cell latent geometry constrained a value to the wrong shape"), ArgumentError)
-    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check, [matches, message])
+    message = ReactiveKernelsJAX.Operand(repr("cell latent geometry constrained a value to the wrong shape"), ArgumentError)
+    ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [matches, message])
     return value
 end
 
 # One index's dimensions, `map(length, axes)`.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_dims), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_dims), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_dims, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_dims, args)
     a = only(args)
-    a.T isa Type && a.T <: Tuple && isconcretetype(a.T) || ReactiveKernels._jax_error(
+    a.T isa Type && a.T <: Tuple && isconcretetype(a.T) || ReactiveKernelsJAX.refuse(
         "the dimensions of axes `", a.T, "` have no host translation",
-        ReactiveKernels._jax_where(ctx))
-    ReactiveKernels._PyVal("tuple(len(a) for a in " * a.code * ")",
+        ReactiveKernelsJAX.location(ctx))
+    ReactiveKernelsJAX.Operand("tuple(len(a) for a in " * a.code * ")",
                            NTuple{fieldcount(a.T),Int}, true)
 end
 
 # Every index's dimensions, as rows.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_shapes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_shapes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_shapes, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_shapes, args)
     cells = args[2]
     # Different ranks at different indices (warned about natively) have no
     # common columns.
-    N = _jax_cell_dims_rank(ctx, ReactiveKernels._jax_eltype(cells.T),
+    N = _jax_cell_dims_rank(ctx, ReactiveKernelsJAX.element_type(cells.T),
                             "a cell latent whose indices hold arrays")
     code = N == 0 ? "np.zeros((len(" * cells.code * "), 0), dtype=np.int64)" :
         "[tuple(int(n) for n in d) for d in " * cells.code * "]"
-    ReactiveKernels._jax_bind!(ctx, :dims, ReactiveKernels._PyVal(code, Vector{NTuple{N,Int}}, true))
+    ReactiveKernelsJAX.bind!(ctx, :dims, ReactiveKernelsJAX.Operand(code, Vector{NTuple{N,Int}}, true))
 end
 
 # `[0; cumsum(prod.(dims))]`.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_offsets), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_offsets), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_offsets, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_offsets, args)
     dims = only(args)
-    N = _jax_cell_dims_rank(ctx, ReactiveKernels._jax_eltype(dims.T), "the offsets of cells")
+    N = _jax_cell_dims_rank(ctx, ReactiveKernelsJAX.element_type(dims.T), "the offsets of cells")
     code = N == 0 ? "np.arange(len(" * dims.code * ") + 1, dtype=np.int64)" :
         "np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(np.asarray(" *
         "[int(np.prod(d, dtype=np.int64)) for d in " * dims.code * "], dtype=np.int64))])"
-    ReactiveKernels._jax_bind!(ctx, :offsets, ReactiveKernels._PyVal(code, Vector{Int}, true))
+    ReactiveKernelsJAX.bind!(ctx, :offsets, ReactiveKernelsJAX.Operand(code, Vector{Int}, true))
 end
 
 # The block table: each index's packed positions, a ragged integer column the
 # functions take padded.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_blocks), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_blocks), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_blocks, args)
-    o = ReactiveKernels._jax_bind!(ctx, :offsets, only(args)).code
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_blocks, args)
+    o = ReactiveKernelsJAX.bind!(ctx, :offsets, only(args)).code
     code = "[np.arange(" * o * "[k] + 1, " * o * "[k + 1] + 1, dtype=np.int64) " *
         "for k in range(len(" * o * ") - 1)]"
-    ReactiveKernels._jax_bind!(ctx, :blocks, ReactiveKernels._PyVal(code, Vector{UnitRange{Int}}, true))
+    ReactiveKernelsJAX.bind!(ctx, :blocks, ReactiveKernelsJAX.Operand(code, Vector{UnitRange{Int}}, true))
 end
 
 # The axes of an earlier array latent of the cell at its position.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_axes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_axes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_axes, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_axes, args)
     dims, pos = args
-    N = _jax_cell_dims_rank(ctx, ReactiveKernels._jax_eltype(dims.T), "the axes of cells")
-    k = ReactiveKernels._jax_minus_one(pos)
+    N = _jax_cell_dims_rank(ctx, ReactiveKernelsJAX.element_type(dims.T), "the axes of cells")
+    k = ReactiveKernelsJAX.minus_one(pos)
     code = N == 0 ? "()" :
-        "tuple(range(1, int(n) + 1) for n in " * ReactiveKernels._py_atom(dims.code) * "[" * k * "])"
-    ReactiveKernels._PyVal(code, NTuple{N,Base.OneTo{Int}}, true)
+        "tuple(range(1, int(n) + 1) for n in " * ReactiveKernelsJAX.atom(dims.code) * "[" * k * "])"
+    ReactiveKernelsJAX.Operand(code, NTuple{N,Base.OneTo{Int}}, true)
 end
 
 # The axes of an array read at indices: the indices' axes in order.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_index_axes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_index_axes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_index_axes, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_index_axes, args)
     all(a -> a.T isa Type && a.T <: Tuple && isconcretetype(a.T), args) ||
-        ReactiveKernels._jax_error("index axes `", join((a.T for a in args), "`, `"),
-            "` have no host translation", ReactiveKernels._jax_where(ctx))
+        ReactiveKernelsJAX.refuse("index axes `", join((a.T for a in args), "`, `"),
+            "` have no host translation", ReactiveKernelsJAX.location(ctx))
     T = Tuple{(fieldtype(a.T, k) for a in args for k in 1:fieldcount(a.T))...}
-    ReactiveKernels._PyVal("(" * join(("*" * a.code for a in args), ", ") * ",)", T, true)
+    ReactiveKernelsJAX.Operand("(" * join(("*" * a.code for a in args), ", ") * ",)", T, true)
 end
 
 # The shape of an undotted `+`, `-`, `*` or `/` with an array operand. Which
 # operands are arrays is known from their types: one array beside numbers
 # keeps its axes, and several are a sum (`*` and `/` of several arrays fail
 # when the binding evaluates the shape, before any module is emitted).
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_call_axes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_call_axes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_call_axes, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_call_axes, args)
     axes = args[2:end]
     all(a -> a.T isa Type && a.T <: Tuple && isconcretetype(a.T), axes) ||
-        ReactiveKernels._jax_error("operand axes `", join((a.T for a in axes), "`, `"),
-            "` have no host translation", ReactiveKernels._jax_where(ctx))
+        ReactiveKernelsJAX.refuse("operand axes `", join((a.T for a in axes), "`, `"),
+            "` have no host translation", ReactiveKernelsJAX.location(ctx))
     arrays = [a for a in axes if fieldcount(a.T) > 0]
-    isempty(arrays) && return ReactiveKernels._PyVal("()", Tuple{}, true)
+    isempty(arrays) && return ReactiveKernelsJAX.Operand("()", Tuple{}, true)
     length(arrays) == 1 && return only(arrays)
-    ReactiveKernels._jax_function_call(ctx, Base.Broadcast.broadcast_shape, arrays)
+    ReactiveKernelsJAX.translate_call(ctx, Base.Broadcast.broadcast_shape, arrays)
 end
 
 # The axes of a model array declared with `1:n` axes, from its extents.
@@ -2019,13 +1808,13 @@ def _rkppl_cell_declared_axes(*extents):
         out.append(range(1, int(n) + 1))
     return tuple(out)
 """
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_declared_axes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_declared_axes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_declared_axes, args)
-    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_declared_axes",
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_declared_axes, args)
+    name = ReactiveKernelsJAX.helper!(ctx, "_rkppl_cell_declared_axes",
         _JAX_CELL_DECLARED_AXES)
-    ReactiveKernels._PyVal(name * "(" * ReactiveKernels._jax_args(args) * ")",
+    ReactiveKernelsJAX.Operand(name * "(" * ReactiveKernelsJAX.arguments(args) * ")",
         NTuple{length(args),Base.OneTo{Int}}, true)
 end
 
@@ -2086,7 +1875,7 @@ _jax_cell_row_vector(T) = T <: Union{LinearAlgebra.Adjoint{<:Any,<:AbstractVecto
 # One operand of the rules above: the code of its extents (`nothing` for a
 # number), whether it is a row vector, and a value of its type with extent one
 # along every axis for the native rule.
-function _jax_cell_shape_operand(ctx, a::ReactiveKernels._PyVal, what)
+function _jax_cell_shape_operand(ctx, a::ReactiveKernelsJAX.Operand, what)
     T = a.T
     T isa Type && (T <: Number || T === Tuple{}) && return nothing, false, ()
     if T isa Type && T <: Tuple && isconcretetype(T) &&
@@ -2099,44 +1888,44 @@ function _jax_cell_shape_operand(ctx, a::ReactiveKernels._PyVal, what)
             LinearAlgebra.adjoint(zeros(1))
         return "tuple(np.shape(" * a.code * "))", false, zeros(ntuple(_ -> 1, ndims(T)))
     end
-    ReactiveKernels._jax_error(what, " of an operand of type `", T,
-        "` have no host translation", ReactiveKernels._jax_where(ctx))
+    ReactiveKernelsJAX.refuse(what, " of an operand of type `", T,
+        "` have no host translation", ReactiveKernelsJAX.location(ctx))
 end
 
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_product_axes), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_product_axes), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_product_axes, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_product_axes, args)
     ops = [_jax_cell_shape_operand(ctx, a, "the axes of a product") for a in args]
     N = length(_ppl_cell_product_axes(last.(ops)...))
-    name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_product_axes",
+    name = ReactiveKernelsJAX.helper!(ctx, "_rkppl_cell_product_axes",
         _JAX_CELL_PRODUCT_AXES)
     code = join((c === nothing ? "None" : "(" * c * ", " * (row ? "True" : "False") * ")"
         for (c, row, _) in ops), ", ")
-    ReactiveKernels._PyVal(name * "(" * code * ")", NTuple{N,Base.OneTo{Int}}, true)
+    ReactiveKernelsJAX.Operand(name * "(" * code * ")", NTuple{N,Base.OneTo{Int}}, true)
 end
 
 for (f, vertical) in ((:_ppl_cell_vcat_axes, "True"), (:_ppl_cell_hcat_axes, "False"))
-    @eval function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-            ::typeof($f), args::Vector{ReactiveKernels._PyVal})
+    @eval function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+            ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand})
         ctx.host === nothing &&
-            return ReactiveKernels._jax_traceable_or_lowered(ctx, $f, args)
+            return ReactiveKernelsJAX.source_call(ctx, $f, args)
         ops = [_jax_cell_shape_operand(ctx, a, "the axes of a concatenation") for a in args]
         N = length($f(last.(ops)...))
-        name = ReactiveKernels._jax_helper!(ctx, "_rkppl_cell_concat_axes",
+        name = ReactiveKernelsJAX.helper!(ctx, "_rkppl_cell_concat_axes",
             _JAX_CELL_CONCAT_AXES)
         code = join((c === nothing ? "None" : c for (c, _, _) in ops), ", ")
-        ReactiveKernels._PyVal(name * "(" * $vertical * ", " * code * ")",
+        ReactiveKernelsJAX.Operand(name * "(" * $vertical * ", " * code * ")",
             NTuple{N,Base.OneTo{Int}}, true)
     end
 end
 
 # A model value read at an index holds numbers: the binding checks the data
 # it reads (`_ppl_cell_number_entries`); its axes are the read's.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_number_entries), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_number_entries), args::Vector{ReactiveKernelsJAX.Operand})
     ctx.host === nothing &&
-        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_number_entries, args)
+        return ReactiveKernelsJAX.source_call(ctx, _ppl_cell_number_entries, args)
     last(args)
 end
 
@@ -2163,83 +1952,83 @@ def _rkppl_cell_entries(x, sizes, dims, width):
 
 function _jax_cell_entries(ctx, x, dims, block, rank)
     RK = ReactiveKernels
-    width = RK._py_atom(block.code) * ".shape[0]"
-    n = RK._jax_call(ctx, length, [block]).code
-    if RK._jax_is_scalar(x.T)
-        return RK._PyVal("jnp.full((" * width * ",), " * x.code * ")", Vector{x.T}, false, n)
+    width = ReactiveKernelsJAX.atom(block.code) * ".shape[0]"
+    n = ReactiveKernelsJAX.call(ctx, length, [block]).code
+    if ReactiveKernelsJAX.is_scalar(x.T)
+        return ReactiveKernelsJAX.Operand("jnp.full((" * width * ",), " * x.code * ")", Vector{x.T}, false, n)
     end
-    RK._jax_is_array(x.T) && eltype(x.T) <: Number && ndims(x.T) <= rank ||
-        RK._jax_error("a cell latent argument of type `", x.T, "` in a ", rank,
-            "-dimensional value", RK._jax_where(ctx))
-    x = RK._jax_bind!(ctx, :argument, x)
-    sizes = RK._jax_call(ctx, size, [x])
-    message = RK._PyVal(repr("DimensionMismatch: cell latent argument cannot broadcast to the draw"),
+    ReactiveKernelsJAX.is_array(x.T) && eltype(x.T) <: Number && ndims(x.T) <= rank ||
+        ReactiveKernelsJAX.refuse("a cell latent argument of type `", x.T, "` in a ", rank,
+            "-dimensional value", ReactiveKernelsJAX.location(ctx))
+    x = ReactiveKernelsJAX.bind!(ctx, :argument, x)
+    sizes = ReactiveKernelsJAX.call(ctx, size, [x])
+    message = ReactiveKernelsJAX.Operand(repr("DimensionMismatch: cell latent argument cannot broadcast to the draw"),
                         DimensionMismatch)
     for axis in 1:ndims(x.T)
-        d = RK._jax_literal(axis)
-        actual = RK._jax_tuple_element(ctx, sizes, d)
-        expected = RK._jax_tuple_element(ctx, dims, d)
-        singleton = RK._jax_call(ctx, ==, [actual, RK._jax_literal(1)])
-        matches = RK._jax_call(ctx, ==, [actual, expected])
-        RK._jax_call(ctx, RK._runtime_check, [RK._jax_call(ctx, |, [singleton, matches]), message])
+        d = ReactiveKernelsJAX.literal(axis)
+        actual = ReactiveKernelsJAX.tuple_element(ctx, sizes, d)
+        expected = ReactiveKernelsJAX.tuple_element(ctx, dims, d)
+        singleton = ReactiveKernelsJAX.call(ctx, ==, [actual, ReactiveKernelsJAX.literal(1)])
+        matches = ReactiveKernelsJAX.call(ctx, ==, [actual, expected])
+        ReactiveKernelsJAX.call(ctx, RK._runtime_check, [ReactiveKernelsJAX.call(ctx, |, [singleton, matches]), message])
     end
-    entries = RK._jax_row_array(ctx, RK._jax_call(ctx, vec, [x]))
-    f = RK._jax_helper!(ctx, "_rkppl_cell_entries", _JAX_CELL_ENTRIES)
+    entries = ReactiveKernelsJAX.row_array(ctx, ReactiveKernelsJAX.call(ctx, vec, [x]))
+    f = ReactiveKernelsJAX.helper!(ctx, "_rkppl_cell_entries", _JAX_CELL_ENTRIES)
     code = f * "(" * join((entries.code, sizes.code, dims.code, width), ", ") * ")"
-    RK._PyVal(code, Vector{eltype(x.T)}, false, n)
+    ReactiveKernelsJAX.Operand(code, Vector{eltype(x.T)}, false, n)
 end
 
 # One index's entries of an argument, broadcast to its dimensions, in
 # column-major order (NumPy broadcasts trailing dimensions, Julia leading
 # ones, so the value takes trailing singleton dimensions first).
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_entries), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_entries), args::Vector{ReactiveKernelsJAX.Operand})
     x, dims, block = args
     N = _jax_cell_dims_rank(ctx, dims.T, "a cell latent argument")
     ctx.host === nothing && return _jax_cell_entries(ctx, x, dims, block, N)
     shape = N == 0 ? "()" : dims.code
-    if ReactiveKernels._jax_is_array(x.T) && !ReactiveKernels._jax_ragged(x.T)
+    if ReactiveKernelsJAX.is_array(x.T) && !ReactiveKernelsJAX.is_ragged(x.T)
         E = eltype(x.T)
         k = N - ndims(x.T)
-        k >= 0 || ReactiveKernels._jax_error("a cell latent argument of rank ", ndims(x.T),
-            " in a ", N, "-dimensional value", ReactiveKernels._jax_where(ctx))
-        v = ReactiveKernels._jax_bind!(ctx, :argument, x).code
+        k >= 0 || ReactiveKernelsJAX.refuse("a cell latent argument of rank ", ndims(x.T),
+            " in a ", N, "-dimensional value", ReactiveKernelsJAX.location(ctx))
+        v = ReactiveKernelsJAX.bind!(ctx, :argument, x).code
         code = "np.broadcast_to(np.reshape(np.asarray(" * v * "), np.shape(" * v * ")" *
             (k == 0 ? "" : " + (1,) * " * string(k)) * "), " * shape * ").ravel(order=\"F\")"
     elseif x.T isa Type && x.T <: Number
         E = x.T
         code = "np.full(int(np.prod(" * shape * ", dtype=np.int64)), " * x.code * ")"
     else
-        ReactiveKernels._jax_error("a cell latent argument of type `", x.T,
-            "` has no host translation", ReactiveKernels._jax_where(ctx))
+        ReactiveKernelsJAX.refuse("a cell latent argument of type `", x.T,
+            "` has no host translation", ReactiveKernelsJAX.location(ctx))
     end
-    ReactiveKernels._PyVal(code, Vector{E}, true)
+    ReactiveKernelsJAX.Operand(code, Vector{E}, true)
 end
 
 # Every index's entries, in plate order, in one vector.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_flatten), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_flatten), args::Vector{ReactiveKernelsJAX.Operand})
     cells, count = args
-    C = ReactiveKernels._jax_eltype(cells.T)
+    C = ReactiveKernelsJAX.element_type(cells.T)
     E = C isa Type && C <: AbstractArray && eltype(C) <: Number ? eltype(C) : Float64
     if ctx.host === nothing
         RK = ReactiveKernels
-        rows = RK._jax_bind!(ctx, :cells, cells)
-        lengths = RK._jax_row_lengths(rows)
-        isempty(lengths) && return RK._PyVal("jnp.ravel(" * rows.code * ")", Vector{E})
+        rows = ReactiveKernelsJAX.bind!(ctx, :cells, cells)
+        lengths = ReactiveKernelsJAX.row_lengths(rows)
+        isempty(lengths) && return ReactiveKernelsJAX.Operand("jnp.ravel(" * rows.code * ")", Vector{E})
         total = count.code
         if ctx.mod.layout === :chains
-            RK._jax_helper!(ctx, "_RKChainRows", RK._JAX_CHAIN_ROWS)
+            ReactiveKernelsJAX.helper!(ctx, "_RKChainRows", ReactiveKernelsJAX.CHAIN_ROWS)
             code = "_rk_join_rows(" * join((rows.code, lengths, total), ", ") * ")"
-            return RK._PyVal(code, Vector{E})
+            return ReactiveKernelsJAX.Operand(code, Vector{E})
         end
         mask = "(jnp.arange(" * rows.code * ".shape[1])[None, :] < " * lengths * "[:, None])"
         return _jax_pack_entries(ctx, rows.code, mask, total, E)
     end
-    dtype = ReactiveKernels._host_dtype(E)
+    dtype = ReactiveKernelsJAX.host_dtype(E)
     code = "np.concatenate([np.zeros(0, dtype=" * dtype * ")] + [np.ravel(np.asarray(c, dtype=" *
         dtype * ")) for c in " * cells.code * "])"
-    ReactiveKernels._jax_bind!(ctx, :entries, ReactiveKernels._PyVal(code, Vector{E}, true))
+    ReactiveKernelsJAX.bind!(ctx, :entries, ReactiveKernelsJAX.Operand(code, Vector{E}, true))
 end
 
 # Each packed matrix occupies the prefix of one storage row, already in
@@ -2256,35 +2045,35 @@ def _rkppl_chart_matrix_positions(sizes, stride, total):
 # Its rows need not come from a ragged input with a known total. The selected
 # latent supplies both the expected lengths and the exact packed size for the
 # gather. Keep the lengths check even when a rebind preserves that total.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_chart_pack_cells), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_chart_pack_cells), args::Vector{ReactiveKernelsJAX.Operand})
     RK = ReactiveKernels
     cells, dims, block = args
-    rank = _jax_cell_dims_rank(ctx, RK._jax_eltype(dims.T), "a charted plate latent")
+    rank = _jax_cell_dims_rank(ctx, ReactiveKernelsJAX.element_type(dims.T), "a charted plate latent")
     rank == 0 && return cells
-    rank in (1, 2) || RK._jax_error("a chart endpoint for a rank-", rank,
-        " array per index has no JAX translation yet", RK._jax_where(ctx))
-    rows = RK._jax_bind!(ctx, :endpoint, cells)
-    expected = RK._py_atom(dims.code) * "[0]"
-    lengths = RK._jax_row_lengths(rows)
+    rank in (1, 2) || ReactiveKernelsJAX.refuse("a chart endpoint for a rank-", rank,
+        " array per index has no JAX translation yet", ReactiveKernelsJAX.location(ctx))
+    rows = ReactiveKernelsJAX.bind!(ctx, :endpoint, cells)
+    expected = ReactiveKernelsJAX.atom(dims.code) * "[0]"
+    lengths = ReactiveKernelsJAX.row_lengths(rows)
     height = rows.code * ".shape[1]"
-    total = RK._jax_call(ctx, length, [block]).code
+    total = ReactiveKernelsJAX.call(ctx, length, [block]).code
     member_count = "(" * rows.code * ".shape[0] == " * expected * ".shape[0])"
-    valid_shape(matches, count) = RK._PyVal(
+    valid_shape(matches, count) = ReactiveKernelsJAX.Operand(
         member_count * " & " * matches * " & (" * count * " == " * total * ")", Bool)
-    message = RK._PyVal(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
-    if rank == 2 && rows.origin isa RK._JaxMatrixCells && rows.origin.packed
+    message = ReactiveKernelsJAX.Operand(repr("chart endpoint shapes differ from the plate latent's"), DimensionMismatch)
+    if rank == 2 && rows.origin isa ReactiveKernelsJAX.MatrixCells && rows.origin.packed
         # RK carries a (rows, columns) pair for every member. Equal products
         # alone would accept a reshape, even for an empty matrix.
         matches = "jnp.array_equal(" * lengths * ", jnp.stack(" * dims.code * ", axis=1))"
-        m, n = RK._jax_length_pair(dims.code)
-        sizes = RK._jax_bind!(ctx, :cell_sizes, RK._PyVal(m * " * " * n, Vector{Int})).code
+        m, n = ReactiveKernelsJAX.length_pair(dims.code)
+        sizes = ReactiveKernelsJAX.bind!(ctx, :cell_sizes, ReactiveKernelsJAX.Operand(m * " * " * n, Vector{Int})).code
         valid = valid_shape(matches, "jnp.sum(" * sizes * ")")
-        RK._jax_call(ctx, RK._runtime_check, [valid, message])
-        helper = RK._jax_helper!(ctx, "_rkppl_chart_matrix_positions", _JAX_CHART_MATRIX_POSITIONS)
+        ReactiveKernelsJAX.call(ctx, RK._runtime_check, [valid, message])
+        helper = ReactiveKernelsJAX.helper!(ctx, "_rkppl_chart_matrix_positions", _JAX_CHART_MATRIX_POSITIONS)
         positions = helper * "(" * sizes * ", " * height * ", " * total * ")"
-        E = RK._jax_eltype(RK._jax_eltype(rows.T))
-        return RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * rows.code * ")[" *
+        E = ReactiveKernelsJAX.element_type(ReactiveKernelsJAX.element_type(rows.T))
+        return ReactiveKernelsJAX.bind!(ctx, :packed, ReactiveKernelsJAX.Operand("jnp.ravel(" * rows.code * ")[" *
             positions * "]", Vector{E}))
     end
 
@@ -2297,14 +2086,14 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         # Visit (member, column, row), repeating the valid-row mask for each
         # column. The padded height is never a stride in the packed block.
         width = rows.code * ".shape[2]"
-        matches *= " & jnp.all(" * RK._py_atom(dims.code) * "[1] == " * width * ")"
+        matches *= " & jnp.all(" * ReactiveKernelsJAX.atom(dims.code) * "[1] == " * width * ")"
         count *= " * " * width
         values = "jnp.swapaxes(" * rows.code * ", 1, 2)"
         mask = "jnp.broadcast_to(" * mask * "[:, None, :], " * values * ".shape)"
     end
     valid = valid_shape(matches, count)
-    RK._jax_call(ctx, RK._runtime_check, [valid, message])
-    E = RK._jax_eltype(RK._jax_eltype(rows.T))
+    ReactiveKernelsJAX.call(ctx, RK._runtime_check, [valid, message])
+    E = ReactiveKernelsJAX.element_type(ReactiveKernelsJAX.element_type(rows.T))
     _jax_pack_entries(ctx, values, mask, total, E)
 end
 
@@ -2313,22 +2102,22 @@ end
 function _jax_pack_entries(ctx, values, mask, total, E)
     RK = ReactiveKernels
     positions = "jnp.nonzero(jnp.ravel(" * mask * "), size=" * total * ")[0]"
-    RK._jax_bind!(ctx, :packed, RK._PyVal("jnp.ravel(" * values * ")[" *
+    ReactiveKernelsJAX.bind!(ctx, :packed, ReactiveKernelsJAX.Operand("jnp.ravel(" * values * ")[" *
         positions * "]", Vector{E}))
 end
 
 # The valid prefix of the padded block is already in Julia column order.
 # RK keeps both runtime dimensions with that prefix across plate boundaries.
-function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
-        ::typeof(_ppl_cell_latent_block), args::Vector{ReactiveKernels._PyVal})
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        ::typeof(_ppl_cell_latent_block), args::Vector{ReactiveKernelsJAX.Operand})
     block, dims = args
     D = dims.T
     if ctx.host === nothing && !isempty(block.extent) && D isa Type && D <: Tuple &&
             fieldcount(D) >= 2
-        fieldcount(D) == 2 || ReactiveKernels._jax_error("a dotted cell latent holding a ",
+        fieldcount(D) == 2 || ReactiveKernelsJAX.refuse("a dotted cell latent holding a ",
             "rank-", fieldcount(D), " array at each index has no JAX translation yet",
-            ReactiveKernels._jax_where(ctx))
-        return ReactiveKernels._jax_function_call(ctx, reshape, args)
+            ReactiveKernelsJAX.location(ctx))
+        return ReactiveKernelsJAX.translate_call(ctx, reshape, args)
     end
-    ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_cell_latent_block, args)
+    ReactiveKernelsJAX.source_call(ctx, _ppl_cell_latent_block, args)
 end

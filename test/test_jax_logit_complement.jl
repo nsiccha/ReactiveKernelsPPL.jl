@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Random, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :rk_jax_evaluate) ||

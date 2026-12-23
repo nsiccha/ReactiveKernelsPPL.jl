@@ -8,6 +8,7 @@
 module ChartTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 include("chart_oracle.jl")
 
 # Scalar and latent-shaped endpoints, and two cells sharing a log-scale.

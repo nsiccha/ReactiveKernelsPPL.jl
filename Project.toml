@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.142"
+version = "0.2.144"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -30,6 +30,8 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
 WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
@@ -41,6 +43,8 @@ ReactiveKernelsPPLDistributionsExt = "Distributions"
 ReactiveKernelsPPLEnzymeExt = "Enzyme"
 ReactiveKernelsPPLJSONExt = "JSON"
 ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", "EnzymeCore", "ReactiveKernels", "MutatingFunctions"]
+ReactiveKernelsPPLJAXExt = "ReactiveKernelsJAX"
+ReactiveKernelsPPLCppExt = "ReactiveKernelsCpp"
 ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
 ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
@@ -60,8 +64,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6b42c591eab01d60c7565e65596672254ff400fa"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "6b42c591eab01d60c7565e65596672254ff400fa", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "18c9f3dea37bc61892e31cd8ea66b6d711c63b8c"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "18c9f3dea37bc61892e31cd8ea66b6d711c63b8c", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -158,7 +162,9 @@ Preferences = "1.4"
 # 0.2.253 translates a prior plate over a tuple of coefficients and the terms of
 # the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
-ReactiveKernels = "0.2.285"
+ReactiveKernels = "0.2.286"
+ReactiveKernelsCpp = "0.1"
+ReactiveKernelsJAX = "0.1"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
 # link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.215;

@@ -16,6 +16,7 @@ its value at the binding, an array dense:
 
 ```@example cppcuts
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 
 model = @rkppl begin
     sigma ~ restricted(Normal(0, 1), 0, Inf)
@@ -85,6 +86,7 @@ compute `z`. A second kernel sums the fitted means.
 
 ```@example cppcompose
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp
 shift(x) = x .- 0.5
 model = RKPPLModel(quote
     z = adjust(x)

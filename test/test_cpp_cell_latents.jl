@@ -1,6 +1,7 @@
 module CppCellLatents
 
 using Test, Libdl, Distributions, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp
 import Eigen_jll
 
 # C++ entries of a plate's joint cell latents (snag `cpp-entry-of-a-p-20574160`):

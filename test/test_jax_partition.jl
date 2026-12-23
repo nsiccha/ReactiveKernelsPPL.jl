@@ -1,4 +1,5 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Libdl
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

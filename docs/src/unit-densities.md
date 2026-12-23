@@ -9,6 +9,7 @@ observation, `global_factors` the prior events the units share and
 
 ```@example cppunits
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 visits = @rkppl begin
     mu ~ Normal(0, 1)
     b[1:K] .~ Normal.(mu, 0.5)
@@ -44,7 +45,8 @@ are not detected and can leave events out of a sum.
 
 ## The kernels in C++ and JAX
 
-ReactiveKernels' `cpp_source` and `jax_source` translate all three kernels.
+ReactiveKernels' `cpp_source` and `jax_source` translate all three kernels, once
+`ReactiveKernelsCpp` or `ReactiveKernelsJAX` is loaded.
 Pass the types of the arguments, as `data` is a record:
 
 ```@example cppunits

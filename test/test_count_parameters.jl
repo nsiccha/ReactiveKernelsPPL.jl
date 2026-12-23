@@ -4,6 +4,7 @@ module CountParameterTests
 # integer laws (`test_integer_parameters.jl`); summing one out or drawing it
 # from its exact conditional enumerates its support and needs a finite one.
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 
 exprnodes(x) = 1

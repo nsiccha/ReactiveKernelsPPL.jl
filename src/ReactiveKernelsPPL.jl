@@ -257,10 +257,9 @@ include("marginalize_vector.jl")
 include("merged_observations.jl")
 include("chains.jl")
 # After the scan lowerings: it translates their helpers.
-include("jax.jl")
-include("jax_indexed_value.jl")
-include("jax_partition.jl")
-include("cpp.jl")
+include("emission.jl")
+include("entries.jl")
+include("partition_events.jl")
 include("partition_kernels.jl")
 # The FlatPPL entries cut the bound program as the C++ entry does.
 include("flatppl.jl")

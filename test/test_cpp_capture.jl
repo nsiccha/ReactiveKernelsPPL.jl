@@ -1,5 +1,6 @@
 module CppCaptureTests
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
+using ReactiveKernelsCpp
 using ReactiveKernels: cpp_source, cpp_header
 import ReactiveKernels as RK
 

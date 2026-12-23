@@ -1,6 +1,7 @@
 using Distributions
 using ReactiveKernels
 using ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using Test
 import DifferentiationInterface
 import Enzyme

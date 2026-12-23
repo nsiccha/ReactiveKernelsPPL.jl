@@ -6,6 +6,7 @@
 # type and sampler type therefore serve every class count (CONTRIBUTING.md
 # "Runtime values and sizes"; snag `rkppl-categorica-6f3d4ba0`).
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions
+using ReactiveKernelsJAX
 using DifferentiationInterface, Enzyme
 using LogExpFunctions: logsumexp
 

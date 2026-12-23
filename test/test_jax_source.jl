@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Random, Test, LinearAlgebra
+using ReactiveKernelsJAX
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal_hmm_log_weights_logdensity,
     lower_truncated_lognormal, upper_truncated_lognormal
 
@@ -752,9 +753,9 @@ end
     @test occursin("return {\"a\": ", text)
     ragged = _JAX_CASES.ragged_recurrence()
     rsrc = jax_source(build_kernel(ragged), ragged)
-    # The module carries the ragged-row helper as `src/jax_host.jl` defines
-    # it, and pads `R` (one vector per cell, so rank 1) through it.
-    @test occursin(rstrip(ReactiveKernels._JAX_PAD_ROWS), string(rsrc))
+    # The module defines the ragged-row helper, and pads `R` (one vector per
+    # cell, so rank 1) through it.
+    @test occursin("\ndef _rk_pad_rows(", string(rsrc))
     @test occursin(r"= _rk_pad_rows\([^\n]*, 1\)\n", string(rsrc))
     @test "R_lengths" in first.(rsrc.functions[2].inputs)
     @test occursin("\"ragged\": True", string(rsrc))

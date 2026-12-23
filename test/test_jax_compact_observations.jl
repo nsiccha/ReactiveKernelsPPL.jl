@@ -13,6 +13,7 @@ module JAXCompactObservationTests
 # observation gathers by its selected rows.
 
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 include("jax_ppl_data.jl")
 

@@ -1,5 +1,6 @@
 module IntegerJAXTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 @testset "integer runtime state in emitted JAX" begin

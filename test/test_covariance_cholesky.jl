@@ -1,5 +1,6 @@
 module CovarianceCholeskyTests
 using ReactiveKernels, ReactiveKernelsPPL, LinearAlgebra, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme, gradient
 import Distributions as D
 import Enzyme

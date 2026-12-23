@@ -755,7 +755,7 @@ For a submodel site use its full name, e.g. `s.keys[Symbol("g.z")]` for
 `s = entry_signature(q)`.
 """
 function entry_signature(q::_KeyedDrawQuery)
-    ReactiveKernels._translate_in_latest_world(NamedTuple) do
+    ReactiveKernels.Emission.in_latest_world(NamedTuple) do
         built, split, inputs = _entry_split(q.built, q.plan, "entry_signature")
         want = _keyed_wants(q)
         given = _entry_given(split.varying, inputs, split.prepared, want, _keyed_have(q))
@@ -770,98 +770,7 @@ function entry_signature(q::_KeyedDrawQuery)
                          for (n, (port, _)) in zip(q.want, wants))...))
     end
 end
-
-ReactiveKernels.cpp_source(q::_KeyedDrawQuery; name = :generated, runtime = :portable) =
-    ReactiveKernels.cpp_source(q.built, q.plan; want = _keyed_wants(q), name, runtime,
-        have = _keyed_have(q))
-ReactiveKernels.cpp_header(q::_KeyedDrawQuery; kwargs...) =
-    ReactiveKernels.cpp_header(ReactiveKernels.cpp_source(q; kwargs...))
-ReactiveKernels.cpp_entry(q::_KeyedDrawQuery; name = :generated) =
-    ReactiveKernels.cpp_entry(q.built, q.plan; want = _keyed_wants(q), name,
-        have = _keyed_have(q))
 entry_data(q::_KeyedDrawQuery; kwargs...) = entry_data(q.built, q.plan; kwargs...)
-
-# ── JAX ────────────────────────────────────────────────────────────────
-# A keyed query's JAX module is the same cut in Python: `prepare_data` from
-# the raw data, then `generated(unconstrained, <keyed_sites' keys>, <retained
-# values, rows, columns and weights>, position, **prepared)`.
-
-"""
-    jax_source(q; doc = nothing) -> JAXSource
-
-The JAX module of the keyed generated query `q` ([`prepare_generated`](@ref)
-with `keyed = true`). `prepare_data(**raw)` prepares the data as for
-`jax_source(built, plan)`. `generated(u, given..., **prepared)` returns a
-dict of the values `q` returns, nested by submodel as `q`'s named tuple is.
-`given` is the keys in [`keyed_sites`](@ref) order, `Int64` scalars or
-vectors, then each retaining site's values, row map (0 for a new row),
-columns and, for Student-t rows, weights, then the position. The constant
-`KEYED_SITES` lists the sites and their kinds in that order. A plate member
-site of ragged lengths, such as
-`w[i] .~ Normal.(m[i], 1)`, returns its members as the rows of a padded
-matrix, with their lengths under `w_lengths`. The draws are ReactiveKernels'
-counter-based ones, equal to `q`'s to rounding. The module needs JAX's
-64-bit mode, which it turns on.
-
-JAX traces each draw at a static length: a site's length is an input's
-length, a literal, or what `prepare_data` computes from the data. A site
-whose length the program computes at run time, such as from a parameter,
-has no JAX translation, and is refused by name.
-"""
-function ReactiveKernels.jax_source(q::_KeyedDrawQuery; doc = nothing)
-    entries = _keyed_jax_entries(q, q.want)
-    ReactiveKernels._translate_in_latest_world(ReactiveKernels.JAXSource) do
-        try
-            _keyed_jax_module(q, entries, doc)
-        catch e
-            e isa ReactiveKernels.JAXEmissionError || rethrow()
-            # Name the sites that fail on their own. Keep the backend's
-            # reason: even a statically sized draw can have an unsupported
-            # output representation.
-            failing = [s for s in q.sites if !_keyed_jax_translates(q, s.name)]
-            isempty(failing) && rethrow()
-            throw(ReactiveKernels.JAXEmissionError("keyed draw at " *
-                join(("`" * string(s.site) * "`" for s in failing), ", ") * ": " * e.message *
-                ". For draws whose length the program computes at run time, use " *
-                "`cpp_source(q)` or the native query. JAX draws only at a static length."))
-        end
-    end
-end
-
-_keyed_jax_module(q, entries, doc) = ReactiveKernels._jax_with_float_type(Float64) do
-    _jax_module_of(q.built, q.plan; values = (), doc, float_type = Float64,
-        cut = _keyed_have(q), entries)
-end
-
-function _keyed_jax_translates(q, name)
-    try
-        _keyed_jax_module(q, _keyed_jax_entries(q, (name,)), nothing)
-        true
-    catch e
-        e isa ReactiveKernels.JAXEmissionError || rethrow()
-        false
-    end
-end
-
-# The `generated` function of the values `want` (graph names), nested by
-# author path as the native query returns them, with its docstring and the
-# module's `KEYED_SITES`.
-function _keyed_jax_entries(q, want)
-    wants = _scope_namedtuple(Any[(get(q.paths, n, (n,)), n) for n in want])
-    docs(over) = (generated = "The keyed generated quantities" * over *
-        " Returns a dict of the values, a submodel's nested under its name. Entry `j` " *
-        "(column-major, from 1) of a `Normal` site is `location + scale * z`, `z` the " *
-        "standard normal at counter `j - 1` of `random_fold(key, position)`; each plate " *
-        "member and each `eachrow` row draws from its own key, a row as " *
-        "`location + factor * z` with `z` at counters `0:k-1`, and a Student-t row with " *
-        "its deviation times `sqrt((nu / 2) / g)`, `g` the Gamma(`nu / 2`, 1) draw at counter `k`.",)
-    given = " `given` is the keys of `KEYED_SITES`' sites in order (an `Int64`, or a " *
-        "vector of them for a site of kind `members` or `rows`), then each retaining " *
-        "site's values, row map, columns and Student-t weights, then the position; " *
-        "`INPUTS` names them."
-    (functions = (generated = wants,), docs, given,
-     constants = (KEYED_SITES = [String(s.site) => String(s.kind) for s in q.sites],))
-end
 
 # Posterior draws as the columns of `U`, each at its own position: the
 # program vectorized over the coordinates, the position and the retained

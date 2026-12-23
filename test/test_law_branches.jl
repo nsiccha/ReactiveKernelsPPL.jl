@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Distributions, Random, Test, Libdl
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using DifferentiationInterface, Enzyme
 
 # A law chosen by a condition (snag `rkppl-portable-c-480e6ade`, decision

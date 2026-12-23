@@ -1,5 +1,6 @@
 module JAXCellLKJTests
 using Test, LinearAlgebra, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
