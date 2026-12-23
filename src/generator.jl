@@ -439,7 +439,11 @@ _build_native_ports(rhs) = Expr(:call, first(rhs.args),
 # More involved calls need their current operands during expansion.
 function _build_call(rhs, index; nested=false)
     Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 || return nothing
-    ref = first(rhs.args)
+    head = first(rhs.args)
+    # `_trial_kernel(f, :mu)(…)` calls a copy of the child `f`
+    # (`trial_kernels.jl`), which takes the place of `f`.
+    trial = _is_trial_kernel_head(head)
+    ref = trial ? head.args[2] : head
     if ref isa KernelSpec
         # _capture_reads splices the child itself. A direct assignment names
         # its result, so only the slot needs a stable label. A nested call
@@ -451,6 +455,7 @@ function _build_call(rhs, index; nested=false)
     else
         return nothing
     end
+    trial && (f = ReactiveKernels._kernel_resolve_binding(PPLGeneratedModels, head))
     args = rhs.args[2:end]
     if f isa KernelSpec
         any(x -> x isa Expr && x.head in (:kw, :parameters, :...), args) && return nothing

@@ -73,6 +73,87 @@ const UNRELATED = @rkppl begin
     y ~ D.BetaBinomial(5, alpha, 2.0)
 end
 
+# Densities a model calls as kernels, whose checks are recipes of that kernel
+# (`src/trial_kernels.jl`). `CHOICE` is the reported one: data picks the law of
+# each observation, as BRM's `family_by` does.
+module Densities
+using ReactiveKernels, ReactiveKernelsPPL
+import Distributions as D
+const leaf = ReactiveKernelsPPL.DistributionKernelSources._checked_distribution_parameter
+law(f, args...) = sampling_distribution_graph(f, args)
+kernel(definition; bindings = (;)) = KernelSpec(definition; mod = @__MODULE__, bindings)
+const CHOICE = kernel(:(choice(value, code, mu, b) =
+    code == 1 ? $(law(D.Poisson, :mu)).logpdf(value) :
+                $(law(D.BetaBinomial, 5, :mu, :b)).logpdf(value)))
+const EAGER = kernel(:(eager(value, mu, b) = $(law(D.Gamma, :mu, :b)).logpdf(value)))
+const NESTED = kernel(:(nested(value, mu, b) = 2.0 * $EAGER(value, mu, b)))
+const LAZY_CHILD = kernel(:(lazy_child(value, mu, b) = value > 0 ? $NESTED(value, mu, b) : -1.0))
+const BOUND_CALLEE = kernel(:(bound_callee(value, mu, b) = check(mu, false) * value + check(b, false));
+    bindings = (; check = leaf))
+const PLATE = kernel(:(function plate_density(value, mu, b)
+    cells = ReactiveKernels.plate(value, mu) do v, m
+        v > 0 ? $(law(D.Gamma, :m, :b)).logpdf(v) : -1.0
+    end
+    total = sum(cells)
+    return total
+end))
+# A condition shared by the cells: each arm is a graph of its own.
+const SHARED = kernel(:(function shared_density(value, mu, b)
+    cells = ReactiveKernels.plate(value, mu) do v, m
+        b > 1.0 ? $(law(D.Gamma, :m, :b)).logpdf(v) : $(law(D.Gamma, :m, :b)).logpdf(v) - 1.0
+    end
+    total = sum(cells)
+    return total
+end))
+const PAIRS = kernel(:(function pair_density(value, mu, b)
+    cells = ReactiveKernels.plate(value, mu) do v, m
+        (s, t) = (check(m, false), check(b, false))
+        s * v / t
+    end
+    total = sum(cells)
+    return total
+end); bindings = (; check = leaf))
+# A plate behind a guard is held as a kernel prepared on its own.
+const GUARDED = kernel(:(guarded(value, mu, b) =
+    length(value) == length(mu) ? $PLATE(value, mu, b) : -Inf))
+@kernel function SCAN(value, mu, b)
+    out = ReactiveKernels.scan(value, mu; init = 0.0) do acc, v, m
+        next = acc * leaf(b, false) + leaf(m, false) * v
+        (next, next)
+    end
+    total = out[end]
+    return total
+end
+@kernel LIST(value, mu, b) = sum([leaf(mu[i], false) * value[i] / leaf(b, false) for i in eachindex(value)])
+@kernel UNCHECKED(value, mu, b) = -abs2((value - mu) / b)
+# A caller-owned law whose density is a kernel.
+struct ChoiceLaw{A<:Tuple} <: D.DiscreteUnivariateDistribution; args::A; end
+ChoiceLaw(args...) = ChoiceLaw(args)
+end
+ReactiveKernelsPPL.sampling_distribution_graph(::Type{<:Densities.ChoiceLaw}, args::Tuple) = Densities.CHOICE
+using .Densities: CHOICE, ChoiceLaw
+const CHOSEN = @rkppl begin
+    a ~ Normal(0, 1)
+    w = exp.(a .+ x)
+    mu = w ./ (1.0 .+ w)
+    y .~ LogDensity.(CHOICE, code, mu, b)
+end
+const CHOSEN_LAW = @rkppl begin
+    a ~ Normal(0, 1)
+    w = exp.(a .+ x)
+    mu = w ./ (1.0 .+ w)
+    y .~ ChoiceLaw.(code, mu, b)
+end
+const CHOSEN_CAPTURED = PPL.RKPPLModel(quote
+    a ~ Normal(0, 1)
+    w = exp.(a .+ x)
+    mu = w ./ (1.0 .+ w)
+    y .~ LogDensity.(density, code, mu, b)
+end; mod = @__MODULE__, bindings = (; density = CHOICE))
+const CHOSEN_DATA = (; x = [0.1, -0.3, 0.4], code = [1, 2, 2], b = [2.0, 1.5, 3.0])
+const CHOSEN_Y = (; y = [2, 1, 3])
+const CHOSEN_REJECTED = ([800.0], [-800.0], [NaN])
+
 # The checks of a program, as `(check, argument)` pairs in program order.
 function checks(ex, out = Tuple{Any,Any}[])
     ex isa Expr || return out
@@ -253,6 +334,83 @@ end
     @test_throws DomainError prepare_query(build_kernel(bad), bad, :sampler)([0.2])
 end
 
+@testset "a density kernel checks an argument from the trial point as a trial" begin
+    trial_heads(ex, out = Any[]) = (ex isa Expr && (PPL._is_trial_kernel_head(ex) && push!(out, ex);
+        foreach(a -> trial_heads(a, out), ex.args)); out)
+    oracle(u) = D.logpdf(D.Normal(), u[1]) + sum(zip(CHOSEN_DATA..., CHOSEN_Y.y)) do (x, code, b, y)
+        w = exp(u[1] + x)
+        mu = w / (1 + w)
+        D.logpdf(code == 1 ? D.Poisson(mu) : D.BetaBinomial(5, mu, b), y)
+    end
+    good, g = [0.2], zeros(1)
+    # A named kernel, one the model captures, and a law with a kernel density.
+    for model in (CHOSEN, CHOSEN_CAPTURED, CHOSEN_LAW)
+        plan = model(; CHOSEN_DATA...) | CHOSEN_Y
+        built = build_kernel(plan)
+        heads = trial_heads(program(plan, built))
+        @test length(heads) == 1 && :b ∉ [p.value for p in only(heads).args[3:end]]
+        q = prepare_sampler(built, plan, good; backend = BACKEND)
+        @test q isa PPL._FallibleSampler
+        @test q(good) ≈ oracle(good) rtol = 1e-12
+        expected = sampler_value_and_gradient!(q, g, good)
+        expected = (expected[1], copy(expected[2]))
+        @test expected[1] === q(good)
+        slope = (oracle(good .+ 1e-6) - oracle(good .- 1e-6)) / 2e-6
+        @test only(expected[2]) ≈ slope rtol = 1e-6
+        density = prepare_query(built, plan, :sampler)
+        for x in CHOSEN_REJECTED
+            @test_throws DistributionParameterFailure density(x)
+            @test q(x) == -Inf
+            v, result = sampler_value_and_gradient!(q, g, x)
+            @test v == -Inf && result === g && all(isnan, g)
+            @test sampler_value_and_gradient!(q, g, good) == expected
+        end
+        @test _measure(q, good) == 0
+        @test _measure(sampler_value_and_gradient!, q, g, good) == 0
+        # Data the kernel checks is not a trial, in the law it picks.
+        for bad in (NaN, -1.0, 0.0)
+            wrong = model(; CHOSEN_DATA..., b = [2.0, bad, 3.0]) | CHOSEN_Y
+            @test_throws DomainError prepare_query(build_kernel(wrong), wrong, :sampler)(good)
+        end
+        # Another binding runs on the same build: the program names the
+        # kernel the caller gave.
+        other = model(; CHOSEN_DATA..., b = [1.0, 2.5, 3.5]) | CHOSEN_Y
+        @test isfinite(prepare_query(built, other, :sampler)(good))
+    end
+    # The caller's kernel keeps its own checks.
+    @test_throws DomainError prepare(CHOICE)(1, 1, NaN, 2.0)
+    @test_throws DomainError prepare(CHOICE)(1, 2, NaN, 2.0)
+end
+
+@testset "the trial check reaches every part of a density kernel" begin
+    scalar, vector = (1.5, 0.7, 1.2), ([1.5, 0.4], [0.7, 0.9], 1.2)
+    with(x::Number, bad) = bad
+    with(x::Vector, bad) = [x[1], bad]
+    for (name, args) in ((:EAGER, scalar), (:NESTED, scalar), (:LAZY_CHILD, scalar),
+            (:BOUND_CALLEE, scalar), (:PLATE, vector), (:SHARED, vector), (:PAIRS, vector),
+            (:GUARDED, vector), (:SCAN, vector), (:LIST, vector))
+        @testset "$name" begin
+            child = getfield(Densities, name)
+            trial = PPL._trial_kernel(child, :mu)
+            @test trial !== child && PPL._trial_kernel(child, :mu) === trial
+            f, original = prepare(trial), prepare(child)
+            value, mu, b = args
+            @test f(args...) === original(args...)
+            for bad in (NaN, -Inf, 0.0)
+                @test_throws DistributionParameterFailure f(value, with(mu, bad), b)
+                @test_throws DomainError original(value, with(mu, bad), b)
+                @test_throws DomainError f(value, mu, bad)
+            end
+            @test_throws DomainError f(value, with(mu, -1.0), b)
+            # Either argument, or both.
+            both = prepare(PPL._trial_kernel(child, :mu, :b))
+            @test_throws DistributionParameterFailure both(value, mu, NaN)
+        end
+    end
+    @test PPL._trial_kernel(Densities.UNCHECKED, :mu) === Densities.UNCHECKED
+    @test PPL._trial_kernel(Densities.EAGER, :value) === Densities.EAGER
+end
+
 @testset "programs without a trial check keep no handler" begin
     plan = FIXED_ONLY(; s = 0.5, b = 2.0) | (; y = 2, z = 0.3)
     built = build_kernel(plan)
@@ -292,7 +450,8 @@ end
         for (model, data, observed, good, failing) in (
                 (REPEATED, (; J = 1, n = [5], b = [2.0]), (; y = [2]), [0.2], REJECTED),
                 (REPEATED, (; J = 3, n = [5, 4, 6], b = [2.0, 1.5, 3.0]), (; y = [2, 1, 3]),
-                 [0.2, -0.1, 0.4], ([0.2, 800.0, 0.4], [-800.0, -0.1, 0.4])))
+                 [0.2, -0.1, 0.4], ([0.2, 800.0, 0.4], [-800.0, -0.1, 0.4])),
+                (CHOSEN, CHOSEN_DATA, CHOSEN_Y, [0.2], CHOSEN_REJECTED))
             jax_density, native = jax_density_of(model, data, observed)
             @test jax_density(good) ≈ native(good) rtol = 1e-12
             for u in failing
@@ -307,18 +466,20 @@ end
 end
 
 @testset "JavaScript names the failed trial" begin
-    plan = PROBE(; b = 2.0) | (; y = 2)
-    density = prepare_query(build_kernel(plan), plan, :sampler)
-    source = ReactiveKernels.js_source(density; types = (; unconstrained = Vector{Float64}),
-                                       name = :density)
-    @test occursin("DistributionParameterFailure", source)
-    if ReactiveKernels._js_default_node() === nothing
-        @test_skip "no node on the PATH"
-    else
-        good, rejected... = ReactiveKernels.js_run(source, :density, [([0.2],), map(tuple, REJECTED)...])
-        @test good.error === nothing && good.value ≈ density([0.2])
-        for r in rejected
-            @test r.julia_error && r.error == "DistributionParameterFailure"
+    for (plan, failing) in ((PROBE(; b = 2.0) | (; y = 2), REJECTED),
+            (CHOSEN(; CHOSEN_DATA...) | CHOSEN_Y, CHOSEN_REJECTED))
+        density = prepare_query(build_kernel(plan), plan, :sampler)
+        source = ReactiveKernels.js_source(density; types = (; unconstrained = Vector{Float64}),
+                                           name = :density)
+        @test occursin("DistributionParameterFailure", source)
+        if ReactiveKernels._js_default_node() === nothing
+            @test_skip "no node on the PATH"
+        else
+            good, rejected... = ReactiveKernels.js_run(source, :density, [([0.2],), map(tuple, failing)...])
+            @test good.error === nothing && good.value ≈ density([0.2])
+            for r in rejected
+                @test r.julia_error && r.error == "DistributionParameterFailure"
+            end
         end
     end
 end
@@ -330,6 +491,7 @@ end
 c_args(x::AbstractFloat) = ((Cdouble,), (Float64(x),))
 c_args(x::Integer) = ((Int64,), (Int64(x),))
 c_args(x::Vector{Float64}) = ((Ptr{Cdouble}, Int64), (x, length(x)))
+c_args(x::Vector{Int64}) = ((Ptr{Int64}, Int64), (x, length(x)))
 function entry_inputs(plan)
     raw, full = entry_data(plan; derived = false), entry_data(plan)
     (values(raw)..., (full[k] for k in keys(full) if !haskey(raw, k))...)
@@ -355,34 +517,38 @@ function has_boost(dir)
 end
 
 @testset "C++ reports the failed trial as status 12" begin
-    plans = [PROBE(; b = 2.0) | (; y = 2), PROBE(; b = NaN) | (; y = 2)]
-    builts = map(build_kernel, plans)
-    sources = [cpp_source(built, plan; name = :probe_lp) for (built, plan) in zip(builts, plans)]
-    @test allequal(sources)
-    mktempdir() do dir
-        needs_boost = occursin("boost/", first(sources))
-        COMPILER !== nothing && (!needs_boost || has_boost(dir)) ||
-            (@test_skip "a C++17 compiler$(needs_boost ? " and Boost.Math" : "") is needed"; return)
-        file, library = joinpath(dir, "probe.cpp"), joinpath(dir, "probe." * Libdl.dlext)
-        write(file, first(sources))
-        run(`$COMPILER -std=c++17 -O1 -fPIC -shared -fno-exceptions $(boost_flags()) $file -o $library`)
-        handle = Libdl.dlopen(library)
-        try
-            entry = Libdl.dlsym(handle, :probe_lp)
-            good, fixed = plans
-            @test keys(entry_data(good; derived = false)) == (:b, :y)
-            status(plan, u) = cpp_status(entry, u, entry_inputs(plan))
-            s, value = status(good, [0.2])
-            @test s == 0 && isapprox(value, -2.929518222099612; rtol = 1e-12)
-            for x in REJECTED
-                @test status(good, x) == (12, 7.0)
+    # Each model at valid data and at a NaN in the data one of its checks reads.
+    for (good, fixed, failing) in (
+            (PROBE(; b = 2.0) | (; y = 2), PROBE(; b = NaN) | (; y = 2), REJECTED),
+            (CHOSEN(; CHOSEN_DATA...) | CHOSEN_Y,
+             CHOSEN(; CHOSEN_DATA..., b = [2.0, NaN, 3.0]) | CHOSEN_Y, CHOSEN_REJECTED))
+        sources = [cpp_source(build_kernel(plan), plan; name = :probe_lp) for plan in (good, fixed)]
+        @test allequal(sources)
+        expected = prepare_query(build_kernel(good), good, :sampler)([0.2])
+        mktempdir() do dir
+            needs_boost = occursin("boost/", first(sources))
+            COMPILER !== nothing && (!needs_boost || has_boost(dir)) ||
+                (@test_skip "a C++17 compiler$(needs_boost ? " and Boost.Math" : "") is needed"; return)
+            file, library = joinpath(dir, "probe.cpp"), joinpath(dir, "probe." * Libdl.dlext)
+            write(file, first(sources))
+            run(`$COMPILER -std=c++17 -O1 -fPIC -shared -fno-exceptions $(boost_flags()) $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                entry = Libdl.dlsym(handle, :probe_lp)
+                status(plan, u) = cpp_status(entry, u, entry_inputs(plan))
+                s, value = status(good, [0.2])
+                @test s == 0 && isapprox(value, expected; rtol = 1e-12)
+                for x in failing
+                    @test status(good, x) == (12, 7.0)
+                end
+                # A NaN fixed shape is the ordinary domain error.
+                @test first(status(fixed, [0.2])) == 4
+            finally
+                Libdl.dlclose(handle)
             end
-            # A NaN fixed shape is the ordinary domain error.
-            @test first(status(fixed, [0.2])) == 4
-        finally
-            Libdl.dlclose(handle)
         end
     end
+    @test keys(entry_data(PROBE(; b = 2.0) | (; y = 2); derived = false)) == (:b, :y)
 end
 
 end
