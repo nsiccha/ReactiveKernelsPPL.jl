@@ -1153,7 +1153,7 @@ function _cell_joint_geometry(rhs::Expr, mod::Module, names::Set{Symbol})
     Meta.isexpr(call, :call) && _is_constructor_head(call.args[1]) || return nothing
     constructor = _call_head_value(call.args[1])
     geometry = try
-        sampling_geometry(constructor, Tuple(deepcopy(call.args[2:end])), ())
+        _untyped(sampling_geometry)(constructor, Tuple(deepcopy(call.args[2:end])), ())
     catch e
         e isa Union{ArgumentError,MethodError} || rethrow()
         return nothing

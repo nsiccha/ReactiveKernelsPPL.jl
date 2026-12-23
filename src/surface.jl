@@ -5371,7 +5371,7 @@ function _law_value(a, laws::Dict{Symbol,Any})
     Meta.isexpr(a, :call) && !isempty(a.args) && _is_constructor_head(a.args[1]) || return a
     binding = _call_head_value(a.args[1])
     binding isa Type || return a
-    law = sampling_distribution_graph(binding, Tuple(a.args[2:end]))
+    law = _untyped(sampling_distribution_graph)(binding, Tuple(a.args[2:end]))
     law isa Expr ? law : a
 end
 # An expression's arguments as values, and a law's functions as its endpoints.
@@ -12332,10 +12332,10 @@ function _resolve_submodel(rhs, mod::Module)
     return _sampling_fragment(getfield(mod, head), head)
 end
 function _sampling_fragment(val, head)
-    fragment = sampling_fragment(val)
+    fragment = _untyped(sampling_fragment)(val)
     (fragment === nothing || fragment isa RKPPLSubmodel) ||
         _sfail("sampling_fragment for $head must return RKPPLSubmodel or nothing")
-    return fragment
+    return fragment::Union{Nothing,RKPPLSubmodel}
 end
 
 # Reserve the complete reachable source vocabulary before allocating any

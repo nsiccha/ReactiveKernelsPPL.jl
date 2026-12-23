@@ -246,6 +246,12 @@ Observed uses and draws of the RHS do not call this method.
 function sampling_geometry(constructor, args, shape)
     throw(ArgumentError("sampling RHS $constructor needs sampling_geometry for parameter use"))
 end
+# `sampling_geometry`, `sampling_distribution_graph` and `sampling_fragment`
+# exist for other packages to add methods for their own RHS types. Lowering
+# asks them about a constructor it cannot type. Called directly, its cached
+# code would depend on the methods that exist when this package is compiled,
+# and every package adding one would discard lowering from `_plan_rkppl`
+# down. So lowering calls them as `_untyped(hook)(...)`, at run time.
 
 """
     sampling_fragment(binding) -> RKPPLSubmodel or nothing
@@ -317,7 +323,8 @@ function _external_parameter(name, rhs, shape, mod, names; observed=false,
     else
         head = bare ? call : call.args[1]
         _is_constructor_head(head) || _sfail("external RHS $name needs a module-visible constructor")
-        g = sampling_geometry(_call_head_value(head), Tuple(deepcopy(arguments)), Tuple(shape))
+        g = _untyped(sampling_geometry)(_call_head_value(head),
+            Tuple(deepcopy(arguments)), Tuple(shape))
         g isa ParameterGeometry || _sfail("sampling_geometry for $name must return ParameterGeometry")
         Tuple(shape) == g.shape || _sfail("sampling geometry for $name has shape $(g.shape), " *
             "but its declaration has shape $(Tuple(shape)); declare its constrained dimensions")
@@ -672,7 +679,7 @@ function _external_graph_density(args)
     binding = _call_head_value(constructor)
     if binding !== LogDensity
         authored = Tuple(_external_authored_arguments(args))
-        object = sampling_distribution_graph(binding, authored)
+        object = _untyped(sampling_distribution_graph)(binding, authored)
         if object isa KernelSpec
             # Check before selecting the graph path. Incomplete calls keep the
             # constructor's ordinary defaults and splat behavior.
@@ -726,7 +733,8 @@ function _external_graph_density_call(graph_density, arguments, keywords)
     call = if graph_density.constructor === nothing
         _external_endpoint_call(graph_density.endpoint, ports, keywords)
     else
-        object = sampling_distribution_graph(graph_density.constructor, Tuple(ports[2:end]))
+        object = _untyped(sampling_distribution_graph)(graph_density.constructor,
+            Tuple(ports[2:end]))
         Expr(:call, Expr(:., object, QuoteNode(:logpdf)), first(ports))
     end
     push!(statements, call)
