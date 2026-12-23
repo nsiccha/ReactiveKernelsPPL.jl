@@ -585,6 +585,16 @@ end
 function _entry_split(built, plan, what)
     built = _entry_build(built, plan, what)
     callees = _capture_callees(plan)
+    split, inputs = _entry_data_split(plan, _callee_model_spec(built, plan, callees), callees,
+        workflow_wants(:sampler))
+    built, split, inputs
+end
+
+# `spec`, a graph of the bound program, split into what it computes from the
+# data alone and the cut to `want` (a port or a tuple of them) that takes those
+# values, with the inputs of both (`_cpp_boundary`). `varying` types the inputs
+# that vary beside the packed point.
+function _entry_data_split(plan, spec, callees, want; varying = (;))
     inputs, keep, b = _cpp_boundary(plan, _cpp_base(plan, callees))
     bound = _query_bound(plan)
     # A binding-derived value the C ABI does not carry (a dotted cell latent's
@@ -596,10 +606,9 @@ function _entry_split(built, plan, what)
     # the data entry included, translates its calls with the function the
     # definition bound, as a module's function translates.
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
-    spec = _cpp_extent_spec(
-        _cpp_range_spec(_callee_model_spec(built, plan, callees), plan, b.ranges), b.extents,
-        plan, data_inputs)
-    base_have = Tuple(first(p) for p in inputs)
+    spec = _cpp_extent_spec(_cpp_range_spec(spec, plan, b.ranges), b.extents, plan,
+        data_inputs)
+    base_have = (Tuple(first(p) for p in inputs)..., keys(varying)...)
     # A binding-derived value the graph cannot compute from the data (the
     # presence mask of a response with missing entries) has no C++ entry yet,
     # also for the entries that read it.
@@ -617,7 +626,8 @@ function _entry_split(built, plan, what)
         end
     end
     base_types = NamedTuple{base_have}(Tuple(
-        p === :unconstrained ? Vector{Float64} : typeof(bound[p]) for p in base_have))
+        p === :unconstrained ? Vector{Float64} : haskey(varying, p) ? varying[p] :
+        typeof(bound[p]) for p in base_have))
     split = if isempty(data_inputs)
         if isempty(keep)
             (; data = nothing, varying = spec, prepared = Symbol[], types = base_types)
@@ -629,16 +639,16 @@ function _entry_split(built, plan, what)
                types = merge(base_types, kept_types))
         end
     else
-        _absent_refusal(plan, spec, base_have, (workflow_wants(:sampler),)) do
+        _absent_refusal(plan, spec, base_have, want isa Tuple ? want : (want,)) do
             ReactiveKernels.cpp_data_split(spec;
                 data = data_inputs,
                 have = base_have,
-                want = workflow_wants(:sampler),
+                want,
                 types = base_types,
                 keep = Tuple(keep))
         end
     end
-    built, split, inputs
+    split, inputs
 end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T

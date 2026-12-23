@@ -71,6 +71,36 @@ function _jax_partition_ownership(built, plan, observations, by, partitioned,
     (; names, labels, observation_owners, event_owners, source_plan)
 end
 
+# The program of a partitioned model, whose graph names every recorded density
+# event, and those events: each requested observation's cells, then each prior
+# and log-Jacobian site, with the bucket that owns each of its entries (0 for
+# none, 1 for the global one, `i + 1` for the unit `ownership.labels[i]`). With
+# `selected`, a site no bucket owns an entry of is left out. `port` holds a
+# site's entries when it has a `plate`, else its one joint density; `total` is
+# the sum of the entries (an observation, whose cells units own, has none).
+# Keep a partial plate intact: its ownership vector indexes the original rows,
+# including unassigned rows and rows owned by other units.
+function _partition_events(built, plan, ownership; selected::Bool)
+    sites = _DensitySite[]
+    spec = ReactiveKernels._within_kernel_names(:ppl_model) do
+        callees = _capture_callees(plan)
+        isempty(callees) && return _density_factor_spec(plan, built.layout, sites)
+        def = _density_kernel_expr(plan, built.layout, sites)
+        _register_packed_check!(_callee_kernel_def(def, callees), built.layout)
+    end
+    obs = _observation_plates(built, plan, ownership.names)
+    events = [(; port = obs[n], plate = true, total = nothing, owners)
+        for (n, owners) in zip(ownership.names, ownership.observation_owners)]
+    events = convert(Vector{NamedTuple{(:port, :plate, :total, :owners),
+        Tuple{Symbol,Bool,Union{Nothing,Symbol},Vector{Int}}}}, events)
+    for (site, owners) in zip(sites, ownership.event_owners)
+        selected && all(iszero, owners) && continue
+        push!(events, (; port = something(site.plate, site.total),
+            plate = site.plate !== nothing, total = site.total, owners))
+    end
+    spec, events
+end
+
 """
     jax_source(built, plan, observations; by, partitioned = (), global_factors,
                unit_factors, expected_layout, partition_only = false,
@@ -117,25 +147,9 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
         global_factors, unit_factors, expected_layout)
     plan = ownership.source_plan
     built = _binding_build(global_factors.catalogue.built, plan)
-    sites = _DensitySite[]
-    spec = ReactiveKernels._within_kernel_names(:ppl_model) do
-        callees = _capture_callees(plan)
-        isempty(callees) && return _density_factor_spec(plan, built.layout, sites)
-        def = _density_kernel_expr(plan, built.layout, sites)
-        _register_packed_check!(_callee_kernel_def(def, callees), built.layout)
-    end
-    obs = _observation_plates(built, plan, ownership.names)
-    ports = Symbol[obs[n] for n in ownership.names]
-    owners = Vector{Int}[v for v in ownership.observation_owners]
-    # Keep a partial plate intact. Its ownership vector still indexes the
-    # original rows, including unassigned rows and rows owned by other units.
-    for i in eachindex(sites, ownership.event_owners)
-        assigned = ownership.event_owners[i]
-        partition_only && all(iszero, assigned) && continue
-        site = sites[i]
-        push!(ports, something(site.plate, site.total))
-        push!(owners, assigned)
-    end
+    spec, collected = _partition_events(built, plan, ownership; selected = partition_only)
+    ports = Symbol[e.port for e in collected]
+    owners = Vector{Int}[e.owners for e in collected]
     events = (; (Symbol(:rk_event_, i) => p for (i, p) in enumerate(ports))...)
     base = _jax_module_of(merge(built, (; spec)), plan;
         values, doc, float_type, events, partition_only)::ReactiveKernels.JAXSource

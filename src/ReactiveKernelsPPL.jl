@@ -81,7 +81,7 @@ export block_name
 export build_kernel, kernel_expr, KernelBuildCache
 export jax_source
 export flatppl_model, write_flatppl
-export entry_data, entry_kernel, entry_signature, export_spec
+export entry_data, entry_kernel, entry_signature, export_spec, partition_kernels
 export model_view, RKPPLModelView
 export DesignShape, DesignBlock, design_shape, coefficient_priors
 export LayoutTable, LayoutEntry, assign_layout, coordinate_names, coordinate_identities,
@@ -229,6 +229,7 @@ include("jax.jl")
 include("jax_indexed_value.jl")
 include("jax_partition.jl")
 include("cpp.jl")
+include("partition_kernels.jl")
 # The FlatPPL entries cut the bound program as the C++ entry does.
 include("flatppl.jl")
 include("flatppl_model.jl")

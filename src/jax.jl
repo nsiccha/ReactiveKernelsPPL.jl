@@ -167,6 +167,22 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; values = (),
 ReactiveKernels.jax_source(built::NamedTuple, m::_PlanSource, args...; kwargs...) =
     ReactiveKernels.jax_source(built, _bound_plan(m), args...; kwargs...)
 
+# The values a program's `constrain` returns: every parameter the program has a
+# value of, then `values`. An empty parameter whose size reads data
+# (`b[axes(X, 2)]` with no columns) has one, so one program serves every
+# binding; a structurally empty one (the thresholds of a two-category ordinal
+# response) has none. A joint cell latent packs free coordinates under an
+# internal name; the authored plate output holds its constrained values, one per
+# cell. A name in `values` that is a parameter (`:mu`, `Symbol("lv.sigma")`) is
+# returned once, as the parameter.
+function _constrained_values(built, values)
+    geometries = built.layout.cell_geometries
+    parameters = [haskey(geometries, entry.name) ? geometries[entry.name].name : entry.name
+                  for entry in built.layout.entries
+                  if entry.size > 0 || haskey(built.spec.ports, entry.name)]
+    unique!(Symbol[parameters; collect(Symbol, values)])
+end
+
 function _jax_module_of(built, plan; values, doc, float_type, plate_layout = nothing, events = (;),
                         cells = nothing, structure::Bool = false, runtime_checks = :raise,
                         cut = (), entries = nothing, partition_only = false)
@@ -206,19 +222,7 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
             isempty(e.dims) ? Int : Array{Int,length(e.dims)}) for e in integers])
         types = merge(types, (; _ppl_discrete = _integer_namedtuple_type(tree)))
     end
-    # Every parameter the program has a value of, also an empty one whose size
-    # reads data (`b[axes(X, 2)]` with no columns), so one module serves every
-    # binding; a structurally empty one (the thresholds of a two-category
-    # ordinal response) has no value in the program.
-    # A joint cell latent packs free coordinates under an internal name. The
-    # authored plate output holds the constrained values, one per cell.
-    geometries = built.layout.cell_geometries
-    parameters = [haskey(geometries, entry.name) ? geometries[entry.name].name : entry.name
-                  for entry in built.layout.entries
-                  if entry.size > 0 || haskey(built.spec.ports, entry.name)]
-    # A name in `values` that is a parameter (`:mu`, `Symbol("lv.sigma")`)
-    # is returned once, as the parameter.
-    returned = unique!(Symbol[parameters; collect(Symbol, values)])
+    returned = _constrained_values(built, values)
     # `constrain` returns what native `constrain(layout, u)` does: a value in
     # a submodel's scope (`lv.sigma`) nested under the submodel (`lv`), and
     # the call's own value under `return` there (`_jax_value_paths`).
