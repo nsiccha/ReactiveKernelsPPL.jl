@@ -1111,6 +1111,143 @@ end
     end
 end
 
+# The same width when the matrix joins the observation to other data by row, and
+# when a number or a vector the model computes from that width sizes the
+# parameter (todo 2026-12-22T01-58-42-994-0ndpfo5). While the design's rows are
+# being worked out the observation has an unknown number of them, not one.
+@testset "absent observations: sizes read through a matrix joined to data" begin
+    X = _ao_x(6)
+    Y = 0.4 .+ 0.9 .* X .+ 0.05 .* sin.(1:6)
+    model(defs, declaration) = quote
+        $(defs.args...)
+        a ~ Normal(0, 1); s ~ Exponential(1)
+        $(declaration.args...)
+        mu = a .+ x .+ M * be
+        y .~ Normal.(mu, s)
+    end
+    normal = quote be[axes(M, 2)] .~ Normal.(0, 1) end
+    counted = quote be[1:K] .~ Normal.(0, 1) end
+    simplex = quote be ~ Dirichlet(al) end
+    std(be) = sum(logpdf.(Normal(0, 1), be))
+    cases = (
+        ("the observation beside data", quote M = hcat(y, x) end, normal, [0.7, -0.4], std),
+        ("its columns beside data", quote Z = [y y .^ 2]; M = hcat(Z, x) end, normal,
+            [0.7, -0.4, 0.2], std),
+        ("its product with data beside data", quote M = hcat(y .* x, x) end, normal,
+            [0.7, -0.4], std),
+        ("a named width", quote M = [y y .^ 2]; K = size(M, 2) end, counted, [0.7, -0.4], std),
+        ("a named width of joined columns", quote M = hcat(y, x); K = size(M, 2) end, counted,
+            [0.7, -0.4], std),
+        ("a number computed from the width", quote
+            Z = [y y .^ 2]; J = size(Z, 2); K = J + 1; M = hcat(Z, x)
+        end, counted, [0.7, -0.4, 0.2], std),
+        ("concentrations of the width", quote M = [y y .^ 2]; al = ones(size(M, 2)) end,
+            simplex, [0.3, 0.7], be -> logpdf(Dirichlet(ones(2)), be)),
+        ("concentrations of a named width", quote
+            M = [y y .^ 2]; K = size(M, 2); al = fill(2.0, K)
+        end, simplex, [0.3, 0.7], be -> logpdf(Dirichlet([2.0, 2.0]), be)),
+    )
+    for (label, defs, declaration, be, law) in cases
+        @testset "$label" begin
+            data = Dict{Symbol,Any}(:x => X, :y => Y)
+            fit = bind_data(lower_rkppl(model(defs, declaration), data;
+                conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            a, s = 0.3, 0.8
+            u = unconstrain(built.layout, (; a, s, be))
+            prior = logpdf(Normal(0, 1), a) + logpdf(Exponential(1), s) + law(be)
+            for rows in (1:6, 2:4, 3:3)
+                d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+                @test ReactiveKernelsPPL._absent_observations(d) == [:y]
+                @test length(d.columns[:y]) == length(rows)
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈ prior rtol = 1e-12
+                @test _ao_eval(_ao_prepare(built, d, (:be,)), u) ≈ be
+                @test _ao_refused(() -> _ao_prepare(built, d, (:mu,)), :y)
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+            # With `y` back, the same build reads its values.
+            again = bind_data(fit, Dict{Symbol,Any}(:x => X[2:5], :y => Y[2:5]))
+            own = build_kernel(again)
+            @test _ao_eval(prepare_query(built, again, :sampler), u) ≈
+                _ao_eval(prepare_query(own, again, :sampler), u) rtol = 1e-12
+        end
+    end
+end
+
+# A size along the observation's own rows is known when other data give a design
+# those rows, however the model writes it. The parameter then has the design's
+# length, as it does when the design supplies the observation.
+@testset "absent observations: a parameter sized by rows other data give" begin
+    X = _ao_x(6)
+    Y = 0.4 .+ 0.9 .* X .+ 0.05 .* sin.(1:6)
+    powers, joined = quote M = [y y .^ 2] end, quote M = hcat(y, x) end
+    for (label, defs, extent) in (
+            ("axes of a computed matrix", powers, :(axes(M, 1))),
+            ("axes of joined columns", joined, :(axes(M, 1))),
+            ("a named size", quote $(powers.args...); K = size(M, 1) end, :(1:K)),
+            ("a named size of joined columns", quote $(joined.args...); K = size(M, 1) end, :(1:K)),
+            ("a named length", quote $(powers.args...); K = length(M) end, :(1:K)))
+        @testset "$label" begin
+            src = quote
+                $(defs.args...)
+                a ~ Normal(0, 1)
+                be[$extent] .~ Normal.(0, 1)
+                y .~ Normal.(a .+ x .+ sum(be), 1)
+            end
+            data = Dict{Symbol,Any}(:x => X, :y => Y)
+            fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            for rows in (1:6, 2:4, 3:3)
+                d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+                full = bind_data(fit, Dict{Symbol,Any}(:x => X[rows], :y => Y[rows]))
+                n = 1 + length(rows) * (label == "a named length" ? 2 : 1)
+                @test ReactiveKernelsPPL.assign_layout(d).total == n
+                @test ReactiveKernelsPPL.assign_layout(full).total == n
+                u = [0.1i for i in 1:n]
+                @test _ao_eval(prepare_query(built, d, :prior), u) ≈
+                    sum(logpdf.(Normal(0, 1), u)) rtol = 1e-12
+                @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+            end
+        end
+    end
+end
+
+# A `@plate` over an array computed from the observation has that array's
+# length: known when other data fix the rows, refused when nothing does.
+@testset "absent observations: a plate over an array computed from them" begin
+    X = _ao_x(6)
+    Y = 0.4 .+ 0.9 .* X
+    model(def, range, loc) = quote
+        $def
+        a ~ Normal(0, 1); s ~ Exponential(1)
+        @plate for i in $range
+            z[i] ~ Normal(0, 1)
+        end
+        mu = $loc
+        y .~ Normal.(mu, s)
+    end
+    fitted(src, data) = bind_data(lower_rkppl(src, data; conditioned = (:y,),
+        mod = @__MODULE__), data)
+    for (def, range) in ((:(q = y .+ x), :(eachindex(q))), (:(M = hcat(y, x)), :(axes(M, 1))))
+        data = Dict{Symbol,Any}(:x => X, :y => Y)
+        fit = fitted(model(def, range, :(a .+ sum(z) .* x)), data)
+        built = build_kernel(fit)
+        for rows in (1:6, 2:4, 3:3)
+            d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+            n = length(rows)
+            u = unconstrain(ReactiveKernelsPPL.assign_layout(d),
+                (; a = 0.3, s = 0.8, z = fill(0.2, n)))
+            @test _ao_eval(prepare_query(built, d, :prior), u) ≈ logpdf(Normal(0, 1), 0.3) +
+                logpdf(Exponential(1), 0.8) + n * logpdf(Normal(0, 1), 0.2) rtol = 1e-12
+            @test _ao_refused(() -> prepare_query(built, d, :sampler), :y)
+        end
+    end
+    fit = fitted(model(:(q = 2 .* y), :(eachindex(q)), :(a .+ sum(z))), Dict{Symbol,Any}(:y => Y))
+    built = build_kernel(fit)
+    d = bind_data(fit, Dict{Symbol,Any}())
+    @test _ao_refused(() -> prepare_query(built, d, :prior), :y)
+end
+
 # A size the observation's rows or values decide has no value without it. The
 # stand-in for such a matrix has some size, and serving that number would pack
 # another parameter than the fit's.
@@ -1128,6 +1265,39 @@ end
         prepare_query(build_kernel(fit), bind_data(fit, Dict{Symbol,Any}()), :prior)
     end
     @test _ao_refused(() -> design(quote M = [y y .^ 2] end, 1), :y)
+    # A number or a vector read from such a size is no better known. Binding
+    # evaluates it, so binding refuses, naming the observation.
+    names_y(f) = try
+        f()
+        false
+    catch e
+        e isa ContractValidationError &&
+            occursin("`y` is absent in this binding", sprint(showerror, e))
+    end
+    named(defs, declaration; mod = @__MODULE__) = begin
+        src = quote
+            $(defs.args...)
+            s ~ Exponential(1)
+            $(declaration.args...)
+            y .~ Normal.(sum(M) .+ sum(be), s)
+        end
+        data = Dict{Symbol,Any}(:y => Y)
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod), data)
+        prepare_query(build_kernel(fit), bind_data(fit, Dict{Symbol,Any}()), :prior)
+    end
+    @test names_y(() -> named(quote M = [y y .^ 2]; K = size(M, 1) end,
+        quote be[1:K] .~ Normal.(0, 1) end))
+    @test names_y(() -> named(quote M = hcat(y, y); K = size(M, 1) end,
+        quote be[1:K] .~ Normal.(0, 1) end))
+    @test names_y(() -> named(quote M = [y y .^ 2]; al = ones(size(M, 1)) end,
+        quote be ~ Dirichlet(al) end))
+    @test names_y(() -> named(quote M = [y y .^ 2]; K = count(>(1), y) end,
+        quote be[1:K] .~ Normal.(0, 1) end))
+    # A function of the model's own is no size, whatever its name.
+    own = Module(:_AoOwnSize)
+    Core.eval(own, :(using Distributions; size(M, d) = Base.size(M, d) + round(Int, maximum(M)) - 6))
+    @test names_y(() -> named(quote M = [y y .^ 2]; K = size(M, 2) end,
+        quote be[1:K] .~ Normal.(0, 1) end; mod = own))
     # Positions only `y`'s values give.
     @test _ao_refused(() -> design(quote
         Z = [y y .^ 2]; M = Z[:, findall(vec(sum(Z; dims = 1)) .> 6)]

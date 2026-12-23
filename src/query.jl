@@ -732,7 +732,8 @@ function _absent_typed_as(plan::StructuralPlan, program::Expr)
         elseif v isa _AbsentCells && T <: AbstractVector{<:AbstractArray}
             columns[k] = _AbsentCells{eltype(T)}(v.name, v.cells)
         elseif v isa _AbsentArray && T <: AbstractArray && ndims(T) == ndims(v)
-            columns[k] = _AbsentArray{eltype(T),ndims(v)}(v.name, v.dims, nothing, v.dense)
+            columns[k] = _AbsentArray{eltype(T),ndims(v)}(v.name, v.dims, nothing,
+                v.dense, v.rows)
         elseif v isa _AbsentNumber && T <: Real
             # A generated scalar signature admits its represented value or
             # that value's absence marker; retain the marker's concrete type.

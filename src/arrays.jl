@@ -768,7 +768,12 @@ _column_value_info(v) = _OS.value_info(v)
 # from OutputSignatures and changes which predictors can add terms by row.
 function _column_value_info(v::_AbsentArray{T,N}) where {T<:Real,N}
     N == 0 && return _OS.value_info(v)
-    return _OS.array_info(T, size(v)...; container_type = AbstractArray{T,N})
+    # Where sizes are worked out, rows nothing has given are not one row. The
+    # observation's name stands for it: two reads of one unknown length agree,
+    # and a size written with it needs the observation (`_known_size_read`).
+    dims = v.rows === :unknown ?
+        (_OS.SymbolicAxis(v.name), Base.tail(size(v))...) : size(v)
+    return _OS.array_info(T, dims...; container_type = AbstractArray{T,N})
 end
 # An absent number represents a number of its type. The stand-in's own type
 # has no broadcast rule in OutputSignatures, so a definition broadcasting it
@@ -784,12 +789,13 @@ _observed_number_type(plan::StructuralPlan, name::Symbol) =
     end
 _bound_array_dims(plan::StructuralPlan, p::ArrayParameter, within::Set{Symbol}) =
     _data_fact(plan, (:array_dims, p.name, within)) do plan
-        p.family === :external ?
-            Any[_sampling_extent(plan, d, p.name) for d in p.dims] :
-            Any[_array_dim_size(plan, p, d; active = within) for d in p.dims]
+        Any[_unknown_extent(plan, d) ? d :
+            p.family === :external ? _sampling_extent(plan, d, p.name) :
+            _array_dim_size(plan, p, d; active = within) for d in p.dims]
     end
 _bound_vector_size(plan::StructuralPlan, p::VectorParameter) =
     _data_fact(plan, (:vector_size, p.name)) do plan
+        _unknown_extent(plan, p.extent_expr) && return p.extent_expr
         n = _resolve_vector_extent(p, plan, plan.columns, plan.responses).size
         n === nothing && p.family === :simplex_dirichlet ?
             _dirichlet_size(plan, p.args.arg1, p.label) : n

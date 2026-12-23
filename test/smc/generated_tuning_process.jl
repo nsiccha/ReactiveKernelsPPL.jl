@@ -43,6 +43,12 @@ function generated_target(; shift=0.25, binding_id="rows-v1")
             NormalVector=GeneratedSMCGeometry.NormalVector, center=x -> x .+ shift)),
             data; conditioned=(:y,))
     end
+    # Preparation calls `center` in its caller's world, which has to be one
+    # that knows the definition above.
+    Base.invokelatest(prepared_target, lowered, data, binding_id)
+end
+
+function prepared_target(lowered, data, binding_id)
     plan = bind_data(lowered, data)
     built = build_kernel(plan)
     target = prepare_smc(built, plan, [0.1,-0.2]; backend=AutoEnzyme(mode=Enzyme.Reverse),
