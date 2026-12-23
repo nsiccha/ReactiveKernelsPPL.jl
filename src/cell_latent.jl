@@ -1153,7 +1153,7 @@ function _cell_joint_geometry(rhs::Expr, mod::Module, names::Set{Symbol})
     Meta.isexpr(call, :call) && _is_constructor_head(call.args[1]) || return nothing
     constructor = _call_head_value(call.args[1])
     geometry = try
-        sampling_geometry(constructor, Tuple(deepcopy(call.args[2:end])), ())
+        _untyped(sampling_geometry)(constructor, Tuple(deepcopy(call.args[2:end])), ())
     catch e
         e isa Union{ArgumentError,MethodError} || rethrow()
         return nothing
@@ -1241,9 +1241,14 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
             for k in keywords]
         push!(prelude, Expr(:(=), geometry, Expr(:call, ref(:_ppl_cell_joint_endpoints),
             call.args[1], Expr(:tuple, (_sampling_ast_literal(a) for a in call.args[2:end])...))))
-        push!(prelude, Expr(:(=), shapecells, column(Expr(:tuple, deepcopy.(g.shape)...))))
+        # The geometry comes from a hook called at run time, so Julia does not
+        # know its field types here. A broadcast over the shape would depend
+        # on every package's `broadcasted` methods; `ParameterGeometry` stores
+        # the shape as a tuple.
+        shape = g.shape::Tuple
+        push!(prelude, Expr(:(=), shapecells, column(Expr(:tuple, map(deepcopy, shape)...))))
         push!(prelude, Expr(:(=), shapes, Expr(:call, ref(:_ppl_cell_joint_shapes),
-            QuoteNode(name), shapecells, length(g.shape))))
+            QuoteNode(name), shapecells, length(shape))))
         push!(prelude, Expr(:(=), sizecells, column(deepcopy(g.unconstrained))))
         push!(prelude, Expr(:(=), offsets, Expr(:call, ref(:_ppl_cell_joint_offsets),
             QuoteNode(name), sizecells)))
@@ -1607,7 +1612,7 @@ end
 function _ppl_cell_joint_check(value, shape::Tuple, pos::Int)
     (isempty(shape) ? value isa Number : value isa AbstractArray && size(value) == shape) ||
         throw(ArgumentError("a cell latent's geometry constrained index $pos to " *
-            "$(summary(value)); its shape there is $shape"))
+            "$(_summary(value)); its shape there is $shape"))
     return nothing
 end
 
@@ -1730,7 +1735,7 @@ function _cell_geometry_unconstrain(layout, site::Symbol, value, values)
         n = offsets[k + 1] - offsets[k]
         block isa AbstractVector && length(block) == n || throw(ContractValidationError(
             "[layout] cell latent $(g.name)[$k]: its geometry's inverse returned " *
-            "$(summary(block)), want $n packed coordinates"))
+            "$(_summary(block)), want $n packed coordinates"))
         u[(offsets[k] + 1):offsets[k + 1]] .= block
     end
     return u

@@ -51,7 +51,7 @@ function _checked_columns(columns::AbstractDict{Symbol})
     for (k, v) in columns
         v isa _SuppliedColumn ||
             _fail(:plan, "data value $k must be a number or an array, got " *
-                         "$(summary(v))")
+                         "$(_summary(v))")
         out[k] = v
     end
     return out
@@ -97,7 +97,7 @@ _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
 # for the statement, which names the dotted constructor.
 _one_distribution_argument(x::Number, refusal::Symbol) = x
 @noinline _one_distribution_argument(x, refusal::Symbol) = throw(
-    ContractValidationError(string(refusal, " (it is ", summary(x), ")")))
+    ContractValidationError(string(refusal, " (it is ", _summary(x), ")")))
 # Julia's truncation/censoring endpoints may be `nothing`. Keep that value
 # when evaluating the authored constructor; internal support metadata uses
 # the corresponding open endpoint instead.
@@ -116,7 +116,7 @@ function _vector_column(columns::AbstractDict{Symbol}, name::Symbol,
     col = columns[name]
     col isa AbstractVector ||
         _fail(label, "$what `$name` must be a vector column, got " *
-              "$(summary(col)) (matrix columns bind whole-design :data — " *
+              "$(_summary(col)) (matrix columns bind whole-design :data — " *
               "no $what reads one)")
     return col
 end
@@ -128,7 +128,7 @@ function _observation_column(columns::AbstractDict{Symbol}, name::Symbol,
         label::Symbol, what::AbstractString)
     col = columns[name]
     col isa AbstractArray ||
-        _fail(label, "$what `$name` must be an array, got $(summary(col))")
+        _fail(label, "$what `$name` must be an array, got $(_summary(col))")
     return col
 end
 
@@ -7682,7 +7682,7 @@ function _validate_mi_data(r::LikelihoodSpec, plan::StructuralPlan)
     jobs = plan.columns[r.mi_jobs]
     jobs isa AbstractVector ||
         _fail(r.label, "mi() Jobs column $(r.mi_jobs) must be a vector, " *
-              "got $(summary(jobs))")
+              "got $(_summary(jobs))")
     eltype(jobs) <: Integer && eltype(jobs) !== Bool ||
         _fail(r.label, "mi() Jobs column $(r.mi_jobs) must hold integers, " *
               "got $(eltype(jobs))")
@@ -8528,7 +8528,7 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
                 return _fail(r.label, "joint outcome matrix $(r.response) missing")
             mat = plan.columns[r.response]
             mat isa AbstractMatrix || return _fail(r.label,
-                "joint outcome $(r.response) must be a matrix, got $(summary(mat))")
+                "joint outcome $(r.response) must be a matrix, got $(_summary(mat))")
             eltype(mat) <: Real || return _fail(r.label,
                 "joint outcome $(r.response) must be numeric")
             size(mat, 2) >= 1 || return _fail(r.label,
@@ -10665,7 +10665,7 @@ function _check_number_arguments(plan::StructuralPlan, columns::AbstractDict{Sym
         value = haskey(columns, input) ? columns[input] :
             haskey(columns, name) ? columns[name] : continue
         value isa Number || throw(ContractValidationError(
-            "[bind] $refusal ($name is bound to $(summary(value)))"))
+            "[bind] $refusal ($name is bound to $(_summary(value)))"))
     end
     return nothing
 end
@@ -10749,7 +10749,7 @@ function _materialize_module_data!(plan::StructuralPlan,
             v isa Number || v isa AbstractArray ||
                 throw(ContractValidationError(
                 "[bind] data definition $nm is read per observation (an " *
-                "operand with Julia broadcast axes) but $what $(summary(v))"))
+                "operand with Julia broadcast axes) but $what $(_summary(v))"))
         else
             # Other Julia values stay graph assignments, where preparation
             # can fold them without imposing a column type.
@@ -11065,7 +11065,7 @@ function _materialize_value_matrices!(plan::StructuralPlan,
                 "bound"))
             columns[c] isa Union{AbstractVector,AbstractMatrix} || throw(ContractValidationError(
                 "[bind] matrix $(m.name): column $c must be a vector or matrix, got " *
-                "$(summary(columns[c]))"))
+                "$(_summary(columns[c]))"))
         end
         # A definition downstream of this matrix can itself be frozen.
         # Its exclusive inputs have shapes only, so keep the matrix's shape
@@ -11340,7 +11340,7 @@ function _materialize_derived_responses!(plan::StructuralPlan,
             end
             value isa Number || value isa AbstractArray ||
                 throw(ContractValidationError("[bind] derived response " *
-                    "$name evaluated to $(summary(value)); a response " *
+                    "$name evaluated to $(_summary(value)); a response " *
                     "observes a number or an array"))
             columns[name] = value
         catch e
@@ -11866,7 +11866,7 @@ function _dirichlet_size(plan, alpha, label)
         "Dirichlet concentration must have a known vector shape; got $(repr(alpha))")
     value = _bound_data_value(plan, alpha, label, "Dirichlet concentration")
     value isa AbstractVector || _fail(label,
-        "Dirichlet concentration must be a vector; got $(summary(value))")
+        "Dirichlet concentration must be a vector; got $(_summary(value))")
     isempty(value) && _fail(label, "Dirichlet concentration vector must be nonempty")
     all(x -> x isa Real && isfinite(x) && x > 0, value) || _fail(label,
         "Dirichlet concentrations must be finite and strictly positive")
@@ -11919,7 +11919,7 @@ end
 
 function _data_threshold_extent(::Symbol, cuts, label)
     cuts isa AbstractVector && _untyped(all)(x -> x isa Real, cuts) || _fail(label,
-        "thresholds must be a real vector; got $(summary(cuts))")
+        "thresholds must be a real vector; got $(_summary(cuts))")
     return length(cuts)
 end
 function _data_threshold_extent(::ThresholdRows, cuts, label)

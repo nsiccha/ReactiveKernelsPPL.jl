@@ -49,6 +49,11 @@ using ReactiveKernels: _push_each!
 # `convert` does.
 _converted(::Type{T}, x::T) where {T} = x
 _converted(::Type{T}, @nospecialize(x)) where {T} = _untyped(convert)(T, x)::T
+# `summary(x)` for the value a refusal names. Packages add `summary` methods
+# for their own types (AbstractFFTs for a plan), and a direct call on a value
+# inference cannot type would discard the cached code of every function that
+# can refuse, binding's entry among them.
+_summary(@nospecialize(x)) = _untyped(summary)(x)::AbstractString
 # The constructor argument `name` as the field `name` of `T` holds it. A
 # constructor that takes untyped arguments writes its array and string fields
 # this way; `new` converts the others itself.

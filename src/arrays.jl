@@ -157,7 +157,7 @@ function _array_dim_size(plan::StructuralPlan, name::Symbol, label, d;
         "`$fn($M, $k)` needs a bound matrix $M" * _computed_size_hint(plan, M))
     col = plan.columns[M::Symbol]
     col isa AbstractArray || _fail(label, "array $name axis " *
-        "`$fn($M, $k)` needs an array, got $(summary(col))")
+        "`$fn($M, $k)` needs an array, got $(_summary(col))")
     return size(col, k)
 end
 
@@ -659,7 +659,7 @@ function _validate_icar_edges(plan::StructuralPlan, p::ArrayParameter, N::Int)
             _bound_data_value(plan, a, p.name, "the `ICAR` edge list")
         v isa AbstractVector{<:Integer} && !(eltype(v) <: Bool) ||
             _fail(p.label, "array $(p.name): an `ICAR` node vector is an " *
-                "integer vector, got $(repr(a)) = $(summary(v))")
+                "integer vector, got $(repr(a)) = $(_summary(v))")
         bad = findfirst(i -> !(1 <= i <= N), v)
         bad === nothing || _fail(p.label, "array $(p.name): `ICAR` node " *
             "index $(v[bad]) (entry $bad of $(repr(a))) is not a node of " *
