@@ -881,7 +881,8 @@ end
     @test axes_of(:(A[g, 2])) == Any[5]
     @test axes_of(:(A[g])) == Any[5] # linear matrix indexing
     @test axes_of(:(A[g, g])) === nothing # unsupported two-index gather
-    @test axes_of(:(identity(A)[g])) === nothing # opaque base shape
+    @test axes_of(:(identity(A)[g])) == Any[5]
+    @test axes_of(:(deepcopy(A)[g])) === nothing # opaque base shape
     @test axes_of(:(beta[1] .+ a[g])) == Any[5]
     # Without bound data the index column has no size yet.
     @test PPL._value_axes(bound, :(a[g])) === nothing
