@@ -1244,18 +1244,37 @@ end
     @test occursin("_lkj_logjac", RK.flatppl_source(built, bound; want = :log_jacobian).code)
 end
 
-@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
-    # A response without a draw (a law in neither table) is its own density
-    # term, beside the drawn responses; while ReactiveKernels does not
-    # translate it, that response is refused with ReactiveKernels' reason and
-    # why it has no draw. The drawn response does not enter the refusal.
+# ReactiveKernels refuses a loop on purpose.
+@traceable function looped_double(a)
+    total = 0.0
+    for _ in 1:2
+        total += a
+    end
+    return total
+end
+
+@testset "flatppl_model: a response without a draw is its density or refused" begin
+    # A censored response has no FlatPPL law. It is its own density term,
+    # beside the drawn response.
     censored_y = @rkppl begin
         a ~ Normal(0.0, 1.0)
         w .~ Normal.(a, 1.0)
         y .~ censored.(Normal.(a .+ x, 1.0), lod, 100.0)
     end
     bound = censored_y(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
-    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    out = flatppl_model(build_kernel(bound), bound)
+    @test out.meta.observations == ["s2_w", "o_s3_y"]
+    @test occursin(r"o_s3_y = logweighted\(\w+\(.*s1_a.*\), Dirac\(0\)\)", out.code)
+    # While ReactiveKernels does not translate the density, that response is
+    # refused with ReactiveKernels' reason and why it has no draw. The drawn
+    # response does not enter the refusal.
+    looped = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w .~ Normal.(a, 1.0)
+        y .~ censored.(Normal.(looped_double(a) .+ x, 1.0), lod, 100.0)
+    end
+    bound = looped(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
+    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.*a for loop.*\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end
