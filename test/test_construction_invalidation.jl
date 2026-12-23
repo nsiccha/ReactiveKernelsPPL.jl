@@ -315,6 +315,9 @@ end
     if options.code_coverage != 0 || options.use_pkgimages == 0 || options.use_compiled_modules == 0
         @test_skip "requires native package images"
     else
+        # The walkers are in the image only where the environment switches the
+        # workloads on, as test/Project.toml does.
+        @test ReactiveKernelsPPL._WORKLOADS
         mktempdir() do dir
             trace = joinpath(dir, "construction.trace")
             run(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project())

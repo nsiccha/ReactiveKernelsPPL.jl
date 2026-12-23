@@ -66,6 +66,7 @@ import Statistics
 using Statistics: mean, std, var
 using SparseArrays: sparsevec
 using PrecompileTools: @setup_workload, @compile_workload
+using Preferences: @load_preference
 import MutatingFunctions
 import Treebars
 

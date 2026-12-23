@@ -70,6 +70,25 @@ C++ sources of a model, Wren models), two worked examples and the API
 reference. ReactiveKernels' own site covers the graph compiler:
 [nsiccha.github.io/ReactiveKernels.jl](https://nsiccha.github.io/ReactiveKernels.jl/dev/).
 
+### Precompile workloads
+
+The package can compile a small model end to end while its images are built,
+so that the first model of a fresh process finds that code compiled. On one
+CPU this adds about eight minutes to every build of the images, and a build
+follows every update of the package or of one of its dependencies. It saves a
+fresh process about two and a half minutes. The workloads are therefore off
+unless the environment switches them on, which pays where at least three
+processes start per build:
+
+```toml
+# LocalPreferences.toml beside the environment's Project.toml
+[ReactiveKernelsPPL]
+precompile_workload = true
+```
+
+The environment has to list ReactiveKernelsPPL under `[deps]` or `[extras]`.
+The test environment switches them on (`test/Project.toml`).
+
 ## Tests
 
 The suite is long, so CI runs it as sixteen parallel shards on Julia 1, in the
