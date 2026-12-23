@@ -353,8 +353,8 @@ const _NA_SCALAR_SUMS = (
         b ~ Normal(0.0, 1.0)
         s = exp(b)
         w[1:m] .~ Normal.(b, 1.0)
-        q .~ Normal.(s .* tanh.(w) .+ s, 0.5)
-    end), (nt, X) -> exp(nt.b) .* tanh.(nt.w) .+ exp(nt.b)),
+        q .~ Normal.(s .* exp.(w) .+ s, 0.5)
+    end), (nt, X) -> exp(nt.b) .* exp.(nt.w) .+ exp(nt.b)),
     ("a matrix product", @rkppl(begin
         b ~ Normal(0.0, 1.0)
         s = exp(b)
