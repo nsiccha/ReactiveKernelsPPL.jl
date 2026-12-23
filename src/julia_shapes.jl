@@ -1294,7 +1294,12 @@ end
 # produced by the cell itself can depend on sampled stand-ins. They stay
 # live, just as they do when invoking the original kernel positionally.
 function _shape_child_call(ex, cell::_ShapeCellLookup{_ShapeLookup})
-    ex isa Expr && ex.head === :call && length(ex.args) > 2 || return nothing
+    # The type test stands alone: after `ex isa Expr && … || return nothing`
+    # Julia 1.10 no longer knows `ex` is an `Expr`, so `args` and the mask
+    # below would be untyped and `.!mask` would depend on every package that
+    # adds a `broadcasted` method.
+    ex isa Expr || return nothing
+    ex.head === :call && length(ex.args) > 2 || return nothing
     spec = _sr_kernel_spec(first(ex.args))
     spec === nothing && return nothing
     args = ex.args[2:end]
