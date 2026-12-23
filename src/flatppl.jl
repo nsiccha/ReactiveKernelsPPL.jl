@@ -21,8 +21,11 @@ binds what [`entry_data`](@ref) returns as the record `bound`, loaded from
 Returns `(; code, data, meta)`:
 
 - `code`: the program text.
-- `data`: the `data.json` record, one field per entry input. Field names are
-  sanitized; `meta.inputs` maps each field to the entry input it holds.
+- `data`: the `data.json` record, one field per entry input except the scalar
+  integers. Field names are sanitized; `meta.inputs` maps each field to the
+  entry input it holds. A scalar integer that is not observed, such as a number
+  of groups, is a number in the text: FlatPPL needs array sizes when it
+  compiles.
 - `meta`: `format = "RKPPL-FlatPPL-1"`, the RKPPL version, `want`, the
   `coordinates` map from each FlatPPL coordinate (`"unconstrained[j]"`) to
   RKPPL's coordinate name, `inputs`, `observations` (the fields holding
@@ -70,6 +73,12 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
         input === :unconstrained && continue
         haskey(data, input) || throw(ContractValidationError(
             "[flatppl] entry input $input has no data"))
+        # FlatPPL fixes array sizes when it compiles and reads data later, so a
+        # group count or a coefficient count has to be a number in the text.
+        if data[input] isa Int && input ∉ observed
+            bindings[input] = string(data[input])
+            continue
+        end
         field = _flatppl_field(input, length(fields) + 1)
         domain, value = _flatppl_data(input, data[input])
         push!(fields, field => domain)
