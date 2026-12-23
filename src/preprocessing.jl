@@ -113,13 +113,16 @@ function preprocessing_recipes(plan::StructuralPlan)
         # its arithmetic remains visible to the later plate-fusion pass.
         # A proven scalar offset also broadcasts directly beside a nonempty
         # design product; normalizing it through `_ppl_rows` would hide its
-        # row demand from a strict partition.
+        # row demand from a strict partition. So it does beside a composed or
+        # latent summand with one entry per row (`w .+ s`, `X * beta .+ s`):
+        # rows of its own would be a new vector on every evaluation.
         offset_columns = Any[b.column for b in shape.blocks if b.kind === OffsetTerm]
         offset_sum = isempty(offset_columns) ? nothing :
             foldl((a, c) -> :($a .+ $c), offset_columns)
         retain_axes = _broadcast_affine(plan, pred) || _gathered_location(plan, pred) ||
             _has_located_axes(plan, pred, offset_sum) ||
-            (shape.width > 0 && _proven_scalar(plan, offset_sum))
+            (_proven_scalar(plan, offset_sum) &&
+                (shape.width > 0 || _summand_has_rows(plan, pred)))
         rows = isempty(scalars) || retain_axes ? 0 : _located_rows_source(plan, pred)
         off = offset_recipe(shape; scalars, n_rows = rows,
             broadcast = retain_axes)

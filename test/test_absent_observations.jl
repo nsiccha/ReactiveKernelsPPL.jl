@@ -110,6 +110,33 @@ end
         expected rtol = 1e-12
 end
 
+# The scalar `s` was filled over the rows of `q` first, so this location read
+# `q` and a design without it was refused (snag rkppl-scalar-sum-d30ec8ab).
+@testset "absent observations: a scalar beside a vector does not read them" begin
+    model = quote
+        b ~ Normal(0, 1); s = exp(b)
+        w[axes(X, 2)] .~ Normal.(b, 1)
+        q .~ Normal.(X * w .+ s, 0.5)
+    end
+    design(n) = [cos(i * j) for i in 1:n, j in 1:2]
+    data = Dict{Symbol,Any}(:X => design(4), :q => [0.1, 0.2, 0.3, 0.4])
+    fit = bind_data(lower_rkppl(model, data; conditioned = (:q,), mod = @__MODULE__), data)
+    built = build_kernel(fit)
+    identity_of(plan) =
+        ReactiveKernelsPPL._program_identity(kernel_expr(plan, assign_layout(plan)))
+    b, w = 0.1, [-0.3, 0.4]
+    u = unconstrain(built.layout, (; b, w))
+    for n in (0, 1, 4, 7)
+        d = bind_data(fit, Dict{Symbol,Any}(:X => design(n)))
+        @test ReactiveKernelsPPL._absent_observations(d) == [:q]
+        @test ReactiveKernelsPPL._same_program(identity_of(fit), identity_of(d))
+        location = _ao_eval(prepare_query(built, d, :observations), u).q.location
+        @test length(location) == n
+        @test location ≈ design(n) * w .+ exp(b) rtol = 1e-12
+        @test _ao_refused(() -> prepare_query(built, d, :sampler), :q)
+    end
+end
+
 @testset "absent observations: building from a binding without its response" begin
     X = _ao_x(6)
     Y = 0.2 .- X

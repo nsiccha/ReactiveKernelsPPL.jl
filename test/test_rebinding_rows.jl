@@ -215,7 +215,7 @@ end
 # joins them, so each length is free of the other. `loc(nt, xa, za)` gives
 # the two tables' locations.
 const _RR_TABLES = (:computed_offsets, :computed_locations, :shared_location,
-    :shared_sum, :two_outcomes, :slopes, :derived_slopes, :wide_designs)
+    :shared_sum, :two_outcomes, :slopes, :derived_slopes, :scalar_sums, :wide_designs)
 
 function _rr_tables_case(kind)
     A = [1.0 0.0; 0.2 0.5]
@@ -293,6 +293,16 @@ function _rr_tables_case(kind)
             z .~ Normal.(zeta, 1.0)
         end), (xa, za) -> (; xa, za),
         (nt, xa, za) -> (nt.a .+ nt.b .* xa ./ 2, nt.a .+ nt.b .* (za .- 1))
+    elseif kind === :scalar_sums
+        # A scalar beside a product with the rows takes none of its own.
+        @rkppl(begin
+            u[1:2] .~ Normal.(0, 1)
+            s = exp(u[1])
+            x .~ Normal.(XA * u .+ s, 1.0)
+            z .~ Normal.(ZA * u .- s, 1.0)
+        end), (xa, za) -> (; XA = hcat(xa, xa .^ 2), ZA = hcat(za, za .^ 2)),
+        (nt, xa, za) -> (hcat(xa, xa .^ 2) * nt.u .+ exp(nt.u[1]),
+            hcat(za, za .^ 2) * nt.u .- exp(nt.u[1]))
     else
         @rkppl(begin
             a ~ Normal(0, 1)
