@@ -40,6 +40,50 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
         return tilted_log_density
     end); mod = @__MODULE__, bindings = (; k.unit_log_density))
 
+# The bucket of a unit's label, natively and in JAX.
+@kernel _unit_bucket_of(label::Int, labels::Vector{Int}) = begin
+    bucket::Int = ReactiveKernelsPPL._unit_bucket(label, labels)
+end
+
+@testset "a unit's label is looked up in JAX as natively" begin
+    labels = [-5, 10, 21, 42]
+    bucket = prepare(_unit_bucket_of)
+    @test [bucket(k, labels) for k in labels] == 2:5
+    unknown = (-6, 0, 43)
+    for k in unknown
+        @test_throws "unknown partition label" bucket(k, labels)
+    end
+    @test_throws "unknown partition label" bucket(1, Int[])
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "model.py"),
+                jax_source(_unit_bucket_of; name = :bucket, want = :bucket))
+            write(joinpath(dir, "run.py"), """
+                import jax
+                import jax.numpy as jnp
+                import numpy as np
+                import model
+                labels = np.array($(_rk_py(labels)))
+                find = jax.jit(jax.vmap(model.bucket, (0, None)))
+                np.testing.assert_array_equal(find(labels, labels), np.arange(2, 6))
+                for unknown, known in [(k, labels) for k in $(_rk_py(collect(unknown)))] + [
+                        (1, np.zeros(0, dtype=np.int64))]:
+                    try:
+                        jax.block_until_ready(jax.jit(model.bucket)(unknown, known))
+                        jax.effects_barrier()
+                    except Exception as error:
+                        assert "unknown partition label" in str(error), error
+                    else:
+                        raise AssertionError(f"label {unknown} was accepted")
+                """)
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "run.py"))`;
+                stdout = stdout, stderr = stderr))
+        end
+    else
+        @test_skip "set RK_JAX_PYTHON to run the lookup in JAX"
+    end
+end
+
 @testset "partitioned JAX sampler and owned atomic events" begin
     model = @rkppl begin
         location ~ Normal(0.3, 1.7)

@@ -22,6 +22,22 @@ function _unit_bucket(label::Int, labels::Vector{Int})
     i + 1
 end
 
+# The same in JAX, where the label is an input of the program: a search of the
+# sorted labels, whose length the program knows.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_unit_bucket), args::Vector{ReactiveKernels._PyVal})
+    label, labels = [ReactiveKernels._jax_bind!(ctx, :unit, a) for a in args]
+    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+        [ReactiveKernels._PyVal("jnp.any(" * labels.code * " == " * label.code * ")", Bool),
+         ReactiveKernels._PyVal(repr("unknown partition label"), ArgumentError)])
+    helper = ReactiveKernels._jax_helper!(ctx, "_rkppl_unit_bucket", """
+def _rkppl_unit_bucket(label, labels):
+    # Bucket 1 is the shared density's, so the first label has bucket 2.
+    return jnp.searchsorted(labels, label) + 2
+""")
+    _jax_integer_call(ctx, helper, [label, labels], Int)
+end
+
 # `spec` with the two densities as ports and the columns their inputs hold:
 # the sorted labels, and the owners of each event site that is not whole in one
 # density. `label` names the unit's input.
