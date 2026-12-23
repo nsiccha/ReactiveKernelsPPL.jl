@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.136
+
+The rejection of a trial point from 0.2.135 now also covers the checks inside
+a kernel the model calls: a density `f` of `y .~ LogDensity.(f, …)`, any other
+captured `@kernel`, and a caller-owned law whose `sampling_distribution_graph`
+method returns a `KernelSpec`. An example is BRM's `family_by`, whose density
+picks a law for each observation. With
+`y .~ LogDensity.(f, code, mu, b)`, a `NaN` in a `mu` computed from the trial
+point stopped the sampler with a `DomainError` before; the log density is now
+`-Inf` and the gradient `NaN`. Each argument of the call decides for the checks
+that read it, so an invalid `b` from data still throws a `DomainError`. The
+kernel itself is unchanged, and calling it directly keeps its ordinary checks.
+`kernel_expr` shows such a call as `_trial_kernel(f, :mu)(…)`.
+
 ## 0.2.135
 
 A sampler now rejects a trial point where a distribution argument computed

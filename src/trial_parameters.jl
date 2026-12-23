@@ -23,16 +23,15 @@
 # literals and captured values read neither. A fixed argument keeps the
 # ordinary check even when another argument of the same law depends on the
 # trial point (`BetaBinomial(n, f(a), 2.0)` checks only `f(a)` as a trial).
-# A direct `sampling_distribution_graph` call keeps its ordinary checks.
+# The checks inside a kernel the program calls follow the arguments of that call
+# (`trial_kernels.jl`). A direct `sampling_distribution_graph` call keeps its
+# ordinary checks.
 
 const _PARAMETER_CHECK = GlobalRef(DistributionKernelSources, :_checked_distribution_parameter)
 const _TRIAL_PARAMETER_CHECK =
     GlobalRef(DistributionKernelSources, :_checked_trial_distribution_parameter)
 
 _is_parameter_check(ex) = Meta.isexpr(ex, :call, 3) && ex.args[1] === _PARAMETER_CHECK
-
-_has_parameter_check(ex) =
-    _is_parameter_check(ex) || ex isa Expr && any(_has_parameter_check, ex.args)
 
 """
     _trial_parameter_checks(plan, def) -> Expr
@@ -43,7 +42,7 @@ parameter vector `unconstrained` and, unless they are frozen, the integer
 parameters `_ppl_discrete`. A summed-out integer is not part of it.
 """
 function _trial_parameter_checks(plan, def::Expr)
-    _has_parameter_check(def) || return def
+    _applies_parameter_check(def) || return def
     sig, body = def.args
     sig = Meta.isexpr(sig, :where) ? sig.args[1] : sig
     roots = Set{Symbol}()
@@ -145,7 +144,16 @@ function _trial_rewrite(scope::_TrialScope, ex)
         value = _trial_rewrite(scope, ex.args[2])
         check = _trial_reaches(scope, ex.args[2]) ? _TRIAL_PARAMETER_CHECK : _PARAMETER_CHECK
         return Expr(:call, check, value, ex.args[3])
-    elseif ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :->)
+    end
+    call = _applied_call(ex)
+    if call !== nothing
+        child = _applied_kernel(call[1])
+        if child !== nothing
+            head = _trial_kernel_head(call[1], child, call[2], a -> _trial_reaches(scope, a))
+            return Expr(ex.head, head, Any[_trial_rewrite(scope, a) for a in ex.args[2:end]]...)
+        end
+    end
+    if ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :->)
         call, lambda = ex.args
         cell = _trial_cell_scope(scope, call, lambda)
         return Expr(:do, _trial_rewrite(scope, call),
