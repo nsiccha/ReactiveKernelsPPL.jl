@@ -1241,9 +1241,14 @@ function _expand_cell_joint_latents(st, taken, data::Set{Symbol}, mod::Module,
             for k in keywords]
         push!(prelude, Expr(:(=), geometry, Expr(:call, ref(:_ppl_cell_joint_endpoints),
             call.args[1], Expr(:tuple, (_sampling_ast_literal(a) for a in call.args[2:end])...))))
-        push!(prelude, Expr(:(=), shapecells, column(Expr(:tuple, deepcopy.(g.shape)...))))
+        # The geometry comes from a hook called at run time, so Julia does not
+        # know its field types here. A broadcast over the shape would depend
+        # on every package's `broadcasted` methods; `ParameterGeometry` stores
+        # the shape as a tuple.
+        shape = g.shape::Tuple
+        push!(prelude, Expr(:(=), shapecells, column(Expr(:tuple, map(deepcopy, shape)...))))
         push!(prelude, Expr(:(=), shapes, Expr(:call, ref(:_ppl_cell_joint_shapes),
-            QuoteNode(name), shapecells, length(g.shape))))
+            QuoteNode(name), shapecells, length(shape))))
         push!(prelude, Expr(:(=), sizecells, column(deepcopy(g.unconstrained))))
         push!(prelude, Expr(:(=), offsets, Expr(:call, ref(:_ppl_cell_joint_offsets),
             QuoteNode(name), sizecells)))
