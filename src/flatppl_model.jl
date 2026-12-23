@@ -180,7 +180,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
     # bound, and the sites' constrained values at the origin.
-    data = _flatppl_entry_data(built, plan)
+    data, _ = program = _flatppl_program_data(built, plan)
     sites, externals = _flatppl_externals(sites, data)
     values = isempty(latent) ? (;) : let r = Base.invokelatest(
             prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
@@ -197,16 +197,20 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     fields = Pair{String,String}[]
     record = Dict{String,Any}()
     inputs = Dict{String,String}()
-    function bound!(input::Symbol, value)
-        for (field, held) in inputs
-            held == String(input) && return "bound.$field"
+    held = Dict{Symbol,_FlatPPLBinding}()
+    function bound!(input::Symbol, value, src = nothing)
+        b = get!(held, input) do
+            field = _flatppl_field(input, length(fields) + 1)
+            b = _flatppl_binding(input, value, "bound.$field")
+            if b.domain !== nothing
+                push!(fields, field => b.domain)
+                record[field] = b.value
+                inputs[field] = String(input)
+            end
+            b
         end
-        field = _flatppl_field(input, length(fields) + 1)
-        domain, v = _flatppl_data(input, value)
-        push!(fields, field => domain)
-        record[field] = v
-        inputs[field] = String(input)
-        return "bound.$field"
+        src === nothing || _flatppl_check_read(src, input, b)
+        return b.text
     end
     function constant!(field::String, value::Float64)
         haskey(record, field) && throw(ContractValidationError(
@@ -231,7 +235,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             # only the remaining priors, keeping all the cell definitions.
             declarations = isempty(plan.cell_priors) ? plan : _with(plan; cell_priors = Symbol[])
             densities[] = (; spec = _density_factor_spec(declarations, layout, recorded), layout)
-            density_data[] = _flatppl_entry_data(densities[], declarations)
+            density_data[] = _flatppl_program_data(densities[], declarations)
         end
         found = [d for d in recorded if d.kind === :prior && d.site === site]
         length(found) == 1 || _no_draw(site,
@@ -263,7 +267,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         if s.kernel === :observation_term
             text, used, dims = try
                 _flatppl_value!(definitions, built, plan, only(s.args),
-                    latent, values, data, value, bound!, constant!, "obs$(i)")
+                    latent, values, program, value, bound!, constant!, "obs$(i)")
             catch e
                 e isa ArgumentError || rethrow()
                 why = haskey(undrawn, s.name) ?
@@ -329,7 +333,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
                 bound!(Symbol(s.name, :_law_argument_, k), Float64.(a))), true
             if a isa ScalePredictorRef
                 text, used, dims = _flatppl_cut!(s.name, definitions, built, plan,
-                    a.predictor, latent, values, data, value, bound!, constant!, "v$(i)_$(k)")
+                    a.predictor, latent, values, program, value, bound!, constant!, "v$(i)_$(k)")
                 union!(reads[s.name], used)
                 text = rows(s, text, dims, k)
                 f = _FLATPPL_SCALE_LINKS[a.link]
@@ -343,10 +347,14 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
                 push!(reads[s.name], a)
                 return _FlatPPLText(rows(s, value[a], size(values[a]), k)), values[a] isa AbstractArray
             end
-            haskey(data, a) && return _FlatPPLText(rows(s, bound!(a, data[a]), size(data[a]), k)),
-                data[a] isa AbstractArray
+            if haskey(data, a)
+                x = data[a]
+                _flatppl_parts(ReactiveKernels._flatppl_input(x)) === nothing ||
+                    _no_draw(s.name, "a law argument that is a record")
+                return _FlatPPLText(rows(s, bound!(a, x), size(x), k)), x isa AbstractArray
+            end
             text, used, dims = _flatppl_cut!(s.name, definitions, built, plan, a,
-                latent, values, data, value, bound!, constant!, "v$(i)_$(k)")
+                latent, values, program, value, bound!, constant!, "v$(i)_$(k)")
             union!(reads[s.name], used)
             return _FlatPPLText(rows(s, text, dims, k)), !isempty(dims)
         end
@@ -389,7 +397,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     # laws share a single sum across the plate, independent of how many
     # responses read the trajectory.
     for prior in plan.cell_priors
-        add_factor!(prior, built, prior, data)
+        add_factor!(prior, built, prior, program)
     end
     observed = [s for s in sites if s.response !== nothing]
     isempty(observed) && throw(ContractValidationError(
@@ -601,10 +609,12 @@ function _flatppl_cut!(site, args...)
 end
 
 # One graph value a law reads, translated with the sites it reads given.
-# Returns the call's source and the sites it reads.
+# Returns the call's source and the sites it reads. `data` and `records` are
+# `_flatppl_program_data` of `built`.
 function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values,
-        data, var, bound!, constant!, fname)
-    entry, _, _ = _cpp_entry_plan(built, plan, value, (), Tuple(latent))
+        (data, records), var, bound!, constant!, fname)
+    entry, _, _ = _cpp_entry_plan(built, plan, value, (),
+        (latent..., (nm for nm in records if nm !== value)...))
     # Every input of the cut takes an example in its own type, so RK runs the
     # cut's checks; the call binds only the inputs RK lists as read
     # (`src.inputs`). The packed point is given as the origin, where `values`
@@ -633,7 +643,7 @@ function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values
             push!(used, port)
             bindings[port] = var[port]
         else
-            bindings[port] = bound!(port, data[port])
+            bindings[port] = bound!(port, data[port], src)
         end
     end
     # RK reads each constant as the `bound` field of its own name.

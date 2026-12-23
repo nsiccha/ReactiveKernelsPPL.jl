@@ -1280,6 +1280,171 @@ end
     @test out.data[field] == 3 && occursin("bound.$field", out.code)
 end
 
+# Data a model holds as records: a data-only helper returns a struct, a named
+# tuple, or a tuple or vector of them, and a location reads its parts.
+struct TableDesign
+    x::Vector{Float64}
+    index::Vector{Int}
+    rows::Int
+    label::String
+end
+struct ScaledFit
+    geometry::NamedTuple{(:z, :width),Tuple{Vector{Float64},Int}}
+    scale::Float64
+end
+# A package's own type gives its FlatPPL form with `_flatppl_input`.
+struct EdgeList
+    edges::Vector{Pair{Int,Int}}
+end
+Base.getproperty(g::EdgeList, k::Symbol) = k === :from ? first.(getfield(g, :edges)) :
+    k === :to ? last.(getfield(g, :edges)) : getfield(g, k)
+RK._flatppl_input(g::EdgeList) = (; from = g.from, to = g.to, n = length(g.edges))
+table_design(x, index, n) = TableDesign(x, index, n, "unread")
+nested_design(x, s) = (; x, scale = s, inner = (; unread = [NaN], n = 4))
+block_design(n, s) = (; rows = n, scale = s)
+two_fits(x) = [ScaledFit((; z = x, width = 3), 0.5), ScaledFit((; z = 2 .* x, width = 3), 1.5)]
+two_fits_tuple(x) = Tuple(two_fits(x))
+edge_list(from, to) = EdgeList(from .=> to)
+indexed_location(a, d) = a .* d.x[d.index]
+scaled_location(a, d) = a .* d.x .* d.scale
+block_location(z, d) = vec(sum(reshape(z, :, d.rows); dims = 2)) .* d.scale
+fits_location(a, fits) = a .* fits[1].geometry.z .+ fits[2].scale
+edge_differences(z, g) = z[g.to] .- z[g.from]
+labelled_location(a, d) = a .* ncodeunits(d.label) .+ d.x
+weighted_total(z, d) = sum(z .* d.x) * d.scale
+shifted_location(a, x) = a .+ x
+
+const RECORD_X, RECORD_Y = [-0.5, 0.5, 1.0], (; y = [0.1, 1.3, -0.4])
+# The packed density and the generative program of one bound model.
+record_programs(m) = (built = build_kernel(m);
+    (RK.flatppl_source(built, m), flatppl_model(built, m)))
+record_field(out, input) = only(k for (k, v) in out.meta.inputs if v == input)
+
+@testset "a record is bound by its parts" begin
+    b = P._flatppl_binding(:d, table_design(RECORD_X, [3, 1, 2], 2), "bound.d1")
+    @test b.domain == "cartprod(x = cartpow(reals, 3), index = cartpow(integers, 3))"
+    @test b.value == Dict("x" => RECORD_X, "index" => [3, 1, 2])
+    # An integer is a number of the text: FlatPPL needs sizes when it compiles.
+    @test b.text == "record(x = bound.d1.x, index = bound.d1.index, rows = 2)"
+    @test first.(b.out) == ["label"]
+    # A record of data alone is its field.
+    b = P._flatppl_binding(:d, (; x = RECORD_X, s = 0.5), "bound.d1")
+    @test b.text == "bound.d1" && isempty(b.out)
+    # Integers alone need no data.
+    b = P._flatppl_binding(:d, (; n = 3), "bound.d1")
+    @test b.domain === nothing && b.text == "record(n = 3)"
+    b = P._flatppl_binding(:d, two_fits(RECORD_X), "bound.d1")
+    @test sort(collect(keys(b.value))) == ["v1", "v2"]
+    @test b.value["v2"] == Dict("geometry" => Dict("z" => 2 .* RECORD_X), "scale" => 1.5)
+    @test b.text == P._flatppl_binding(:d, two_fits_tuple(RECORD_X), "bound.d1").text
+    @test first.(P._flatppl_binding(:d, nested_design(RECORD_X, 1.2), "bound.d1").out) ==
+        ["inner.unread"]
+end
+
+@testset "a location reads the parts of a record" begin
+    table = @rkppl begin
+        d = table_design(x, index, n)
+        a ~ Normal(0.0, 1.0)
+        mu = indexed_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    nested = @rkppl begin
+        d = nested_design(x, s)
+        a ~ Normal(0.0, 1.0)
+        mu = scaled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    blocks = @rkppl begin
+        d = block_design(n, s)
+        z[1:6] .~ Normal.(0.0, 1.0)
+        mu = block_location(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    fits = @rkppl begin
+        d = two_fits(x)
+        a ~ Normal(0.0, 1.0)
+        mu = fits_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    tupled = @rkppl begin
+        d = two_fits_tuple(x)
+        a ~ Normal(0.0, 1.0)
+        mu = fits_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    edges = @rkppl begin
+        d = edge_list(from, to)
+        z[1:4] .~ Normal.(0.0, 1.0)
+        mu = edge_differences(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    x = RECORD_X
+    for (bound, parts, text) in (
+            (table(; x, index = [3, 1, 2], n = 2) | RECORD_Y, ["index", "x"], "rows = 2"),
+            (nested(; x, s = 1.2) | RECORD_Y, ["scale", "x"], "inner = record(n = 4)"),
+            (blocks(; n = 2, s = 0.7) | RECORD_Y, ["scale"], "rows = 2"),
+            (fits(; x) | RECORD_Y, ["v1", "v2"], "width = 3"),
+            (tupled(; x) | RECORD_Y, ["v1", "v2"], "width = 3"),
+            (edges(; from = [1, 2, 3], to = [2, 3, 4]) | RECORD_Y, ["from", "to"], "n = 3"))
+        for out in record_programs(bound)
+            field = record_field(out, "d")
+            @test sort(collect(keys(out.data[field]))) == parts
+            @test occursin("bound.$field.", out.code) && occursin(text, out.code)
+        end
+    end
+end
+
+@testset "a part without a FlatPPL form is refused where it is read" begin
+    labelled = @rkppl begin
+        d = table_design(x, index, n)
+        a ~ Normal(0.0, 1.0)
+        mu = labelled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = labelled(; x = RECORD_X, index = [3, 1, 2], n = 2) | RECORD_Y
+    @test_throws "label" RK.flatppl_source(build_kernel(bound), bound)
+    nested = @rkppl begin
+        d = nested_design(x, s)
+        a ~ Normal(0.0, 1.0)
+        mu = scaled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = nested(; x = [NaN, 1.0, 2.0], s = 1.2) | RECORD_Y
+    @test_throws r"reads `x` of input d, .* not finite" RK.flatppl_source(build_kernel(bound), bound)
+end
+
+# A joint density is cut from the program that records each density. It binds
+# the same record as the other laws.
+@testset "flatppl_model: a joint density reads a record" begin
+    m = @rkppl begin
+        d = nested_design(x, s)
+        z[1:3] .~ Normal.(0.0, 1.0)
+        total = weighted_total(z, d)
+        total ~ Normal(0.0, 0.5)
+        mu = scaled_location(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = m(; x = RECORD_X, s = 1.2) | RECORD_Y
+    out = flatppl_model(build_kernel(bound), bound)
+    field = record_field(out, "d")
+    @test occursin("factor1_total(", out.code)
+    @test count("$field = cartprod(", out.code) == 1
+end
+
+# The rows of a location that a call computes are checked against the data.
+@testset "a location computed by a call" begin
+    m = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        mu = shifted_location(a, x)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = m(; x = RECORD_X) | RECORD_Y
+    for out in record_programs(bound)
+        @test out.data[record_field(out, "x")] == RECORD_X
+        @test !occursin("ifelse", out.code)
+    end
+end
+
 # ReactiveKernels refuses a loop on purpose.
 @traceable function looped_double(a)
     total = 0.0

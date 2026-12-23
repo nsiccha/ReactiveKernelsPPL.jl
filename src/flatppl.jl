@@ -22,7 +22,7 @@ Returns `(; code, data, meta)`:
 
 - `code`: the program text.
 - `data`: the `data.json` record, one field per entry input except the scalar
-  integers. Field names are sanitized; `meta.inputs` maps each field to the
+  integers; a record is a field with one entry per part. Field names are sanitized; `meta.inputs` maps each field to the
   entry input it holds. A scalar integer that is not observed, such as a number
   of groups, is a number in the text: FlatPPL needs array sizes when it
   compiles.
@@ -34,9 +34,16 @@ Returns `(; code, data, meta)`:
 
 Inputs must be `Float64` or `Int` scalars, nonempty vectors or matrices of
 them, or nonempty vectors of `Float64` vectors (bound as
-`ReactiveKernels.flatppl_segments`). Anything else, and any operation the
-translation does not support, is refused with the construct it names. `name`
-and its underscore prefix are reserved in the program.
+`ReactiveKernels.flatppl_segments`). A definition computed from data alone may
+also be a named tuple, an immutable struct, or a tuple or vector of structs: the
+program holds its value as a record of such parts, with `v1`, `v2`, ... for the
+entries of a tuple or vector, and does not repeat the call that makes it. A
+scalar integer in a record is a number in the text. A type of another package
+can give the value that stands for it with `ReactiveKernels._flatppl_input`. A
+part without such a form, such as a string, is refused only if the program reads
+it. Anything else, and any operation the translation does not support, is
+refused with the construct it names. `name` and its underscore prefix are
+reserved in the program.
 
 FlatPPL has no exceptions. A check on bound data, such as a shape that must be
 positive, is settled while translating and leaves no text, so the program
@@ -57,8 +64,8 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
     # RK runs the entry's checks on every input and lists in `src.inputs`
     # only those the entry reads: the sampler cut also takes data it does not
     # read (a factor's raw labels beside the positions prepared from them).
-    entry, _, _ = _cpp_entry_plan(built, plan, want, (), ())
-    data = _flatppl_entry_data(built, plan)
+    data, records = _flatppl_program_data(built, plan)
+    entry, _, _ = _cpp_entry_plan(built, plan, want, (), records)
     src = ReactiveKernels.flatppl_source(entry,
         merge((; unconstrained = zeros(layout.total)), data);
         name, fixed = _flatppl_fixed(entry, data))
@@ -80,11 +87,13 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
             continue
         end
         field = _flatppl_field(input, length(fields) + 1)
-        domain, value = _flatppl_data(input, data[input])
-        push!(fields, field => domain)
-        record[field] = value
+        b = _flatppl_binding(input, data[input], "bound.$field")
+        _flatppl_check_read(src, input, b)
+        bindings[input] = b.text
+        b.domain === nothing && continue
+        push!(fields, field => b.domain)
+        record[field] = b.value
         inputs[field] = String(input)
-        bindings[input] = "bound.$field"
         input in observed && push!(observations, field)
     end
     for (constant, value) in src.constants
@@ -135,11 +144,31 @@ _flatppl_record(fields) = join(("$k = $v" for (k, v) in fields), ", ")
 _flatppl_entry_data(built, plan) =
     map(v -> v isa AbstractRange ? collect(v) : v, entry_data(built, plan))
 
+# That data with the records the program computes from it, and their names. Such
+# a record is a definition `d = design(x, n)` that only calls with parameters
+# read. C++ computes such a
+# value in the program, since it cannot take it. FlatPPL takes it as data, so
+# the helper that makes it needs no translation.
+function _flatppl_program_data(built, plan)
+    data = _flatppl_entry_data(built, plan)
+    ports = getfield(built.spec, :ports)
+    names = sort!(Symbol[nm for nm in _module_data_names(plan)
+        if haskey(ports, nm) && !haskey(plan.columns, nm) && !haskey(data, nm)])
+    lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
+    records = Pair{Symbol,Any}[]
+    for nm in names
+        v = lookup(nm)
+        _flatppl_parts(ReactiveKernels._flatppl_input(v)) === nothing || push!(records, nm => v)
+    end
+    return merge(data, (; records...)), Tuple(first.(records))
+end
+
 # The inputs of `entry` that are real data. ReactiveKernels settles the checks
 # that read them with their values; it needs no such statement for integers and
 # flags, and takes none for a real matrix or ragged cells.
 _flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
-    if get(data, v.name, nothing) isa Union{Float64,Vector{Float64}})
+    if haskey(data, v.name) && _flatppl_fixes(ReactiveKernels._flatppl_input(data[v.name])))
+_flatppl_fixes(y) = y isa Union{Float64,Vector{Float64}} || _flatppl_parts(y) !== nothing
 
 # A FlatPPL identifier for an entry input: input names include generated
 # ones (`##plate_argument#…`), and two can sanitize alike.
@@ -202,6 +231,79 @@ _flatppl_data(input, x) = throw(ContractValidationError(
     "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
     "vectors, or cell shapes of rank zero or one"))
 
+# The parts of a value that the program holds as a record, as ReactiveKernels
+# names them (`_FlatPPL.bind_input!`): the fields of a named tuple or an
+# immutable struct, and `v1`, `v2`, ... for the entries of a tuple or of a
+# vector of structs. `nothing` for a number or an array.
+function _flatppl_parts(y)
+    F = ReactiveKernels._FlatPPL
+    F.is_structured(y) &&
+        return Pair{Symbol,Any}[n => getfield(y, n) for n in fieldnames(typeof(y))]
+    y isa Tuple && !F.is_constant(y) || y isa Vector && !isempty(y) &&
+        !(eltype(y) <: Union{Real,AbstractArray,Tuple}) &&
+        all(z -> F.is_structured(ReactiveKernels._flatppl_input(z)), y) || return nothing
+    return Pair{Symbol,Any}[Symbol(:v, j) => z for (j, z) in enumerate(y)]
+end
+
+# How the program binds one input: the `domain` and `value` of its data field
+# (`nothing` if its text needs no data), the `text` that stands for it in the
+# entry's call, and the parts left `out` of a record, each with the reason.
+struct _FlatPPLBinding
+    domain::Union{Nothing,String}
+    value::Any
+    text::String
+    out::Vector{Pair{String,String}}
+end
+# FlatPPL fixes array sizes when it compiles and reads data later, so a scalar
+# integer in a record is a number in the text, beside the parts read from data:
+# `record(x = bound.d1_table.x, rows = 3)`.
+function _flatppl_binding(input, x, path)
+    y = ReactiveKernels._flatppl_input(x)
+    parts = _flatppl_parts(y)
+    if parts === nothing
+        domain, value = _flatppl_data(input, y)
+        return _FlatPPLBinding(domain, value, path, Pair{String,String}[])
+    end
+    domains, texts, out = (Pair{String,String}[] for _ in 1:3)
+    values = Dict{String,Any}()
+    for (part, z) in parts
+        name = String(part)
+        if !ReactiveKernels._FlatPPL.has_field_name(part)
+            push!(out, name => "FlatPPL cannot spell this name")
+            continue
+        end
+        w = ReactiveKernels._flatppl_input(z)
+        if w isa Int
+            push!(texts, name => string(w))
+            continue
+        end
+        b = try
+            _flatppl_binding("$input.$name", z, "$path.$name")
+        catch e
+            e isa ContractValidationError || rethrow()
+            push!(out, name => e.message)
+            continue
+        end
+        push!(texts, name => b.text)
+        append!(out, ("$name.$below" => why for (below, why) in b.out))
+        b.domain === nothing && continue
+        push!(domains, name => b.domain)
+        values[name] = b.value
+    end
+    text = all(((name, t),) -> t == "$path.$name", texts) ? path : "record($(_flatppl_record(texts)))"
+    isempty(domains) && return _FlatPPLBinding(nothing, nothing, text, out)
+    return _FlatPPLBinding("cartprod($(_flatppl_record(domains)))", values, text, out)
+end
+# A part without a FlatPPL form is refused only where the program reads it.
+function _flatppl_check_read(src, input, b::_FlatPPLBinding)
+    port = "port$(findfirst(==(input), src.inputs))"
+    for (part, why) in b.out
+        occursin(Regex("\\b\\Q$port.$part\\E\\b"), src.text) && throw(ContractValidationError(
+            "[flatppl] the program reads `$part` of input $input, which it cannot hold: " *
+            chopprefix(why, "[flatppl] ")))
+    end
+end
+
 # Every index's block of a cell latent's packed vector (`_ppl_cell_blocks`)
 # and a latent's value at an index from its block (`_ppl_cell_latent_block`)
 # are ReactiveKernels' cell operations: the block ranges from bound offsets,
@@ -237,6 +339,32 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values)
     (x isa F.CellOperand || i isa F.CellOperand ||
         x isa F.Term && x.element === Vector{Float64}) || return nothing
     F.read_index(ctx, x, i)
+end
+
+# The row count of bound values (`_observation_rows`), read from the value that
+# has the rows. A number has one row. Other values keep their own translation.
+_flatppl_rows(x::ReactiveKernels._FlatPPL.MatrixTerm) = x.rows
+_flatppl_rows(x::ReactiveKernels._FlatPPL.Term) = x.mapped ? nothing : something(x.n, 1)
+_flatppl_rows(x) = nothing
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_observation_rows), args)
+    F = ReactiveKernels._FlatPPL
+    counts = map(_flatppl_rows, args)
+    any(isnothing, counts) && return nothing
+    n = maximum(counts; init = 1)
+    all(c -> c == 1 || c == n, counts) || return nothing
+    i = findfirst(j -> counts[j] == n && !(args[j] isa F.Term && args[j].n === nothing), eachindex(args))
+    i === nothing && return F.Term("1", Int, nothing, (1, 1))
+    x = args[i]
+    return F.Term(x isa F.MatrixTerm ? "lengthof($x[:, 1])" : "lengthof($x)", Int, nothing, (n, n))
+end
+
+# A location with one real entry per row is that location (`_ppl_rows`). The
+# program is written for these sizes, so the comparison is settled here. Any
+# other location keeps the translation of the call.
+function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_rows), args)
+    x, n = args
+    rows = _flatppl_known_int(n)
+    return rows !== nothing && _flatppl_real_vector(x, rows) ? x : nothing
 end
 
 # A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
