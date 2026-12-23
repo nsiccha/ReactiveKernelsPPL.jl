@@ -107,17 +107,17 @@ function _layout_bound(plan::StructuralPlan, x; elementwise::Bool = false)
         _eval_plate_cell(cell, Dict{Symbol,Any}(), lookup, :truncation_bound)
     if v isa AbstractArray
         elementwise || throw(ContractValidationError(
-            "[layout] truncation bound `$(x)` is an array ($(summary(v))); " *
+            "[layout] truncation bound `$(x)` is an array ($(_summary(v))); " *
             "one bound per element applies to a declared array " *
             "(`x[1:n] .~ restricted.(D.(…), lo, hi)`), not to this parameter"))
         all(b -> b isa Real && !isnan(b), v) || throw(ContractValidationError(
             "[layout] truncation bound `$(x)` must hold numbers (±Inf leaves " *
-            "an element unbounded), got $(summary(v))"))
+            "an element unbounded), got $(_summary(v))"))
         # An owned copy: the layout keeps this binding's numbers.
         return Array{Float64}(v)
     end
     v isa Real && !isnan(v) || throw(ContractValidationError(
-        "[layout] truncation bound must be a number, got $(summary(v))"))
+        "[layout] truncation bound must be a number, got $(_summary(v))"))
     return Float64(v)
 end
 
@@ -1372,7 +1372,7 @@ function _resolved_entry(layout::LayoutTable, e::LayoutEntry, values)
     valid(lo, e.elementwise[1]) && valid(hi, e.elementwise[2]) ||
         throw(ContractValidationError("[layout] bounds for $(e.name) must be " *
             (any(e.elementwise) ? "arrays of its $(e.size) elements or real scalars" :
-                "real scalars") * ", got ($(summary(lo)), $(summary(hi)))"))
+                "real scalars") * ", got ($(_summary(lo)), $(_summary(hi)))"))
     if e.transform === :interval
         all(isfinite, lo) && all(isfinite, hi) && all(lo .< hi) || throw(ContractValidationError(
             "[layout] bounds for $(e.name) require finite lo < hi, got " *

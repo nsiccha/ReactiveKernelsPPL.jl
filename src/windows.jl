@@ -135,7 +135,7 @@ function prepare_joined_windows(built, plans::AbstractVector{<:StructuralPlan},
             (o isa Real || (o isa AbstractArray && eltype(o) <: Real)) ||
                 throw(ContractValidationError(
                     "[windows] window $k: boundary output $output must be a number " *
-                    "or an array of numbers; got $(summary(o))"))
+                    "or an array of numbers; got $(_summary(o))"))
             n = length(o)
             n == inputs[k][p].size || throw(ContractValidationError(
                 "[windows] window $k: boundary output $output has $n entries, but " *

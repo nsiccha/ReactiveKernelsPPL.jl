@@ -64,7 +64,12 @@ using ReactiveKernelsPPL, Test
             :_lower_response, :_lower_mixture_response,
             :_lower_graph_mixture_response, :_expand_cell_joint_latents,
             :_cell_joint_geometry, :_law_value, :_external_graph_density,
-            :_sampling_fragment)
+            :_sampling_fragment,
+            # Binding's entry, which that environment still compiled again:
+            # through the bind-time shape check, which calls the numeric
+            # transforms, and through `summary` in the refusals.
+            :_bind_data_latest, :_check_julia_shapes, :_shape_stand_ins,
+            :_checked_columns, :_dirichlet_size, :_data_threshold_extent)
         # A function with keywords runs its body under the name `#name#N`.
         function watched_name(name::Symbol)
             m = match(r"^#(.+)#\d+$", String(name))
@@ -133,6 +138,8 @@ using ReactiveKernelsPPL, Test
         probe(:fill, :(Base.fill(v::GuardLevel{T}, dims::NTuple{N,Integer}) where {T,N} =
             Array{GuardLevel{T},N}(undef, dims)))
         probe(:reduce_first, :(Base.reduce_first(::typeof(+), x::GuardArray) = x))
+        # AbstractFFTs' `ScaledPlan`.
+        probe(:summary, :(Base.summary(::GuardSet) = "guard"))
         # The package's own Distributions extension names the functions of
         # a law this way.
         probe(:law_function, :(ReactiveKernelsPPL._law_function_endpoint(::GuardComponent) = :logpdf))
@@ -149,7 +156,7 @@ using ReactiveKernelsPPL, Test
     out = read(`$(Base.julia_cmd()) --startup-file=no
                --project=$(Base.active_project()) -e $fixture`, String)
     rows = split(chomp(out), '\n')
-    @test length(rows) == 24
+    @test length(rows) == 25
     @test first(rows) == "control _guard_call"
     @test "hook_control _guard_hook" in rows
     for row in rows[2:end]

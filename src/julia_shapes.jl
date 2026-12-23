@@ -61,7 +61,11 @@ end
 function _shape_stand_ins(bound::StructuralPlan)
     values = try
         layout = assign_layout(bound)
-        _flat_draw_values(layout, constrain(layout, _shape_point(layout.total)))
+        # The transforms broadcast over values Julia cannot type, so their
+        # cached code goes when a package adds a `broadcasted` method. Called
+        # at run time here, that does not reach this check and, through it,
+        # binding's entry.
+        _flat_draw_values(layout, _untyped(constrain)(layout, _shape_point(layout.total)))
     catch
         return nothing
     end
@@ -242,7 +246,7 @@ end
 
 function _shape_check_scalar_arg(f, position, v, st, line)
     _shape_known(v) && !(v isa Number) || return nothing
-    throw(_ShapeRefusal("$(_shape_where(st, line)) passes a $(summary(v)) " *
+    throw(_ShapeRefusal("$(_shape_where(st, line)) passes a $(_summary(v)) " *
         "as argument $position of `$f`: Julia's `$f` takes numbers " *
         "(`MethodError`). " * (v isa AbstractArray ? "Score each entry against " *
         "its own law with `.~` and `$f.(…)`, or reduce the argument to a number" :

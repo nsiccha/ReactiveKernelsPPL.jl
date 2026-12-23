@@ -772,7 +772,7 @@ function _elide_long_arrays(x; limit = 20)
     x isa QuoteNode && x.value isa AbstractArray && length(x.value) > limit || return x
     v = vec(x.value)
     shown(r) = join((string(e) for e in v[r]), ", ")
-    return "<" * summary(x.value) * ": " * shown(1:6) * ", … (" *
+    return "<" * _summary(x.value) * ": " * shown(1:6) * ", … (" *
         string(length(v) - 8) * " more), " * shown(length(v) - 1:length(v)) * ">"
 end
 
@@ -1451,7 +1451,7 @@ function prepare_query_ad(prepare_operator, built, plan::StructuralPlan,
     u0 isa AbstractVector{<:Real} && length(u0) == layout.total ||
         throw(ContractValidationError(
             "[query] the last exemplar must be an unconstrained vector of length " *
-            "$(layout.total); got $(summary(u0))"))
+            "$(layout.total); got $(_summary(u0))"))
     discrete = _query_integer_state(plan, layout, discrete)
     Treebars.@progress_scope progress begin
         Treebars.@progress "prepare the query program"

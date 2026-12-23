@@ -1607,7 +1607,7 @@ end
 function _ppl_cell_joint_check(value, shape::Tuple, pos::Int)
     (isempty(shape) ? value isa Number : value isa AbstractArray && size(value) == shape) ||
         throw(ArgumentError("a cell latent's geometry constrained index $pos to " *
-            "$(summary(value)); its shape there is $shape"))
+            "$(_summary(value)); its shape there is $shape"))
     return nothing
 end
 
@@ -1730,7 +1730,7 @@ function _cell_geometry_unconstrain(layout, site::Symbol, value, values)
         n = offsets[k + 1] - offsets[k]
         block isa AbstractVector && length(block) == n || throw(ContractValidationError(
             "[layout] cell latent $(g.name)[$k]: its geometry's inverse returned " *
-            "$(summary(block)), want $n packed coordinates"))
+            "$(_summary(block)), want $n packed coordinates"))
         u[(offsets[k] + 1):offsets[k + 1]] .= block
     end
     return u
