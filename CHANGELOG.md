@@ -16,16 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.143
+
+- **Breaking:** a FlatPPL program is two files, so that one model serves data of
+  any size. `flatppl_source` and `flatppl_model` return `(; code, main, data,
+  meta)`: `code` is the model, `model.flatppl`, which declares each array size
+  as an input, and `main` is `main.flatppl`, which loads the model with this data
+  set's sizes. `write_flatppl` writes both and lists them in `SHA256SUMS`. Load
+  `main.flatppl` as before. A caller that writes `code` to `main.flatppl` itself
+  must write both files. The format in `map.json` is `RKPPL-FlatPPL-2`. Two
+  forms still have text for one size: an `LKJCholesky` factor, and in
+  `flatppl_model` a recurrence whose elements have different supports.
+- `flatppl_model` no longer returns `meta.externals`: `main.flatppl` passes a
+  truncation bound given as data to the model, and nothing is left to set before
+  compiling.
+
 ## 0.2.142
 
 - `flatppl_source` and `flatppl_model` write a model whose data-only helper
   returns a named tuple, an immutable struct, or a tuple or vector of structs,
   as in `d = design(x, index, n)` and `mu = location(a, b, d)`. They tried to
   translate the helper itself and stopped. The value is now a record in
-  `data.json`, and its scalar integers are numbers in the program text. Write
-  the program again for other sizes. A package's own type works once it has a
-  method of `ReactiveKernels._flatppl_input`. A part without a FlatPPL form,
-  such as a string, is refused only where the program reads it.
+  `data.json`, and its scalar integers are sizes. A package's own type works
+  once it has a method of `ReactiveKernels._flatppl_input`. A part without a
+  FlatPPL form, such as a string, is refused only where the program reads it.
 - `y .~ CategoricalLogit.(eachrow(E))` (or `eachcol`) is written as a FlatPPL
   program for any number of classes. It was refused as `a for loop`. A class
   beyond the logits is refused while writing, since its density is zero

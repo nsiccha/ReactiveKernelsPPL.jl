@@ -13,20 +13,25 @@ density over `unconstrained` by default, or another entry (`:prior`,
 `built` is the [`build_kernel`](@ref) output for `plan`.
 
 ReactiveKernels translates the entry's graph, with its transforms and
-Jacobians in RKPPL's own coordinates. The program declares one free point,
-`point.unconstrained`, of the sampler's [`coordinate_names`](@ref) length, and
-binds what [`entry_data`](@ref) returns as the record `bound`, loaded from
-`data.json`. Its `outputs` is the entry's value at `point`.
+Jacobians in RKPPL's own coordinates. The program is two files. The model binds
+what [`entry_data`](@ref) returns as the record `bound`, loaded from
+`data.json`. The main program loads the model and declares one free point,
+`point.unconstrained`, of the sampler's [`coordinate_names`](@ref) length. Its
+`outputs` is the entry's value at `point`.
 
-Returns `(; code, data, meta)`:
+Returns `(; code, main, data, meta)`:
 
-- `code`: the program text.
+- `code`: the text of `model.flatppl`. Its array sizes are declared inputs
+  (`n_d1_x = external(integers)`), because FlatPPL needs them when it compiles,
+  before it reads data. Data of another size with the same structure give the
+  same text.
+- `main`: the text of `main.flatppl`, which loads the model with this data set's
+  sizes (`load_module("model.flatppl", n_d1_x = 3)`).
 - `data`: the `data.json` record, one field per entry input except the scalar
-  integers; a record is a field with one entry per part. Field names are sanitized; `meta.inputs` maps each field to the
-  entry input it holds. A scalar integer that is not observed, such as a number
-  of groups, is a number in the text: FlatPPL needs array sizes when it
-  compiles.
-- `meta`: `format = "RKPPL-FlatPPL-1"`, the RKPPL version, `want`, the
+  integers; a record is a field with one entry per part. Field names are
+  sanitized; `meta.inputs` maps each field to the entry input it holds. A scalar
+  integer that is not observed, such as a number of groups, is a size as above.
+- `meta`: `format = "RKPPL-FlatPPL-2"`, the RKPPL version, `want`, the
   `coordinates` map from each FlatPPL coordinate (`"unconstrained[j]"`) to
   RKPPL's coordinate name, `inputs`, `observations` (the fields holding
   observed values) and `correlation_factors` (none: transforms are
@@ -38,12 +43,13 @@ them, or nonempty vectors of `Float64` vectors (bound as
 also be a named tuple, an immutable struct, or a tuple or vector of structs: the
 program holds its value as a record of such parts, with `v1`, `v2`, ... for the
 entries of a tuple or vector, and does not repeat the call that makes it. A
-scalar integer in a record is a number in the text. A type of another package
+scalar integer in a record is a size. A type of another package
 can give the value that stands for it with `ReactiveKernels._flatppl_input`. A
 part without such a form, such as a string, is refused only if the program reads
 it. Anything else, and any operation the translation does not support, is
 refused with the construct it names. `name` and its underscore prefix are
-reserved in the program.
+reserved in the model. A model with an `LKJCholesky` factor states the factor
+entry by entry, so its text belongs to the factor's dimension.
 
 FlatPPL has no exceptions. A check on bound data, such as a shape that must be
 positive, is settled while translating and leaves no text, so the program
@@ -75,19 +81,19 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
     record = Dict{String,Any}()
     inputs = Dict{String,String}()
     observations = String[]
-    bindings = Dict{Symbol,String}(:unconstrained => "point.unconstrained")
-    for input in src.inputs
-        input === :unconstrained && continue
+    bindings = Dict{Symbol,String}(:unconstrained => "u")
+    sizes = _FlatPPLSizes()
+    for (i, input) in enumerate(filter(!=(:unconstrained), src.inputs))
         haskey(data, input) || throw(ContractValidationError(
             "[flatppl] entry input $input has no data"))
+        field = _flatppl_field(input, i)
         # FlatPPL fixes array sizes when it compiles and reads data later, so a
-        # group count or a coefficient count has to be a number in the text.
+        # group count or a coefficient count is a value the model is loaded with.
         if data[input] isa Int && input ∉ observed
-            bindings[input] = string(data[input])
+            bindings[input] = _flatppl_size!(sizes, field, data[input])
             continue
         end
-        field = _flatppl_field(input, length(fields) + 1)
-        b = _flatppl_binding(input, data[input], "bound.$field")
+        b = _flatppl_binding(input, data[input], "bound.$field", sizes)
         _flatppl_check_read(src, input, b)
         bindings[input] = b.text
         b.domain === nothing && continue
@@ -106,20 +112,61 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
         "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n"
     code = """
         flatppl_compat = "0.1"
-        $(declared)
+        $(_flatppl_declarations(sizes))$(declared)
         $(src.text)
-
-        point = elementof(cartprod(unconstrained = cartpow(reals, $(layout.total))))
-        inputs = point
-        outputs = $(src(bindings))
+        $(name)_logdensity(u) = $(src(bindings))
         """
+    main = _flatppl_main(sizes, "unconstrained = cartpow(reals, $(layout.total))",
+        "model.$(name)_logdensity(point.unconstrained)")
     names = coordinate_names(layout)
-    meta = (; format = "RKPPL-FlatPPL-1", program = "density",
+    meta = (; format = "RKPPL-FlatPPL-2", program = "density",
         rkppl = string(pkgversion(@__MODULE__)), want = string(want),
         coordinates = Dict("unconstrained[$j]" => string(names[j]) for j in eachindex(names)),
         inputs, observations, correlation_factors = String[])
-    return (; code, data = record, meta)
+    return (; code, main, data = record, meta)
 end
+
+# The numbers a FlatPPL model is loaded with, since FlatPPL needs them when it
+# compiles: array lengths, scalar integers of the data and truncation bounds.
+# The model declares each as an input, and only `main.flatppl` holds its value,
+# so the model's text does not depend on the size of the data.
+struct _FlatPPLSizes
+    owners::Vector{String}
+    values::Vector{Pair{String,Union{Int,Float64}}}
+end
+_FlatPPLSizes() = _FlatPPLSizes(String[], Pair{String,Union{Int,Float64}}[])
+# The model's name for the number `value` of `owner`, a data field, a part of one
+# (`d1_table.x`) or a site. Each owner has its own name, whatever its value.
+function _flatppl_size!(sizes::_FlatPPLSizes, owner, value)
+    owner = String(owner)
+    i = findfirst(==(owner), sizes.owners)
+    i === nothing || return first(sizes.values[i])
+    name = (value isa Int ? "n_" : "x_") * replace(owner, r"[^A-Za-z0-9_]" => "_")
+    while any(p -> first(p) == name, sizes.values)
+        name *= "_"
+    end
+    push!(sizes.owners, owner)
+    push!(sizes.values, name => value)
+    return name
+end
+_flatppl_size!(::Nothing, owner, value) = _flatppl_number(value)
+# A set of arrays of these dimensions, each named after `owner`; with `nothing`
+# for `sizes` they are the numbers themselves.
+_flatppl_dims(sizes, owner, dims) = length(dims) == 1 ?
+    _flatppl_size!(sizes, owner, only(dims)) :
+    "[" * join((_flatppl_size!(sizes, "$owner.$i", n) for (i, n) in enumerate(dims)), ", ") * "]"
+_flatppl_cartpow(sizes, owner, base, dims) = "cartpow($base, $(_flatppl_dims(sizes, owner, dims)))"
+_flatppl_declarations(sizes) = join("$name = external($(value isa Int ? "integers" : "reals"))\n"
+    for (name, value) in sizes.values)
+# The program that loads the model with this data set's numbers.
+_flatppl_main(sizes, point, outputs) = """
+    flatppl_compat = "0.1"
+    model = load_module("model.flatppl"$(join(", $name = $(_flatppl_bound(value))"
+        for (name, value) in sizes.values)))
+    point = elementof(cartprod($point))
+    inputs = point
+    outputs = $outputs
+    """
 
 """
     write_flatppl(built, plan, destination; program = :density, want = :sampler,
@@ -129,8 +176,15 @@ Write a FlatPPL program of `plan` as a bundle in the new directory
 `destination`: the density program
 `ReactiveKernels.flatppl_source(built, plan; want, name)`, or with
 `program = :generative` the generative one [`flatppl_model`](@ref)`(built,
-plan; name)`. The bundle holds `main.flatppl`,
-`data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over those three.
+plan; name)`. The bundle holds
+
+- `model.flatppl`, the model. It declares its array sizes as inputs, so data of
+  another size with the same structure give the same file.
+- `main.flatppl`, the program to load: the model with this data set's sizes,
+  its point and its log density.
+- `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over the four
+  other files.
+
 With `cli`, the path of the FlatPPL command line compiler, the program must
 pass `cli infer` before the directory appears. Returns the directory's
 absolute path. Requires the JSON package to be loaded.
@@ -185,48 +239,54 @@ function _flatppl_checked(input, x)
     x
 end
 
-_flatppl_data(input, x::Union{Float64,Int,Bool}) =
+# The FlatPPL domain and the JSON value of one data field. `owner` names its
+# sizes in the model (`_flatppl_size!`); without one the domain states them.
+_flatppl_data(input, x) = _flatppl_data(input, x, input, nothing)
+_flatppl_data(input, x::Union{Float64,Int,Bool}, owner, sizes) =
     (_flatppl_base(typeof(x)), _flatppl_checked(input, x))
-function _flatppl_data(input, x::Union{AbstractVector{Float64},AbstractVector{Int},AbstractVector{Bool}})
+function _flatppl_data(input, x::Union{AbstractVector{Float64},AbstractVector{Int},AbstractVector{Bool}}, owner, sizes)
     isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
-    ("cartpow($(_flatppl_base(eltype(x))), $(length(x)))", collect(_flatppl_checked(input, x)))
+    (_flatppl_cartpow(sizes, owner, _flatppl_base(eltype(x)), size(x)), collect(_flatppl_checked(input, x)))
 end
-function _flatppl_data(input, x::Union{AbstractMatrix{Float64},AbstractMatrix{Int}})
+function _flatppl_data(input, x::Union{AbstractMatrix{Float64},AbstractMatrix{Int}}, owner, sizes)
     isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
     _flatppl_checked(input, x)
     # JSON nests by row; Julia's matrices are column-major.
-    ("cartpow($(_flatppl_base(eltype(x))), [$(size(x, 1)), $(size(x, 2))])",
+    (_flatppl_cartpow(sizes, owner, _flatppl_base(eltype(x)), size(x)),
         [collect(row) for row in eachrow(x)])
 end
-function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Float64}})
+function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Float64}}, owner, sizes)
     s = ReactiveKernels.flatppl_segments(Vector{Float64}[collect(v) for v in x])
     _flatppl_checked(input, s.values)
-    m, n = length(s.values), length(s.ends)
+    m = _flatppl_size!(sizes, "$owner.values", length(s.values))
+    n = _flatppl_size!(sizes, "$owner.ends", length(s.ends))
     ("cartprod(values = cartpow(reals, $m), starts = cartpow(integers, $m), " *
         "ends = cartpow(integers, $n))",
         Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends))
 end
 # An index column of nonempty integer cells (a cell latent's positions in
 # its block) is ReactiveKernels' segment record, with each entry's cell.
-function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Int}})
+function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Int}}, owner, sizes)
     any(isempty, x) && throw(ContractValidationError(
         "[flatppl] input $input has an empty index cell"))
     s = ReactiveKernels.flatppl_segments(Vector{Int}[collect(v) for v in x])
-    m, n = length(s.values), length(s.ends)
+    m = _flatppl_size!(sizes, "$owner.values", length(s.values))
+    n = _flatppl_size!(sizes, "$owner.ends", length(s.ends))
     ("cartprod(values = cartpow(integers, $m), starts = cartpow(integers, $m), " *
         "ends = cartpow(integers, $n), cells = cartpow(integers, $m))",
         Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends,
             "cells" => s.cells))
 end
 # A cell latent's one-dimensional shape per index is its width.
-_flatppl_data(input, x::AbstractVector{Tuple{Int}}) = _flatppl_data(input, first.(x))
+_flatppl_data(input, x::AbstractVector{Tuple{Int}}, owner, sizes) =
+    _flatppl_data(input, first.(x), owner, sizes)
 # A scalar cell latent's shapes are their ranks, zeros: ReactiveKernels selects
 # one value from each block (`_FlatPPL.cell_block`).
-function _flatppl_data(input, x::AbstractVector{Tuple{}})
+function _flatppl_data(input, x::AbstractVector{Tuple{}}, owner, sizes)
     isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
-    ("cartpow(nonnegintegers, $(length(x)))", length.(x))
+    (_flatppl_cartpow(sizes, owner, "nonnegintegers", size(x)), length.(x))
 end
-_flatppl_data(input, x) = throw(ContractValidationError(
+_flatppl_data(input, x, owner, sizes) = throw(ContractValidationError(
     "[flatppl] input $input is a `$(typeof(x))`; FlatPPL data are Float64, Int or " *
     "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
     "vectors, or cell shapes of rank zero or one"))
@@ -255,13 +315,13 @@ struct _FlatPPLBinding
     out::Vector{Pair{String,String}}
 end
 # FlatPPL fixes array sizes when it compiles and reads data later, so a scalar
-# integer in a record is a number in the text, beside the parts read from data:
-# `record(x = bound.d1_table.x, rows = 3)`.
-function _flatppl_binding(input, x, path)
+# integer in a record is a value the model is loaded with, beside the parts read
+# from data: `record(x = bound.d1_table.x, rows = n_d1_table_rows)`.
+function _flatppl_binding(input, x, path, sizes = nothing)
     y = ReactiveKernels._flatppl_input(x)
     parts = _flatppl_parts(y)
     if parts === nothing
-        domain, value = _flatppl_data(input, y)
+        domain, value = _flatppl_data(input, y, chopprefix(path, "bound."), sizes)
         return _FlatPPLBinding(domain, value, path, Pair{String,String}[])
     end
     domains, texts, out = (Pair{String,String}[] for _ in 1:3)
@@ -274,11 +334,11 @@ function _flatppl_binding(input, x, path)
         end
         w = ReactiveKernels._flatppl_input(z)
         if w isa Int
-            push!(texts, name => string(w))
+            push!(texts, name => _flatppl_size!(sizes, chopprefix("$path.$name", "bound."), w))
             continue
         end
         b = try
-            _flatppl_binding("$input.$name", z, "$path.$name")
+            _flatppl_binding("$input.$name", z, "$path.$name", sizes)
         catch e
             e isa ContractValidationError || rethrow()
             push!(out, name => e.message)

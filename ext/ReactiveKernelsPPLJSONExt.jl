@@ -20,7 +20,8 @@ function write_flatppl(built, plan, destination; program::Symbol = :density,
     mktempdir(dirname(dest)) do work
         stage = mkdir(joinpath(work, "model"))
         main = joinpath(stage, "main.flatppl")
-        write(main, out.code)
+        write(main, out.main)
+        write(joinpath(stage, "model.flatppl"), out.code)
         write(joinpath(stage, "data.json"), JSON.json(out.data))
         write(joinpath(stage, "map.json"), JSON.json(out.meta))
         if cli !== nothing
@@ -30,7 +31,7 @@ function write_flatppl(built, plan, destination; program::Symbol = :density,
                 "[flatppl] `$cli infer` wrote no compiled program"))
         end
         open(joinpath(stage, "SHA256SUMS"), "w") do io
-            for file in ("main.flatppl", "data.json", "map.json")
+            for file in ("main.flatppl", "model.flatppl", "data.json", "map.json")
                 println(io, bytes2hex(open(SHA.sha256, joinpath(stage, file))), "  ", file)
             end
         end

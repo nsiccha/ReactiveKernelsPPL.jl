@@ -146,17 +146,19 @@ given. A part of the prior that reads an earlier part is a kernel of every
 earlier site (`jointchain`).
 
 As for `ReactiveKernels.flatppl_source`, checks on bound data are settled while
-translating, so the program belongs to that data. A site used as a distribution
+translating, so the program belongs to that data. The model's array sizes, and a
+truncation bound given as data, are inputs the main program passes. Two forms
+have text for one size: an `LKJCholesky` factor, stated entry by entry, and a
+recurrence whose elements have different supports, such as a positive first
+value, stated as one set per element. A site used as a distribution
 parameter that must not be negative needs a prior whose support is nonnegative.
 
-Returns `(; code, data, meta)` like `ReactiveKernels.flatppl_source`, with
+Returns `(; code, main, data, meta)` like `ReactiveKernels.flatppl_source`, with
 `meta.program = "generative"`,
 `meta.sites` (each point field holding a site's value, and its RKPPL site),
 `meta.packed` (each point field holding a packed block instead, with its
 `site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
-them), `meta.point` (each field's FlatPPL domain) and `meta.externals` (the
-value of each external real the program declares, a truncation bound given
-as data; set them one by one before compiling). A site with no FlatPPL form yet is refused with its reason.
+them) and `meta.point` (each field's FlatPPL domain). A site with no FlatPPL form yet is refused with its reason.
 """
 flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
     flatppl_model(built, _bound_plan(m); kwargs...)
@@ -181,7 +183,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     # Example values give the translated cuts their input types: data as
     # bound, and the sites' constrained values at the origin.
     data, _ = program = _flatppl_program_data(built, plan)
-    sites, externals = _flatppl_externals(sites, data)
+    sites = _flatppl_windowed(sites, data)
     values = isempty(latent) ? (;) : let r = Base.invokelatest(
             prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
         NamedTuple{Tuple(latent)}(map(v -> v isa AbstractArray ? collect(v) : v,
@@ -198,10 +200,16 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     record = Dict{String,Any}()
     inputs = Dict{String,String}()
     held = Dict{Symbol,_FlatPPLBinding}()
+    sizes = _FlatPPLSizes()
+    observed_data = Set(s.response for s in sites if s.response !== nothing)
     function bound!(input::Symbol, value, src = nothing)
         b = get!(held, input) do
-            field = _flatppl_field(input, length(fields) + 1)
-            b = _flatppl_binding(input, value, "bound.$field")
+            field = _flatppl_field(input, length(held) + 1)
+            # FlatPPL needs a number of groups when it compiles, before it reads
+            # data: the model is loaded with it.
+            value isa Int && input ∉ observed_data && return _FlatPPLBinding(nothing,
+                nothing, _flatppl_size!(sizes, field, value), Pair{String,String}[])
+            b = _flatppl_binding(input, value, "bound.$field", sizes)
             if b.domain !== nothing
                 push!(fields, field => b.domain)
                 record[field] = b.value
@@ -212,6 +220,9 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         src === nothing || _flatppl_check_read(src, input, b)
         return b.text
     end
+    # A truncation's bound named by bound data. FlatPPL maps a truncated law's
+    # interval to free coordinates only if it knows the bounds when it compiles.
+    bound_number!(name::Symbol) = _flatppl_size!(sizes, name, Float64(data[name]))
     function constant!(field::String, value::Float64)
         haskey(record, field) && throw(ContractValidationError(
             "[flatppl] constant $field reuses a data field name"))
@@ -365,7 +376,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         elementwise[s.name] = any(last(a) for (k, a) in enumerate(args)
             if !_flatppl_whole_argument(kernel, k))
         window = s.window === nothing ? nothing :
-            map(b -> b isa Symbol ? _flatppl_external(b) : b, s.window)
+            map(b -> b isa Symbol ? bound_number!(b) : b, s.window)
         laws[s.name] = _flatppl_site_law(kernel, map(_flatppl_text, Tuple(converted)),
             window, elementwise[s.name], s.ports)
     end
@@ -405,7 +416,10 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     isempty(latent) && throw(ContractValidationError(
         "[flatppl] the model samples no site; a generative program needs one"))
     windows = Dict(s.name => s.window for s in sites if s.response === nothing)
-    domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n, windows[n]) for n in latent)
+    domains = Dict{Symbol,String}(n => _flatppl_site_domain(layout, n,
+        windows[n] === nothing ? nothing :
+            map(b -> b isa Symbol ? bound_number!(b) : b, windows[n]), sizes, var[n])
+        for n in latent)
     statements = String[]
     for s in order
         s.kernel === :observation_term && continue
@@ -424,7 +438,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
                 (_flatppl_vector_law(s.kernel) ? Int[] : _flatppl_site_dims(layout, s.name)) :
                 collect(_flatppl_response_rows(s, data[s.response]))
             if !isempty(dims)
-                law = "iid($law, $(length(dims) == 1 ? only(dims) : "[" * join(dims, ", ") * "]"))"
+                law = "iid($law, $(_flatppl_dims(sizes, var[s.name], dims)))"
             end
         end
         push!(statements, "$(var[s.name]) ~ $law")
@@ -454,14 +468,13 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             "K_model = functionof($parts, $(fieldsof(latent)))\n" *
             "L = likelihoodof(K_model, record($(join(given, ", "))))"
     end
-    point = Pair{String,String}[var[n] => domains[n] for n in latent]
+    point = Pair{String,String}[var[n] => _flatppl_site_domain(layout, n) for n in latent]
     packed_sites = [s.name for s in sites if s.kernel isa _FlatPPLPackedLKJ]
-    declared = (isempty(fields) ? "" :
-        "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n") *
-        join(("$(_flatppl_external(k)) = external(reals)\n" for (k, _) in externals))
+    declared = isempty(fields) ? "" :
+        "bound = load_data(\"data.json\", cartprod($(_flatppl_record(fields))))\n"
     code = """
         flatppl_compat = "0.1"
-        $(declared)
+        $(_flatppl_declarations(sizes))$(declared)
         $(join(definitions, "\n"))
 
         $(join(statements, "\n"))
@@ -469,20 +482,17 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         $(join(prior.statements, "\n"))
         $(observation)
         Pi_post = bayesupdate(L, Pi_prior)
-        point = elementof(cartprod($(_flatppl_record(point))))
-        inputs = point
-        outputs = logdensityof(Pi_post, point)
         """
-    meta = (; format = "RKPPL-FlatPPL-1", program = "generative",
+    main = _flatppl_main(sizes, _flatppl_record(point), "logdensityof(model.Pi_post, point)")
+    meta = (; format = "RKPPL-FlatPPL-2", program = "generative",
         rkppl = string(pkgversion(@__MODULE__)),
         sites = Dict(var[n] => string(n) for n in latent if !(n in packed_sites)),
         packed = Dict(var[n] => (; site = string(n),
             coordinates = _flatppl_block_coordinates(layout, n)) for n in packed_sites),
         point = Dict(point), inputs,
-        externals = Dict(_flatppl_external(k) => v for (k, v) in externals),
         observations = [[var[s.name] for s in drawn]; [weight(s) for s in termed]],
         correlation_factors = String[])
-    return (; code, data = record, meta)
+    return (; code, main, data = record, meta)
 end
 
 # A law from the shared table, truncated and normalized to a declared support
@@ -564,26 +574,13 @@ _flatppl_window(law, (lo, hi)) =
 _flatppl_bound(x::String) = x
 _flatppl_bound(x) = x == Inf ? "inf" : x == -Inf ? "-inf" : _flatppl_number(x)
 
-# A truncation's bound named by bound data is an external real of the
-# program, declared on its own, with its value in the bundle's
-# `meta.externals`: the FlatPPL tools keep a truncated law's interval chart
-# for compiler inputs set one by one, not for loaded data or one record.
-# A site whose named bound is not a number of the data takes its density.
-function _flatppl_externals(sites, data)
-    externals = Pair{Symbol,Float64}[]
-    sites = map(sites) do s
-        s.window === nothing && return s
-        all(b -> !(b isa Symbol) || haskey(data, b) && data[b] isa Real, s.window) ||
-            return _FlatPPLSite(s.name, :term, Any[], nothing, nothing)
-        for b in s.window
-            b isa Symbol && !any(e -> first(e) === b, externals) &&
-                push!(externals, b => Float64(data[b]))
-        end
-        return s
-    end
-    return sites, externals
+# A site whose truncation has a named bound that is not a number of the data
+# takes its density.
+_flatppl_windowed(sites, data) = map(sites) do s
+    s.window === nothing && return s
+    all(b -> !(b isa Symbol) || haskey(data, b) && data[b] isa Real, s.window) && return s
+    return _FlatPPLSite(s.name, :term, Any[], nothing, nothing)
 end
-_flatppl_external(name::Symbol) = "x_" * _flatppl_identifier(name)
 
 _flatppl_identifier(name::Symbol) = replace(String(name), r"[^A-Za-z0-9_]" => "_")
 _flatppl_number(x::Integer) = string(x)
@@ -777,9 +774,9 @@ _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
         e.kind === :vector && isempty(e.dims) ? [_vector_constrained_size(e)] : e.dims
 end
 
-# A window bound named by data is the external the site's law reads; the
-# layout holds its value.
-function _flatppl_site_domain(layout, name, window = nothing)
+# A window's text is the name the site's law reads its bound by; the layout holds
+# the value. With `sizes`, the site's lengths are named too, after `owner`.
+function _flatppl_site_domain(layout, name, window = nothing, sizes = nothing, owner = name)
     e = _flatppl_layout_entry(layout, name)
     # A recurrence whose blocks have their own transforms (a positive seed)
     # is a vector whose elements are in their blocks' sets, in packed order:
@@ -791,19 +788,18 @@ function _flatppl_site_domain(layout, name, window = nothing)
             for _ in 1:b.size), ", ") * ")"
     # An LKJ factor's site is its packed block (`_FlatPPLPackedLKJ`).
     e.kind === :cholesky_corr && e.transform in (:lkj, :lkj_upper) &&
-        return "cartpow(reals, $(e.size))"
+        return _flatppl_cartpow(sizes, owner, "reals", [e.size])
     # FlatPPL's sets of n-vectors: a simplex and an ordered vector.
     e.kind === :vector && e.transform === :simplex && window === nothing &&
-        return "stdsimplex($(_vector_constrained_size(e)))"
+        return "stdsimplex($(_flatppl_size!(sizes, owner, _vector_constrained_size(e))))"
     e.kind === :vector && e.transform === :ordered && window === nothing &&
-        return "ordered($(_vector_constrained_size(e)))"
-    named(x, w) = w isa Symbol ? w : x
+        return "ordered($(_flatppl_size!(sizes, owner, _vector_constrained_size(e))))"
+    named(x, w) = w isa String ? w : x
     lo, hi = window === nothing ? (e.lo, e.hi) : (named(e.lo, window[1]), named(e.hi, window[2]))
     base = _flatppl_element_set(name, e, lo, hi)
     dims = _flatppl_site_dims(layout, name)
     isempty(dims) && return base
-    return length(dims) == 1 ? "cartpow($base, $(only(dims)))" :
-        "cartpow($base, [$(join(dims, ", "))])"
+    return _flatppl_cartpow(sizes, owner, base, dims)
 end
 
 # An LKJ Cholesky factor of size `k` in FlatPPL, from its packed coordinates
@@ -874,7 +870,8 @@ end
 function _flatppl_element_set(name, e, lo, hi)
     e.transform === :identity && return "reals"
     e.transform === :exp && return "interval(0.0, inf)"
-    e.transform === :floored && e.lo isa Real && return "interval($(_flatppl_number(e.lo)), inf)"
+    e.transform === :floored && _flatppl_domain_bound(lo) !== nothing &&
+        return "interval($(_flatppl_domain_bound(lo)), inf)"
     e.transform === :logistic && return "interval(0.0, 1.0)"
     e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
         _flatppl_domain_bound(hi) !== nothing &&
@@ -901,7 +898,7 @@ _flatppl_nonnegative_block(e) = e.transform in (:exp, :logistic, :simplex) ||
 
 # A coordinate block's bound: a number, or the external holding a datum.
 _flatppl_domain_bound(x::Real) = _flatppl_number(x)
-_flatppl_domain_bound(x::Symbol) = _flatppl_external(x)
+_flatppl_domain_bound(x::String) = x
 _flatppl_domain_bound(x) = nothing
 
 # The typed law records of `plan` as draws, or the first site that has none.
@@ -1027,7 +1024,7 @@ function _flatppl_prior_site(p, args, support)
     # A half law at a literal-zero location and a truncation with literal or
     # named bounds normalize the law on its window; a named bound that is not
     # a number of the bound data takes the site's density instead
-    # (`_flatppl_externals`).
+    # (`_flatppl_windowed`).
     bound(x) = x isa Real ? Float64(x) : x isa Symbol ? x : nothing
     window = support === nothing ? nothing :
         support === :positive ? (0.0, Inf) :
