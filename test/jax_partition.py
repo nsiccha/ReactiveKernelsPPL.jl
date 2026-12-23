@@ -25,6 +25,11 @@ compiled = jax.jit(batch)
 values, gradients = compiled(inputs.points, inputs.labels, q)
 np.testing.assert_allclose(values, [v for v, _ in inputs.expected], atol=1e-10)
 np.testing.assert_allclose(gradients, [g for _, g in inputs.expected], atol=2e-8)
+# The native kernels of the same partition, and their derivative kernel.
+np.testing.assert_allclose(values, [v for v, _ in inputs.by_kernel], rtol=1e-13, atol=1e-13)
+np.testing.assert_allclose(gradients, [g for _, g in inputs.by_kernel], rtol=1e-12, atol=1e-12)
+np.testing.assert_allclose(model.global_log_density(inputs.points[0], **q), inputs.global_kernel,
+                           rtol=1e-13)
 reverse = compiled(inputs.points[::-1], inputs.labels[::-1], q)
 np.testing.assert_allclose(reverse[0], values[::-1])
 assert len(traces) == 1

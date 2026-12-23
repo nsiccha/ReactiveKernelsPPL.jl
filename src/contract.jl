@@ -682,6 +682,8 @@ struct TermSpec
     options::NamedTuple
     addressee::Symbol
     label::Symbol
+    TermSpec(kind, columns, options, addressee, label) =
+        new(kind, @_as_field(TermSpec, columns), options, addressee, label)
 end
 
 """One named linear predictor: additive terms over raw columns."""
@@ -1272,6 +1274,13 @@ struct _DrawSource
     # `nothing`: a keyed generated query lowers its draws into the graph
     # (`_with_keyed_lowering`).
     relower::Any
+    _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
+            generated_readers, draws, fitted, unreached, scoped_edits, bindings, relower) =
+        new(model, mod, inputs, observed, @_as_field(_DrawSource, scopes),
+            @_as_field(_DrawSource, generated), @_as_field(_DrawSource, generated_sites),
+            generated_readers, draws, @_as_field(_DrawSource, fitted),
+            @_as_field(_DrawSource, unreached), @_as_field(_DrawSource, scoped_edits),
+            bindings, relower)
 end
 _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
         generated_readers, draws, fitted, unreached, scoped_edits, bindings) =
@@ -1383,28 +1392,39 @@ struct StructuralPlan
             cell_geometries, data_values, documentation, marginalized_integers,
             nested_broadcasts, draw_source, number_arguments,
             observation_names = Dict{Symbol,Symbol}(), plate_data_locals = _PlateDataLocals())
-        return new(_canonical_response_ranges(responses), predictors,
-            population_priors, parameters, assignments, derived, columns, n_obs,
-            roles, levelmaps, plate_parameters, scans, vector_parameters, matrices,
-            array_parameters, submodel_scopes, _plan_symbols(conditioned),
+        return new(_canonical_response_ranges(responses),
+            @_as_field(StructuralPlan, predictors),
+            @_as_field(StructuralPlan, population_priors),
+            @_as_field(StructuralPlan, parameters), @_as_field(StructuralPlan, assignments),
+            @_as_field(StructuralPlan, derived), columns, n_obs, roles,
+            @_as_field(StructuralPlan, levelmaps), @_as_field(StructuralPlan, plate_parameters),
+            @_as_field(StructuralPlan, scans), @_as_field(StructuralPlan, vector_parameters),
+            @_as_field(StructuralPlan, matrices), @_as_field(StructuralPlan, array_parameters),
+            @_as_field(StructuralPlan, submodel_scopes), _plan_symbols(conditioned),
             _plan_symbols(indexed_observations),
-            external_observations, cell_broadcasts, named_values, factors, cell_priors,
-            frozen, cell_latents, cell_geometries, data_values, documentation,
-            marginalized_integers, _plan_symbols(nested_broadcasts), draw_source, number_arguments,
+            @_as_field(StructuralPlan, external_observations), cell_broadcasts,
+            @_as_field(StructuralPlan, named_values), @_as_field(StructuralPlan, factors),
+            @_as_field(StructuralPlan, cell_priors),
+            frozen, cell_latents, cell_geometries, data_values,
+            @_as_field(StructuralPlan, documentation),
+            @_as_field(StructuralPlan, marginalized_integers),
+            _plan_symbols(nested_broadcasts), draw_source,
+            @_as_field(StructuralPlan, number_arguments),
             observation_names, plate_data_locals)
     end
 end
 
 # Keep new's conversion of an abstract set out of the plan constructor's
-# inferred calls to IteratorSize. Preserve the identity of already typed sets.
-_plan_symbols(s::Set{Symbol}) = s
-_plan_symbols(s) = _untyped(convert)(Set{Symbol}, s)::Set{Symbol}
+# inferred calls to IteratorSize, as `@_as_field` keeps that of an abstract
+# array out of its calls to `convert`. Preserve the identity of already typed
+# sets.
+_plan_symbols(s) = _converted(Set{Symbol}, s)
 
 _observation_name(plan::StructuralPlan, name::Symbol) =
     get(plan.observation_names, name, name)
 
 function _canonical_response_ranges(responses)
-    values = convert(Vector{LikelihoodSpec}, responses)
+    values = _converted(Vector{LikelihoodSpec}, responses)
     selected(r) = r.mi_jobs === nothing && r.range isa UnitRange
     any(selected, values) || return values
     return LikelihoodSpec[selected(r) ? _with(r; range = Expr(:ref, r.response,
@@ -2754,6 +2774,10 @@ end
 struct _AbsentCells{A<:AbstractArray} <: AbstractVector{A}
     name::Symbol
     cells::Vector{Tuple{Vararg{Int}}}
+    # Written out, not `@_as_field`: `A` is unknown where a caller is compiled
+    # for an array type it does not know.
+    _AbsentCells{A}(name, cells) where {A<:AbstractArray} =
+        new{A}(name, _converted(Vector{Tuple{Vararg{Int}}}, cells))
 end
 const _Absent = Union{_AbsentArray,_AbsentNumber,_AbsentCells}
 
@@ -4184,7 +4208,7 @@ function _static_scan_bound(plan::StructuralPlan, ex, seen::Set{Symbol})
     if f === :length && length(ex.args) == 2 || f === :size && length(ex.args) == 3
         sizes = _static_value_sizes(plan, ex.args[2], seen)
         sizes === nothing && return nothing
-        f === :length && return prod(sizes; init = 1)
+        f === :length && return _untyped(prod)(sizes; init = 1)
         k = _static_scan_bound(plan, ex.args[3], seen)
         (k === nothing || k < 1) && return nothing
         # Julia's `size(v, k)` is 1 beyond an array's rank.
@@ -4351,7 +4375,7 @@ end
 # (`_materialize_derived_responses!`), exactly like the same value bound as
 # data. A caller-owned law observing a parameter-dependent definition
 # reads it in the graph instead.
-_derived_response_names(plan::StructuralPlan)::Vector{Symbol} = _structural(
+_derived_response_names(plan::StructuralPlan) = _structural_names(
     () -> _uncached_derived_response_names(plan), plan, (:derived_response_names,);
     columns = :none)
 
@@ -4420,11 +4444,12 @@ function _validate_vector_alias(d::VectorAssignmentSpec, plan, bound::Bool)
     return nothing
 end
 
-# `_structural` returns its cached value untyped, so each accessor declares the
-# type its analysis returns: an untyped `union`/`setdiff` on the result takes
-# Base's generic `AbstractVector` path, which any package adding a `lastindex`
-# method invalidates (JSON 1.x; snag downstream-workl-75f8cba4).
-_union_names(plan::StructuralPlan)::Vector{Symbol} = _structural(plan, (:union_names,);
+# `_structural` returns its cached value untyped, so each accessor gives its
+# callers the type its analysis returns: an untyped `union`/`setdiff` on the
+# result takes Base's generic `AbstractVector` path, which any package adding a
+# `lastindex` method invalidates (JSON 1.x; snag downstream-workl-75f8cba4).
+# `_structural_names` types it through `_converted` (see there).
+_union_names(plan::StructuralPlan) = _structural_names(plan, (:union_names,);
         columns = :none) do
     union([p.name for p in plan.parameters], [a.name for a in plan.assignments])
 end
@@ -4438,7 +4463,7 @@ end
 (plate) parameter VECTORS (dependency edges and bind-time reference checks
 admit all; sampled-arg positions stay scalar-only via [`_union_names`](@ref),
 so a scalar arg can never reference a latent vector)."""
-_all_names(plan::StructuralPlan)::Vector{Symbol} = _structural(plan, (:all_names,);
+_all_names(plan::StructuralPlan) = _structural_names(plan, (:all_names,);
         columns = :none) do
     union(_union_names(plan), [d.name for d in plan.derived],
         [p.name for p in plan.plate_parameters], _vector_value_names(plan),
@@ -7936,7 +7961,7 @@ function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan;
         indices = _response_range_indices(plan, r)
         mask = _response_observed_mask(plan, r)
         active = mask === nothing || length(mask) != length(indices) ? indices :
-            [idx for (idx, ok) in zip(indices, mask) if ok]
+            [idx for (idx, ok) in _untyped(zip)(indices, mask) if ok]
         if !isempty(active)
             for value in _indexed_row_operands(r, plan)
                 value === r.response && continue
@@ -11056,7 +11081,7 @@ end
 function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
     blocks = Any[columns[c] for c in m.columns if c !== nothing]
     known = findfirst(b -> !(b isa _AbsentArray) || b.rows === :known, blocks)
-    width = sum(c -> c === nothing ? 1 : size(columns[c], 2), m.columns)
+    width = sum(c -> c === nothing ? 1 : size(columns[c], 2)::Int, m.columns)
     return _AbsentArray{Float64,2}(_absent_source(first(b for b in blocks if b isa _Absent)),
         (known === nothing ? 1 : size(blocks[known], 1), width), nothing, true,
         known === nothing ? :one : :known)

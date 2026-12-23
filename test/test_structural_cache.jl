@@ -567,12 +567,12 @@ end
 end
 
 # The types Julia holds for the analysis `f` in the compiled and inferred
-# instances of the four helpers that take one, and of the keyword bodies it
-# generates for two of them (named `#helper#N`).
+# instances of the five helpers that take one, and of the keyword bodies it
+# generates for three of them (named `#helper#N`).
 function _scache_analysis_types()
     types = Set{Any}()
     for name in names(_SCACHE; all = true)
-        occursin(r"^#?_(structural|structural_set|analysis|data_facts)(#\d+)?$",
+        occursin(r"^#?_(structural|structural_set|structural_names|analysis|data_facts)(#\d+)?$",
             string(name)) || continue
         for m in methods(getfield(_SCACHE, name))
             position = findfirst(==(:f), Base.method_argnames(m))

@@ -161,12 +161,10 @@ function _trial_rewrite(scope::_TrialScope, ex)
     elseif ex.head === :call && any(a -> Meta.isexpr(a, :->), ex.args)
         # A function value passed to a call (`map(x -> …, xs)`): its arguments
         # come from that call's other arguments.
-        args = map(ex.args) do a
-            Meta.isexpr(a, :->) || return _trial_rewrite(scope, a)
-            cell = _trial_cell_scope(scope, ex, a)
-            Expr(:->, a.args[1], _trial_scope_rewrite(cell, a.args[2]))
-        end
-        return Expr(:call, args...)
+        argument(a) = Meta.isexpr(a, :->) ?
+            Expr(:->, a.args[1], _trial_scope_rewrite(_trial_cell_scope(scope, ex, a), a.args[2])) :
+            _trial_rewrite(scope, a)
+        return Expr(:call, Any[argument(a) for a in ex.args]...)
     elseif ex.head === :->
         cell = _trial_cell_scope(scope, Expr(:call), ex)
         return Expr(:->, ex.args[1], _trial_scope_rewrite(cell, ex.args[2]))

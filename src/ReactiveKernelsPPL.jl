@@ -29,6 +29,32 @@ using ReactiveKernels: _history_generator_env, _history_interval,
 # _untyped(f)(args...) dispatches f at run time, preserving those methods
 # without tying the surrounding construction code to the method table.
 using ReactiveKernels: _symbol_in, _symbol_haskey, _symbol_get, _untyped, _symbol_dict
+# `append!(out, rows)`, `rows[i:j]` and `sort!(rows)` copy through a pointer when
+# `rows` holds a struct or tuple type of this package inline, and Base then
+# reads that type's alignment through a `convert` to a pointer type that it
+# cannot type. A package that adds a `convert` to its own pointer type (LLVM,
+# StaticArrays) invalidates the caller. `_push_each!(out, rows)` appends one
+# element at a time and reads no alignment.
+using ReactiveKernels: _push_each!
+# `convert(T, x)` for a value inference cannot type. Written directly, or left
+# to a declared return type, a typed field or a default constructor, it records
+# a dependency on the few `convert` methods that match an abstract argument,
+# and a package that adds one for a type of its own then invalidates the
+# caller with everything compiled on it: StaticArrays' `convert` from a
+# `SizedArray` to an `Array`, and CategoricalArrays' and LLVM's `convert` to a
+# `String`, were the first failed call of 1,053 of the 1,189 cached instances a
+# large model's environment dropped from this package's image when it loaded.
+# A value that already has the type is returned as it is; any other is
+# converted by the method found at run time, so it converts and fails as
+# `convert` does.
+_converted(::Type{T}, x::T) where {T} = x
+_converted(::Type{T}, @nospecialize(x)) where {T} = _untyped(convert)(T, x)::T
+# The constructor argument `name` as the field `name` of `T` holds it. A
+# constructor that takes untyped arguments writes its array and string fields
+# this way; `new` converts the others itself.
+macro _as_field(T, name::Symbol)
+    :(_converted(fieldtype($(esc(T)), $(QuoteNode(name))), $(esc(name))))
+end
 using Compat: @compat
 import DataAPI
 import LinearAlgebra
@@ -81,7 +107,7 @@ export block_name
 export build_kernel, kernel_expr, KernelBuildCache
 export jax_source
 export flatppl_model, write_flatppl
-export entry_data, entry_kernel, entry_signature, export_spec
+export entry_data, entry_kernel, entry_signature, export_spec, partition_kernels
 export model_view, RKPPLModelView
 export DesignShape, DesignBlock, design_shape, coefficient_priors
 export LayoutTable, LayoutEntry, assign_layout, coordinate_names, coordinate_identities,
@@ -229,6 +255,7 @@ include("jax.jl")
 include("jax_indexed_value.jl")
 include("jax_partition.jl")
 include("cpp.jl")
+include("partition_kernels.jl")
 # The FlatPPL entries cut the bound program as the C++ entry does.
 include("flatppl.jl")
 include("flatppl_model.jl")

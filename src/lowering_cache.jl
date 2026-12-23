@@ -415,7 +415,9 @@ function _same_binding_field(a, b)::Bool
     elseif a isa Union{Array,Dict,Set}
         a isa Array && size(a) != size(b) && return false
         length(a) == length(b) || return false
-        for (x, y) in zip(a, b)
+        # Untyped: `a` and `b` are any two collections of one type (see the
+        # comment on `_untyped`).
+        for (x, y) in _untyped(zip)(a, b)
             _same_binding_field(x, y) || return false
         end
         return true

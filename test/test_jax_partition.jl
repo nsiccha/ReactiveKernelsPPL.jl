@@ -1,4 +1,6 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 function _partition_reference(f, u)
@@ -11,6 +13,32 @@ function _partition_reference(f, u)
     end
     (f(u), g)
 end
+
+# The kernels of a partitioned model against the native queries of the same
+# events, with the data as an input and bound. `values` are the native values.
+function _test_partition_kernels(k, unit_values, global_value, values, u)
+    unit = prepare(k.unit_log_density)
+    bound_unit = prepare(k.unit_log_density; bound = (; k.data))
+    for (label, value) in unit_values
+        @test unit(u, label, k.data) ≈ value rtol = 1e-14 atol = 1e-13
+        @test bound_unit(u, label) == unit(u, label, k.data)
+    end
+    @test_throws "unknown partition label" unit(u, 7, k.data)
+    @test prepare(k.global_log_density)(u, k.data) ≈ global_value rtol = 1e-14 atol = 1e-13
+    kernel = prepare(k.values)
+    names = [v.name for v in outputs(kernel)]
+    @test sort(names) == sort(first.(values))
+    got = Dict(names .=> collect(Any, kernel(u, k.data)))
+    @test all(got[name] ≈ value for (name, value) in values)
+    names
+end
+
+# A kernel of the caller's own that reads one unit's density.
+_tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int, data) = begin
+        score::Float64 = unit_log_density(unconstrained, label, data)
+        tilted_log_density::Float64 = score + 0.5 * sum(unconstrained)
+        return tilted_log_density
+    end); mod = @__MODULE__, bindings = (; k.unit_log_density))
 
 @testset "partitioned JAX sampler and owned atomic events" begin
     model = @rkppl begin
@@ -57,16 +85,39 @@ end
         expected_layout = more_original.layout).source
     @test more_source.text == out.source.text
 
+    obs = prepare_partition(built, bound, :y; by = :station)
+    global_query = prepare_query(original, plan, shared)
+    local_queries = Dict(k => prepare_query(original, plan, s) for (k, s) in units)
+    unit_value(u, k) = local_queries[k](u) + (k in labels ? obs(u, k) : 0.0)
+    u0 = collect(range(-0.2, 0.3; length = original.layout.total))
+    kernels = partition_kernels(built, bound, :y; kwargs...)
+    natural = constrain(original.layout, u0)
+    _test_partition_kernels(kernels, [k => unit_value(u0, k) for k in keys(units)],
+        global_query(u0), [n => natural[n] for n in (:location, :z, :bounded, :joint)], u0)
+    @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs..., label = :z)
+    @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs...,
+        record = :group)
+    @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs...,
+        values = (:absent,))
+
     if rk_jax_available()
-        obs = prepare_partition(built, bound, :y; by = :station)
-        global_query = prepare_query(original, plan, shared)
-        local_queries = Dict(k => prepare_query(original, plan, s) for (k, s) in units)
         sampler = prepare_query(original, plan, :sampler)
         batch_labels = [99, 21, 42, -5, 10, 21]
         points = [collect(range(-0.2, 0.3; length = original.layout.total)) .+ j / 20
             for j in eachindex(batch_labels)]
-        expected = [_partition_reference(u -> local_queries[k](u) + (k in labels ? obs(u, k) : 0.0), p)
+        expected = [_partition_reference(u -> unit_value(u, k), p)
             for (p, k) in zip(points, batch_labels)]
+        # The derivative kernel, of the density and through a caller's kernel.
+        gradient(spec, want) = ReactiveKernels.ad_value_and_gradient_kernel(
+            spec, AutoEnzyme(); active = :unconstrained, want)
+        unit_gradient = gradient(kernels.unit_log_density, :unit_log_density)
+        tilted = gradient(_tilted_unit(kernels), :tilted_log_density)
+        by_kernel = [unit_gradient(p, k, kernels.data) for (p, k) in zip(points, batch_labels)]
+        for (p, k, (value, slope)) in zip(points, batch_labels, by_kernel)
+            v, g = tilted(p, k, kernels.data)
+            @test v ≈ value + sum(p) / 2 rtol = 1e-14 atol = 1e-13
+            @test g ≈ slope .+ 0.5 rtol = 1e-13 atol = 1e-13
+        end
         mktempdir() do dir
             write(joinpath(dir, "model.py"), out.source)
             write(joinpath(dir, "inputs.py"), """
@@ -76,6 +127,8 @@ end
                 points = np.array($(_rk_py(points)))
                 labels = np.array($(_rk_py(batch_labels)))
                 expected = $(_rk_py_input(Tuple(expected)))
+                by_kernel = $(_rk_py_input(Tuple(by_kernel)))
+                global_kernel = $(prepare(kernels.global_log_density)(first(points), kernels.data))
                 global_reference = $(_rk_py_input(_partition_reference(global_query, first(points))))
                 full_reference = $(_rk_py_input(_partition_reference(sampler, first(points))))
                 """)
@@ -181,16 +234,36 @@ end
         unit_factors = Dict(99 => empty), expected_layout = built.layout, partition_only = true)
     @test isempty(blank.partition_data.owners)
 
+    # The kernels take the events the module refuses: the joint prior is native.
+    p = collect(range(-0.2, 0.3; length = built.layout.total))
+    obs = prepare_partition(built, plan, :y; by = kwargs.by)
+    unit_value(u, k) = prepare_query(built, plan, fx.units[k])(u) + (k == 99 ? 0.0 : obs(u, k))
+    kernels = partition_kernels(built, plan, :y; kwargs..., values = (:mu,))
+    natural = constrain(built.layout, p)
+    returned = _test_partition_kernels(kernels, [k => unit_value(p, k) for k in (10, 21, 99)],
+        prepare_query(built, plan, fx.shared)(p),
+        [[n => natural[n] for n in (:field, :location, :z)];
+         :mu => natural.field[fx.raw.group] .+ natural.z[fx.raw.group]], p)
+    @test last(returned) === :mu
+    with_prior = partition_kernels(built, plan, :y; kwargs...,
+        unit_factors = merge(fx.units, Dict(99 => prior)))
+    @test prepare(with_prior.unit_log_density)(p, 99, with_prior.data) ≈
+        prepare_query(built, plan, prior)(p)
+    # One program: the kernels of one binding take another binding's data.
+    larger_kernels = partition_kernels(more.built, more.plan, :y; more.kwargs...)
+    q = collect(range(-0.2, 0.3; length = more.built.layout.total))
+    @test prepare(kernels.unit_log_density)(q, 21, larger_kernels.data) ==
+        prepare(larger_kernels.unit_log_density)(q, 21, larger_kernels.data)
+    none = partition_kernels(built, plan, (); by = (), global_factors = empty,
+        unit_factors = Dict(99 => empty), expected_layout = built.layout)
+    @test prepare(none.unit_log_density)(p, 99, none.data) == 0.0
+    @test prepare(none.global_log_density)(p, none.data) == 0.0
+
     if rk_jax_available()
-        p = collect(range(-0.2, 0.3; length = built.layout.total))
         @test isfinite(prepare_query(built, plan, :sampler)(p))
-        obs = prepare_partition(built, plan, :y; by = kwargs.by)
         shared = prepare_query(built, plan, fx.shared)
         labels = [21, 99, 10, 21]
-        expected = map(labels) do k
-            q = prepare_query(built, plan, fx.units[k])
-            _partition_reference(u -> q(u) + (k == 99 ? 0.0 : obs(u, k)), p)
-        end
+        expected = [_partition_reference(u -> unit_value(u, k), p) for k in labels]
         mktempdir() do dir
             write(joinpath(dir, "selected.py"), out.source)
             write(joinpath(dir, "named.py"), named.source)

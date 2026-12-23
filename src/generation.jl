@@ -29,6 +29,9 @@ struct _ActivityStatement
     kind::Symbol                  # :sample, :term or :define
     outputs::Vector{_ActivityKey}
     reads::Vector{_ActivityKey}   # includes the enclosing plates' domains
+    _ActivityStatement(raw, kind, outputs, reads) =
+        new(raw, kind, @_as_field(_ActivityStatement, outputs),
+            @_as_field(_ActivityStatement, reads))
 end
 
 # A cell's loop variable and bare names belong to its plate. The arrays it
