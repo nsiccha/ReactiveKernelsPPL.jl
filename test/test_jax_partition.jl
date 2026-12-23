@@ -1,6 +1,6 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Enzyme, Libdl
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 function _partition_reference(f, u)
@@ -40,12 +40,12 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
         return tilted_log_density
     end); mod = @__MODULE__, bindings = (; k.unit_log_density))
 
-# The bucket of a unit's label, natively and in JAX.
+# The bucket of a unit's label, natively, in C++ and in JAX.
 @kernel _unit_bucket_of(label::Int, labels::Vector{Int}) = begin
     bucket::Int = ReactiveKernelsPPL._unit_bucket(label, labels)
 end
 
-@testset "a unit's label is looked up in JAX as natively" begin
+@testset "a unit's label is looked up in C++ and JAX as natively" begin
     labels = [-5, 10, 21, 42]
     bucket = prepare(_unit_bucket_of)
     @test [bucket(k, labels) for k in labels] == 2:5
@@ -54,6 +54,30 @@ end
         @test_throws "unknown partition label" bucket(k, labels)
     end
     @test_throws "unknown partition label" bucket(1, Int[])
+    source = cpp_source(_unit_bucket_of; name = :unit_bucket, want = :bucket,
+        types = (; label = Int, labels = Vector{Int}), runtime = :portable)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to run the lookup in C++"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "bucket.cpp"), joinpath(dir, "bucket." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                find(label, labels) = (out = Ref{Int64}(-1);
+                    (ccall(Libdl.dlsym(handle, :unit_bucket), Cint,
+                        (Int64, Ptr{Int64}, Int64, Ref{Int64}), label, labels, length(labels), out),
+                     out[]))
+                @test [find(k, labels) for k in labels] == [(0, i) for i in 2:5]
+                @test all(first(find(k, labels)) != 0 for k in unknown)
+                @test first(find(1, Int[])) != 0
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
     if rk_jax_available()
         mktempdir() do dir
             write(joinpath(dir, "model.py"),

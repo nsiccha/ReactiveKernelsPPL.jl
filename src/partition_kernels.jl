@@ -14,8 +14,9 @@ const _UNIT_BUCKET = :_ppl_unit_bucket
 const _GLOBAL_BUCKET = :_ppl_global_bucket
 _unit_owners(i::Int) = Symbol(:_ppl_unit_owners_, i)
 
-# The bucket of a unit's label: `labels` is sorted and has no duplicates.
-function _unit_bucket(label::Int, labels::Vector{Int})
+# The bucket of a unit's label: `labels` is sorted and has no duplicates. C++
+# translates this body.
+@traceable function _unit_bucket(label::Int, labels::Vector{Int})
     i = searchsortedfirst(labels, label)
     i <= length(labels) && labels[i] == label ||
         throw(ArgumentError("unknown partition label"))
