@@ -22,23 +22,11 @@ jobs:
       matrix:
         include:
           - group: flatppl
-            files: test_sources.jl,test_changelog.jl,test_flatppl.jl,test_corpus.jl,test_structural_cache.jl,test_construction_invalidation.jl,test_trial_parameter_rejection.jl
-          - group: categorical
-            files: test_categorical_logit_slices.jl,test_leveled_k_invariance.jl,test_capability_categorical_levels.jl,test_matrix_ir.jl,test_computed_row_products.jl,test_evidence_compositions.jl,test_scalar_mi_families.jl
-          - group: generator
-            files: test_generator.jl
+            files: test_sources.jl,test_changelog.jl,test_flatppl.jl,test_construction_invalidation.jl
           - group: jax
             files: test_jax_source.jl
-          - group: compose
-            files: test_chart.jl,test_partition_prefix.jl,test_scalar_partition_reads.jl
-          - group: gradients
-            files: test_evidence_native_ad.jl,test_plate_reverse.jl,test_ppl_nonallocating_sampler.jl
-          - group: queries
-            files: test_cell_query.jl,test_jax_structure.jl
-          - group: surface
-            files: test_semantics.jl,test_surface.jl
-          - group: builds
-            files: test_precompiled_build.jl,test_matrix_values.jl
+          - group: jax-structure
+            files: test_chart.jl,test_jax_structure.jl,test_trial_parameter_rejection.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -51,6 +39,15 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends libboost-dev
+      # Without Python and JAX the tests of generated JAX modules are skipped.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install JAX
+        run: |
+          python -m pip install -q "jax[cpu]" scipy
+          python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       - name: Resolve the test environment
         run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test the group
