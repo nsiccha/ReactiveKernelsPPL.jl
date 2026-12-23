@@ -540,4 +540,33 @@ end
     @test r.gradient_bytes <= _ad_allocations(q, g, u)
 end
 
+# A sampler's kernel and gradient hold the program's tables as fields, so their
+# types are as large as the program. `prepare_sampler` allocates the query and
+# its cell without compiling a constructor for those types: for a model with
+# 3,100 caches that constructor was 27,000 instructions and 7 s of machine
+# code, compiled to run once (todo `1na19cb`).
+# A program this file prepares nowhere else, so its types are new below.
+const UNSEEN = @rkppl begin
+    intercept ~ Normal(0, 2)
+    slope ~ Normal(intercept, 1)
+    y .~ Normal.(intercept .+ slope .* x, 0.5)
+end
+
+@testset "prepare_sampler compiles no constructor per program" begin
+    any_query = SamplerQuery{Nothing,Nothing,Nothing,Nothing,true}
+    constructors = Method[methods(PPL._sampler_query)..., methods(SamplerQuery)...,
+                          methods(any_query)..., methods(PPL._SamplerCell)...,
+                          methods(PPL._SamplerCell{Nothing})...]
+    @test any(m -> m.sig <: Tuple{Type{<:SamplerQuery},Any,Any,Any,PPL._SamplerCell}, constructors)
+    instances() = sum(m -> count(!isnothing, Base.specializations(m)), constructors)
+    _prepared(RATE(; n = 12) | (; k = 5))
+    before = instances()
+    q = _prepared(UNSEEN(; x = [0.5, 1.5, 2.5]) | (; y = [0.4, -1.2, 2.3]))
+    @test instances() == before
+    # The allocated query is the value its constructor builds.
+    @test q === typeof(q)(q.kernel, q.ad, q.layout, q.cell)
+    @test q.cell isa PPL._SamplerCell{Nothing}
+    @test instances() > before
+end
+
 end

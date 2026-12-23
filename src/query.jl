@@ -849,11 +849,25 @@ end
 
 # A query built from its parts may fail numerically unless the caller knows
 # its program cannot (`prepare_sampler`, `_numerical_failure_possible`).
-SamplerQuery(kernel, ad, layout, discrete = nothing) =
-    _sampler_query(kernel, ad, layout, discrete, true)
-_sampler_query(kernel::K, ad::P, layout::L, discrete::D, may_fail::Bool) where {K,P,L,D} =
-    SamplerQuery{K,P,L,D,may_fail}(kernel, ad, layout,
-                                   _SamplerCell(discrete))
+SamplerQuery(kernel::K, ad::P, layout::L, discrete::D = nothing) where {K,P,L,D} =
+    SamplerQuery{K,P,L,D,true}(kernel, ad, layout, _SamplerCell(discrete))
+
+# `prepare_sampler` builds its query here, from values whose types it cannot
+# know: the kernel and gradient types hold the program's tables (its bound
+# arrays, callables and caches are fields of theirs, thousands for a large
+# model). A constructor compiled for those types copies every one of them, so
+# its machine code grows with the program and is compiled again for each
+# program, to run once. The query and its cell are allocated as ReactiveKernels
+# allocates its own tables instead, by the runtime's struct allocator, which
+# compiles nothing for these types. The value is the one the constructor
+# builds; what calls it is compiled for its type as before.
+Base.@nospecializeinfer function _sampler_query(@nospecialize(kernel), @nospecialize(ad),
+        @nospecialize(layout), @nospecialize(discrete), may_fail::Bool)
+    K, P, L, D = typeof(kernel), typeof(ad), typeof(layout), typeof(discrete)
+    cell = ReactiveKernels._kernel_new_instance(_SamplerCell{D}, (discrete,))
+    ReactiveKernels._kernel_new_instance(SamplerQuery{K,P,L,D,may_fail},
+                                         (kernel, ad, layout, cell))::SamplerQuery
+end
 
 const _FallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,true}
 const _InfallibleSampler = SamplerQuery{<:Any,<:Any,<:Any,<:Any,false}
