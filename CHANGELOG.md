@@ -30,9 +30,6 @@ are recorded in the git history only.
 - `flatppl_model` no longer returns `meta.externals`: `main.flatppl` passes a
   truncation bound given as data to the model, and nothing is left to set before
   compiling.
-
-## 0.2.142
-
 - `flatppl_source` and `flatppl_model` write a model whose data-only helper
   returns a named tuple, an immutable struct, or a tuple or vector of structs,
   as in `d = design(x, index, n)` and `mu = location(a, b, d)`. They tried to
@@ -48,6 +45,19 @@ are recorded in the git history only.
   FlatPPL. It stopped at `_observation_rows` or at `axes`.
 - Needs ReactiveKernels 0.2.277. Its breaking changes since 0.2.257 are listed
   in its changelog under 0.2.261, 0.2.270, 0.2.274 and 0.2.276.
+
+## 0.2.142
+
+- A location that adds a number the model computes (`s = exp(b)`) to a value
+  with one entry per observation, such as `w .+ s`, `exp.(w) .+ s` or
+  `X * beta .+ s`, no longer allocates on a warmed gradient. The number was
+  first filled into a vector over the observations, twice per gradient
+  (16256 bytes at 1000 observations). Log densities and gradients agree with
+  0.2.141 to rounding. Models with several observed tables of different
+  lengths had this allocation since 0.2.127, models with one table before that.
+- The `:observations` query of such a location, written inside the response
+  (`q .~ Normal.(X * beta .+ s, 0.5)`), works on a new design without `q`. It
+  was refused because the filled vector took its length from `q`.
 
 ## 0.2.141
 
