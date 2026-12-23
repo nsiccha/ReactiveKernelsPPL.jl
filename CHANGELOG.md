@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.141
+
+- `flatppl_source` and `flatppl_model` write a model whose data-only helper
+  returns a named tuple, an immutable struct, or a tuple or vector of structs,
+  as in `d = design(x, index, n)` and `mu = location(a, b, d)`. They tried to
+  translate the helper itself and stopped. The value is now a record in
+  `data.json`, and its scalar integers are numbers in the program text. Write
+  the program again for other sizes. A package's own type works once it has a
+  method of `ReactiveKernels._flatppl_input`. A part without a FlatPPL form,
+  such as a string, is refused only where the program reads it.
+- A location computed by an undotted call, `mu = f(a, x)`, translates to
+  FlatPPL. It stopped at `_observation_rows` or at `axes`.
+- Needs ReactiveKernels 0.2.277. Its breaking changes since 0.2.257 are listed
+  in its changelog under 0.2.261, 0.2.270, 0.2.274 and 0.2.276.
+
 ## 0.2.140
 
 - FlatPPL can compile the packed density (`flatppl_source`) of a model that
