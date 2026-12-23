@@ -16,6 +16,20 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.139
+
+- FlatPPL can compile the packed density (`flatppl_source`) of a model that
+  reads a scalar integer, such as the number of groups `J` in `z[1:J]`. It
+  stopped at `zeros requires a static size`. The integer is now a number in
+  the program text and no field of `data.json`. An observed integer stays in
+  `data.json`. Write the program again for another number of groups.
+- The packed density of a model with `L ~ LKJCholesky(K, eta)` at a literal
+  `eta` is written. It was refused as `a for loop`.
+- Building a model with a caller's own law (`sampling_distribution_graph`
+  returning a `KernelSpec`) that checks a parameter computed from the sampling
+  point evaluates no generated Julia code. It did since 0.2.136; values were
+  right.
+
 ## 0.2.138
 
 More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):

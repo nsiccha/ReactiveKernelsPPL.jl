@@ -1229,11 +1229,18 @@ end
     d = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), 2.0, -0.5))
     @test endswith(last(ctx.definitions), "(-0.5 + 3.0 * ld[2] + 2.0 * ld[3])")
+    # The shape of a program is a named constant, not a number.
+    named = (; ctx..., constants = ["m_c1" => 2.0])
+    RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Term("bound.m_c1", Float64), F.Term("bound.m_c2", Float64)))
+    @test endswith(last(ctx.definitions), "(c + 3.0 * ld[2] + 2.0 * ld[3])")
     # A size not known at binding keeps the call's own translation.
     unknown = F.Term("k", Int, nothing, nothing)
     @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
     @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), F.Term("eta", Float64), -0.5)) === nothing
+    @test RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Term("bound.eta", Float64), -0.5)) === nothing
     m = @rkppl begin
         L ~ LKJCholesky(3, 2.0)
         y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, 1.0)

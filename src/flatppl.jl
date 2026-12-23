@@ -322,14 +322,14 @@ function ReactiveKernels._flatppl_function_call(ctx,
     F = ReactiveKernels._FlatPPL
     ld, K, eta, normalizer = args
     k = _flatppl_known_int(K)
-    e = eta isa Real ? Float64(eta) :
-        eta isa F.Term && eta.n === nothing ? tryparse(Float64, eta.code) : nothing
+    # ReactiveKernels names a real number of the program, `bound.model_c3`.
+    e = eta isa Real ? eta : F.literal_value(ctx, eta)
     (k === nothing || e === nothing || !(isfinite(e) && e > 0)) && return nothing
     _flatppl_real_vector(ld, k) || return nothing
     c = normalizer isa Real ? _flatppl_number(normalizer) :
         normalizer isa F.Term && normalizer.element === Float64 && normalizer.n === nothing ?
         "c" : return nothing
-    terms = ("$(_flatppl_number(k - i + 2e - 2)) * ld[$i]" for i in 2:k)
+    terms = ("$(_flatppl_number(Float64(k - i + 2e - 2))) * ld[$i]" for i in 2:k)
     id = _flatppl_lkj_definition!(ctx, :density, ("ld", "c"), "($c" * join(" + " * t for t in terms) * ")")
     return F.Term("$id($ld, $normalizer)", Float64)
 end
