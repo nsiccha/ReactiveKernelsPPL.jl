@@ -84,7 +84,7 @@ PrecompileTools = "1.2"
 # 0.2.253 translates a prior plate over a tuple of coefficients and the terms of
 # the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
-ReactiveKernels = "0.2.257"
+ReactiveKernels = "0.2.281"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
 # link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.215;
@@ -123,8 +123,8 @@ OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev =
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3c8788e3aaed0a7b2ad2c73181e5af6bbb4e0b3b"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d371e95fbd1549f358d2a1cd9473206c151205dc"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "d371e95fbd1549f358d2a1cd9473206c151205dc", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}

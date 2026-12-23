@@ -2,6 +2,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Libdl
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("partition_targets.jl")
 
 function _partition_reference(f, u)
     h = 1e-5
@@ -167,6 +168,19 @@ end
         record = :group)
     @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs...,
         values = (:absent,))
+
+    # In C++ and in JAX one program per kernel serves data sets of any size.
+    larger = partition_kernels(build_kernel(more_bound), more_bound, :y; by = :station,
+        global_factors = select_factors(more_catalogue; site = :location),
+        unit_factors = Dict(10 => select_factors(more_catalogue; site = :z, entries = 1),
+            99 => select_factors(more_catalogue, [])),
+        expected_layout = more_original.layout)
+    two_points(n) = [collect(range(-0.2, 0.3; length = n)), [0.1 * (-1)^i * mod1(i, 7) for i in 1:n]]
+    cases = ((; kernels.data, labels = [-5, 10, 21, 42, 99],
+            points = two_points(original.layout.total)),
+        (; larger.data, labels = [10, 21, 99], points = two_points(more_original.layout.total)))
+    _test_partition_cpp(kernels, cases, 7)
+    _test_partition_jax(kernels, cases, 7)
 
     if rk_jax_available()
         sampler = prepare_query(original, plan, :sampler)
