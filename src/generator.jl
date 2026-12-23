@@ -2727,6 +2727,17 @@ _operand_has_rows(plan::StructuralPlan, pred::PredictorSpec) =
             any(c -> _has_located_axes(plan, pred, c), t.columns)
     end
 
+# A composed or latent summand known to have one entry per located row (`w`, or
+# `X * beta`), beside which a scalar offset needs no rows of its own. A summand
+# of another extent (a one-entry declared array) or of unknown shape does not
+# give the predictor its rows.
+_summand_has_rows(plan::StructuralPlan, pred::PredictorSpec) =
+    any(pred.terms) do t
+        t.kind === LatentTerm ? _has_located_axes(plan, pred, only(t.columns)) :
+            t.kind === ComposedTerm &&
+                _has_located_axes(plan, pred, _composed_expr(plan, pred, t))
+    end
+
 # A value whose known extent is not the location's rows (a one-entry
 # declared array), so `_ppl_rows` would always take its broadcast branch.
 function _known_row_mismatch(plan::StructuralPlan, pred::PredictorSpec, ex)
