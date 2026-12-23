@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.139
+
+- New: `partition_kernels(built, plan, observations; by, partitioned,
+  global_factors, unit_factors, expected_layout, values)` returns a partitioned
+  model as three `KernelSpec`s: one unit's log density with its label as an
+  input, the log density the units share, and the named values. They take the
+  arguments of the partitioned `jax_source` and compute what its module
+  computes. The model's data are one run-time record, returned as `data`. A
+  kernel can call them, and `ReactiveKernels.ad_value_and_gradient_kernel`
+  builds their derivative kernels.
+
 ## 0.2.138
 
 More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):
