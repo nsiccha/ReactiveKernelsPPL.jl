@@ -19,6 +19,9 @@ using TOML
 length(ARGS) == 1 || error("usage: julia test/environment.jl <environment>")
 project = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
 deps, compat, sources = project["deps"], project["compat"], project["sources"]
+# Preferences this environment sets for its packages: the precompile workloads
+# of ReactiveKernelsPPL are on here.
+preferences = project["preferences"]
 # The copied project lives elsewhere; path sources are relative to test/ here.
 for source in values(sources)
     haskey(source, "path") || continue
@@ -38,7 +41,8 @@ sources["EnzymeCore"] = Dict("path" => joinpath(checkout, "lib", "EnzymeCore"))
 
 function write_project(env, deps, compat, sources)
     open(joinpath(env, "Project.toml"), "w") do io
-        TOML.print(io, Dict("deps" => deps, "compat" => compat, "sources" => sources))
+        TOML.print(io, Dict("deps" => deps, "compat" => compat, "sources" => sources,
+                            "preferences" => preferences))
     end
 end
 

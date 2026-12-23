@@ -15,11 +15,11 @@
 # raises a MethodError here, and a failing workload fails the extension.
 module ReactiveKernelsPPLEnzymeExt
 
-using ReactiveKernelsPPL: _construction_workload
+using ReactiveKernelsPPL: _construction_workload, _WORKLOADS
 using Enzyme: Enzyme
 using PrecompileTools: @compile_workload
 
-@compile_workload begin
+_WORKLOADS && @compile_workload begin
     _construction_workload()
 end
 

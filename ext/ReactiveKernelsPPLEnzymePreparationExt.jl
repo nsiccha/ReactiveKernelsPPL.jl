@@ -41,6 +41,6 @@ function _prepare_workload()
     return nothing
 end
 
-@compile_workload _prepare_workload()
+ReactiveKernelsPPL._WORKLOADS && @compile_workload _prepare_workload()
 
 end

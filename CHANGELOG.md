@@ -16,6 +16,33 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.141
+
+- **Changed default:** the precompile workloads no longer run unless the
+  environment asks for them. On one CPU they added about eight minutes to
+  every build of the package's images (524 s against 55 s), and saved a fresh
+  process about two and a half minutes, most of it on its first model (184 s
+  against 48 to 56 s). The images are rebuilt whenever ReactiveKernelsPPL or
+  one of its dependencies changes, so the workloads pay only where at least
+  three processes start per build. Such an environment, for example a
+  benchmark with pinned packages or a test suite whose images are cached
+  between runs, switches them on and gets the earlier behaviour:
+
+  ```toml
+  # LocalPreferences.toml beside the environment's Project.toml;
+  # or [preferences.ReactiveKernelsPPL] in that Project.toml
+  [ReactiveKernelsPPL]
+  precompile_workload = true
+  ```
+
+  The environment has to list ReactiveKernelsPPL under `[deps]` or `[extras]`
+  for Julia to read the preference. Results and warm speed do not depend on
+  it.
+- The preference now governs every workload of the package. `false` used to
+  stop only the workload in the package's own image, while the Distributions,
+  Enzyme and WarmupHMC extension images still ran the construction workload
+  and the Enzyme preparation extension its own.
+
 ## 0.2.140
 
 - FlatPPL can compile the packed density (`flatppl_source`) of a model that
