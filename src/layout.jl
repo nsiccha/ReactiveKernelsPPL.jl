@@ -283,10 +283,11 @@ struct LayoutEntry
             bound_reads = (nothing, nothing),
             elementwise = (lo isa AbstractArray, hi isa AbstractArray)) =
         new(kind, predictor, name,
-            labels isa _IndexedLabels ? labels : convert(Vector{Symbol}, labels),
+            labels isa _IndexedLabels ? labels : _converted(Vector{Symbol}, labels),
             offset, size, transform,
-            _layout_bound(lo), _layout_bound(hi), dims, scan_blocks, sampling,
-            positions, axes, bound_reads, elementwise)
+            _layout_bound(lo), _layout_bound(hi), @_as_field(LayoutEntry, dims),
+            @_as_field(LayoutEntry, scan_blocks), sampling,
+            positions, @_as_field(LayoutEntry, axes), bound_reads, elementwise)
 end
 
 Base.getproperty(e::LayoutEntry, name::Symbol) =

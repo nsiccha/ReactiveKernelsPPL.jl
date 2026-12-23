@@ -1990,7 +1990,7 @@ function _active_plate_cells(plan::StructuralPlan, d, it)
     if length(guarded.args[1].args) == length(d.expr.args[1].args) + 1
         mask = _bound_data_value(plan, guarded.args[1].args[end], d.label,
             "the observed mask of $(d.label)")
-        return [c for (c, ok) in zip(cells, mask) if ok], mask
+        return [c for (c, ok) in _untyped(zip)(cells, mask) if ok], mask
     end
     filtered = _selected_plate_indices(guarded)
     return (filtered === nothing ? cells :

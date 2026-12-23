@@ -36,9 +36,25 @@ using ReactiveKernelsPPL, Test
             :_linear_extent, :_response_rows, :_observation_axes, :_largest_observed_level,
             # The bind-time plate shape check and plate-cell pin expansion
             # (snag rkppl-constructi-d72e3e81).
-            :_shape_prepare_one_law, :_cell_pins, :_expand_cell_stmt!)
+            :_shape_prepare_one_law, :_cell_pins, :_expand_cell_stmt!,
+            # The cached name tables nearly all of lowering and binding read,
+            # and the literal a captured function becomes in a sampling graph.
+            :_union_names, :_all_names, :_derived_response_names, :_sampling_ast_literal,
+            # Constructors that convert an untyped argument to an array or
+            # string field, and the other calls on untyped values that a large
+            # model's environment dropped this package's cached code for.
+            :TermSpec, :LayoutEntry, :RKPPLDocumentation, :_DrawSource, :_ScopeExpansion,
+            :_ActivityStatement, :_AbsentCells, :SampleStmt, :JointSampleStmt,
+            :_canonical_response_ranges, :_needed_cell_local_indices,
+            :_same_binding_field, :_active_plate_cells, :_shape_prepare_stmts,
+            :_validate_response_data, :_static_scan_bound)
+        # A function with keywords runs its body under the name `#name#N`.
+        function watched_name(name::Symbol)
+            m = match(r"^#(.+)#\d+$", String(name))
+            m === nothing ? name : Symbol(m[1])
+        end
         construction(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
-            mi.def.module === ReactiveKernelsPPL && mi.def.name in watched
+            mi.def.module === ReactiveKernelsPPL && watched_name(mi.def.name) in watched
         function probe(name, ex)
             log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
             try
@@ -46,7 +62,7 @@ using ReactiveKernelsPPL, Test
             finally
                 ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
             end
-            methods = unique(mi.def.name for mi in log if construction(mi))
+            methods = unique(watched_name(mi.def.name) for mi in log if construction(mi))
             println(name, " ", isempty(methods) ? "ok" : join(methods, ", "))
         end
 
@@ -75,12 +91,27 @@ using ReactiveKernelsPPL, Test
         probe(:parentmodule, :(Base.parentmodule(::GuardComponent) = Main))
         # StaticArrays
         probe(:prod, :(Base.prod(f, ::GuardArray; init = 1) = init))
+        probe(:prod_array, :(Base.prod(::GuardArray; init = 1) = init))
         probe(:maximum, :(Base.maximum(f, ::GuardArray; init = 0) = init))
+        # StaticArrays' `SizedArray`: in a large model's environment these
+        # two were the first failed call of 998 of the 1,189 cached instances
+        # of this package dropped at load, 801 of them through the declared
+        # `Vector{Symbol}` return type of `_union_names` and the rest through
+        # constructors given an untyped argument for an array field.
+        probe(:convert_array, :(Base.convert(::Type{Array{T,N}}, ::GuardArray{T,N}) where {T,N} =
+            Array{T,N}(undef, ntuple(_ -> 0, N))))
+        probe(:convert_array_eltype, :(Base.convert(::Type{Array{T}}, ::GuardArray{T}) where {T} =
+            Array{T}(undef, 0)))
+        # CategoricalArrays' `CategoricalValue` and LLVM's `MDString`: 55
+        # more, through the `String` field of `RKPPLDocumentation`.
+        probe(:convert_text, :(Base.convert(::Type{S}, ::GuardLevel) where
+            {S<:Union{AbstractChar,AbstractString,Number}} = S("")))
+        probe(:convert_string, :(Base.convert(::Type{String}, ::GuardSet) = ""))
         """
     out = read(`$(Base.julia_cmd()) --startup-file=no
                --project=$(Base.active_project()) -e $fixture`, String)
     rows = split(chomp(out), '\n')
-    @test length(rows) == 11
+    @test length(rows) == 16
     @test first(rows) == "control _guard_call"
     for row in rows[2:end]
         @test endswith(row, " ok")

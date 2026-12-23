@@ -356,6 +356,16 @@ Base.@nospecializeinfer _structural_set(@nospecialize(f), plan::StructuralPlan, 
 _symbol_set(x::Set{Symbol}) = x
 _symbol_set(x) = ReactiveKernels._push_each!(Set{Symbol}(), x)
 
+# A cached analysis of names in order, as a `Vector{Symbol}`. A declared return
+# type would convert the cached value with `convert(Vector{Symbol}, x)` on a
+# value inference cannot type (see `_converted`): through `_union_names` alone
+# that was 801 of the 1,189 instances a large model's environment dropped from
+# this package's image when it loaded. A vector of another element type (a
+# `union` of empty comprehensions is a `Vector{Any}`) is still converted.
+Base.@nospecializeinfer _structural_names(@nospecialize(f), plan::StructuralPlan, tag::Tuple;
+        kwargs...) =
+    _converted(Vector{Symbol}, _structural(f, plan, tag; kwargs...))
+
 # ── Data checks inside structural walks ──────────────────────────────
 #
 # Some validations walk a plan's expressions (which names a definition

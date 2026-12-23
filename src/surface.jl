@@ -9832,7 +9832,7 @@ end
 # would read a parameter and stop being data-only.
 _needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
 
-function _needed_cell_local_indices(locals, rhs)::Vector{Int}
+function _needed_cell_local_indices(locals, rhs)
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -9841,7 +9841,7 @@ function _needed_cell_local_indices(locals, rhs)::Vector{Int}
         keep[k] = true
         _cell_free_syms!(needed, ex)
     end
-    return findall(keep)
+    return _converted(Vector{Int}, findall(keep))
 end
 
 # The names a value reads through the cell locals it is computed from, and
@@ -12099,6 +12099,9 @@ struct SampleStmt
     dims::Union{Nothing,Vector{Any}}
     slices::Union{Nothing,Symbol}
     count_columns::Union{Nothing,Vector{Symbol}}
+    SampleStmt(lhs, rhs, broadcast, range, levels, matrix, dims, slices, count_columns) =
+        new(lhs, rhs, broadcast, range, levels, matrix, @_as_field(SampleStmt, dims),
+            slices, @_as_field(SampleStmt, count_columns))
 end
 SampleStmt(lhs::Symbol, rhs, broadcast::Bool, range, levels, matrix, dims, slices) =
     SampleStmt(lhs, rhs, broadcast, range, levels, matrix, dims, slices, nothing)
@@ -12121,6 +12124,11 @@ struct JointSampleStmt
     factor_corr::Symbol
     factor_kind::Union{Nothing,Symbol}
     line::Int
+    JointSampleStmt(outcomes, outcomes_kind, means, mean_matrix, factor_scales,
+            factor_corr, factor_kind, line) =
+        new(@_as_field(JointSampleStmt, outcomes), outcomes_kind,
+            @_as_field(JointSampleStmt, means), mean_matrix, factor_scales, factor_corr,
+            factor_kind, line)
 end
 
 # RKPPL once accepted three fused GLM statements:
@@ -12639,6 +12647,14 @@ mutable struct _ScopeExpansion
     # Submodel broadcasts by plate index variable (`_broadcast_submodel_plate`).
     broadcasts::Dict{Symbol,Any}
     response_args::Union{Nothing,_ResponseArguments}
+    _ScopeExpansion(scopes, by_binding, name_paths, used, rewrites, fixes, fix_depths,
+            cell_pin_columns, bound_values, declared, documentation, scalar_data,
+            broadcasts, response_args) =
+        new(@_as_field(_ScopeExpansion, scopes), by_binding, name_paths, used,
+            @_as_field(_ScopeExpansion, rewrites), fixes, fix_depths,
+            @_as_field(_ScopeExpansion, cell_pin_columns), bound_values, declared,
+            @_as_field(_ScopeExpansion, documentation), scalar_data, broadcasts,
+            response_args)
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,

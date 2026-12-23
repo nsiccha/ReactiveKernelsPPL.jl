@@ -656,7 +656,7 @@ function _shape_prepare_stmts(stmts, source, mod, names, index::Symbol)
     varying = Set{Symbol}((index,))
     out = Any[]
     line = nothing
-    for (st, authored) in zip(stmts, source)
+    for (st, authored) in _untyped(zip)(stmts, source)
         if st isa LineNumberNode
             line = st
             continue

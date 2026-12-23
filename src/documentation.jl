@@ -21,6 +21,9 @@ struct RKPPLDocumentation
     origin::Tuple{Vararg{Symbol}}
     file::Union{Nothing,Symbol}
     line::Int
+    RKPPLDocumentation(path, owner, markdown, definition, origin, file, line) =
+        new(path, owner, @_as_field(RKPPLDocumentation, markdown), definition, origin,
+            file, line)
 end
 
 """
