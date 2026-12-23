@@ -335,8 +335,11 @@ end
 end
 
 @testset "a density kernel checks an argument from the trial point as a trial" begin
-    trial_heads(ex, out = Any[]) = (ex isa Expr && (PPL._is_trial_kernel_head(ex) && push!(out, ex);
+    is_trial_head(ex) = Meta.isexpr(ex, :call) &&
+        ex.args[1] in (PPL._TRIAL_KERNEL, PPL._TRIAL_DISTRIBUTION_ENDPOINT)
+    trial_heads(ex, out = Any[]) = (ex isa Expr && (is_trial_head(ex) && push!(out, ex);
         foreach(a -> trial_heads(a, out), ex.args)); out)
+    trial_ports(head) = [p.value for p in head.args[3:end] if p isa QuoteNode]
     oracle(u) = D.logpdf(D.Normal(), u[1]) + sum(zip(CHOSEN_DATA..., CHOSEN_Y.y)) do (x, code, b, y)
         w = exp(u[1] + x)
         mu = w / (1 + w)
@@ -348,7 +351,7 @@ end
         plan = model(; CHOSEN_DATA...) | CHOSEN_Y
         built = build_kernel(plan)
         heads = trial_heads(program(plan, built))
-        @test length(heads) == 1 && :b ∉ [p.value for p in only(heads).args[3:end]]
+        @test length(heads) == 1 && :mu in trial_ports(only(heads)) && :b ∉ trial_ports(only(heads))
         q = prepare_sampler(built, plan, good; backend = BACKEND)
         @test q isa PPL._FallibleSampler
         @test q(good) ≈ oracle(good) rtol = 1e-12
