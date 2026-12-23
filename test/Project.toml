@@ -26,6 +26,7 @@ OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
 OutputSignatures = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
 Pathfinder = "b1d3bc72-d0e7-4279-b92f-7fa5d6d2d454"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Preferences = "21216c6a-2e73-6563-6e65-726566657250"
 Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
@@ -68,6 +69,7 @@ MutatingFunctions = "0.1.10"
 Optim = "2"
 OrdinaryDiffEqLowOrderRK = "2.2"
 PrecompileTools = "1.2"
+Preferences = "1.4"
 # Reverse AD can retain outputs on a NonAllocatingKernel from 0.2.186.
 # From 0.2.191 printed kernels with typeof(M.f) ports and literal Symbol
 # selectors rebuild without evaluating generated Julia code.
