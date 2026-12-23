@@ -34,9 +34,12 @@ More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):
   coefficients declared one by one (`a ~ Normal(0, 1); b ~ Normal(0, 1)`) is
   written, and so are Student-t, Gamma, Beta, Cauchy, HalfNormal, Dirichlet,
   Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit terms.
-  `y ~ BetaBinomial(n, exp(a), b)` is still refused: its shapes are checked at
-  each trial point, and FlatPPL has no exceptions.
-- Both programs accept the operations ReactiveKernels 0.2.256 translates:
+- `y ~ BetaBinomial(n, exp(a), b)` is written when `b` is data, a computed
+  value that cannot be negative, or a parameter whose prior has a nonnegative
+  support. The program gives NaN where Julia rejects the point. Checks on data
+  are settled when the program is written and leave no text, so the program is
+  valid only for the data it was written with: write it again for other data.
+- Both programs accept more of the operations ReactiveKernels translates:
   censored, truncated and interval observations of a Normal response,
   `transpose` of a matrix, a plate over `eachrow(m)`, and `fill(s, n)` with a
   length from the data.
