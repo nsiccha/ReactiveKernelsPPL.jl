@@ -145,8 +145,12 @@ is the graph value ReactiveKernels translates, cut with the sites it reads
 given. A part of the prior that reads an earlier part is a kernel of every
 earlier site (`jointchain`).
 
-Returns `(; code, data, meta)` like [`flatppl_source`](@ref
-ReactiveKernels.flatppl_source), with `meta.program = "generative"`,
+As for `ReactiveKernels.flatppl_source`, checks on bound data are settled while
+translating, so the program belongs to that data. A site used as a distribution
+parameter that must not be negative needs a prior whose support is nonnegative.
+
+Returns `(; code, data, meta)` like `ReactiveKernels.flatppl_source`, with
+`meta.program = "generative"`,
 `meta.sites` (each point field holding a site's value, and its RKPPL site),
 `meta.packed` (each point field holding a packed block instead, with its
 `site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
@@ -176,7 +180,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
     layout = built.layout::LayoutTable
     # Example values give the translated cuts their input types: data as
     # bound, and the sites' constrained values at the origin.
-    data = entry_data(built, plan)
+    data = _flatppl_entry_data(built, plan)
     sites, externals = _flatppl_externals(sites, data)
     values = isempty(latent) ? (;) : let r = Base.invokelatest(
             prepare_query(built, plan, Tuple(latent)), zeros(layout.total))
@@ -227,7 +231,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             # only the remaining priors, keeping all the cell definitions.
             declarations = isempty(plan.cell_priors) ? plan : _with(plan; cell_priors = Symbol[])
             densities[] = (; spec = _density_factor_spec(declarations, layout, recorded), layout)
-            density_data[] = entry_data(densities[], declarations)
+            density_data[] = _flatppl_entry_data(densities[], declarations)
         end
         found = [d for d in recorded if d.kind === :prior && d.site === site]
         length(found) == 1 || _no_draw(site,
@@ -613,7 +617,13 @@ function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values
             haskey(data, port) ? data[port] : throw(ContractValidationError(
                 "[flatppl] `$value` reads `$port`, which is neither a site nor data"))
     end
-    src = ReactiveKernels.flatppl_source(entry, examples; name = Symbol(fname))
+    # A check may read data, whose value is known, or a site, which this
+    # program states only by its set.
+    src = ReactiveKernels.flatppl_source(entry, examples; name = Symbol(fname),
+        fixed = Tuple(p for p in _flatppl_fixed(entry, data) if !(p in latent)),
+        nonnegative = Tuple(p for p in latent
+            if get(examples, p, nothing) isa Union{Float64,Vector{Float64}} &&
+                _flatppl_nonnegative(built.layout, p)))
     used = Set{Symbol}()
     bindings = Dict{Symbol,String}()
     for port in src.inputs
@@ -752,7 +762,8 @@ end
 # A coefficient block and a plate latent (one number per index) are vectors
 # of their size; other entries state dims.
 _flatppl_site_dims(layout, name) = let e = _flatppl_layout_entry(layout, name)
-    e.kind in (:coefficient, :plate) || e.kind === :scan && isempty(e.dims) ? [e.size] :
+    e.kind in (:coefficient, :plate, :external_plate) ||
+        e.kind === :scan && isempty(e.dims) ? [e.size] :
         e.kind === :vector && isempty(e.dims) ? [_vector_constrained_size(e)] : e.dims
 end
 
@@ -858,8 +869,25 @@ function _flatppl_element_set(name, e, lo, hi)
     e.transform === :interval && _flatppl_domain_bound(lo) !== nothing &&
         _flatppl_domain_bound(hi) !== nothing &&
         return "interval($(_flatppl_domain_bound(lo)), $(_flatppl_domain_bound(hi)))"
+    # A caller's law declares its own support and maps its own coordinates.
+    # FlatPPL chooses a site's coordinates itself, so the site needs the
+    # support alone: `:real` with one coordinate per value is every real value
+    # of its shape. Fewer coordinates than values lie on a smaller set.
+    if e.kind === :external || e.kind === :external_plate
+        support = e.sampling.geometry.support
+        support === :real && (e.kind === :external_plate || e.size == prod(e.dims; init = 1)) &&
+            return "reals"
+        _no_draw(name, "a caller's law with $(e.size) coordinates and support `$(repr(support))`")
+    end
     _no_draw(name, "the support of a `$(e.transform)` coordinate block")
 end
+
+# Whether the set of a site (`_flatppl_site_domain`) holds no negative number.
+_flatppl_nonnegative(layout, name) = let e = _flatppl_layout_entry(layout, name)
+    all(_flatppl_nonnegative_block, isempty(e.scan_blocks) ? (e,) : e.scan_blocks)
+end
+_flatppl_nonnegative_block(e) = e.transform in (:exp, :logistic, :simplex) ||
+    e.transform in (:interval, :floored) && e.lo isa Real && e.lo >= 0
 
 # A coordinate block's bound: a number, or the external holding a datum.
 _flatppl_domain_bound(x::Real) = _flatppl_number(x)
@@ -877,27 +905,30 @@ function _flatppl_sites(plan::StructuralPlan)
         "a cell latent with its own geometry")
     isempty(plan.marginalized_integers) || _no_draw(first(plan.marginalized_integers),
         "a marginalized integer"; improper = true)
-    # A conditioned declaration's density is a term of the likelihood the
-    # lowering states, not of any observation's: it has no site here.
-    for c in (plan.array_parameters, plan.plate_parameters, plan.vector_parameters,
-            plan.factors), d in c
-        d.name in plan.conditioned && _no_draw(d.name, "a conditioned parameter")
+    # A conditioned declaration has no coordinates: it is data, and its density
+    # is an observation's (below).
+    given(d) = d.name in plan.conditioned
+    for d in plan.factors
+        given(d) && _no_draw(d.name, "a conditioned definition")
     end
     sites = _FlatPPLSite[]
     for p in plan.parameters
-        p.name in plan.conditioned && _no_draw(p.name, "a conditioned parameter")
+        given(p) && continue
         p = _flatppl_branch_arm(p, plan)
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for a in plan.array_parameters
+        given(a) && continue
         push!(sites, a.family === :lkj_cholesky ?
             _FlatPPLSite(a.name, _FlatPPLPackedLKJ(a.args.arg1), Any[], nothing, nothing) :
             _flatppl_prior_site(a, a.args, a.support_override))
     end
     for p in plan.plate_parameters
+        given(p) && continue
         push!(sites, _flatppl_prior_site(p, p.args, p.support_override))
     end
     for v in plan.vector_parameters
+        given(v) && continue
         push!(sites, _flatppl_vector_site(v))
     end
     # A recurrence is its packed block (a non-centered scan's seeds and
@@ -933,6 +964,11 @@ function _flatppl_sites(plan::StructuralPlan)
     for p in plan.external_observations
         push!(responses, _FlatPPLSite(p.name, :observation_term,
             Any[Symbol(:_ppl_prior_, p.name)], p.name, nothing))
+    end
+    for c in (plan.parameters, plan.array_parameters, plan.plate_parameters,
+            plan.vector_parameters), d in c
+        given(d) && push!(responses, _FlatPPLSite(d.name, :observation_term,
+            Any[Symbol(:_ppl_prior_, d.name)], d.name, nothing))
     end
     return append!(sites, responses), undrawn
 end

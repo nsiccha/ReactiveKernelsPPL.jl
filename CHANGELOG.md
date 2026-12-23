@@ -16,6 +16,37 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.138
+
+More models have a FlatPPL program (`flatppl_model`, `flatppl_source`):
+
+- A parameter given a value (`m ~ Normal(a, s)` with `m = 0.4`) is an
+  observation of the generative program, stated by its own density. It was
+  refused as a conditioned parameter.
+- A parameter under a caller's law (a `ParameterGeometry`) is a value of the
+  support that the law declares, weighted by the law's density. FlatPPL
+  chooses the coordinates, so the law's own transform does not enter the
+  generative program. `support = :real` with one coordinate per value is
+  accepted. Any other declared support is refused by name.
+- A range given as data (`x = 0.0:0.5:1.0`) is bound as the vector of its
+  values, in both programs. It was refused as an unsupported input.
+- The packed density (`flatppl_source`) of a model with two or more
+  coefficients declared one by one (`a ~ Normal(0, 1); b ~ Normal(0, 1)`) is
+  written, and so are Student-t, Gamma, Beta, Cauchy, HalfNormal, Dirichlet,
+  Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit terms.
+- `y ~ BetaBinomial(n, exp(a), b)` is written when `b` is data, a computed
+  value that cannot be negative, or a parameter whose prior has a nonnegative
+  support. The program gives NaN where Julia rejects the point. Checks on data
+  are settled when the program is written and leave no text, so the program is
+  valid only for the data it was written with: write it again for other data.
+- Both programs accept more of the operations ReactiveKernels translates:
+  censored, truncated and interval observations of a Normal response,
+  `transpose` of a matrix, a plate over `eachrow(m)`, and `fill(s, n)` with a
+  length from the data.
+
+Requires ReactiveKernels 0.2.257, and pins it and
+ReactiveKernelsDistributionKernels 0.1.45 at that commit.
+
 ## 0.2.137
 
 A matrix the model computes may be multiplied by a vector computed from a

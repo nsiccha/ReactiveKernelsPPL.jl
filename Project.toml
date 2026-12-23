@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.137"
+version = "0.2.138"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -59,8 +59,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "73fb4b5aaaf2a5212bb02cab436cfe22ca81e754"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "73fb4b5aaaf2a5212bb02cab436cfe22ca81e754", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -152,13 +152,17 @@ PrecompileTools = "1.2"
 # the cut reads in `src.inputs`; from 0.2.210 it translates a called kernel's
 # argument checks (a density term's `let`); 0.2.214 has the cell operations
 # (`_FlatPPL.block_ranges`) and integer segment records; 0.2.215 selects
-# scalar cell blocks (`cell_block`) and reads cells by position (`read_index`).
-ReactiveKernels = "0.2.215"
+# scalar cell blocks (`cell_block`) and reads cells by position (`read_index`);
+# 0.2.253 translates a prior plate over a tuple of coefficients and the terms of
+# the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
+# censored and truncated terms, `eachrow` plates and data-sized `fill`.
+ReactiveKernels = "0.2.257"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
 # link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.215;
 # a two-parameter response's law at its mean, scale or logit port beside its
-# natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44.
-ReactiveKernelsDistributionKernels = "0.1.44"
+# natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44; a
+# parameter check at the trial point translates from 0.1.45.
+ReactiveKernelsDistributionKernels = "0.1.45"
 SpecialFunctions = "2"
 julia = "1.10"

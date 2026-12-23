@@ -8,6 +8,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernels: @traceable
 using LogExpFunctions: logistic
 import JSON, SHA
+import Distributions as D
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
 
@@ -82,6 +83,17 @@ end
     @test P._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
 end
 
+# A range is data by its values, as in native execution.
+@testset "a range is bound as its values" begin
+    y = (; y = [0.3, -0.2, 0.9])
+    ranged, plain = (REGRESSION(; x) | y for x in (0.0:0.5:1.0, [0.0, 0.5, 1.0]))
+    for write in (flatppl_model, (b, m) -> RK.flatppl_source(b, m; want = :mu))
+        a, b = write(build_kernel(ranged), ranged), write(build_kernel(plain), plain)
+        @test a.code == b.code
+        @test a.data == b.data
+    end
+end
+
 @testset "flatppl_source: a scalar law's argument is a number" begin
     Term = RK._FlatPPL.Term
     scalar = Term("x", Float64, nothing, nothing, false)
@@ -143,8 +155,7 @@ end
     @test occursin("point.unconstrained", out.code)
     @test occursin("bound.", out.code)
     # Coefficients declared one by one share a prior plate over their tuple
-    # `(a, b)`, which is ReactiveKernels' to translate. The likelihood does
-    # not read that plate.
+    # `(a, b)`, which ReactiveKernels translates from 0.2.253.
     m = @rkppl begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -152,14 +163,7 @@ end
         y .~ Normal.(a .+ b .* x, s)
     end
     bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
-    built = build_kernel(bound)
-    @test occursin("bound.", RK.flatppl_source(built, bound; want = :likelihood).code)
-    err = try
-        RK.flatppl_source(built, bound); nothing
-    catch e
-        sprint(showerror, e)
-    end
-    @test err === nothing || occursin("plate argument", err)
+    @test occursin("bound.", RK.flatppl_source(build_kernel(bound), bound).code)
 end
 
 @testset "write_flatppl: a complete bundle or none" begin
@@ -851,6 +855,181 @@ end
     @test out.meta.observations == ["o_s2_z"]
 end
 
+# A declaration given a value has no coordinates. The lowering states its
+# density in the likelihood, so the program observes it as its density term
+# and binds the value.
+@testset "flatppl_model: a parameter given a value is an observation" begin
+    given = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        s ~ Exponential(1.0)
+        m ~ Normal(a, s)
+        y .~ Normal.(m, s)
+    end
+    bound = given() | (; m = 0.4, y = [0.1, 0.2])
+    built = build_kernel(bound)
+    out = flatppl_model(built, bound)
+    @test sort(collect(values(out.meta.sites))) == ["a", "s"]
+    @test only(filter(startswith("o_"), out.meta.observations)) == "o_s4_m"
+    @test occursin(r"o_s4_m = logweighted\(\w+\(.*s1_a.*s2_s.*\), Dirac\(0\)\)", out.code)
+    @test 0.4 in values(out.data)
+    # The value alone is an observation too.
+    alone = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        m ~ Normal(a, 1.0)
+    end
+    bound = alone() | (; m = 0.4)
+    out = flatppl_model(build_kernel(bound), bound)
+    @test out.meta.observations == ["o_s2_m"]
+    @test !occursin("K_draws", out.code)
+    # So is a vector declared with elementwise priors.
+    levels = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        b[1:3] .~ Normal.(a, 1.0)
+        y .~ Normal.(b[g], 1.0)
+    end
+    bound = levels(; g = [1, 2, 3, 3]) | (; b = [0.2, 0.3, 0.5], y = [0.1, 0.2, 0.3, 0.4])
+    out = flatppl_model(build_kernel(bound), bound)
+    @test collect(values(out.meta.sites)) == ["a"]
+    @test "o_s2_b" in out.meta.observations || "o_s3_b" in out.meta.observations
+end
+
+# `BetaBinomial(n, alpha, beta)` checks its shapes. One computed from the trial
+# point is checked in the program, which answers NaN where Julia rejects the
+# point. FlatPPL has no exceptions for the other checks: a shape that is data is
+# checked while writing the program, and a site by the set the program declares.
+@testset "a checked shape is computed, data or a nonnegative site" begin
+    density(m) = RK.flatppl_source(build_kernel(m), m)
+    generative(m) = flatppl_model(build_kernel(m), m)
+    shape = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ D.BetaBinomial(5, exp(a), b)
+    end
+    shapes = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ D.BetaBinomial.(5, exp(a), b)
+    end
+    for write in (density, generative)
+        # The value settles the check and stays data: the text does not hold it.
+        out, other = (write(shape(; b) | (; y = 2)) for b in (1.5, 0.25))
+        @test out.code == other.code
+        @test 1.5 in values(out.data) && 0.25 in values(other.data)
+        @test_throws "a check fails for these inputs" write(shape(; b = -1.5) | (; y = 2))
+        out, other = (write(shapes(; b) | (; y = [2, 0, 5])) for b in ([0.5, 1.0, 1.5], 0.5:0.5:1.5))
+        @test out.code == other.code
+        @test out.data == other.data
+        @test [0.5, 1.0, 1.5] in values(out.data)
+    end
+    positive = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        y ~ D.BetaBinomial(5, exp(a), s)
+    end
+    out = generative(positive() | (; y = 2))
+    @test sort(collect(values(out.meta.sites))) == ["a", "s"]
+    @test occursin("point.unconstrained", density(positive() | (; y = 2)).code)
+    # A site given a value is data.
+    for write in (density, generative)
+        out = write(positive() | (; y = 2, s = 1.5))
+        @test 1.5 in values(out.data)
+    end
+    # Julia stops with an error at a negative shape, which the program could not.
+    signed = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Normal(2, 1)
+        y ~ D.BetaBinomial(5, exp(a), s)
+    end
+    for write in (density, generative)
+        @test_throws "could be negative" write(signed() | (; y = 2))
+    end
+end
+
+@testset "a site is nonnegative by its set" begin
+    m = @rkppl begin
+        real ~ Normal(0, 1)
+        positive ~ Exponential(1.0)
+        unit ~ Beta(2.0, 2.0)
+        above ~ Uniform(0.5, 2.0)
+        across ~ Uniform(-0.5, 2.0)
+        floored ~ truncated(Normal(0, 1), 1.0, Inf)
+        below ~ truncated(Normal(0, 1), -1.0, Inf)
+        p ~ Dirichlet(3, 2.0)
+        y .~ Normal.(real + positive + unit + above + across + floored + below + p[1], 1.0)
+    end
+    layout = build_kernel(m() | (; y = [0.1, 0.2])).layout
+    @test filter(n -> P._flatppl_nonnegative(layout, n), [e.name for e in layout.entries]) ==
+        [:positive, :unit, :above, :floored, :p]
+end
+
+# A caller's law for a parameter declares its support and its own coordinates.
+# The program states the support, FlatPPL chooses the coordinates, and the
+# law's density weights the value.
+RK.@kernel field_density(value, x, location) = begin
+    return -sum((value .- location) .^ 2) / 2 - 0.1 * sum(x .* value)
+end
+RK.@kernel field_coordinates(u, shape, x, location) = begin
+    shared::Float64 = sum(u)
+    return u .+ shared
+end
+RK.@kernel field_inverse(value, shape, x, location) = begin
+    total::Float64 = sum(value)
+    return value .- total / (length(value) + 1)
+end
+RK.@kernel field_logjac(u, shape, x, location) = begin
+    return log1p(length(u))
+end
+struct FieldLaw{S} end
+for S in (:real, :lower_bounded)
+    @eval P.sampling_geometry(::Type{FieldLaw{$(QuoteNode(S))}}, args, shape) =
+        P.ParameterGeometry(shape,
+            :(length($(args[1]))); support = $(QuoteNode(S)), constrain = field_coordinates,
+            unconstrain = field_inverse, logjac = field_logjac)
+    @eval P.sampling_distribution_graph(::Type{FieldLaw{$(QuoteNode(S))}}, args::Tuple) = field_density
+end
+const RealField, BoundedField = FieldLaw{:real}, FieldLaw{:lower_bounded}
+RK.@kernel level_density(value, location) = begin
+    return -(value - location)^2 / 2
+end
+struct LevelLaw end
+P.sampling_geometry(::Type{LevelLaw}, args, shape) = P.ParameterGeometry(shape, 1;
+    support = :real, constrain = (u, shape, a) -> 2.0 * u[1],
+    unconstrain = (v, shape, a) -> [v / 2.0], logjac = (u, shape, a) -> log(2.0))
+P.sampling_distribution_graph(::Type{LevelLaw}, args::Tuple) = level_density
+
+@testset "flatppl_model: a caller's law for a parameter weights its declared support" begin
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w[1:3] ~ RealField(x, a)
+        y .~ Normal.(w, 1.0)
+    end
+    bound = model(; x = [0.1, 0.2, 0.4]) | (; y = [0.3, -0.5, 0.2])
+    out = flatppl_model(build_kernel(bound), bound)
+    w = only(k for (k, v) in out.meta.sites if v == "w")
+    @test out.meta.point[w] == "cartpow(reals, 3)"
+    @test occursin("$w = elementof(cartpow(reals, 3))", out.code)
+    # The law's own coordinates do not enter the program.
+    @test !occursin("log1p", out.code)
+    # In a plate the site holds one value per cell.
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        @plate for i in eachindex(y)
+            w[i] ~ LevelLaw(a)
+            y[i] ~ Normal(w[i], 1.0)
+        end
+    end
+    bound = model() | (; y = [0.3, -0.5, 0.2])
+    out = flatppl_model(build_kernel(bound), bound)
+    w = only(k for (k, v) in out.meta.sites if v == "w")
+    @test out.meta.point[w] == "cartpow(reals, 3)"
+    # Another declared support names no FlatPPL set.
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w[1:3] ~ BoundedField(x, a)
+        y .~ Normal.(w, 1.0)
+    end
+    bound = model(; x = [0.1, 0.2, 0.4]) | (; y = [0.3, -0.5, 0.2])
+    @test_throws r"`w`: a caller's law with 3 coordinates and support `:lower_bounded` has no FlatPPL form" flatppl_model(build_kernel(bound), bound)
+end
+
 # A recurrence is its packed block, a value of its domain weighted by the
 # density the lowering records for it; the observations read its trajectory,
 # which ReactiveKernels translates as a FlatPPL `scan`.
@@ -1065,27 +1244,37 @@ end
     @test occursin("_lkj_logjac", RK.flatppl_source(built, bound; want = :log_jacobian).code)
 end
 
-@testset "flatppl_model: a site without a FlatPPL form yet is refused" begin
-    # A response without a draw (a law in neither table) is its own density
-    # term, beside the drawn responses; while ReactiveKernels does not
-    # translate it, that response is refused with ReactiveKernels' reason and
-    # why it has no draw. The drawn response does not enter the refusal.
+# ReactiveKernels refuses a loop on purpose.
+@traceable function looped_double(a)
+    total = 0.0
+    for _ in 1:2
+        total += a
+    end
+    return total
+end
+
+@testset "flatppl_model: a response without a draw is its density or refused" begin
+    # A censored response has no FlatPPL law. It is its own density term,
+    # beside the drawn response.
     censored_y = @rkppl begin
         a ~ Normal(0.0, 1.0)
         w .~ Normal.(a, 1.0)
         y .~ censored.(Normal.(a .+ x, 1.0), lod, 100.0)
     end
     bound = censored_y(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
-    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.+\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
-    # A conditioned declaration's density is a term of the likelihood alone:
-    # with no site for it, the program would leave it out.
-    simplex_given = @rkppl begin
-        mu ~ Normal(0, 1)
-        v ~ Dirichlet(3, 2.0)
-        y .~ Normal.(mu, 1.0)
+    out = flatppl_model(build_kernel(bound), bound)
+    @test out.meta.observations == ["s2_w", "o_s3_y"]
+    @test occursin(r"o_s3_y = logweighted\(\w+\(.*s1_a.*\), Dirac\(0\)\)", out.code)
+    # While ReactiveKernels does not translate the density, that response is
+    # refused with ReactiveKernels' reason and why it has no draw. The drawn
+    # response does not enter the refusal.
+    looped = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        w .~ Normal.(a, 1.0)
+        y .~ censored.(Normal.(looped_double(a) .+ x, 1.0), lod, 100.0)
     end
-    bound = simplex_given() | (; y = [0.1, 0.2], v = [0.2, 0.3, 0.5])
-    @test_throws "`v`: a conditioned parameter" flatppl_model(build_kernel(bound), bound)
+    bound = looped(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
+    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.*a for loop.*\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

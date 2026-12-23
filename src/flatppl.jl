@@ -34,6 +34,12 @@ them, or nonempty vectors of `Float64` vectors (bound as
 `ReactiveKernels.flatppl_segments`). Anything else, and any operation the
 translation does not support, is refused with the construct it names. `name`
 and its underscore prefix are reserved in the program.
+
+FlatPPL has no exceptions. A check on bound data, such as a shape that must be
+positive, is settled while translating and leaves no text, so the program
+belongs to the values in `data` and does not check others: write it again for
+other data. A distribution parameter computed from the point is checked in the
+program, which gives NaN where Julia rejects the point.
 """
 ReactiveKernels.flatppl_source(built::NamedTuple, m::_PlanSource; kwargs...) =
     ReactiveKernels.flatppl_source(built, _bound_plan(m); kwargs...)
@@ -49,9 +55,10 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
     # only those the entry reads: the sampler cut also takes data it does not
     # read (a factor's raw labels beside the positions prepared from them).
     entry, _, _ = _cpp_entry_plan(built, plan, want, (), ())
-    data = entry_data(built, plan)
+    data = _flatppl_entry_data(built, plan)
     src = ReactiveKernels.flatppl_source(entry,
-        merge((; unconstrained = zeros(layout.total)), data); name)
+        merge((; unconstrained = zeros(layout.total)), data);
+        name, fixed = _flatppl_fixed(entry, data))
     observed = plan.draw_source === nothing ? Set{Symbol}() :
         Set{Symbol}(plan.draw_source.observed)
     fields = Pair{String,String}[]
@@ -101,8 +108,8 @@ end
         name = :model, cli = nothing)
 
 Write a FlatPPL program of `plan` as a bundle in the new directory
-`destination`: the density program [`flatppl_source`](@ref
-ReactiveKernels.flatppl_source)`(built, plan; want, name)`, or with
+`destination`: the density program
+`ReactiveKernels.flatppl_source(built, plan; want, name)`, or with
 `program = :generative` the generative one [`flatppl_model`](@ref)`(built,
 plan; name)`. The bundle holds `main.flatppl`,
 `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over those three.
@@ -113,6 +120,17 @@ absolute path. Requires the JSON package to be loaded.
 function write_flatppl end
 
 _flatppl_record(fields) = join(("$k = $v" for (k, v) in fields), ", ")
+
+# The data an entry reads, a range as the vector of its values:
+# ReactiveKernels translates the arrays a program can bind.
+_flatppl_entry_data(built, plan) =
+    map(v -> v isa AbstractRange ? collect(v) : v, entry_data(built, plan))
+
+# The inputs of `entry` that are real data. ReactiveKernels settles the checks
+# that read them with their values; it needs no such statement for integers and
+# flags, and takes none for a real matrix or ragged cells.
+_flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
+    if get(data, v.name, nothing) isa Union{Float64,Vector{Float64}})
 
 # A FlatPPL identifier for an entry input: input names include generated
 # ones (`##plate_argument#…`), and two can sanitize alike.
@@ -211,6 +229,11 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values)
         x isa F.Term && x.element === Vector{Float64}) || return nothing
     F.read_index(ctx, x, i)
 end
+
+# A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
+# to it.
+ReactiveKernels._flatppl_function_call(ctx, ::typeof(_conditioned_scalar_value), args) =
+    only(args)
 
 # RKPPL's `logistic` (`_ppl_logistic`), which picks a stable form by the
 # sign of its argument, is FlatPPL's `invlogit` of a real number. Any other
