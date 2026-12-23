@@ -367,6 +367,28 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_rows), args)
     return rows !== nothing && _flatppl_real_vector(x, rows) ? x : nothing
 end
 
+# A reference-coded categorical observation (`_ppl_categorical_logit_logdensity`):
+# its class's logit minus the log-sum-exp, over the logits after the zero
+# reference. The classes are bound data, so the range check is settled here for
+# every observation and no index is clamped; FlatPPL refuses an index beyond the
+# vector if the data change. FlatPPL's own `Categorical` takes probabilities,
+# which underflow at large logits.
+function ReactiveKernels._flatppl_function_call(ctx,
+        ::typeof(_ppl_categorical_logit_logdensity), args)
+    F = ReactiveKernels._FlatPPL
+    y, x = args
+    y isa F.Term && y.element === Int && y.n === nothing && y.bounds !== nothing &&
+        x isa F.Term && x.n !== nothing && x.n > 0 && _flatppl_real_vector(x, x.n) ||
+        return nothing
+    lo, hi = y.bounds
+    1 <= lo && hi <= x.n + 1 || throw(ContractValidationError(
+        "[flatppl] a categorical response has classes from $lo to $hi, outside its " *
+        "$(x.n + 1) classes: its density is zero at every point"))
+    id = _flatppl_definition!(ctx, :categorical_logit, ("y", "x"),
+        "cat([0.0], x)[y] - logsumexp(cat([0.0], x))")
+    return F.Term("$id($y, $x)", Float64)
+end
+
 # A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
 # to it.
 ReactiveKernels._flatppl_function_call(ctx, ::typeof(_conditioned_scalar_value), args) =
@@ -402,8 +424,8 @@ function _flatppl_lkj_size(u, K, P)
     _flatppl_real_vector(u, p) || return nothing
     return k
 end
-function _flatppl_lkj_definition!(ctx, kind, formals, body)
-    id = "$(ctx.name)_lkj_$(kind)$(length(ctx.definitions) + 1)"
+function _flatppl_definition!(ctx, kind, formals, body)
+    id = "$(ctx.name)_$(kind)$(length(ctx.definitions) + 1)"
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $body")
     return id
 end
@@ -413,7 +435,7 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logdiagon
     k = _flatppl_lkj_size(u, K, P)
     k === nothing && return nothing
     ld = _flatppl_lkj_logdiagonal(k, "u")
-    id = _flatppl_lkj_definition!(ctx, :logdiagonal, ("u",), "[$(join(ld.(1:k), ", "))]")
+    id = _flatppl_definition!(ctx, :lkj_logdiagonal, ("u",), "[$(join(ld.(1:k), ", "))]")
     return F.Term("$id($u)", Float64, k)
 end
 for (f, lower) in ((_ppl_lkj_lower, true), (_ppl_lkj_upper, false))
@@ -423,7 +445,7 @@ for (f, lower) in ((_ppl_lkj_lower, true), (_ppl_lkj_upper, false))
         k = _flatppl_lkj_size(u, K, P)
         k === nothing || _flatppl_real_vector(ld, k) || return nothing
         values = "[$(join(_flatppl_lkj_entries(k, $lower, "u", j -> "ld[$j]"), ", "))]"
-        id = _flatppl_lkj_definition!(ctx, :factor, ("u", "ld"), values)
+        id = _flatppl_definition!(ctx, :lkj_factor, ("u", "ld"), values)
         # Column-major entries as a matrix, as ReactiveKernels stacks one.
         return F.stack_columns(F.Term("$id($u, $ld)", Float64, k * k),
             F.Term(string(k), Int, nothing, (k, k)), k, k, Matrix{Float64})
@@ -442,7 +464,7 @@ function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logjac), 
     u isa F.Term && u.n !== nothing && u.n > 0 && _flatppl_real_vector(u, u.n) &&
         _flatppl_real_vector(w, u.n) || return nothing
     terms = ("w[$p] * $(_flatppl_logcosh("u[$p]"))" for p in 1:u.n)
-    id = _flatppl_lkj_definition!(ctx, :logjac, ("u", "w"), "(-2.0 * ($(join(terms, " + "))))")
+    id = _flatppl_definition!(ctx, :lkj_logjac, ("u", "w"), "(-2.0 * ($(join(terms, " + "))))")
     return F.Term("$id($u, $w)", Float64)
 end
 function ReactiveKernels._flatppl_function_call(ctx,
@@ -458,7 +480,7 @@ function ReactiveKernels._flatppl_function_call(ctx,
         normalizer isa F.Term && normalizer.element === Float64 && normalizer.n === nothing ?
         "c" : return nothing
     terms = ("$(_flatppl_number(Float64(k - i + 2e - 2))) * ld[$i]" for i in 2:k)
-    id = _flatppl_lkj_definition!(ctx, :density, ("ld", "c"), "($c" * join(" + " * t for t in terms) * ")")
+    id = _flatppl_definition!(ctx, :lkj_density, ("ld", "c"), "($c" * join(" + " * t for t in terms) * ")")
     return F.Term("$id($ld, $normalizer)", Float64)
 end
 

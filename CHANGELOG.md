@@ -26,6 +26,10 @@ are recorded in the git history only.
   the program again for other sizes. A package's own type works once it has a
   method of `ReactiveKernels._flatppl_input`. A part without a FlatPPL form,
   such as a string, is refused only where the program reads it.
+- `y .~ CategoricalLogit.(eachrow(E))` (or `eachcol`) is written as a FlatPPL
+  program for any number of classes. It was refused as `a for loop`. A class
+  beyond the logits is refused while writing, since its density is zero
+  everywhere.
 - A location computed by an undotted call, `mu = f(a, x)`, translates to
   FlatPPL. It stopped at `_observation_rows` or at `axes`.
 - Needs ReactiveKernels 0.2.277. Its breaking changes since 0.2.257 are listed

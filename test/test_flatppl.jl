@@ -1445,6 +1445,28 @@ end
     end
 end
 
+# A class count is the logit slice's length, so the term's text is the same for
+# every count. The classes are data: their range is settled while writing.
+@testset "a categorical response over the rows of a logit matrix" begin
+    m = @rkppl begin
+        B[1:2, 1:Km1] .~ Normal.(0, 1)
+        E = X * B
+        y .~ CategoricalLogit.(eachrow(E))
+    end
+    X = [1.0 0.2; 1.0 -0.4; 1.0 0.9; 1.0 -1.3]
+    term = "cat([0.0], x)[y] - logsumexp(cat([0.0], x))"
+    for y in ([1, 2, 1, 2], [3, 1, 2, 3], [5, 1, 4, 2])
+        bound = m(; X, Km1 = maximum(y) - 1) | (; y)
+        for out in record_programs(bound)
+            @test occursin(term, out.code)
+            @test out.data[record_field(out, "y")] == y
+        end
+    end
+    # Julia's density is -Inf at every point for a class beyond the logits.
+    bound = m(; X, Km1 = 2) | (; y = [1, 2, 4, 3])
+    @test_throws "classes from 1 to 4, outside its 3 classes" RK.flatppl_source(build_kernel(bound), bound)
+end
+
 # ReactiveKernels refuses a loop on purpose.
 @traceable function looped_double(a)
     total = 0.0

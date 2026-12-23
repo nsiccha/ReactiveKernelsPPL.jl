@@ -5708,12 +5708,12 @@ end
 # matrix (`y .~ CategoricalLogit.(eachrow(E))` / `eachcol(E)`). One plate
 # pairs observation `i` with its slice, and the cell is the
 # `categorical_logit_ref` law over that slice
-# (`_ppl_categorical_logit_ref_logpdf`): the observed class's logit minus
-# the log-sum-exp over the slice and the zero reference, in two passes that
-# allocate nothing. The class count is the slice length + 1 when the model
-# runs, so the emitted program is the same for every K. An observation
-# beyond its slice is outside the law's support; the lazy guard keeps the
-# gather in bounds.
+# (`_ppl_categorical_logit_logdensity`, as in a scalar cell): the observed
+# class's logit minus the log-sum-exp over the slice and the zero reference,
+# in two passes that allocate nothing. The class count is the slice length + 1
+# when the model runs, so the emitted program is the same for every K. An
+# observation beyond its slice is outside the law's support; the function's
+# lazy guard keeps the gather in bounds.
 function _categorical_slices_plate_stmts(r::LikelihoodSpec,
         plan::StructuralPlan, node::Symbol, pw::Symbol)
     pre = Expr[]
@@ -5724,7 +5724,8 @@ function _categorical_slices_plate_stmts(r::LikelihoodSpec,
     law = :(ReactiveKernelsPPL._ppl_categorical_logit_ref_logpdf($row, $yv))
     tail = (b, upper) -> :(ReactiveKernelsPPL._ppl_categorical_logit_ref_tail(
         $row, $b, $upper))
-    cell = r.evidence.kind === :none ? :(1 <= $yv && $yv <= $levels ? $law : -Inf) :
+    cell = r.evidence.kind === :none ?
+        :(ReactiveKernelsPPL._ppl_categorical_logit_logdensity($yv, $row)) :
         _wrap_evidence!(r, plan, pre, inputs, law;
             cdf = b -> tail(b, false), ccdf = b -> tail(b, true), levels)
     return _response_plate_stmts(pre, r, pw, node, inputs, cell)
