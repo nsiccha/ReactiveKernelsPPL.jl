@@ -8,6 +8,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernels: @traceable
 using LogExpFunctions: logistic
 import JSON, SHA
+import Distributions as D
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
 
@@ -890,6 +891,73 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     @test collect(values(out.meta.sites)) == ["a"]
     @test "o_s2_b" in out.meta.observations || "o_s3_b" in out.meta.observations
+end
+
+# `BetaBinomial(n, alpha, beta)` checks its shapes. One computed from the trial
+# point is checked in the program, which answers NaN where Julia rejects the
+# point. FlatPPL has no exceptions for the other checks: a shape that is data is
+# checked while writing the program, and a site by the set the program declares.
+@testset "a checked shape is computed, data or a nonnegative site" begin
+    density(m) = RK.flatppl_source(build_kernel(m), m)
+    generative(m) = flatppl_model(build_kernel(m), m)
+    shape = @rkppl begin
+        a ~ Normal(0, 1)
+        y ~ D.BetaBinomial(5, exp(a), b)
+    end
+    shapes = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ D.BetaBinomial.(5, exp(a), b)
+    end
+    for write in (density, generative)
+        # The value settles the check and stays data: the text does not hold it.
+        out, other = (write(shape(; b) | (; y = 2)) for b in (1.5, 0.25))
+        @test out.code == other.code
+        @test 1.5 in values(out.data) && 0.25 in values(other.data)
+        @test_throws "a check fails for these inputs" write(shape(; b = -1.5) | (; y = 2))
+        out, other = (write(shapes(; b) | (; y = [2, 0, 5])) for b in ([0.5, 1.0, 1.5], 0.5:0.5:1.5))
+        @test out.code == other.code
+        @test out.data == other.data
+        @test [0.5, 1.0, 1.5] in values(out.data)
+    end
+    positive = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1.0)
+        y ~ D.BetaBinomial(5, exp(a), s)
+    end
+    out = generative(positive() | (; y = 2))
+    @test sort(collect(values(out.meta.sites))) == ["a", "s"]
+    @test occursin("point.unconstrained", density(positive() | (; y = 2)).code)
+    # A site given a value is data.
+    for write in (density, generative)
+        out = write(positive() | (; y = 2, s = 1.5))
+        @test 1.5 in values(out.data)
+    end
+    # Julia stops with an error at a negative shape, which the program could not.
+    signed = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Normal(2, 1)
+        y ~ D.BetaBinomial(5, exp(a), s)
+    end
+    for write in (density, generative)
+        @test_throws "could be negative" write(signed() | (; y = 2))
+    end
+end
+
+@testset "a site is nonnegative by its set" begin
+    m = @rkppl begin
+        real ~ Normal(0, 1)
+        positive ~ Exponential(1.0)
+        unit ~ Beta(2.0, 2.0)
+        above ~ Uniform(0.5, 2.0)
+        across ~ Uniform(-0.5, 2.0)
+        floored ~ truncated(Normal(0, 1), 1.0, Inf)
+        below ~ truncated(Normal(0, 1), -1.0, Inf)
+        p ~ Dirichlet(3, 2.0)
+        y .~ Normal.(real + positive + unit + above + across + floored + below + p[1], 1.0)
+    end
+    layout = build_kernel(m() | (; y = [0.1, 0.2])).layout
+    @test filter(n -> P._flatppl_nonnegative(layout, n), [e.name for e in layout.entries]) ==
+        [:positive, :unit, :above, :floored, :p]
 end
 
 # A caller's law for a parameter declares its support and its own coordinates.

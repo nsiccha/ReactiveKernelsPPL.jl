@@ -34,6 +34,12 @@ them, or nonempty vectors of `Float64` vectors (bound as
 `ReactiveKernels.flatppl_segments`). Anything else, and any operation the
 translation does not support, is refused with the construct it names. `name`
 and its underscore prefix are reserved in the program.
+
+FlatPPL has no exceptions. A check on bound data, such as a shape that must be
+positive, is settled while translating and leaves no text, so the program
+belongs to the values in `data` and does not check others: write it again for
+other data. A distribution parameter computed from the point is checked in the
+program, which gives NaN where Julia rejects the point.
 """
 ReactiveKernels.flatppl_source(built::NamedTuple, m::_PlanSource; kwargs...) =
     ReactiveKernels.flatppl_source(built, _bound_plan(m); kwargs...)
@@ -51,7 +57,8 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
     entry, _, _ = _cpp_entry_plan(built, plan, want, (), ())
     data = _flatppl_entry_data(built, plan)
     src = ReactiveKernels.flatppl_source(entry,
-        merge((; unconstrained = zeros(layout.total)), data); name)
+        merge((; unconstrained = zeros(layout.total)), data);
+        name, fixed = _flatppl_fixed(entry, data))
     observed = plan.draw_source === nothing ? Set{Symbol}() :
         Set{Symbol}(plan.draw_source.observed)
     fields = Pair{String,String}[]
@@ -118,6 +125,12 @@ _flatppl_record(fields) = join(("$k = $v" for (k, v) in fields), ", ")
 # ReactiveKernels translates the arrays a program can bind.
 _flatppl_entry_data(built, plan) =
     map(v -> v isa AbstractRange ? collect(v) : v, entry_data(built, plan))
+
+# The inputs of `entry` that are real data. ReactiveKernels settles the checks
+# that read them with their values; it needs no such statement for integers and
+# flags, and takes none for a real matrix or ragged cells.
+_flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
+    if get(data, v.name, nothing) isa Union{Float64,Vector{Float64}})
 
 # A FlatPPL identifier for an entry input: input names include generated
 # ones (`##plate_argument#…`), and two can sanitize alike.

@@ -145,6 +145,10 @@ is the graph value ReactiveKernels translates, cut with the sites it reads
 given. A part of the prior that reads an earlier part is a kernel of every
 earlier site (`jointchain`).
 
+As for `ReactiveKernels.flatppl_source`, checks on bound data are settled while
+translating, so the program belongs to that data. A site used as a distribution
+parameter that must not be negative needs a prior whose support is nonnegative.
+
 Returns `(; code, data, meta)` like `ReactiveKernels.flatppl_source`, with
 `meta.program = "generative"`,
 `meta.sites` (each point field holding a site's value, and its RKPPL site),
@@ -613,7 +617,13 @@ function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values
             haskey(data, port) ? data[port] : throw(ContractValidationError(
                 "[flatppl] `$value` reads `$port`, which is neither a site nor data"))
     end
-    src = ReactiveKernels.flatppl_source(entry, examples; name = Symbol(fname))
+    # A check may read data, whose value is known, or a site, which this
+    # program states only by its set.
+    src = ReactiveKernels.flatppl_source(entry, examples; name = Symbol(fname),
+        fixed = Tuple(p for p in _flatppl_fixed(entry, data) if !(p in latent)),
+        nonnegative = Tuple(p for p in latent
+            if get(examples, p, nothing) isa Union{Float64,Vector{Float64}} &&
+                _flatppl_nonnegative(built.layout, p)))
     used = Set{Symbol}()
     bindings = Dict{Symbol,String}()
     for port in src.inputs
@@ -871,6 +881,13 @@ function _flatppl_element_set(name, e, lo, hi)
     end
     _no_draw(name, "the support of a `$(e.transform)` coordinate block")
 end
+
+# Whether the set of a site (`_flatppl_site_domain`) holds no negative number.
+_flatppl_nonnegative(layout, name) = let e = _flatppl_layout_entry(layout, name)
+    all(_flatppl_nonnegative_block, isempty(e.scan_blocks) ? (e,) : e.scan_blocks)
+end
+_flatppl_nonnegative_block(e) = e.transform in (:exp, :logistic, :simplex) ||
+    e.transform in (:interval, :floored) && e.lo isa Real && e.lo >= 0
 
 # A coordinate block's bound: a number, or the external holding a datum.
 _flatppl_domain_bound(x::Real) = _flatppl_number(x)
