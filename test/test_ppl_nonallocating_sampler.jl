@@ -331,6 +331,93 @@ end
     end
 end
 
+# A scalar summand (`s = exp(b)`) beside a summand with one entry per row
+# broadcasts as it is. It was filled over the rows first, one vector for the
+# density and one for its reverse on every gradient (snag
+# rkppl-scalar-sum-d30ec8ab). `location(nt, X)` is the location of `q`.
+const _NA_SCALAR_SUMS = (
+    ("a declared vector", @rkppl(begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        w[1:m] .~ Normal.(b, 1.0)
+        q .~ Normal.(w .+ s, 0.5)
+    end), (nt, X) -> nt.w .+ exp(nt.b)),
+    ("a named difference", @rkppl(begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        w[1:m] .~ Normal.(b, 1.0)
+        mu = w .- s
+        q .~ Normal.(mu, 0.5)
+    end), (nt, X) -> nt.w .- exp(nt.b)),
+    ("a function of a vector", @rkppl(begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        w[1:m] .~ Normal.(b, 1.0)
+        q .~ Normal.(s .* tanh.(w) .+ s, 0.5)
+    end), (nt, X) -> exp(nt.b) .* tanh.(nt.w) .+ exp(nt.b)),
+    ("a matrix product", @rkppl(begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        w[axes(X, 2)] .~ Normal.(b, 1.0)
+        q .~ Normal.(X * w .+ s, 0.5)
+    end), (nt, X) -> X * nt.w .+ exp(nt.b)),
+    ("another table of another length", @rkppl(begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        z[1:n] .~ Normal.(b, 1.0)
+        w[1:m] .~ Normal.(b, 1.0)
+        y .~ Normal.(z, 0.5)
+        q .~ Normal.(w .+ s, 0.5)
+    end), (nt, X) -> nt.w .+ exp(nt.b)),
+)
+
+@testset "a scalar beside a vector takes no rows of its own" begin
+    normal(x, mu, sd) = -0.5 * abs2((x - mu) / sd) - log(sd) - 0.5 * log(2π)
+    for (label, model, location) in _NA_SCALAR_SUMS, m in (1, 5, 1000)
+        @testset "$label, $m rows" begin
+            X = [cos(i * j) for i in 1:m, j in 1:2]
+            q = [0.3 * sin(i) for i in 1:m]
+            y = [0.2 * cos(i) for i in 1:12]
+            tables = label == "another table of another length"
+            plan = tables ? model(; m, n = 12) | (; q, y) :
+                label == "a matrix product" ? model(; X) | (; q) : model(; m) | (; q)
+            built = build_kernel(plan)
+            @test !occursin("_ppl_rows", string(kernel_expr(plan, built.layout)))
+            u = [0.2 * cos(i) for i in 1:built.layout.total]
+            density(v) = (nt = constrain(built.layout, v);
+                normal(nt.b, 0.0, 1.0) + sum(normal.(nt.w, nt.b, 1.0)) +
+                (tables ? sum(normal.(nt.z, nt.b, 1.0)) + sum(normal.(y, nt.z, 0.5)) : 0.0) +
+                sum(normal.(q, location(nt, X), 0.5)))
+            sampler = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND, warm = true)
+            @test sampler.ad.kernel isa NonAllocatingKernel
+            value, gradient = sampler_value_and_gradient!(sampler, similar(u), u)
+            @test value ≈ density(u) rtol = 1e-12
+            # `b` enters every term; a few coordinates check the others.
+            for i in unique((1, 2, length(u)))
+                e = 1e-6 .* (eachindex(u) .== i)
+                @test gradient[i] ≈ (density(u .+ e) - density(u .- e)) / 2e-6 rtol = 1e-6 atol = 1e-6
+            end
+            @test _na_density_bytes(sampler, u) == 0
+            @test _na_gradient_bytes(sampler, similar(u), u) == 0
+        end
+    end
+
+    # One entry beside several rows does not give the location its rows.
+    model = @rkppl begin
+        b ~ Normal(0.0, 1.0)
+        s = exp(b)
+        w[1:m] .~ Normal.(b, 1.0)
+        q .~ Normal.(w .+ s, 0.5)
+    end
+    q = [0.3, -0.1, 0.4]
+    plan = model(; m = 1) | (; q)
+    built = build_kernel(plan)
+    u = [0.2, -0.3]
+    sampler = prepare_sampler(built, plan, u; backend = NA_SAMPLER_BACKEND)
+    @test sampler(u) ≈ normal(0.2, 0.0, 1.0) + normal(-0.3, 0.2, 1.0) +
+        sum(normal.(q, -0.3 + exp(0.2), 0.5)) rtol = 1e-12
+end
+
 # Check the selected gradient separately. The density already reused the
 # covariance, factor and solve when the gradient still made fresh arrays.
 function _na_covariance_calls(q, ordinary, u, v)

@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.142
+
+- A location that adds a number the model computes (`s = exp(b)`) to a value
+  with one entry per observation, such as `w .+ s`, `exp.(w) .+ s` or
+  `X * beta .+ s`, no longer allocates on a warmed gradient. The number was
+  first filled into a vector over the observations, twice per gradient
+  (16256 bytes at 1000 observations). Log densities and gradients agree with
+  0.2.141 to rounding. Models with several observed tables of different
+  lengths had this allocation since 0.2.127, models with one table before that.
+
 ## 0.2.141
 
 - **Changed default:** the precompile workloads no longer run unless the
