@@ -531,7 +531,11 @@ function _sampling_ast_literal(ref::_CapturedRef)
     value = _binding_value(ref)
     value isa Type && return value
     if value isa Function && Base.issingletontype(typeof(value))
-        owner, name = parentmodule(value), nameof(value)
+        # Asked of a value known only as a `Function`, these two calls are
+        # edges that a package naming a callable type of its own invalidates
+        # (BayesianRegressionModels' components).
+        owner = _untyped(parentmodule)(value)::Module
+        name = _untyped(nameof)(value)::Symbol
         isconst(owner, name) && getglobal(owner, name) === value && return GlobalRef(owner, name)
     end
     return QuoteNode(value)

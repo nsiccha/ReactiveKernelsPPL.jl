@@ -176,8 +176,8 @@ end
 # reads: every plan slot but the definition tables, then each definition a
 # read value is, except a given one, whose value the binding supplies (a
 # frozen value, or an absent derived response, `_absent_derived_responses!`).
-_live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol})::Set{Symbol} =
-    _structural(plan, (:live_names, _sorted_names(given), _sorted_names(inputs));
+_live_names(plan::StructuralPlan, given::Set{Symbol}, inputs::Set{Symbol}) =
+    _structural_set(plan, (:live_names, _sorted_names(given), _sorted_names(inputs));
             columns = :none) do
         reads = _binding_definition_reads(plan)
         candidates = union(Set{Symbol}(keys(reads)), inputs)

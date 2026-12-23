@@ -1446,9 +1446,11 @@ end
 # Through activity analysis, flat programs use only the names and scalar/array
 # distinction of the supplied columns. Scoped edits can introduce actual values.
 function _prepare_model_source(m, values, observing, scoped_values, documentation, used, cache)
-    scoped = Dict(k => pop!(values, k) for k in collect(keys(values))
+    # Typed as `values` is: the keys of a table whose value type inference
+    # cannot tell are read through an `iterate` that other packages extend.
+    scoped = Dict{Symbol,ColumnData}(k => pop!(values, k) for k in collect(keys(values))
         if _untyped(occursin)('.', String(k)) && !_symbol_in(k, observing))
-    scoped_observed = Dict(k => pop!(values, k) for k in collect(keys(values))
+    scoped_observed = Dict{Symbol,ColumnData}(k => pop!(values, k) for k in collect(keys(values))
         if _untyped(occursin)('.', String(k)) && _symbol_in(k, observing))
     data = Set{Symbol}(keys(values))
     source, _ = _documentation_source(m.ast)
@@ -5381,7 +5383,8 @@ function _law_value_arguments(ex, laws::Dict{Symbol,Any})
     if ex.head === :call && !isempty(ex.args)
         head = ex.args[1]
         args = Any[_law_value(a, laws) for a in ex.args[2:end]]
-        endpoint = _is_constructor_head(head) ? _law_function_endpoint(_call_head_value(head)) : nothing
+        endpoint = _is_constructor_head(head) ?
+            _untyped(_law_function_endpoint)(_call_head_value(head)) : nothing
         law = isempty(args) ? nothing : _law_construction(args[1], laws)
         endpoint isa Symbol && law !== nothing &&
             endpoint in ReactiveKernels.kernel_endpoint_names(_call_head_value(law.args[1])) &&
@@ -8033,8 +8036,8 @@ function _expand_plates(args, data::Set{Symbol};
                     end
                 end
             end
-            append!(ctx, stx)
-            append!(params, prm)
+            _push_each!(ctx, stx)
+            _push_each!(params, prm)
             for prior in priors
                 push!(expanded, :($prior = sum($(Symbol(prior, :_cells)))))
             end
@@ -8300,8 +8303,8 @@ function _range_reads(ex::Expr, outputs::_RangeOutputs, at;
         own = _outside(outputs, Set{Symbol}(_generator_binders(ex)))
         clause(a) = Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], walk(a.args[2])) :
             Meta.isexpr(a, :filter) ?
-                Expr(:filter, walk(a.args[1]; own), map(clause, a.args[2:end])...) : walk(a)
-        return Expr(h, walk(ex.args[1]; own), map(clause, ex.args[2:end])...)
+                Expr(:filter, walk(a.args[1]; own), (clause(c) for c in a.args[2:end])...) : walk(a)
+        return Expr(h, walk(ex.args[1]; own), (clause(a) for a in ex.args[2:end])...)
     elseif h in (:->, :function, :let, :do, :for)
         bound = Set{Symbol}()
         _scope_bound!(bound, ex)
@@ -8314,7 +8317,7 @@ function _range_reads(ex::Expr, outputs::_RangeOutputs, at;
     elseif h === :macrocall
         return Expr(h, ex.args[1:2]..., (walk(a) for a in ex.args[3:end])...)
     end
-    return Expr(h, map(a -> walk(a), ex.args)...)
+    return Expr(h, (walk(a) for a in ex.args)...)
 end
 
 # `w[end - 1]` counts from the last index of the range.
@@ -9832,7 +9835,7 @@ end
 # would read a parameter and stop being data-only.
 _needed_cell_locals(locals, rhs) = locals[_needed_cell_local_indices(locals, rhs)]
 
-function _needed_cell_local_indices(locals, rhs)::Vector{Int}
+function _needed_cell_local_indices(locals, rhs)
     needed = _cell_free_syms!(Set{Symbol}(), rhs)
     keep = falses(length(locals))
     for k in reverse(eachindex(locals))
@@ -9841,7 +9844,7 @@ function _needed_cell_local_indices(locals, rhs)::Vector{Int}
         keep[k] = true
         _cell_free_syms!(needed, ex)
     end
-    return findall(keep)
+    return _converted(Vector{Int}, findall(keep))
 end
 
 # The names a value reads through the cell locals it is computed from, and
@@ -12099,6 +12102,9 @@ struct SampleStmt
     dims::Union{Nothing,Vector{Any}}
     slices::Union{Nothing,Symbol}
     count_columns::Union{Nothing,Vector{Symbol}}
+    SampleStmt(lhs, rhs, broadcast, range, levels, matrix, dims, slices, count_columns) =
+        new(lhs, rhs, broadcast, range, levels, matrix, @_as_field(SampleStmt, dims),
+            slices, @_as_field(SampleStmt, count_columns))
 end
 SampleStmt(lhs::Symbol, rhs, broadcast::Bool, range, levels, matrix, dims, slices) =
     SampleStmt(lhs, rhs, broadcast, range, levels, matrix, dims, slices, nothing)
@@ -12121,6 +12127,11 @@ struct JointSampleStmt
     factor_corr::Symbol
     factor_kind::Union{Nothing,Symbol}
     line::Int
+    JointSampleStmt(outcomes, outcomes_kind, means, mean_matrix, factor_scales,
+            factor_corr, factor_kind, line) =
+        new(@_as_field(JointSampleStmt, outcomes), outcomes_kind,
+            @_as_field(JointSampleStmt, means), mean_matrix, factor_scales, factor_corr,
+            factor_kind, line)
 end
 
 # RKPPL once accepted three fused GLM statements:
@@ -12639,6 +12650,14 @@ mutable struct _ScopeExpansion
     # Submodel broadcasts by plate index variable (`_broadcast_submodel_plate`).
     broadcasts::Dict{Symbol,Any}
     response_args::Union{Nothing,_ResponseArguments}
+    _ScopeExpansion(scopes, by_binding, name_paths, used, rewrites, fixes, fix_depths,
+            cell_pin_columns, bound_values, declared, documentation, scalar_data,
+            broadcasts, response_args) =
+        new(@_as_field(_ScopeExpansion, scopes), by_binding, name_paths, used,
+            @_as_field(_ScopeExpansion, rewrites), fixes, fix_depths,
+            @_as_field(_ScopeExpansion, cell_pin_columns), bound_values, declared,
+            @_as_field(_ScopeExpansion, documentation), scalar_data, broadcasts,
+            response_args)
 end
 _ScopeExpansion(scopes, bindings, paths, used) =
     _ScopeExpansion(scopes, bindings, paths, used,

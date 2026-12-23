@@ -151,6 +151,12 @@ function _canon(io::IO, x, depth::Int = 0, names = nothing)
         # plan differ in it. `test_generation.jl` pins it.
         x isa StructuralPlan &&
             (fs = filter(!=(:draw_source), fs))
+        # A retained plate's loop, as it was written, with the data columns
+        # lowering gave its locals: a facet of the binding like the draw
+        # program, read by the Julia shape check. `test_plate_data_locals.jl`
+        # pins what it is for.
+        x isa StructuralPlan &&
+            (fs = filter(!=(:plate_data_locals), fs))
 
         if isempty(fs)
             print(io, repr(x))
@@ -286,6 +292,13 @@ end
     # canonical form leaves it out, so a plan written two ways compares equal.
     @test plain.draw_source !== nothing
     @test !occursin("draw_source=", sprint(_canon, plain))
+
+    # A plate whose local reads only data keeps its loop and that local's
+    # column for the Julia shape check. The canonical form leaves this out too.
+    ast, data = _load_corpus_case(joinpath(_CORPUS_DIR, "99_plate_33_offset.jl"))
+    retained = lower_rkppl(ast, data; conditioned = data)
+    @test !isempty(retained.plate_data_locals)
+    @test !occursin("plate_data_locals=", sprint(_canon, retained))
 end
 
 @testset "corpus field tables" begin
