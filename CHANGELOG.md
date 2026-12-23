@@ -25,6 +25,9 @@ are recorded in the git history only.
   (16256 bytes at 1000 observations). Log densities and gradients agree with
   0.2.141 to rounding. Models with several observed tables of different
   lengths had this allocation since 0.2.127, models with one table before that.
+- The `:observations` query of such a location, written inside the response
+  (`q .~ Normal.(X * beta .+ s, 0.5)`), works on a new design without `q`. It
+  was refused because the filled vector took its length from `q`.
 
 ## 0.2.141
 
