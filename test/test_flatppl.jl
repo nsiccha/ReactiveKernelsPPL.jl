@@ -2,8 +2,9 @@ module FlatPPLTests
 
 # The FlatPPL entry: RKPPL selects the sampler cut and binds its data;
 # ReactiveKernels translates the graph. These tests check the program RKPPL
-# assembles around that translation and the bundle it writes. Numerical
-# agreement with native RK is checked by the FlatPPL consumer, outside Julia.
+# assembles around that translation and the bundle it writes. No test
+# evaluates the program: whether its density agrees with native RK is not
+# checked for the current format, `RKPPL-FlatPPL-2`.
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernels: @traceable
 using LogExpFunctions: logistic

@@ -503,7 +503,9 @@ end
         lowered = lower_rkppl(model, data; conditioned=(:y,))
         plan = bind_data(lowered, data)
         y = prepare_predictive(build_kernel(plan), plan)([0.3, 0.2], Xoshiro(3)).y
-        (; y, absent=typeof(plan.columns[:y]), bytes=@allocated(bind_data(lowered, data)))
+        # The least of a few calls: the first may still compile, which allocates more.
+        bytes = minimum(_ -> @allocated(bind_data(lowered, data)), 1:3)
+        (; y, absent=typeof(plan.columns[:y]), bytes)
     end
     @test length.(captured.y) == length.(data.t)
     @test captured.y == visible.y

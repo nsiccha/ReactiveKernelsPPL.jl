@@ -160,9 +160,23 @@ const _JAX_PLATE_SCAN = @rkppl begin
         y[j] ~ Normal(a + s[H], 1)
     end
 end
-function jax_plate_scan_plan(H, J)
+# The same recurrence with a parameter in its step, so the scan stays in the
+# cell: `prepare_data` computes one that reads data alone.
+const _JAX_PLATE_SCAN_PARAMETER = @rkppl begin
+    a ~ Normal(0, 1)
+    @plate for j in eachindex(y)
+        @scan begin
+            s[1] = x[1, j]
+            for t in 2:H
+                s[t] = a * s[t - 1] + x[t, j]
+            end
+        end
+        y[j] ~ Normal(s[H], 1)
+    end
+end
+function jax_plate_scan_plan(H, J; model = _JAX_PLATE_SCAN)
     rng = Xoshiro(H + 10J)
-    _JAX_PLATE_SCAN(; x = randn(rng, H, J), H) | (; y = randn(rng, J))
+    model(; x = randn(rng, H, J), H) | (; y = randn(rng, J))
 end
 
 jax_monotonic_plan(levels) = (@rkppl(begin
@@ -558,6 +572,8 @@ const _JAX_CASES = (
     # compute; and a per-cell stop `n[g]`, whose ranges `prepare_data`
     # computes per cell (padded).
     plate_scan_shared_length = () -> jax_plate_scan_plan(5, 3),
+    plate_scan_shared_length_parameter =
+        () -> jax_plate_scan_plan(5, 3; model = _JAX_PLATE_SCAN_PARAMETER),
     plate_shared_length_parameter = () -> (@rkppl(begin
         b ~ Normal(0, 1)
         @plate for j in eachindex(y)
@@ -1368,19 +1384,19 @@ end
 # so on a fresh binding it is unheld. It is an input of `prepare_data` there,
 # named in `UNTRANSLATED`, as it is after a query ran on the binding.
 # `jax_source` raised on the fresh binding (snag jax-source-raise-32cad379).
-# A helper builds the design, so the submodel's `X * beta` is `Base.:*`, such
-# a parameter-dependent call. A design written `hcat(...)` keeps the
-# product's bare `*` (bd83b5857): binding then needs the design whole and
-# holds `X` and everything it reads, `calibration` included.
+# The submodel applies the design with a function of its own, such a
+# parameter-dependent call. Arithmetic is none (7e62dfe56): for `X * beta`
+# binding computes `X` and everything it reads, `calibration` included.
 const jax_ppl_scale_calls = Ref(0)
 function jax_ppl_opaque_scale(x)
     jax_ppl_scale_calls[] += 1
     sum(abs2, x) + 0.5
 end
 jax_ppl_design(s) = hcat(ones(length(s)), s)
+@traceable jax_ppl_apply(X, beta) = X * beta
 @rkppl jax_ppl_hold_effects(X, ncoef) = begin
     beta[1:ncoef] .~ Normal.(0, 1)
-    return X * beta
+    return jax_ppl_apply(X, beta)
 end
 @testset "jax_source(built, plan): a definition only preparation reads, without a translation" begin
     model = @rkppl begin
@@ -1521,9 +1537,18 @@ end
         query = prepare_query(build_kernel(small), small, :sampler)
         @test rk_jax_evaluate(src, "log_density", (u, jax_raw_data(small, src)...);
             prepare = true).value ≈ query(u) rtol = 1e-10
-        for n in (5, 8)
-            @test_throws "packed length" rk_jax_evaluate(src, "log_density",
-                (0.1 .* collect(1:n), jax_raw_data(small, src)...); prepare = true)
+        @testset "a point of $n coordinates is refused" for n in (5, 8)
+            message = try
+                string(rk_jax_evaluate(src, "log_density",
+                    (0.1 .* collect(1:n), jax_raw_data(small, src)...); prepare = true))
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("ValueError", message)
+            # The module runs the length check after it reads the point, so a
+            # read past the end refuses the shorter one first (snag
+            # `ReactiveKernels:jax-input-check-feb452e9`).
+            @test occursin("packed length", message) broken = n == 5
         end
     end
 end
@@ -1703,15 +1728,16 @@ end
 # jax-source-refus-206a8219): the cell reads `H` as the `StaticInt`
 # `prepare_data` returns, which `jax.vmap` passes to it unmapped, so the range
 # stays in the cell as a static `jnp.arange` (no prepared copy of it) and one
-# module serves every size. Parity: `_JAX_CASES.plate_scan_shared_length`.
+# module serves every size. Parity: `_JAX_CASES.plate_scan_shared_length_parameter`.
 @testset "jax_source(built, plan): a cell's scan over a shared data length" begin
     texts = map(((5, 3), (8, 4))) do (H, J)
-        plan = jax_plate_scan_plan(H, J)
+        plan = jax_plate_scan_plan(H, J; model = _JAX_PLATE_SCAN_PARAMETER)
         string(jax_source(build_kernel(plan), plan))
     end
     @test texts[1] == texts[2]
     @test occursin(r"\"H\": StaticInt\(H\w*\)", texts[1])
-    @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, None, None, None\)\)\(\w+, x, H, a\)", texts[1])
+    # The cells map over their index and their start; `H`, `a` and `x` are shared.
+    @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, 0, None, None, None\)\)\(.*, H, a, x\)", texts[1])
     @test occursin(r"scan_argument = jnp\.arange\(2, H\w* \+ 1\)", texts[1])
     @test !occursin("\"scan_argument\"", texts[1])
 end
