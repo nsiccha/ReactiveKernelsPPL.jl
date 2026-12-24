@@ -509,8 +509,10 @@ end
     @test length.(captured.y) == length.(data.t)
     @test captured.y == visible.y
     @test captured.absent === visible.absent
-    # An opaque callee put its whole graph into the source of each recipe.
-    @test captured.bytes < 1.5 * visible.bytes
+    # An opaque callee put its whole graph into the source of each recipe, and
+    # every bind compiled that source again. On Julia 1.13 that is 1.49 times
+    # the bytes of the visible form, against 1.04 with the callee resolved.
+    @test captured.bytes < 1.25 * visible.bytes
 
     plain = quote
         @plate for i in eachindex(x)
