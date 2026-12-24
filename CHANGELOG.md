@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.149
+
+- **Breaking:** a definition that writes into an array it did not make is refused with a
+  `ContractValidationError` when the model is lowered. `dx = double!(x)` changed the caller's
+  `x` each time the model was bound, although `bind_data` promises to leave the data as they
+  are. Write into a copy: `dx = double!(copy(x))`. The rule is the one `@kernel` has since
+  ReactiveKernels 0.2.305, which this version needs. It finds a function by its name `f!`, so a
+  function that writes into an argument without the `!` is not found.
+- The docstrings of `bind_data`, `prepare_query` and `prepare_generated` say which arrays are
+  shared, not copied: a bound array, which must stay unchanged while the binding is used; a
+  query's result, which can be a view of the point `u`; and a supplied draw, which
+  `prepare_generated` returns as it is.
+
 ## 0.2.148
 
 - **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end

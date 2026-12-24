@@ -61,6 +61,8 @@ Define helpers first. See [runtime definitions](ppl-api.md) for `Base.invokelate
 Bind inputs with `model(; inputs...)` and observations with `| (; y)`.
 Sites reaching no observation are [generated quantities](generated-quantities.md).
 Pinning a variable by keyword removes its declaration and density.
+A definition may write only into an array it makes itself: write
+`dx = double!(copy(x))`, not `dx = double!(x)`, which is refused.
 Supported responses share one program across `missing` patterns.
 
 ```@example ppl

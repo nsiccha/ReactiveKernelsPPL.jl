@@ -9404,13 +9404,14 @@ function _value_array_entries(ast::Expr, data::Set{Symbol},
         nm in data && return values[nm]
         rhs = definitions[nm]
         ex = _resolve_module_calls(rhs, mod, names, "definition `$nm = $(repr(rhs))`")
+        _check_definition_writes(nm, ex)
         return memo[nm] = _eval_value_expr(ex, lookup, nm)
     end
     for nm in candidates
         value = try
             lookup(nm)
         catch e
-            e isa SurfaceLoweringError && rethrow()
+            e isa Union{SurfaceLoweringError,ContractValidationError} && rethrow()
             _fail(nm, "data definition $nm failed to evaluate, which lowering " *
                 "from values does to see whether the `@plate` cell reading " *
                 "`$nm[i]` reads one array per index: " * sprint(showerror, e))

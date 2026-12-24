@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.148"
+version = "0.2.149"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "de0b3e24aa7d1d261f06a611c9ff910e4c9a6850"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "de0b3e24aa7d1d261f06a611c9ff910e4c9a6850", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -166,7 +166,7 @@ Preferences = "1.4"
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
 # From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
 # structs) and a package's own form of a value (`translate_input`).
-ReactiveKernels = "0.2.304"
+ReactiveKernels = "0.2.305"
 ReactiveKernelsCpp = "0.1"
 ReactiveKernelsFlatPPL = "0.1.1"
 ReactiveKernelsJAX = "0.1"

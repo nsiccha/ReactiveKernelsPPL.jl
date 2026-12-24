@@ -19,6 +19,7 @@ const _PPL_TEST_FILES = (
     "test_data_definition_cuts.jl",
     "test_alias_runtime_inputs.jl",
     "test_bound_data_aliases.jl",
+    "test_definition_writes.jl",
     "test_input_names.jl",
     "test_plate_local_names.jl",
     "test_plate_data_locals.jl",
