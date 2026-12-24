@@ -303,7 +303,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             end
             if haskey(data, a)
                 x = data[a]
-                _flatppl_parts(ReactiveKernelsFlatPPL.translate_input(x)) === nothing ||
+                input_parts(translate_input(x)) === nothing ||
                     _no_draw(s.name, "a law argument that is a record")
                 return _FlatPPLText(rows(s, bound!(a, x), size(x), k)), x isa AbstractArray
             end

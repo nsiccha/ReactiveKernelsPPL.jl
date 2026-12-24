@@ -58,8 +58,7 @@ end
         end
     end
     # Used by the split into prepared data and the rest (`_entry_data_split`),
-    # until ReactiveKernels has one that needs no printer; and three questions
-    # about a FlatPPL input that have no declared name yet (`_flatppl_parts`).
-    @test found == Set(["_cpp_crosses_abi", "_cpp_gradient_ports", "_FlatPPL"])
+    # until ReactiveKernels has one that needs no printer.
+    @test found == Set(["_cpp_crosses_abi", "_cpp_gradient_ports"])
 end
 end

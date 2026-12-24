@@ -5,6 +5,7 @@ module ReactiveKernelsPPLFlatPPLExt
 
 import ReactiveKernels
 import ReactiveKernelsFlatPPL
+using ReactiveKernelsFlatPPL: input_parts, is_field_name, translate_input
 import ReactiveKernelsDistributionKernels: DistributionKernelSources, flatppl_law
 import ReactiveKernelsPPL
 using ReactiveKernelsPPL

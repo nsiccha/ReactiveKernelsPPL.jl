@@ -134,7 +134,7 @@ function _flatppl_program_data(built, plan)
     records = Pair{Symbol,Any}[]
     for nm in names
         v = lookup(nm)
-        _flatppl_parts(ReactiveKernelsFlatPPL.translate_input(v)) === nothing || push!(records, nm => v)
+        input_parts(translate_input(v)) === nothing || push!(records, nm => v)
     end
     return merge(data, (; records...)), Tuple(first.(records))
 end
@@ -143,8 +143,8 @@ end
 # that read them with their values; it needs no such statement for integers and
 # flags, and takes none for a real matrix or ragged cells.
 _flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
-    if haskey(data, v.name) && _flatppl_fixes(ReactiveKernelsFlatPPL.translate_input(data[v.name])))
-_flatppl_fixes(y) = y isa Union{Float64,Vector{Float64}} || _flatppl_parts(y) !== nothing
+    if haskey(data, v.name) && _flatppl_fixes(translate_input(data[v.name])))
+_flatppl_fixes(y) = y isa Union{Float64,Vector{Float64}} || input_parts(y) !== nothing
 
 # A FlatPPL identifier for an entry input: input names include generated
 # ones (`##plate_argument#…`), and two can sanitize alike.
@@ -213,21 +213,6 @@ _flatppl_data(input, x, owner, sizes) = throw(ContractValidationError(
     "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
     "vectors, or cell shapes of rank zero or one"))
 
-# The parts of a value that the program holds as a record, as ReactiveKernels
-# names them: the fields of a named tuple or an
-# immutable struct, and `v1`, `v2`, ... for the entries of a tuple or of a
-# vector of structs. `nothing` for a number or an array.
-function _flatppl_parts(y)
-    F = ReactiveKernelsFlatPPL
-    structured = ReactiveKernels._FlatPPL.is_structured
-    structured(y) &&
-        return Pair{Symbol,Any}[n => getfield(y, n) for n in fieldnames(typeof(y))]
-    y isa Tuple && !ReactiveKernels._FlatPPL.is_constant(y) || y isa Vector && !isempty(y) &&
-        !(eltype(y) <: Union{Real,AbstractArray,Tuple}) &&
-        all(z -> structured(ReactiveKernelsFlatPPL.translate_input(z)), y) || return nothing
-    return Pair{Symbol,Any}[Symbol(:v, j) => z for (j, z) in enumerate(y)]
-end
-
 # How the program binds one input: the `domain` and `value` of its data field
 # (`nothing` if its text needs no data), the `text` that stands for it in the
 # entry's call, and the parts left `out` of a record, each with the reason.
@@ -241,8 +226,8 @@ end
 # integer in a record is a value the model is loaded with, beside the parts read
 # from data: `record(x = bound.d1_table.x, rows = n_d1_table_rows)`.
 function _flatppl_binding(input, x, path, sizes = nothing)
-    y = ReactiveKernelsFlatPPL.translate_input(x)
-    parts = _flatppl_parts(y)
+    y = translate_input(x)
+    parts = input_parts(y)
     if parts === nothing
         domain, value = _flatppl_data(input, y, chopprefix(path, "bound."), sizes)
         return _FlatPPLBinding(domain, value, path, Pair{String,String}[])
@@ -251,11 +236,11 @@ function _flatppl_binding(input, x, path, sizes = nothing)
     values = Dict{String,Any}()
     for (part, z) in parts
         name = String(part)
-        if !ReactiveKernels._FlatPPL.has_field_name(part)
+        if !is_field_name(part)
             push!(out, name => "FlatPPL cannot spell this name")
             continue
         end
-        w = ReactiveKernelsFlatPPL.translate_input(z)
+        w = translate_input(z)
         if w isa Int
             push!(texts, name => _flatppl_size!(sizes, chopprefix("$path.$name", "bound."), w))
             continue
