@@ -27,7 +27,8 @@ are recorded in the git history only.
   could not prove the cells' rank" unless `response_cell_ranks` declared it.
 - Such a binding no longer hashes the whole graph of each child kernel for
   every recipe that calls it. In a test model with two child kernels,
-  `bind_data` took 170 ms and now takes 15 ms, as with the names in the module.
+  `bind_data` took 172 ms and now takes 17 ms, about the 16 ms it takes with
+  the names in the module.
 - A nested `@plate` over data alone may call a function or kernel from
   `bindings`. It failed with "objects of type `_CapturedRef` are not callable".
   Over no cells, a data-only plate that calls one keeps its element type
