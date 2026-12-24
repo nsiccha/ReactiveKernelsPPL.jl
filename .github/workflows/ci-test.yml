@@ -10,12 +10,33 @@ on:
 permissions:
   contents: read
   actions: write       # let julia-actions/cache evict its own caches
+env:
+  JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
 jobs:
+  # Compiles the test environment once and saves it; the groups restore it. The
+  # cache name is the one in `test.yml`: a `ci/` branch can restore what
+  # `master` saved, so this job compiles only what the commit changed.
+  build:
+    name: build the test environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-cache;tests
+          include-matrix: false
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
+      - name: Compile the test environment
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
   test:
     name: ${{ matrix.group }}
+    needs: build
     runs-on: ubuntu-latest
-    # Resolving the environment and starting the tests can take 80 minutes on a
-    # cold cache (see `test.yml`).
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -40,6 +61,7 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v3
         with:
+          cache-name: julia-cache;tests
           include-matrix: false
       - name: Install the Boost headers
         run: |
@@ -59,7 +81,7 @@ jobs:
           python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
           echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       - name: Resolve the test environment
-        run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test the group
         env:
           RKPPL_TEST_FILES: ${{ matrix.files }}

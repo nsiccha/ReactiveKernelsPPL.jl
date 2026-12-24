@@ -91,8 +91,9 @@ The test environment switches them on (`test/Project.toml`).
 
 ## Tests
 
-The suite is long, so CI runs it as sixteen parallel shards on Julia 1, in the
-flat environment `test/environment.jl` writes: the package, its dependencies
+The suite is long, so CI runs it as sixteen parallel shards on Julia 1, after
+one job has compiled the packages for all of them. They run in the flat
+environment `test/environment.jl` writes: the package, its dependencies
 and its test dependencies from `test/Project.toml`, with their compat bounds
 and `[sources]`. Its Enzyme is the `dogfood` line of
 [nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl) at the commit
@@ -102,9 +103,12 @@ provisions that build, which exists for official Julia 1.10 and 1.13 on x86_64
 Linux.
 
 ```sh
-julia --startup-file=no test/environment.jl /tmp/rkppl-env
+julia --startup-file=no --check-bounds=yes test/environment.jl /tmp/rkppl-env
 RKPPL_TEST_SHARD=1/16 julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-env test/runtests.jl
 ```
+
+Both commands take `--check-bounds=yes`: Julia keeps separate compiled packages
+for each setting of that flag, and would compile everything twice otherwise.
 
 `RKPPL_TEST_SHARD=k/N` runs the k-th of N groups of test files, balanced by
 the minutes each file took in one whole-suite run (`test/shard_minutes.toml`;
