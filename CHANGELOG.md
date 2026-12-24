@@ -18,12 +18,12 @@ are recorded in the git history only.
 
 ## 0.2.149
 
-- **Breaking:** a definition that writes into an array it did not make is refused with a
-  `ContractValidationError` when the model is lowered. `dx = double!(x)` changed the caller's
-  `x` each time the model was bound, although `bind_data` promises to leave the data as they
-  are. Write into a copy: `dx = double!(copy(x))`. The rule is the one `@kernel` has since
-  ReactiveKernels 0.2.305, which this version needs. It finds a function by its name `f!`, so a
-  function that writes into an argument without the `!` is not found.
+- **Breaking:** lowering refuses a statement of a model that writes into an array it did not
+  make, such as `dx = double!(x)`. Binding ran that call on the caller's own `x`, although
+  `bind_data` promises to leave the data as they are, and a generated quantity ran it on a
+  draw the caller supplied. Write into a copy: `dx = double!(copy(x))`. The rule is the one
+  `@kernel` has since ReactiveKernels 0.2.305, which this version needs. It finds a function
+  by its name `f!`, so it misses one that writes into an argument without the `!`.
 - The docstrings of `bind_data`, `prepare_query` and `prepare_generated` say which arrays are
   shared, not copied: a bound array, which must stay unchanged while the binding is used; a
   query's result, which can be a view of the point `u`; and a supplied draw, which

@@ -1770,7 +1770,6 @@ function validate_structure(plan::StructuralPlan)
     _validate_scans(plan)
     _validate_assignments_structure(plan)
     _validate_vector_structure(plan)
-    _validate_definition_writes(plan)
     _validate_parameters(plan)
     _validate_factors(plan)
     _validate_plate_parameters(plan)
@@ -4056,45 +4055,6 @@ function _validate_assignments_structure(plan::StructuralPlan)
         _collect_assignment_refs!(Symbol[], a.expr, plan, a.label, false)
     end
     return nothing
-end
-
-# Binding evaluates a data-only definition itself, on the caller's own arrays
-# and before any kernel is built. So a definition that writes into an array it
-# did not make is refused here, by the rule `@kernel` applies to the same
-# statement in the generated kernel.
-function _validate_definition_writes(plan::StructuralPlan)
-    exprs, _ = _definition_exprs(plan)
-    for name in sort!(collect(Symbol, keys(exprs)))
-        _check_definition_writes(name, exprs[name])
-    end
-    return nothing
-end
-
-function _check_definition_writes(name::Symbol, ex)
-    ex isa Expr && _may_write(ex) || return nothing
-    names = sort!(collect(Symbol, _definition_reads(ex)))
-    try
-        _plate_column_kernel(_is_plate_column_expr(ex) ? ex : _value_math_rewrite(ex),
-            names; result = name)
-    catch e
-        e isa ArgumentError || rethrow()
-        _fail(name, "a definition writes only into arrays it makes itself, never " *
-            "into data or another definition: give a function `f!` its own copy, " *
-            "`f!(copy(x))`. " * e.msg)
-    end
-    return nothing
-end
-
-# Whether an expression holds a form that can write into an array: the name of
-# a function `f!`, called or passed on, or an assignment to an entry or a field.
-_may_write(ex) = false
-_may_write(ex::Symbol) = !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
-_may_write(ex::_SourceRef) = _may_write(ex.name)
-_may_write(ex::QuoteNode) = _may_write(ex.value)
-function _may_write(ex::Expr)
-    writes = ex.head === :(=) ? Meta.isexpr(ex.args[1], (:ref, :.)) :
-        endswith(String(ex.head), '=')
-    return writes || any(_may_write, ex.args)
 end
 
 # Each definition's reads and placements, walked once per structure; the
@@ -9262,11 +9222,11 @@ _contains_endpoint_call(ex) = ex isa Expr &&
 # `_CapturedRef`, a callee has no result type to infer, and its whole graph
 # is hashed with the source of every recipe that names it (snag
 # `bind-data-builds-8bf0335d`).
-function _plate_column_kernel(ex, names; result = :_ppl_bound_cells)
+function _plate_column_kernel(ex, names)
     captured = Dict{Symbol,Any}()
     ex = _capture_reads(ex; inputs = captured, splice = true)
     ports = sort!(collect(Symbol, keys(captured)))
-    result = _cell_scan_fresh!(union!(Set{Symbol}(names), ports), result)
+    result = _cell_scan_fresh!(union!(Set{Symbol}(names), ports), :_ppl_bound_cells)
     signature = Expr(:call, :_ppl_bound_plate, names..., ports...)
     body = Expr(:block, Expr(:(=), result, ex), Expr(:return, result))
     return _eval_kernel_def(Expr(:(=), signature, body)), Any[captured[n] for n in ports]
@@ -11136,10 +11096,10 @@ end
 `columns` accepts a symbol-keyed `AbstractDict` or a `NamedTuple` of data
 values, as does value-based `lower_rkppl`. Named tuples use the same binding
 and validation path as dictionaries; neither container nor its values is mutated.
-A definition that writes into an array it did not make, such as
-`dx = double!(x)`, is refused when the model is lowered; `dx = double!(copy(x))`
-writes into a copy. A function that writes into an argument although its name
-has no `!` is not found: its author must keep it from changing the data.
+A statement of a model writes only into arrays it makes itself: lowering
+refuses `dx = double!(x)`, and `dx = double!(copy(x))` writes into a copy. It
+reads the statement without running it, so it misses some writes, such as one
+in a function whose name has no `!`. There the author is responsible.
 The bound plan holds the arrays themselves, not copies. Keep them unchanged
 while you use the plan or anything prepared from it: a result could mix the new
 entries with values computed from the old ones. Bind new data as new arrays.

@@ -1,93 +1,149 @@
-# Binding a model leaves the caller's data as they are, so a definition writes
-# only into arrays it makes itself. `@kernel` has the same rule (user decision
-# `0tkx7cx` on ReactiveKernels).
+# A model leaves the caller's data and draws as they are, so its statements write
+# only into arrays they make themselves. `@kernel` has the same rule (user
+# decision `0tkx7cx` on ReactiveKernels).
 module DefinitionWriteTests
 
-using Test, ReactiveKernels, ReactiveKernelsPPL
+using Test, Random, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsPPL: SurfaceLoweringError
 
 call(f, args...) = Base.invokelatest(f, args...)
 
 double!(x) = (x .*= 2; x)
 total!(x) = (x .*= 2; (; total = sum(x)))
+count!(x) = (x .*= 2; length(x))
 
-data() = (; x = [3.0, 1.0, 2.0], X = [1.0 2.0 3.0; 4.0 5.0 6.0], y = [0.5, -0.2, 0.1])
+data() = (; x = [3.0, 1.0, 2.0], X = [1.0 2.0 3.0; 4.0 5.0 6.0],
+    rows = [[1.0, 2.0], [3.0], [4.0, 5.0]], y = [0.5, -0.2, 0.1])
 const NAMES = keys(data())
 
 around(definitions, location) = Expr(:block,
     :(a ~ Normal(0, 1)), definitions..., :(y .~ Normal.($location, 1)))
 
-@testset "a definition that writes into data is refused: $label" for (label, source) in (
-        "a call" => around([:(dx = double!(x))], :(a .+ dx)),
-        "data the model also reads" => around([:(dx = double!(x))], :(a .* x .+ dx)),
-        "inside an expression" => around([:(dx = 1 .+ double!(x))], :(a .+ dx)),
-        "a record" => around([:(s = total!(x))], :(a + s.total)),
-        "one of Julia's functions" => around([:(dx = sort!(x))], :(a .+ dx)),
-        "a view" => around([:(s = sum(double!(view(x, 1:2))))], :(a + s)),
-        "a second name" => around([:(z = x), :(dx = double!(z))], :(a .+ dx)),
-        "another definition" => around([:(z = x .+ 1), :(dx = double!(z))], :(a .+ dx)),
-        "an argument of a law" => around([], :(a .+ double!(x))),
-        "a function passed on" => around([:(s = sum(map(v -> sum(double!(v)), eachcol(X))))],
-            :(a + s)),
-        "a plate cell" => quote
+function message(f)
+    try
+        f()
+    catch e
+        e isa SurfaceLoweringError || rethrow()
+        return sprint(showerror, e)
+    end
+    return "nothing was refused"
+end
+
+@testset "a statement that writes into data is refused: $label" for (label, name, source) in (
+        ("a call", :x, around([:(dx = double!(x))], :(a .+ dx))),
+        ("data the model also reads", :x, around([:(dx = double!(x))], :(a .* x .+ dx))),
+        ("inside an expression", :x, around([:(dx = 1 .+ double!(x))], :(a .+ dx))),
+        ("a record", :x, around([:(s = total!(x))], :(a + s.total))),
+        ("one of Julia's functions", :x, around([:(dx = sort!(x))], :(a .+ dx))),
+        ("a view", :x, around([:(s = sum(double!(view(x, 1:2))))], :(a + s))),
+        ("a second name", :z, around([:(z = x), :(dx = double!(z))], :(a .+ dx))),
+        ("another definition", :z, around([:(z = x .+ 1), :(dx = double!(z))], :(a .+ dx))),
+        ("an argument of a law", :x, around([], :(a .+ double!(x)))),
+        ("a function passed on", :X,
+            around([:(s = sum(map(sum, map(double!, eachcol(X)))))], :(a + s))),
+        ("an anonymous function", :X,
+            around([:(s = sum(map(v -> sum(double!(v)), eachcol(X))))], :(a + s))),
+        ("a prior", :x, quote
+            a ~ Normal(sum(double!(x)), 1)
+            y .~ Normal.(a, 1)
+        end),
+        ("the size of an array", :x, quote
+            b[1:count!(x)] .~ Normal.(0, 1)
+            y .~ Normal.(b, 1)
+        end),
+        ("a sampled array", :b, quote
+            b[1:3] .~ Normal.(0, 1)
+            m = double!(b)
+            y .~ Normal.(m, 1)
+        end),
+        ("a view in a plate cell", :X, quote
             a ~ Normal(0, 1)
             @plate for i in eachindex(y)
                 m = sum(double!(view(X, :, i)))
                 y[i] ~ Normal(a + m, 1)
             end
-        end,
-        "a definition a plate reads per index" => quote
+        end),
+        ("an entry in a plate cell", :rows, quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                y[i] ~ Normal(a + sum(double!(rows[i])), 1)
+            end
+        end),
+        ("the range of a plate", :x, quote
+            a ~ Normal(0, 1)
+            @plate for i in 1:count!(x)
+                y[i] ~ Normal(a, 1)
+            end
+        end),
+        ("a step of a recurrence", :x, quote
+            s ~ Exponential(1)
+            @scan begin
+                h[1] = 0.1
+                for t in 2:length(y)
+                    h[t] = 0.5 * h[t - 1] + sum(double!(x)) * s
+                end
+            end
+            y .~ Normal.(h, 1)
+        end),
+        ("a definition a plate reads per index", :x, quote
             a ~ Normal(0, 1)
             dx = double!(x)
             @plate for i in eachindex(y)
                 m = dx[i] * a
                 y[i] ~ Normal(m, 1)
             end
-        end)
+        end))
     values = data()
     # From the names of the data, and from their values.
-    @test_throws ContractValidationError lower_rkppl(source, NAMES;
-        conditioned = (:y,), mod = @__MODULE__)
-    @test_throws ContractValidationError lower_rkppl(source, values;
-        conditioned = (:y,), mod = @__MODULE__)
+    for given in (NAMES, values)
+        text = message(() -> lower_rkppl(source, given; conditioned = (:y,), mod = @__MODULE__))
+        @test occursin("writes into `$name`", text)
+    end
     @test values == data()
 end
 
-@testset "the message names the definition, the array and the remedy" begin
+@testset "a model call names the statement and the remedy" begin
     model = @rkppl begin
         a ~ Normal(0, 1)
         dx = double!(x)
         y .~ Normal.(a .+ dx, 1)
     end
     values = data()
-    err = try
-        model(; values.x) | (; values.y)
-    catch e
-        e
-    end
-    @test err isa ContractValidationError
-    text = sprint(showerror, err)
-    @test occursin("[dx]", text) && occursin("writes into `x`", text)
+    text = message(() -> bind_data(model(; values.x) | (; values.y)))
+    @test occursin("`dx = double!(x)` writes into `x`", text)
     @test occursin("f!(copy(x))", text)
     @test values == data()
 end
 
-@testset "a definition of a parameter follows the same rule" begin
-    source = quote
-        b[1:3] .~ Normal.(0, 1)
-        m = double!(b)
-        y .~ Normal.(m, 1)
-    end
-    @test_throws ContractValidationError lower_rkppl(source, NAMES;
-        conditioned = (:y,), mod = @__MODULE__)
+@testset "a function bound at run time" begin
+    source = around([:(dx = helper!(x))], :(a .+ dx))
+    model = RKPPLModel(source; mod = @__MODULE__, bindings = (; helper! = v -> double!(v)))
+    values = data()
+    @test occursin("writes into `x`", message(() -> bind_data(model(; values.x) | (; values.y))))
+    @test values == data()
 end
 
-@testset "a definition may write into an array it makes: $label" for (label, definition, want) in (
+@testset "a generated quantity leaves a supplied draw unchanged" begin
+    writes = @rkppl begin
+        z[1:3] .~ Normal.(0, 1)
+        w = double!(z)
+    end
+    @test occursin("writes into `z`", message(() -> prepare_generated(writes(), (:z, :w))))
+    copies = @rkppl begin
+        z[1:3] .~ Normal.(0, 1)
+        w = double!(copy(z))
+    end
+    z = [1.0, 2.0, 3.0]
+    drawn = call(prepare_generated(copies(), (:z, :w)), (; z), Xoshiro(1))
+    @test drawn.w == [2.0, 4.0, 6.0]
+    @test z == [1.0, 2.0, 3.0]
+end
+
+@testset "a statement may write into an array it makes: $label" for (label, definition, want) in (
         ("a copy", :(dx = double!(copy(x))), x -> 2x),
         ("a computed array", :(dx = double!(x .+ 1)), x -> 2(x .+ 1)),
-        ("a local of a block", :(dx = begin
-            c = copy(x)
-            double!(c)
-        end), x -> 2x),
+        ("copies in an anonymous function", :(dx = map(i -> sum(double!(copy(x))), 1:3)),
+            x -> fill(2sum(x), 3)),
         ("one of Julia's functions", :(dx = sort!(copy(x))), sort))
     plan = lower_rkppl(around([definition], :(a .+ dx)), NAMES;
         conditioned = (:y,), mod = @__MODULE__)
