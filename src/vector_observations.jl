@@ -45,7 +45,13 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
         constructor = head === :MvNormal ? :_ppl_mvnormal_observation :
             :_ppl_mvnormal_cholesky_observation
         # This constructor is a shared argument to the outer density, so it
-        # runs before the observation plate, including an empty plate.
+        # runs before the observation plate, including an empty plate. The
+        # matrix is factored by a call of its own, which reads no mean.
+        if length(args) == 2 && !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), args)
+            factored = head === :MvNormal ? :_ppl_factored_covariance :
+                :_ppl_factored_cholesky
+            args = Any[args[1], Expr(:call, GlobalRef(@__MODULE__, factored), args[2])]
+        end
         constructed = Expr(:call, GlobalRef(@__MODULE__, constructor), args...)
         return Expr(:call, law, GlobalRef(@__MODULE__, :_ppl_preconstructed_logdensity), constructed)
     end
@@ -125,14 +131,37 @@ function _is_mv_ref_expr(x)
 end
 
 @inline _ppl_preconstructed_logdensity(value, law) = sampling_logdensity(law, value)
-function _ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::AbstractMatrix{<:Real})
-    prep = _prepare_mvnormal_factor(S, length(mu))
-    return LogDensity(_ppl_mvnormal_cholesky_logdensity, mu, prep)
+
+# The matrix of one shared law beside its factor. Factoring reads the matrix
+# alone, so partial evaluation does it once per binding for a data matrix. A
+# value that is no matrix is returned as it is, for the constructor to refuse.
+struct _FactoredMvNormalMatrix{S<:AbstractMatrix,P<:_PreparedMvNormalFactor}
+    matrix::S
+    factor::P
 end
-function _ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::AbstractMatrix{<:Real})
-    prep = _prepare_mvnormal_cholesky_factor(F, length(mu))
-    return LogDensity(_ppl_mvnormal_cholesky_logdensity, mu, prep)
+_factored_mvnormal_matrix(S, cholesky::Val) = _FactoredMvNormalMatrix(S,
+    _try_prepare_mvnormal_factor(S, size(S, 1), cholesky))
+_ppl_factored_covariance(S::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(S, Val(false))
+_ppl_factored_covariance(S) = S
+_ppl_factored_cholesky(F::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(F, Val(true))
+_ppl_factored_cholesky(F) = F
+
+@inline function _factored_mvnormal_observation(mu, S::_FactoredMvNormalMatrix, cholesky::Val)
+    k = length(mu)
+    S.factor.ready && size(S.factor.G, 1) == k ||
+        _throw_unprepared_mvnormal(S.matrix, k, cholesky)
+    return LogDensity(_ppl_mvnormal_cholesky_logdensity, mu, S.factor)
 end
+_ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::_FactoredMvNormalMatrix) =
+    _factored_mvnormal_observation(mu, S, Val(false))
+_ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::_FactoredMvNormalMatrix) =
+    _factored_mvnormal_observation(mu, F, Val(true))
+# A constructor call whose arguments are not two plain ones (a splat) passes the
+# matrix itself.
+_ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::AbstractMatrix{<:Real}) =
+    _ppl_mvnormal_observation(mu, _ppl_factored_covariance(S))
+_ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::AbstractMatrix{<:Real}) =
+    _ppl_mvnormal_cholesky_observation(mu, _ppl_factored_cholesky(F))
 _ppl_mvnormal_observation(mu, S) = throw(ArgumentError(
     "MvNormal needs a numeric mean vector and covariance matrix"))
 _ppl_mvnormal_cholesky_observation(mu, F) = throw(ArgumentError(
@@ -180,29 +209,66 @@ end
     throw(ArgumentError("$family observes one vector per cell from a mean " *
         "vector and a $matrix (bind the response as one vector per index)"))
 
-# Validate and factor a shared covariance / Cholesky factor once outside an
-# observation plate. Receives only pure-integer `(axes, width)` tuples from
-# observations and means (and optional `(axes, has_any)` from presence masks)
-# so no `RowSlices` or array pointers enter covariance preparation alongside
-# active parameters. When the broadcast domain is empty (or every lane is
-# absent), skip validation and return an empty concrete `_PreparedMvNormalFactor`,
-# matching Julia's dotted constructor semantics (`MvNormal.(eachrow(M), Ref(S))`
-# constructs zero laws on zero rows).
-function _prepare_mvnormal_shared_impl(obs_sw::Tuple, mu_sw::Tuple, S::AbstractMatrix{<:Real},
-        pres_info, cholesky::Val)
-    _mv_active((first(obs_sw), first(mu_sw)), pres_info) ||
-        return _empty_prepared_mvnormal_factor(eltype(S))
-    return _prepare_mvnormal_checked(last(obs_sw), last(mu_sw), S, cholesky)
-end
+# A covariance or Cholesky factor every cell shares is prepared outside the
+# observation plate in two steps, so that a data matrix is factored once per
+# binding (snag `data-factor-inve-fecbbcfa`):
+#
+# - `_ppl_factor_*` factors the matrix. It reads the observations, the matrix
+#   and the presence mask. Partial evaluation runs it once per binding where
+#   those are data, whatever the mean reads.
+# - `_ppl_prepare_*` checks the mean's shape against them and raises the error
+#   of a matrix that has no factor. It runs in every evaluation whose mean is
+#   computed from parameters, and only passes the factor on.
+#
+# Both receive pure-integer `(axes, width)` tuples of the observations and means
+# (and optional `(axes, has_any)` of a presence mask), so no `RowSlices` or array
+# pointer enters them alongside active parameters. When the broadcast domain is
+# empty (or every lane is absent), the matrix is not checked and the prepared
+# factor is not `ready`, matching Julia's dotted constructor semantics
+# (`MvNormal.(eachrow(M), Ref(S))` constructs zero laws on zero rows).
 
 # Whether the broadcast over `lanes`' axes, and the presence mask's, has a cell.
 _mv_active(lanes, pres_info) = _mv_has_active_cell(
     Base.Broadcast.broadcast_shape(lanes..., (pres_info === nothing ? () : (pres_info[1],))...),
     pres_info)
 
-# The factor of the one matrix every cell reads, for observations and means of
-# the given widths.
-function _prepare_mvnormal_checked(obs_width, mu_width, S, ::Val{cholesky}) where {cholesky}
+# The axes and the one matrix of a covariance argument that every cell shares:
+# a matrix or a `Ref` of one, or an array holding one. An array of any other
+# length has a matrix per cell, which the cell factors.
+@inline _shared_mvnormal_axes(S::AbstractMatrix{<:Real}) = ()
+@inline _shared_mvnormal_axes(S::Base.RefValue) = ()
+@inline _shared_mvnormal_axes(S::AbstractArray{<:AbstractMatrix}) = axes(S)
+@inline _shared_mvnormal_matrix(S::AbstractMatrix{<:Real}) = S
+@inline _shared_mvnormal_matrix(S::Base.RefValue) = S[]
+@inline _shared_mvnormal_matrix(S::AbstractArray{<:AbstractMatrix}) = first(S)
+@inline _mvnormal_matrix_shared(S) = true
+@inline _mvnormal_matrix_shared(S::AbstractArray{<:AbstractMatrix}) = length(S) == 1
+@inline _mvnormal_matrix_eltype(S::AbstractMatrix{<:Real}) = eltype(S)
+@inline _mvnormal_matrix_eltype(S) = eltype(eltype(S))
+
+const _MvNormalMatrixLane = Union{Base.RefValue{<:AbstractMatrix{<:Real}},
+    AbstractArray{<:AbstractMatrix{<:Real}}}
+
+function _factor_mvnormal_shared(obs_sw::Tuple, S, pres_info, cholesky::Val)
+    _mvnormal_matrix_shared(S) &&
+        _mv_active((first(obs_sw), _shared_mvnormal_axes(S)), pres_info) ||
+        return _empty_prepared_mvnormal_factor(_mvnormal_matrix_eltype(S))
+    return _try_prepare_mvnormal_factor(_shared_mvnormal_matrix(S), last(obs_sw), cholesky)
+end
+
+@inline function _prepare_mvnormal_shared(obs_sw::Tuple, mu_sw::Tuple, S,
+        factor::_PreparedMvNormalFactor, pres_info, cholesky::Val)
+    _mv_active((first(obs_sw), first(mu_sw), _shared_mvnormal_axes(S)), pres_info) &&
+        _mvnormal_matrix_shared(S) ||
+        return _PreparedMvNormalFactor(factor.G, factor.logdet, false)
+    _check_mvnormal_shared(last(obs_sw), last(mu_sw), _shared_mvnormal_matrix(S), factor, cholesky)
+    return factor
+end
+
+# The one matrix every cell reads, for observations and means of the given
+# widths: the widths, its size, and whether it has a factor, in this order.
+@inline function _check_mvnormal_shared(obs_width, mu_width, S, factor,
+        ::Val{cholesky}) where {cholesky}
     family = cholesky ? "MvNormalCholesky" : "MvNormal"
     matrix = cholesky ? "factor" : "covariance"
     (obs_width < 0 || mu_width < 0) &&
@@ -212,47 +278,52 @@ function _prepare_mvnormal_checked(obs_width, mu_width, S, ::Val{cholesky}) wher
         "length $obs_width, but its mean has length $mu_width"))
     size(S) == (obs_width, obs_width) || throw(DimensionMismatch("$family observes a vector of " *
         "length $obs_width, but its $matrix has size $(size(S))"))
-    return cholesky ?
-        _prepare_mvnormal_cholesky_factor(S, obs_width) :
-        _prepare_mvnormal_factor(S, obs_width)
+    factor.ready || _throw_unprepared_mvnormal(S, obs_width, Val(cholesky))
+    return nothing
 end
 
-_ppl_prepare_mvnormal_shared(obs_sw::Tuple, mu_sw::Tuple, S::AbstractMatrix{<:Real},
+# `Ref(S)`: the program reads the matrix itself. A value that is no numeric
+# matrix has no factor and stays as it is, for the cell's density to refuse.
+_ppl_factor_mvnormal_shared(obs_sw::Tuple, S::AbstractMatrix{<:Real}, pres_info = nothing) =
+    _factor_mvnormal_shared(obs_sw, S, pres_info, Val(false))
+_ppl_factor_mvnormal_shared(obs_sw::Tuple, S, pres_info = nothing) = nothing
+_ppl_factor_mvnormal_cholesky_shared(obs_sw::Tuple, F::AbstractMatrix{<:Real},
         pres_info = nothing) =
-    _prepare_mvnormal_shared_impl(obs_sw, mu_sw, S, pres_info, Val(false))
-_ppl_prepare_mvnormal_shared(obs_sw::Tuple, mu_sw::Tuple, S, pres_info = nothing) = S
+    _factor_mvnormal_shared(obs_sw, F, pres_info, Val(true))
+_ppl_factor_mvnormal_cholesky_shared(obs_sw::Tuple, F, pres_info = nothing) = nothing
 
-_ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple, F::AbstractMatrix{<:Real},
+@inline _ppl_prepare_mvnormal_shared(obs_sw::Tuple, mu_sw::Tuple, S::AbstractMatrix{<:Real},
+        factor, pres_info = nothing) =
+    _prepare_mvnormal_shared(obs_sw, mu_sw, S, factor, pres_info, Val(false))
+_ppl_prepare_mvnormal_shared(obs_sw::Tuple, mu_sw::Tuple, S, factor, pres_info = nothing) = S
+@inline _ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple,
+        F::AbstractMatrix{<:Real}, factor, pres_info = nothing) =
+    _prepare_mvnormal_shared(obs_sw, mu_sw, F, factor, pres_info, Val(true))
+_ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple, F, factor,
+        pres_info = nothing) = F
+
+# A covariance argument that broadcasts: the program reads the whole argument.
+_ppl_factor_mvnormal_broadcast_cov(obs_sw::Tuple, cov::_MvNormalMatrixLane,
         pres_info = nothing) =
-    _prepare_mvnormal_shared_impl(obs_sw, mu_sw, F, pres_info, Val(true))
-_ppl_prepare_mvnormal_cholesky_shared(obs_sw::Tuple, mu_sw::Tuple, F, pres_info = nothing) = F
-
-_prepare_mvnormal_broadcast_cov_impl(obs_sw::Tuple, mu_sw::Tuple,
-        cov::Base.RefValue{<:AbstractMatrix{<:Real}}, pres_info, cholesky::Val) =
-    _prepare_mvnormal_shared_impl(obs_sw, mu_sw, cov[], pres_info, cholesky)
-
-function _prepare_mvnormal_broadcast_cov_impl(obs_sw::Tuple, mu_sw::Tuple,
-        cov::AbstractArray{<:AbstractMatrix{<:Real}}, pres_info, cholesky::Val)
-    _mv_active((first(obs_sw), first(mu_sw), axes(cov)), pres_info) && length(cov) == 1 ||
-        return _empty_prepared_mvnormal_factor(eltype(eltype(cov)))
-    return _prepare_mvnormal_checked(last(obs_sw), last(mu_sw), first(cov), cholesky)
-end
-
-_ppl_prepare_mvnormal_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple,
-        cov::Union{Base.RefValue{<:AbstractMatrix{<:Real}},
-                   AbstractArray{<:AbstractMatrix{<:Real}}},
+    _factor_mvnormal_shared(obs_sw, cov, pres_info, Val(false))
+_ppl_factor_mvnormal_broadcast_cov(obs_sw::Tuple, cov, pres_info = nothing) =
+    _empty_prepared_mvnormal_factor(Float64)
+_ppl_factor_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, cov::_MvNormalMatrixLane,
         pres_info = nothing) =
-    _prepare_mvnormal_broadcast_cov_impl(obs_sw, mu_sw, cov, pres_info, Val(false))
-_ppl_prepare_mvnormal_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple, cov, pres_info = nothing) =
+    _factor_mvnormal_shared(obs_sw, cov, pres_info, Val(true))
+_ppl_factor_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, cov, pres_info = nothing) =
     _empty_prepared_mvnormal_factor(Float64)
 
-_ppl_prepare_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple,
-        cov::Union{Base.RefValue{<:AbstractMatrix{<:Real}},
-                   AbstractArray{<:AbstractMatrix{<:Real}}},
-        pres_info = nothing) =
-    _prepare_mvnormal_broadcast_cov_impl(obs_sw, mu_sw, cov, pres_info, Val(true))
-_ppl_prepare_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple, cov, pres_info = nothing) =
-    _empty_prepared_mvnormal_factor(Float64)
+@inline _ppl_prepare_mvnormal_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple,
+        cov::_MvNormalMatrixLane, factor, pres_info = nothing) =
+    _prepare_mvnormal_shared(obs_sw, mu_sw, cov, factor, pres_info, Val(false))
+_ppl_prepare_mvnormal_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple, cov, factor,
+        pres_info = nothing) = factor
+@inline _ppl_prepare_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple,
+        cov::_MvNormalMatrixLane, factor, pres_info = nothing) =
+    _prepare_mvnormal_shared(obs_sw, mu_sw, cov, factor, pres_info, Val(true))
+_ppl_prepare_mvnormal_cholesky_broadcast_cov(obs_sw::Tuple, mu_sw::Tuple, cov, factor,
+        pres_info = nothing) = factor
 
 # This is the constructor broadcast itself. A vector of numeric probabilities
 # therefore calls Categorical on numbers; it cannot silently become one law.

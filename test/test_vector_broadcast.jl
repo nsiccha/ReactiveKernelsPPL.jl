@@ -286,13 +286,14 @@ end
     # Exact count of matrix reads proves one factorization for shared Ref(S),
     # count-1 [S], and 0-D fill(S), and per-row factorization for Ss. For 2x2,
     # one factorization reads 7 entries: the checks read each entry once (4),
-    # the Cholesky factor its lower triangle (3).
+    # the Cholesky factor its lower triangle (3). A shared matrix of data is
+    # factored when the query is prepared, and no evaluation reads it.
     C = _CountedCovMatrix(S1, Ref(0))
     for (rhs, inputs, expected_reads) in (
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(C))), (; x, mu2, C), 7),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=[C]), 7),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C)), 7),
-            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C, n)), 7n))
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(C))), (; x, mu2, C), (7, 0)),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=[C]), (7, 0)),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C)), (7, 0)),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C, n)), (0, 7n)))
         model = Core.eval(@__MODULE__, :(@rkppl begin
             a ~ Normal(0, 1)
             mu1 = a .+ x
@@ -300,23 +301,26 @@ end
         end))
         plan = Base.invokelatest(|, Base.invokelatest(model; inputs...), (; y1, y2))
         built = build_kernel(plan)
+        C.reads[] = 0
         q = prepare_query(built, plan, :likelihood)
+        prepared_reads = C.reads[]
         C.reads[] = 0
         got = Base.invokelatest(q, [0.3])
-        @test C.reads[] == expected_reads
+        @test (prepared_reads, C.reads[]) == expected_reads
         @test got ≈ sum(D.logpdf(D.MvNormal([0.3 + x[i], mu2[i]], S1), [y1[i], y2[i]])
             for i in 1:n)
     end
 
     # Cholesky factor validation runs once for Ref(L) and count-1 [L], per row for Ls.
-    # For 2x2: _cholesky_factor_logdet reads each of the 4 entries once;
-    # _lower_triangular_inverse reads 4 entries (8 total once), while
-    # row-varying _lower_solve_vector_quad reads 3 entries per row (7n total).
+    # For 2x2: `_is_cholesky_factor` reads each of the 4 entries once, the log
+    # determinant the 2 diagonal entries and _lower_triangular_inverse 4 entries
+    # (10 total, when the query is prepared), while row-varying
+    # _lower_solve_vector_quad reads 3 entries per row after its checks (7n total).
     CL = _CountedCovMatrix(L1, Ref(0))
     for (rhs, inputs, expected_reads) in (
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(CL))), (; x, mu2, CL), 8),
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=[CL]), 8),
-            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=fill(CL, n)), 7n))
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(CL))), (; x, mu2, CL), (10, 0)),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=[CL]), (10, 0)),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=fill(CL, n)), (0, 7n)))
         model = Core.eval(@__MODULE__, :(@rkppl begin
             a ~ Normal(0, 1)
             mu1 = a .+ x
@@ -324,10 +328,12 @@ end
         end))
         plan = Base.invokelatest(|, Base.invokelatest(model; inputs...), (; y1, y2))
         built = build_kernel(plan)
+        CL.reads[] = 0
         q = prepare_query(built, plan, :likelihood)
+        prepared_reads = CL.reads[]
         CL.reads[] = 0
         got = Base.invokelatest(q, [0.3])
-        @test CL.reads[] == expected_reads
+        @test (prepared_reads, CL.reads[]) == expected_reads
         @test got ≈ sum(D.logpdf(D.MvNormal([0.3 + x[i], mu2[i]], S1), [y1[i], y2[i]])
             for i in 1:n)
     end
@@ -353,12 +359,13 @@ end
     end, (; M=M3, Ls=[L1, badL, L3]), (; Y=Y3))
 
     # Non-PD shared covariance refused once, as a numerical failure (decision
-    # 1xy7nz7), on non-empty rows, and skipped on empty rows.
+    # 1xy7nz7), on non-empty rows, and skipped on empty rows. Preparation tries
+    # to factor it and the evaluation that refuses it reads it again (7 + 7).
     badC = _CountedCovMatrix(badS, Ref(0))
     @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badC))
     end, (; M=M3, badC), (; Y=Y3))
-    @test badC.reads[] <= 7
+    @test badC.reads[] <= 14
     @test_throws ReactiveKernels.FactorizationFailure vector_broadcast_value(quote
         eachrow(Y) .~ MvNormal.(eachrow(M), Cs)
     end, (; M=M3, Cs=[badS]), (; Y=Y3))

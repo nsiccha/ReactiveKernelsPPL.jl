@@ -332,9 +332,10 @@ function _lower_solve_vector_quad(x::AbstractVector, mu::AbstractVector,
 end
 
 # Pre-factored and pre-inverted shared lower Cholesky factor (`G = F⁻¹` and
-# `logdet = Σ log F[i, i]`), built once per evaluation outside the row loop
-# so every row pays only `O(K²)` work and zero heap allocations. `ready == false`
-# marks an empty domain or row-varying covariance lane (no shared factor).
+# `logdet = Σ log F[i, i]`), built outside the row loop so every row pays only
+# `O(K²)` work and zero heap allocations. `ready == false` marks an empty
+# domain, a row-varying covariance lane (no shared factor) or a matrix that has
+# no factor (`_try_prepare_mvnormal_factor`).
 struct _PreparedMvNormalFactor{M<:AbstractMatrix,T<:Real}
     G::M
     logdet::T
@@ -360,6 +361,58 @@ end
 function _empty_prepared_mvnormal_factor(::Type{E}) where {E}
     T = _mv_acc_type(E)
     return _PreparedMvNormalFactor(zeros(T, 0, 0), zero(T), false)
+end
+
+# The factor of the shared matrix `S` of laws of length `k`, or one that is not
+# `ready` where `_prepare_mvnormal_factor` or `_prepare_mvnormal_cholesky_factor`
+# throws. It reads no mean, so partial evaluation computes the factor of a data
+# matrix once per binding, and it does not throw, so that a mean of the wrong
+# length is still reported before a matrix that has no factor and a sampler
+# still rejects the point. The caller that reads the mean raises the error
+# (`_throw_unprepared_mvnormal`).
+function _try_prepare_mvnormal_factor(S, k::Int, ::Val{false})
+    _is_covariance(S, k) || return _empty_prepared_mvnormal_factor(eltype(S))
+    F = zeros(eltype(S), k, k)
+    factored = LinearAlgebra.issuccess(ReactiveKernels._copy_cholesky!(F, S))
+    factored && all(i -> F[i, i] > 0, 1:k) ||
+        return _empty_prepared_mvnormal_factor(eltype(S))
+    T = _mv_acc_type(eltype(F))
+    logdet = convert(T, _factor_diagonal_logdet(F, k))
+    return _PreparedMvNormalFactor(_lower_triangular_inverse(F), logdet, true)
+end
+function _try_prepare_mvnormal_factor(F, k::Int, ::Val{true})
+    _is_cholesky_factor(F, k) || return _empty_prepared_mvnormal_factor(eltype(F))
+    T = _mv_acc_type(eltype(F))
+    logdet = convert(T, _factor_diagonal_logdet(F, k))
+    return _PreparedMvNormalFactor(_lower_triangular_inverse(F), logdet, true)
+end
+
+# What `_check_covariance` and `_cholesky_factor_logdet` check, as an answer.
+function _is_covariance(Sigma, k::Int)
+    size(Sigma) == (k, k) || return false
+    for i in 1:k
+        isfinite(Sigma[i, i]) || return false
+        for j in 1:(i - 1)
+            lower, upper = Sigma[i, j], Sigma[j, i]
+            isfinite(lower) && isfinite(upper) && abs(lower - upper) <= 1e-8 || return false
+        end
+    end
+    return true
+end
+function _is_cholesky_factor(F, k::Int)
+    size(F) == (k, k) || return false
+    for i in 1:k, j in 1:k
+        f = F[i, j]
+        isfinite(f) && (j == i ? f > 0 : j < i || iszero(f)) || return false
+    end
+    return true
+end
+
+# The error of a shared matrix that is not `ready`.
+@noinline function _throw_unprepared_mvnormal(S, k::Int, ::Val{cholesky}) where {cholesky}
+    cholesky ? _prepare_mvnormal_cholesky_factor(S, k) : _prepare_mvnormal_factor(S, k)
+    error("internal: the shared ", cholesky ? "Cholesky factor" : "covariance",
+        " of a multivariate normal observation is valid but was not prepared")
 end
 
 @inline _slice_arg_shared(a) = true
