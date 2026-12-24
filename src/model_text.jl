@@ -158,7 +158,7 @@ end
 _is_open_range(x) = false
 function _is_open_range(x::Expr)
     infix = x.head in (:comparison, :&&, :||) ||
-        x.head === :call && x.args[1] isa Symbol && Base.isbinaryoperator(x.args[1])
+        x.head === :call && x.args[1] isa Symbol && Base.operator_precedence(x.args[1]) > 0
     return Meta.isexpr(x, :call) && x.args[1] === :(:) ||
         infix && any(_is_open_range, x.args)
 end

@@ -273,14 +273,24 @@ end
     response = @rkppl begin
         mu ~ Normal(0, 1)
         s ~ Exponential(1)
-        y .~ Gumbel.(mu, s)
+        y .~ Chi.(s)
         z .~ Normal.(mu, s)
     end
-    plan = response() | (; y = [0.3, -0.2, 0.9], z = [0.1, 0.4])
+    plan = response() | (; y = [0.3, 0.2, 0.9], z = [0.1, 0.4])
     out = flatppl_model(build_kernel(plan), plan)
     @test count(startswith("o_"), out.meta.observations) == 1
     @test length(out.meta.observations) == 2
     @test occursin(r"o_\w+_y = logweighted\(", out.code)
+    # The density of a Gumbel response declares a local's type in a branch, which
+    # ReactiveKernels does not translate yet (snag
+    # `ReactiveKernels:flatppl-typed-lo-22d7fb5a`).
+    gumbel = @rkppl begin
+        mu ~ Normal(0, 1)
+        y .~ Gumbel.(mu, 1.0)
+    end
+    plan = gumbel() | (; y = [0.3, -0.2, 0.9])
+    built = build_kernel(plan)
+    @test_broken occursin("logweighted(", flatppl_model(built, plan).code)
 end
 
 # Positive latent vectors whose laws read per-element data. With the FlatPPL

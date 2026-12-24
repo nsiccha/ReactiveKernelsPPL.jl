@@ -589,17 +589,24 @@ simplex_mean(K, n = 8) = SIMPLEX_MEAN(; alpha = ones(K), d = collect(1.0:K), x =
 # The same mean of a latent with a geometry of its own (`ParameterGeometry`),
 # which packs one coordinate fewer than it has elements.
 module OwnGeometry
-using ReactiveKernelsPPL
+using ReactiveKernels, ReactiveKernelsPPL
 struct Shares{N}
     n::N
 end
-shares(u) = (e = exp.(vcat(u, zero(eltype(u)))); e ./ sum(e))
-ReactiveKernelsPPL.sampling_logdensity(d::Shares, w) = sum(log, w)
+@kernel shares(u, shape, n) = begin
+    e = exp.(vcat(u, 0.0))
+    return e ./ sum(e)
+end
+@kernel ratios(w, shape, n) = begin
+    return log.(w[1:(end - 1)] ./ w[end])
+end
+@kernel jacobian(u, shape, n) = begin
+    return sum(u) - (length(u) + 1) * log(1.0 + sum(exp.(u)))
+end
+ReactiveKernelsPPL.sampling_logdensity(d::Shares, w) = sum(log.(w))
 ReactiveKernelsPPL.sampling_geometry(::Type{Shares}, args, shape) =
     ParameterGeometry(shape, :($(args[1]) - 1); support = :simplex,
-        constrain = (u, shape, n) -> shares(u),
-        unconstrain = (w, shape, n) -> log.(w[1:(end - 1)] ./ w[end]),
-        logjac = (u, shape, n) -> sum(log, shares(u)))
+        constrain = shares, unconstrain = ratios, logjac = jacobian)
 const MODEL = @rkppl begin
     sigma ~ HalfNormal(1)
     w[1:4] ~ Shares(4)

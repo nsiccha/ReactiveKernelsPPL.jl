@@ -26,8 +26,9 @@ are recorded in the git history only.
   `ReactiveKernelsFlatPPL.translate_input`. The older name `ReactiveKernels._flatppl_input`
   still works with this version.
 - `flatppl_model` writes a model with a law that FlatPPL does not have, such as a `Chi` prior
-  or a `Gumbel` response: the site takes its own density term. It stopped with
-  "no FlatPPL law for this distribution kernel".
+  or response: the site takes its own density term. It stopped with "no FlatPPL law for this
+  distribution kernel". A `Gumbel` response is still refused, with the statement that
+  ReactiveKernels does not translate yet.
 - `entry_data`, `entry_kernel` and `partition_kernels` need no back end. What the data entry
   prepares follows from the model's Julia code (`ReactiveKernels.data_split`), where it
   followed from the C++ translation, so its list of prepared values can differ from the one
