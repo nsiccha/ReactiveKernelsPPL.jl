@@ -4090,6 +4090,7 @@ end
 _may_write(ex) = false
 _may_write(ex::Symbol) = !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
 _may_write(ex::_SourceRef) = _may_write(ex.name)
+_may_write(ex::QuoteNode) = _may_write(ex.value)
 function _may_write(ex::Expr)
     writes = ex.head === :(=) ? Meta.isexpr(ex.args[1], (:ref, :.)) :
         endswith(String(ex.head), '=')
