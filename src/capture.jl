@@ -178,13 +178,12 @@ end
 
 # Interpolate child kernels and endpoint owners so RK can splice their graphs.
 # An ordinary callable is a port, so changing its captures can reuse the source.
-function _capture_reads(x; draw = false, inputs = nothing)
+# `inputs` collects the value of each port. With `splice = false`, a child
+# kernel is a port too.
+function _capture_reads(x; draw = false, inputs = nothing, splice = inputs === nothing)
     if x isa _CapturedRef
-        if inputs !== nothing
-            inputs[x.name] = x.value
-        elseif !draw && _splice_capture(x.value)
-            return x.value
-        end
+        splice && !draw && _splice_capture(x.value) && return x.value
+        inputs === nothing || (inputs[x.name] = x.value)
         return x.name
     end
     x isa Expr && x.head !== :quote || return x
@@ -193,7 +192,7 @@ function _capture_reads(x; draw = false, inputs = nothing)
         # The draw dependency walk counts the operands of a computed
         # callee, but a bare function name denotes a module global.
         head = Expr(:call, GlobalRef(Base, :identity), first(x.args).name)
-        return Expr(x.head, head, (_capture_reads(a; draw, inputs) for a in x.args[2:end])...)
+        return Expr(x.head, head, (_capture_reads(a; draw, inputs, splice) for a in x.args[2:end])...)
     end
-    return _map_expr_args(a -> _capture_reads(a; draw, inputs), x)
+    return _map_expr_args(a -> _capture_reads(a; draw, inputs, splice), x)
 end

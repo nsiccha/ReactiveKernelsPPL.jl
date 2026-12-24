@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.143
+
+- A model that takes functions or child kernels through
+  `RKPPLModel(…; bindings)` and omits a response observed in cells
+  (`y[i] .~ Normal.(loc, spread(loc, s))`) now binds that response with one
+  array per index, as the same model does with those names in its module. The
+  binding could not see through a callee supplied in `bindings`, so it took
+  one value per index, and predictive draws were refused with "the binding
+  could not prove the cells' rank" unless `response_cell_ranks` declared it.
+- Such a binding no longer hashes the whole graph of each child kernel for
+  every recipe that calls it. In a test model with two child kernels,
+  `bind_data` took 170 ms and now takes 15 ms, as with the names in the module.
+- A nested `@plate` over data alone may call a function or kernel from
+  `bindings`. It failed with "objects of type `_CapturedRef` are not callable".
+  Over no cells, a data-only plate that calls one keeps its element type
+  (`Vector{Float64}`, not `Vector{Any}`).
+
 ## 0.2.142
 
 - A location that adds a number the model computes (`s = exp(b)`) to a value
