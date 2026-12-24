@@ -17,6 +17,10 @@ env:
   # GitHub hands out many CPU models, and Julia rejects compiled packages built
   # for another one. This target loads on every x86 runner.
   JULIA_CPU_TARGET: 'haswell,-rdrnd'
+  # Pkg fetches every branch of ReactiveKernels.jl, 1.1 GB with its published
+  # documentation. Its own git library took 6 minutes for that in every job;
+  # command-line git took 102 s instead of 331 s on gordito.
+  JULIA_PKG_USE_CLI_GIT: 'true'
 jobs:
   # Compiles the test environment once and saves it; the shards restore it.
   # `ci-test.yml` uses the same cache name, so that its runs start from the
