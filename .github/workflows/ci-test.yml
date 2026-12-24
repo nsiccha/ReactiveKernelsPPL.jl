@@ -10,12 +10,17 @@ on:
 permissions:
   contents: read
   actions: write       # let julia-actions/cache evict its own caches
+env:
+  JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+  JULIA_PKG_USE_CLI_GIT: 'true'        # a faster fetch, see `test.yml`
 jobs:
+  # Each group restores the packages `master` compiled (the cache name is the one
+  # in `test.yml`) and compiles what the commit changed. One build job for all
+  # groups, as in `test.yml`, would save about 15 minutes in each, but the groups
+  # would wait for a runner twice: 93 to 108 more minutes on 24 December 2026.
   test:
     name: ${{ matrix.group }}
     runs-on: ubuntu-latest
-    # Resolving the environment and starting the tests can take 80 minutes on a
-    # cold cache (see `test.yml`).
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -40,6 +45,7 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v3
         with:
+          cache-name: julia-cache;tests
           include-matrix: false
       - name: Install the Boost headers
         run: |
@@ -58,8 +64,10 @@ jobs:
           python -c "from jax.experimental import checkify; checkify.Error.has_error"
           python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
           echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
       - name: Resolve the test environment
-        run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test the group
         env:
           RKPPL_TEST_FILES: ${{ matrix.files }}

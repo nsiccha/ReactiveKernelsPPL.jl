@@ -13,20 +13,47 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   # Branch runs finish; only PR runs give way to a newer push.
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+env:
+  # GitHub hands out many CPU models, and Julia rejects compiled packages built
+  # for another one. This target loads on every x86 runner.
+  JULIA_CPU_TARGET: 'haswell,-rdrnd'
+  # Pkg fetches every branch of ReactiveKernels.jl, 1.1 GB with its published
+  # documentation. Its own git library took 6 minutes for that in every job;
+  # command-line git took 102 s instead of 331 s on gordito.
+  JULIA_PKG_USE_CLI_GIT: 'true'
 jobs:
+  # Compiles the test environment once and saves it; the shards restore it.
+  # `ci-test.yml` uses the same cache name, so that its runs start from the
+  # packages `master` compiled.
+  build:
+    name: build the test environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-cache;tests
+          include-matrix: false
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
+      - name: Compile the test environment
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
   test:
     name: test (${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: build
     runs-on: ubuntu-latest
     # One job cannot finish the suite inside GitHub's 360-minute job limit,
     # so the shards split the files into N groups of about equal measured
     # minutes (test/sharding.jl, test/shard_minutes.toml); N is the matrix
     # length. The 443 files measure about 3,600 minutes on gordito. This
     # repository's first hosted run, 48506622438, ran them at about two thirds
-    # of those minutes (median of 298 files), so about 2,600 minutes in all,
-    # and on a cold cache each shard also spent 30 to 45 minutes resolving the
-    # test environment and 17 to 35 minutes starting the tests before its
-    # first file. A shard needs about 150 to 300 minutes at N = 16, so the
-    # timeout is GitHub's maximum: 180 cancelled 15 of that run's 16 shards.
+    # of those minutes (median of 298 files), so about 2,600 minutes in all.
+    # A shard needs about 150 to 300 minutes at N = 16, so the timeout is
+    # GitHub's maximum: 180 cancelled 15 of that run's 16 shards.
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -41,7 +68,8 @@ jobs:
           version: '1'
       - uses: julia-actions/cache@v3
         with:
-          # The shards share one environment; one cache entry serves them all.
+          # The entry the build job of this run saved.
+          cache-name: julia-cache;tests
           include-matrix: false
       # The C++ tests compile samplers that include Boost.Math and skip them
       # when the compiler finds no Boost headers.
@@ -52,7 +80,7 @@ jobs:
       # Also clones the Enzyme commit test/enzyme.toml names, downloads the
       # native libEnzyme build it declares and checks it before precompiling.
       - name: Resolve the test environment
-        run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test shard
         env:
           RKPPL_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
