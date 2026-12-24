@@ -61,8 +61,6 @@ Define helpers first. See [runtime definitions](ppl-api.md) for `Base.invokelate
 Bind inputs with `model(; inputs...)` and observations with `| (; y)`.
 Sites reaching no observation are [generated quantities](generated-quantities.md).
 Pinning a variable by keyword removes its declaration and density.
-A statement may write only into an array it makes itself: write
-`dx = double!(copy(x))`, not `dx = double!(x)`, which is refused.
 Supported responses share one program across `missing` patterns.
 
 ```@example ppl
@@ -179,8 +177,8 @@ JavaScript. [`WORKFLOW_WANTS`](@ref) lists the fields and coverage.
 
 ## Inspection
 
-`model_text` returns a captured model or submodel as its author wrote it, with
-the docstrings. Displaying a model prints the same text.
+Displaying a model prints its program as written, with docstrings; `model_text`
+returns the text.
 
 ```@example ppl
 print(ReactiveKernelsPPL.model_text(outcomes))
@@ -261,7 +259,7 @@ values_of = prepare_query(built_named, named, (:y_loc, :y_sd, :x_mean))
 values_of(u)
 ```
 
-A `missing` entry of `y` is a step that only predicts: the filter carries the state through it without an update or likelihood term. The draws condition on the present entries alone, and one program serves every pattern of missing entries:
+At a `missing` entry of `y` the filter predicts, without an update or likelihood term. The draws condition on the present entries alone, and one program serves every pattern of missing entries:
 
 ```@example marginal
 y_gaps = Union{Missing,Float64}[0.3, missing, -0.1, 0.0, missing, 0.2]
@@ -299,7 +297,7 @@ v = zeros(built_censored.layout.total)
 (; coordinates = coordinate_names(built_censored.layout), pointwise = censored_pointwise(v))
 ```
 
-Rows may also observe the state at their steps, `x[step]` with `step` bound integer data, so a step has several rows or none (several sensors, irregular sampling). The filter then runs over the steps and their rows in order, and the scan's length is supplied:
+Rows may also observe the state at their steps, `x[step]` with `step` bound integer data, so a step has several rows or none (several sensors, irregular sampling). The filter runs over the steps and their rows in order; supply the scan's length:
 
 ```@example marginal
 sensors = @rkppl begin

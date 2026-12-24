@@ -22,20 +22,10 @@ _native_partition(k) = (; unit = prepare(k.unit_log_density), shared = prepare(k
 
 # The library a generated source compiles to; `static` adds static Enzyme.
 function _partition_library(dir, name, source, headers, static)
+    static && return Libdl.dlopen(cpp_library(source; dir, name = string(name), flags = headers))
     file, library = joinpath(dir, "$name.cpp"), joinpath(dir, "$name." * Libdl.dlext)
     write(file, source)
-    if static === nothing
-        run(`c++ -std=c++17 -O1 -fPIC -shared -fno-exceptions $headers $file -o $library`)
-    else
-        (; plugin, clang, opt) = static
-        primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $headers -S -emit-llvm $file -o $primal`)
-        log = joinpath(dir, "enzyme.log")
-        success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-            stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-        run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-        run(`$clang -shared -fPIC $optimized -o $library`)
-    end
+    run(`c++ -std=c++17 -O1 -fPIC -shared -fno-exceptions $headers $file -o $library`)
     Libdl.dlopen(library)
 end
 
@@ -52,17 +42,14 @@ function _test_partition_cpp(k, native, cases, unknown)
         @test_skip "C++ parity needs a C++17 compiler and Boost.Math's headers (RK_CPP_BOOST_INCLUDE)"
         return
     end
-    tools = (; plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""),
-        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")),
-        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21")))
-    static = isempty(tools.plugin) || tools.clang === nothing || tools.opt === nothing ? nothing : tools
+    static = !any(isnothing, cpp_library_tools())
     types = (; unconstrained = Vector{Float64}, data = typeof(k.data))
     source(spec, name, types; options...) = cpp_source(spec; name, types, runtime = :portable, options...)
     mktempdir() do dir
         unit = _partition_library(dir, :unit, source(k.unit_log_density, :unit, (; types..., label = Int);
-            (static === nothing ? (;) : (; gradient = :unconstrained))...), headers, static)
-        shared = _partition_library(dir, :shared, source(k.global_log_density, :shared, types), headers, nothing)
-        values = _partition_library(dir, :values, source(k.values, :values, types), headers, nothing)
+            (static ? (; gradient = :unconstrained) : (;))...), headers, static)
+        shared = _partition_library(dir, :shared, source(k.global_log_density, :shared, types), headers, false)
+        values = _partition_library(dir, :values, source(k.values, :values, types), headers, false)
         try
             for (; data, labels, points) in cases, u in points
                 expected = Tuple(native.values(u, data))
@@ -80,7 +67,7 @@ function _test_partition_cpp(k, native, cases, unknown)
                         inputs = _c_input((; unconstrained = u, label, data))
                         @test _c_entry(Libdl.dlsym(unit, :unit), inputs, out) == 0
                         @test out[] ≈ native.unit(u, label, data) rtol = 1e-13 atol = 1e-13
-                        static === nothing && continue
+                        static || continue
                         slope = fill(NaN, length(u))
                         @test _c_gradient(Libdl.dlsym(unit, :unit_gradient), inputs, out, slope) == 0
                         value, gradient = native.gradient(u, label, data)
@@ -95,7 +82,7 @@ function _test_partition_cpp(k, native, cases, unknown)
             foreach(Libdl.dlclose, (unit, shared, values))
         end
     end
-    static === nothing &&
+    static ||
         @test_skip "the gradient in C++ needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
 end
 

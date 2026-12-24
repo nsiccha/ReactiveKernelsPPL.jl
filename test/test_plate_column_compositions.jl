@@ -116,10 +116,11 @@ _pcc_structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
 # At 3 and 7 cells: the likelihood against its oracle at two points, and the
 # native Enzyme Reverse gradient of the sampler's density against central
 # differences. The retained plate does not multiply with the cell count.
-function _pcc_check(model, oracle)
+# `observed` names the program's responses: it refuses a name it never mentions.
+function _pcc_check(model, oracle; observed = (:y, :resid))
     structures = map((3, 7)) do n
         data, obs = _pcc_data(n)
-        bound = model(; data...) | obs
+        bound = model(; data...) | obs[observed]
         built = build_kernel(bound)
         likelihood = prepare_query(built, bound, :likelihood)
         dim = built.layout.total
@@ -147,6 +148,6 @@ end
     @testset "as a location" _pcc_check(_PCC_LOCATION, _pcc_location)
     @testset "uncomposed control" _pcc_check(_PCC_PLAIN,
         (nt, data, obs) -> _pcc_location(nt, data, obs; composed = false))
-    @testset "as a scale" _pcc_check(_PCC_SCALE, _pcc_scale)
+    @testset "as a scale" _pcc_check(_PCC_SCALE, _pcc_scale; observed = (:y, :v))
     @testset "as a composition operand" _pcc_check(_PCC_OPERAND, _pcc_operand)
 end

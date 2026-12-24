@@ -502,13 +502,11 @@ _cq_doubled(x) = (_CQ_DATA_CALLS[] += 1; 2x)
     values = Base.invokelatest(pointwise, u).y
     @test _CQ_DATA_CALLS[] == 0
     @test values ≈ [logpdf(Normal(u[1] + 2x[i], 1.3), data.y[i]) for i in 1:n]
-    # Nor should an evaluation of one cell, which calls it once each time (snag
-    # `ReactiveKernels:plate-cell-repea-40b612d5`).
+    # Nor does an evaluation of one cell repeat it (ReactiveKernels 0.2.313).
     q = prepare_cell_query(built, bound, :y)
     _CQ_DATA_CALLS[] = 0
     cells = [Base.invokelatest(q, u, i) for i in (3, 5)]
-    @test_broken _CQ_DATA_CALLS[] == 0
-    @test _CQ_DATA_CALLS[] <= 2
+    @test _CQ_DATA_CALLS[] == 0
     @test cells ≈ values[[3, 5]]
 end
 

@@ -11,11 +11,12 @@ using TOML
 # ReactiveKernels.jl's packages/setup_ppl_native.jl, which developed the
 # monorepo's packages by path.
 #
-# Enzyme and EnzymeCore come from one checkout of the commit test/enzyme.toml
-# names, cloned into the environment and developed by path. Before anything
-# loads Enzyme, that checkout's deps/dogfood-libenzyme/install.jl provisions
-# the native libEnzyme build the commit declares and canaries.jl checks it
-# (supported: official Julia 1.10 and 1.13 on x86_64 Linux).
+# Enzyme and EnzymeCore are added by url at the commit test/enzyme.toml names,
+# so environments with the same commit share the compiled packages in the depot.
+# Julia 1.10 would otherwise install a registered EnzymeCore. Before anything
+# loads Enzyme, deps/dogfood-libenzyme/install.jl of the installed package
+# provisions the native libEnzyme build the commit declares and canaries.jl
+# checks it (supported: official Julia 1.10 and 1.13 on x86_64 Linux).
 length(ARGS) == 1 || error("usage: julia test/environment.jl <environment>")
 project = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
 deps, compat, sources = project["deps"], project["compat"], project["sources"]
@@ -31,13 +32,8 @@ env = abspath(only(ARGS))
 mkpath(env)
 
 enzyme = TOML.parsefile(joinpath(@__DIR__, "enzyme.toml"))
-checkout = joinpath(env, "Enzyme.jl")
-isdir(checkout) ||
-    run(`git clone --quiet --filter=blob:none --no-checkout $(enzyme["url"]) $checkout`)
-run(`git -C $checkout fetch --quiet origin`)
-run(`git -C $checkout checkout --quiet --detach $(enzyme["rev"])`)
-sources["Enzyme"] = Dict("path" => checkout)
-sources["EnzymeCore"] = Dict("path" => joinpath(checkout, "lib", "EnzymeCore"))
+sources["Enzyme"] = Dict("url" => enzyme["url"], "rev" => enzyme["rev"])
+sources["EnzymeCore"] = merge(sources["Enzyme"], Dict("subdir" => "lib/EnzymeCore"))
 
 function write_project(env, deps, compat, sources)
     open(joinpath(env, "Project.toml"), "w") do io
@@ -68,7 +64,8 @@ Pkg.instantiate(; allow_autoprecomp = false)
 # Fresh processes: the installer writes Enzyme_jll's preferences, which must be
 # in place before Enzyme is first loaded or precompiled.
 julia = `$(Base.julia_cmd()) --startup-file=no`
-libenzyme = joinpath(checkout, "deps", "dogfood-libenzyme")
+found = readchomp(`$julia --project=$env -e 'print(Base.find_package("Enzyme"))'`)
+libenzyme = joinpath(dirname(dirname(found)), "deps", "dogfood-libenzyme")
 run(`$julia $(joinpath(libenzyme, "install.jl")) $env`)
 run(`$julia --project=$env $(joinpath(libenzyme, "canaries.jl"))`)
 # Refuse an older dogfood pin or mismatched native library before precompiling
@@ -76,14 +73,16 @@ run(`$julia --project=$env $(joinpath(libenzyme, "canaries.jl"))`)
 run(`$julia --project=$env -e '
     using Enzyme
     isdefined(Enzyme, :require_dogfood_repairs) ||
-        error("ReactiveKernelsPPL test environment needs Enzyme dogfood 54de9069 or later (repairs inline_memory_phi, augmented_call_operand_types, ignored_call_primals, forwarded_argument_roots)")
+        error("ReactiveKernelsPPL test environment needs Enzyme dogfood b7a80241 or later")
     Enzyme.require_dogfood_repairs(
         :frozen_constant_arguments,
         :shared_callee_roots_arguments,
         :inline_memory_phi,
         :augmented_call_operand_types,
         :ignored_call_primals,
-        :forwarded_argument_roots;
+        :forwarded_argument_roots,
+        :noinline_replaced_calls,
+        :constant_merged_addresses;
         requester = "ReactiveKernelsPPL test environment")
 '`)
 run(`$julia --project=$env -e 'using Pkg; Pkg.precompile()'`)

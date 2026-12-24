@@ -1081,10 +1081,22 @@ function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
     ReactiveKernelsJAX.call(ctx, _cholesky_factor_logdet, [F, k])
     ReactiveKernelsJAX.Operand("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
 end
+# The module factors the matrix where it checks it, in the constructor above.
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+        f::Union{typeof(_ppl_factored_covariance),typeof(_ppl_factored_cholesky)},
+        args::Vector{ReactiveKernelsJAX.Operand})
+    ctx.host === nothing || ReactiveKernelsJAX.refuse(
+        "`", nameof(f), "` in host code", ReactiveKernelsJAX.location(ctx))
+    only(args)
+end
 function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::Union{typeof(_ppl_broadcast_shape_and_width),
                  typeof(_ppl_shared_shape_and_width),
                  typeof(_ppl_broadcast_present_info),
+                 typeof(_ppl_factor_mvnormal_shared),
+                 typeof(_ppl_factor_mvnormal_cholesky_shared),
+                 typeof(_ppl_factor_mvnormal_broadcast_cov),
+                 typeof(_ppl_factor_mvnormal_cholesky_broadcast_cov),
                  typeof(_ppl_prepare_mvnormal_broadcast_cov),
                  typeof(_ppl_prepare_mvnormal_cholesky_broadcast_cov)},
         args::Vector{ReactiveKernelsJAX.Operand})

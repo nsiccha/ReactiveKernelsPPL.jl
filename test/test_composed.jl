@@ -1003,9 +1003,10 @@ const _CMP_DS_RESPONSES = (; v = [0.6, 1.2, 0.8, 0.4, 1.9, 0.7],
 
 # `lower_rkppl` takes column names alone, so the number `dose` binds through
 # the model, as a caller binds it.
-function _cmp_ds_check(prog, q::NamedTuple, want)
+# `responses` are those the program observes: it refuses a name it never mentions.
+function _cmp_ds_check(prog, q::NamedTuple, want; responses = _CMP_DS_RESPONSES)
     bound = condition(RKPPLModel(prog, @__MODULE__)();
-        _CMP_DS_COVARIATES..., _CMP_DS_RESPONSES...)
+        _CMP_DS_COVARIATES..., responses...)
     built = build_kernel(bound)
     lay = built.layout
     u = unconstrain(lay, q)
@@ -1067,7 +1068,7 @@ end
         reader = :(begin v .~ LogNormal.(eta, s) end)
         for (spelling, location) in pairs(spellings)
             @testset "$label, $spelling" begin
-                _cmp_ds_check(program(head, location), q, of_y)
+                _cmp_ds_check(program(head, location), q, of_y; responses = (; y))
                 _cmp_ds_check(program(head, reader, location), q, of_both)
                 _cmp_ds_check(program(head, location, reader), q, of_both)
             end

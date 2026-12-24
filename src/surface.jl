@@ -392,6 +392,9 @@ for a declared array and an observed one, and at each level of a wrapper
 (`truncated.(Normal(m, s), lo, hi)` broadcasts `truncated` over one
 `Normal`). A law over a whole vector keeps its vector (`y .~ Categorical(w)`).
 
+A statement writes only into arrays it makes itself: `dx = double!(x)` is refused,
+and `dx = double!(copy(x))` writes into a copy (see [`bind_data`](@ref)).
+
 Design-matrix vocabulary (standard-Julia value semantics throughout):
 bind the matrix once (`X = hcat(ones(length(x1)), x1, x2)` — the intercept `ones(length(x))` plus
 bare data/derived columns), use it only as a predictor matmul
