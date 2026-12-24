@@ -26,18 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: flatppl
-            files: test_sources.jl,test_changelog.jl,test_flatppl.jl,test_construction_invalidation.jl,test_absent_observations.jl,test_rebinding_rows.jl
-          - group: generator
-            files: test_generator.jl
-          - group: sampler
-            files: test_ppl_nonallocating_sampler.jl
-          - group: jax
-            files: test_jax_source.jl
-          - group: jax-structure
-            files: test_chart.jl,test_jax_structure.jl,test_trial_parameter_rejection.jl
-          - group: jax-factors
-            files: test_vector_density_factors.jl,test_categorical_logit_slices.jl
+          - group: capture
+            files: test_sources.jl,test_changelog.jl,test_runtime_capture.jl,test_cpp_capture.jl,test_native_generator_capture.jl,test_program_check_world_age.jl
+          - group: constructors
+            files: test_fresh_constructors.jl,test_alternative_producers.jl,test_generated_construction.jl,test_enzyme_cached_construction.jl,test_construction_invalidation.jl
+          - group: caches
+            files: test_lowering_cache.jl,test_structural_cache.jl,test_rebinding_preparation.jl,test_frozen_definitions.jl
+          - group: generation
+            files: test_generation.jl,test_jax_capture.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

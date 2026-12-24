@@ -79,6 +79,10 @@ function child_plan(xs, design)
     bind_data(lower(design; frozen=fit), design)
 end
 
+# A helper the package builds once. Its type holds its argument names, its
+# default's flag and a hash of its source.
+const SCALED = compile_helper(:(scaled(v; by=half) = by * v); mod=@__MODULE__, bindings=(; half=0.5))
+
 # Neither the data-only call nor the parameter calls need a global name. The
 # plate's cell calls its child inside an expression.
 function captured_plan(data)
@@ -88,10 +92,10 @@ function captured_plan(data)
         a ~ Normal(0, 1)
         offset = shift(a)
         @plate for i in eachindex(x)
-            mu[i] = 0.5 * (offset + shift(a)) + (x[i] - avg)
+            mu[i] = scaled(offset + shift(a)) + (x[i] - avg)
         end
         y .~ Normal.(mu, 1)
-    end; mod=@__MODULE__, bindings=(; fitted_mean=DEFINITIONS.fitmean, shift))
+    end; mod=@__MODULE__, bindings=(; fitted_mean=DEFINITIONS.fitmean, scaled=SCALED, shift))
     bind_data(lower_rkppl(model, data; conditioned=(:y,)), data)
 end
 

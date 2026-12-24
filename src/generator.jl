@@ -41,6 +41,12 @@ For a child in a lazy branch, a child from `bindings` that has several results
 and is called inside a plate or an expression, and other nested calls, each build
 expands the current program and supplies its operands to reusable assembly
 instructions.
+A function or other value supplied through `bindings` is an input of the program,
+and its type is part of the program. Builds share the instructions when these
+types are equal, as for functions that `ReactiveKernels.compile_helper` builds
+from the same source over other numbers. A type from an unnamed module, such as
+that of a helper evaluated into a fresh `Module`, is supplied on each build
+instead, which expands the program again.
 A library kernel that the program inlines, such as the normalizer of a
 truncated prior, is reused while its binding and graph revision are unchanged.
 Quoted arrays and callables
@@ -582,8 +588,16 @@ function _stage_named_type(T)
     T isa DataType || return false
     wrapper = T.name.wrapper
     _lowering_binding(wrapper) === nothing && return false
-    all(p -> p isa Symbol || p isa Int || (p isa Type && _stage_literal(p)), T.parameters)
+    all(_stage_parameter, T.parameters)
 end
+
+# The type of a function from `ReactiveKernels.compile_helper` holds argument
+# names, flags, a hash of the source and the modules the function reads. Such
+# plain parameters are compared with the rest of the type on every hit.
+_stage_parameter(p) = _stage_literal(p)
+_stage_parameter(p::Symbol) = true
+_stage_parameter(p::Module) = _lowering_named_module(p)
+_stage_parameter(p::Union{Tuple,NamedTuple}) = all(_stage_parameter, p)
 
 _stage_module(m) = _build_module(m) || m === LogExpFunctions
 
