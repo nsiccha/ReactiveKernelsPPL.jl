@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.143"
+version = "0.2.144"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -60,8 +60,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0704d3769f0368b981230b1edcd8d03467971c5", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "70c2430b918c3c85254104d1e6effd787c3efc42"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "70c2430b918c3c85254104d1e6effd787c3efc42", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -158,7 +158,9 @@ Preferences = "1.4"
 # 0.2.253 translates a prior plate over a tuple of coefficients and the terms of
 # the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
-ReactiveKernels = "0.2.257"
+# From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
+# structs) and a package's own form of a value (`_flatppl_input`).
+ReactiveKernels = "0.2.277"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
 # link's coordinate (`ports`) from 0.1.43, beside ReactiveKernels 0.2.215;

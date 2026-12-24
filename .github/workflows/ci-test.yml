@@ -1,0 +1,66 @@
+# Tests a commit before it lands, on GitHub's free runners. The KB pushes the
+# commit to a temporary `ci/` branch (`kb-ci-test`) and deletes the branch
+# afterwards. Each group names the test files the commit can affect, about 40
+# minutes in all; edit the groups in the commit you test. A name that is not in
+# `test/runtests.jl` fails its job. `test.yml` runs the whole suite on `master`.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+jobs:
+  test:
+    name: ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    # Resolving the environment and starting the tests can take 80 minutes on a
+    # cold cache (see `test.yml`).
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: flatppl
+            files: test_sources.jl,test_changelog.jl,test_flatppl.jl,test_construction_invalidation.jl,test_absent_observations.jl,test_rebinding_rows.jl
+          - group: generator
+            files: test_generator.jl
+          - group: sampler
+            files: test_ppl_nonallocating_sampler.jl
+          - group: jax
+            files: test_jax_source.jl
+          - group: jax-structure
+            files: test_chart.jl,test_jax_structure.jl,test_trial_parameter_rejection.jl
+          - group: jax-factors
+            files: test_vector_density_factors.jl,test_categorical_logit_slices.jl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - name: Install the Boost headers
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends libboost-dev
+      # Without Python and JAX the tests of generated JAX modules are skipped.
+      # A module with runtime checks refuses a released JAX: it needs the
+      # repaired `checkify` of this commit (branch `jax-v0.12.1-fleet-repairs`).
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install JAX
+        run: |
+          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" \
+            "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Resolve the test environment
+        run: julia --startup-file=no test/environment.jl "$RUNNER_TEMP/rkppl"
+      - name: Test the group
+        env:
+          RKPPL_TEST_FILES: ${{ matrix.files }}
+        run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
