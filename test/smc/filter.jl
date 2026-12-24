@@ -529,6 +529,57 @@ count_filter_step(x)=(filter_work[]+=1; x+1.0)
     @test filter_step(single,(;y=0.0)).predictive_logscore≈logpdf(Normal(),0.0)
 end
 
+# A step holds the current value of a stream alone, so another time of it is
+# no value of the program: `x[t] - x[1]` was zero at every step.
+@testset "a stream is read at the current time only" begin
+    elapsed=@rkppl begin
+        @scan begin
+            h[1]=0.0
+            for t in 2:T
+                h[t]=0.5h[t-1]+x[t]-x[1]
+            end
+        end
+        y .~ Normal.(h,1.0)
+    end
+    lagged=@rkppl begin
+        @scan begin
+            h[1]=0.0
+            for t in 2:T
+                h[t]=0.5h[t-1]+x[t-1]
+            end
+        end
+        y .~ Normal.(h,1.0)
+    end
+    for (id,model) in (("elapsed",elapsed),("lagged",lagged))
+        @test_throws r"another time of the stream x" prepare_filter(model;model_id=id,inputs=(:x,))
+    end
+    # The first seed's own time is 1.
+    seeded=@rkppl begin
+        @scan begin
+            h[1]=2x[1]
+            for t in 2:T
+                h[t]=0.5h[t-1]+x[t]
+            end
+        end
+        y .~ Normal.(h,1.0)
+    end
+    s=initialize_filter(prepare_filter(seeded;model_id="seeded",inputs=(:x,));rng=Xoshiro(2),particles=2)
+    x,y,h=[0.4,-0.3,0.8],[0.1,0.2,0.3],0.0
+    for t in 1:3
+        h = t==1 ? 2x[1] : 0.5h+x[t]
+        s=filter_step(s,(;y=y[t]);inputs=(;x=x[t]))
+        @test s.predictive_logscore ≈ logpdf(Normal(h,1.0),y[t])
+    end
+    # Outside a scan a step may hold a whole event, whose entries are its own.
+    first_entry=@rkppl begin
+        y .~ Normal.(x .- x[1],1.0)
+    end
+    target=prepare_filter(first_entry;model_id="first-entry",inputs=(:x,))
+    s=initialize_filter(target;rng=Xoshiro(2),particles=2)
+    @test filter_step(s,(;y);inputs=(;x)).predictive_logscore ≈ sum(logpdf.(Normal.(x .- x[1],1.0),y))
+    @test_throws r"one entry of a stream" filter_step(s,(;y=0.1);inputs=(;x=0.4))
+end
+
 # A two-lag window shifts in place each step: every particle's window then
 # holds the exact previous and current values of a deterministic AR(2).
 @testset "Two-lag window shifts in place" begin

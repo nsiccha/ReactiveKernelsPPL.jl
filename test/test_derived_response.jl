@@ -409,6 +409,24 @@ end
         _drc_oracle(0.3, 0.7, [sum(_DRC_FLAT)]) rtol = 1e-12
 end
 
+@testset "derived response: every function lowering admits, with Julia's values" begin
+    z, n = [-0.4, 0.3, 1.2], [1, 2, 4]
+    logit_inverse(x) = 1 / (1 + exp(-x))
+    for (definition, value) in (
+            :(logistic.(z)) => logit_inverse.(z),
+            :(logaddexp.(z, 0.5)) => log.(exp.(z) .+ exp(0.5)),
+            :(logistic(0.3) .+ z) => logit_inverse(0.3) .+ z,
+            # Julia's literal power of an integer: `inv(2)`, not an error.
+            :(n .^ -1) => [1.0, 0.5, 0.25])
+        plan = lower_rkppl(quote
+                a ~ Normal(0, 1)
+                y = $definition
+                y .~ Normal.(a, 1)
+            end, (; z, n); conditioned = (:y,))
+        @test bind_data(plan, (; z, n)).columns[:y] ≈ value
+    end
+end
+
 @testset "derived response from a module call: bind contract" begin
     plan = lower_rkppl(_DRC_CALL, (:raw,); mod = _DRCells, conditioned = (:y,))
     # refused: caller data shadows a value the model derives (single assignment, P3).

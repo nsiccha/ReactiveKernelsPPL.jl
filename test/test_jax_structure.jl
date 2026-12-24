@@ -564,7 +564,34 @@ const ROW_SUM = @rkppl begin
 end
 row_sum(n = 12) = ROW_SUM(; J = 4, K = 2) | (; y = sin.(1:n))
 
+# A matrix read that a parameter scales, then data and a minus sign.
+const SCALED_MATRIX = @rkppl begin
+    a ~ Normal(0, 1)
+    tau ~ HalfNormal(1)
+    sigma ~ HalfNormal(1)
+    b[axes(X, 2)] .~ Normal.(0, 1)
+    mu = a .- c .* (tau .* (X * b))
+    y .~ Normal.(mu, sigma)
+end
+scaled_matrix(n = 8) = SCALED_MATRIX(; c = 2.0, X = hcat(ones(n), cos.(1:n))) | (; y = sin.(1:n))
+
+# A simplex holds one element more than it packs; two elements pack one
+# coordinate and are no number.
+const SIMPLEX_MEAN = @rkppl begin
+    sigma ~ HalfNormal(1)
+    w ~ Dirichlet(alpha)
+    mu = x .* mean(w .* d)
+    y .~ Normal.(mu, sigma)
+end
+simplex_mean(K, n = 8) = SIMPLEX_MEAN(; alpha = ones(K), d = collect(1.0:K), x = cos.(1:n)) |
+    (; y = sin.(1:n))
+
 const MATRIX_CASES = (
+    scaled_matrix = (scaled_matrix, Dict(("y", "location", "a") => ["shared"],
+                                         ("y", "location", "tau") => ["shared"],
+                                         ("y", "location", "b") => ["matrix"])),
+    simplex_mean = (() -> simplex_mean(3), Dict(("y", "location", "w") => ["shared"])),
+    simplex_pair = (() -> simplex_mean(2), Dict(("y", "location", "w") => ["shared"])),
     columns = (columns, Dict(("y", "location", "b") => ["index data", "index data"])),
     columns_wide = (columns_wide,
         Dict(("y", "location", "b") => ["index data", "index data"])),
@@ -588,13 +615,16 @@ const ALL_CASES = merge(CASES, COMPUTED_CASES, MATRIX_CASES)
 
 term_kind(t) = t["form"] == "index" ? "index " * t["weight"] : t["form"]
 
+# The elements of a parameter's value: a simplex has one more than it packs.
+elements(p) = p["stop"] - p["start"] + (p["transform"] == "simplex")
+
 # Each table of the read-out has the shape its form states (`docs/src/jax-structure.md`,
 # "`observation_reads(prepared)`: data tables"): returns what does not.
 function misshapen_tables(reads, parameters, n)
     bad = String[]
     for (array, terms) in reads, (k, t) in enumerate(terms)
         p = parameters[array]
-        P = p["stop"] - p["start"]
+        P = elements(p)
         at = "$array term $k ($(t["form"])): "
         shape(x) = size(from_py(x))
         if t["form"] == "index"
@@ -627,6 +657,12 @@ function predicted_reads(reads, parameters, n, D, described = Dict())
         p = parameters[array]
         cols = (p["start"] + 1):p["stop"]
         identity = p["transform"] == "identity"
+        # Every coordinate of a simplex moves its elements together.
+        if p["transform"] == "simplex"
+            P[:, cols] .= true
+            exact = false
+            continue
+        end
         for (k, t) in enumerate(terms)
             if t["form"] == "index"
                 index = Int.(from_py(t["index"]))
@@ -723,6 +759,20 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
         term = only(statements["y"]["roles"]["location"]["arrays"]["h.z"])
         @test term["weight"] == "none"
         @test Set(term["weight_reads"]) == Set(["h.tau", "h.rho"])
+    end
+    if name === :scaled_matrix
+        # `X` alone is not the coefficient of `b`: `tau` scales it.
+        term = only(statements["y"]["roles"]["location"]["arrays"]["b"])
+        @test term["weight"] == "none"
+        @test term["weight_reads"] == ["tau"]
+    elseif name in (:simplex_mean, :simplex_pair)
+        # The tables rebuild the location from the simplex itself.
+        term = only(r.reads["y"]["location"]["w"])
+        for (k, q) in enumerate(qs)
+            w = constrain(layout, q).w
+            location = from_py(r.results[k]["values"]["statements"]["y"]["location"])
+            @test from_py(term["rows"]) .* sum(from_py(term["columns"]) .* w) ≈ location
+        end
     end
     # The forms of the read terms.
     for ((stmt, role, array), kinds) in expected

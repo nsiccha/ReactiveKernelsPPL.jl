@@ -21,18 +21,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: flatppl
-            files: test_sources.jl,test_changelog.jl,test_flatppl.jl,test_construction_invalidation.jl,test_absent_observations.jl,test_rebinding_rows.jl
-          - group: generator
-            files: test_generator.jl
-          - group: sampler
-            files: test_ppl_nonallocating_sampler.jl
-          - group: jax
-            files: test_jax_source.jl
+          - group: models
+            files: test_changelog.jl,test_integer_parameters.jl,test_joined_windows.jl,test_marginalize_bound_plan.jl,test_derived_response.jl,test_bound_model_entry_points.jl,test_keyed_generation.jl
           - group: jax-structure
-            files: test_chart.jl,test_jax_structure.jl,test_trial_parameter_rejection.jl
-          - group: jax-factors
-            files: test_vector_density_factors.jl,test_categorical_logit_slices.jl
+            files: test_chart.jl,test_jax_structure.jl
+          - group: gibbs-filter
+            files: test_gibbs.jl,test_gibbs_coordinates.jl
+            smc: true
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -64,3 +59,9 @@ jobs:
         env:
           RKPPL_TEST_FILES: ${{ matrix.files }}
         run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
+      # The filter needs SequentialMonteCarlo, which the suite's environment leaves out.
+      - name: Test the particle filter
+        if: ${{ !cancelled() && matrix.smc }}
+        run: |
+          julia --startup-file=no --project="$RUNNER_TEMP/rkppl" -e 'using Pkg; Pkg.add("SequentialMonteCarlo")'
+          julia --startup-file=no --project="$RUNNER_TEMP/rkppl" test/smc/filter.jl

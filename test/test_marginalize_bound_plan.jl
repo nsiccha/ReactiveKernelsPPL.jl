@@ -7,8 +7,8 @@ module MarginalizeBoundPlanTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme
 using DifferentiationInterface: AutoEnzyme
 using Random: Xoshiro
-using LogExpFunctions: logistic
-using ReactiveKernelsPPL: from_wren, to_wren
+using LogExpFunctions: logistic, logsumexp
+using ReactiveKernelsPPL: from_wren, to_wren, TranslationError
 using WrenCore: WrenCore, @wren
 using WrenDists: WrenDists
 const WD = WrenDists
@@ -122,6 +122,47 @@ end
     translated = from_wren(to_wren(WEIGHTED(; K = 3, w = POINT.w) | (; y = Y)))
     same_marginal(marginalize(translated, :z),
         marginalize(WEIGHTED(; K = 3, w = POINT.w), :z) | (; y = Y), (; mu = POINT.mu))
+end
+
+@testset "to_wren refuses a plan that integrates an array out, as it refuses the model" begin
+    binding = WEIGHTED(; K = 3, w = POINT.w)
+    walk = @rkppl begin
+        s ~ HalfNormal(1)
+        T = length(y)
+        @scan begin
+            x[1] ~ Normal(0, 1)
+            for t in 2:T
+                x[t] ~ Normal(x[t - 1], s)
+            end
+        end
+        y .~ Normal.(x, 0.5)
+    end
+    for refused in (marginalize(binding, :z), marginalize(binding | (; y = Y), :z),
+            marginalize(binding, :z) | (; y = Y), marginalize(walk, :x) | (; y = Y))
+        @test_throws TranslationError to_wren(refused)
+    end
+    # The same programs without `marginalize` translate.
+    @test to_wren(binding | (; y = Y)) !== nothing
+    @test to_wren(walk() | (; y = Y)) !== nothing
+end
+
+# One statement that binds two names, both of which read the integer.
+two_moments(k, s) = (k + s, exp(s) + k / 10)
+
+@testset "names bound by one statement follow the integer they read" begin
+    model = @rkppl begin
+        k ~ Binomial(n, 0.4)
+        s ~ Normal(0, 1)
+        (m, sd) = two_moments(k, s)
+        y .~ Normal.(m, sd)
+    end
+    y, s = [1.2, 2.1], 0.3
+    plan = marginalize(model(; n = 3), :k) | (; y)
+    built = build_kernel(plan)
+    states = [logpdf(Binomial(3, 0.4), k) + sum(logpdf.(Normal(two_moments(k, s)...), y))
+        for k in 0:3]
+    @test prepare_query(built, plan, :likelihood)([s]) ≈ logsumexp(states)
+    @test prepare_query(built, plan, :prior)([s]) ≈ logpdf(Normal(0, 1), s)
 end
 
 @testset "what a bound plan cannot marginalize is refused by name" begin

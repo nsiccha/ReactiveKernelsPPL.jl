@@ -192,3 +192,24 @@ end
         :cpp_source], checked)
     @test isempty(lacking)
 end
+
+# A value conditioned under a name the program never mentions would leave its
+# response unobserved; the model and its binding refuse it, as a plan does.
+@testset "a condition that names nothing in the program is refused" begin
+    one = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .+ x, 1)
+    end
+    two = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        z .~ Normal.(a, 2)
+    end
+    x, v = [0.1, 0.2], [0.3, 0.4]
+    @test_throws r"condition `yy` matches no sampling statement" one(; x) | (; yy = v)
+    @test_throws r"condition `yy` matches no sampling statement" one(; x) | (; y = v, yy = v)
+    @test_throws r"condition `zz` matches no sampling statement" two() | (; y = v, zz = v)
+    @test_throws r"condition `yy` matches no sampling statement" (one(; x) | (; y = v)) | (; yy = v)
+    # Data the program reads may be given beside the response.
+    @test isbound(one() | (; y = v, x))
+end
