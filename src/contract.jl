@@ -572,38 +572,11 @@ struct LikelihoodSpec
     joint_outcomes::Union{Nothing,Symbol}
     factor_kind::Union{Nothing,Symbol}
 end
-# Preserve the all-fields constructors predating joint outcome/factor metadata.
-LikelihoodSpec(args::Vararg{Any,34}) = LikelihoodSpec(args..., nothing)
-LikelihoodSpec(args::Vararg{Any,33}) = LikelihoodSpec(args..., nothing, nothing)
-# Preserve the all-fields constructor predating categorical logit slices.
-LikelihoodSpec(args::Vararg{Any,32}) = LikelihoodSpec(args..., nothing)
-# Preserve the all-fields constructor predating graph-backed mixture components.
-LikelihoodSpec(args::Vararg{Any,31}) = LikelihoodSpec(args..., NamedTuple[])
-# Preserve the all-fields constructor predating per-component trials.
-LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
-    label, trials, range, n_levels, thresholds, extra_predictors, count_columns,
-    ordinal_structure, discrimination, threshold_columns, threshold_coefs,
-    extra_responses, factor_scales, factor_corr,
-    mixture_family, mixture_locs, mixture_scales, mixture_weights,
-    nu, zi, mi_jobs, interval, threshold_effects) =
-    LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
-        label, trials, range, n_levels, thresholds, extra_predictors, count_columns,
-        ordinal_structure, discrimination, threshold_columns, threshold_coefs,
-        extra_responses, factor_scales, factor_corr,
-        mixture_family, mixture_locs, mixture_scales, mixture_weights,
-        Union{ColumnRef,Int,TrialsValue}[], nu, zi, mi_jobs, interval, threshold_effects)
-
 LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
     label) =
     LikelihoodSpec(family, link, response, predictor, scale, weights,
         evidence, label, nothing, nothing)
-LikelihoodSpec(family, link, response, predictor, scale, weights, evidence,
-    label, range) =
-    LikelihoodSpec(family, link, response, predictor, scale, weights,
-        evidence, label, nothing, range)
-# Full positional (pre-leveled 10-arg) with optional leveled keywords:
-# existing 10-arg call sites keep working (leveled fields default); new
-# leveled call sites pass keywords.
+# The ten fields every response has, with the others as keywords.
 function LikelihoodSpec(family, link, response, predictor, scale, weights,
         evidence, label, trials, range; n_levels::Union{Nothing,Int} = nothing,
         thresholds::Union{Nothing,ParamName,ThresholdRows} = nothing,
@@ -1144,8 +1117,6 @@ struct SubmodelScope
     # transparent graph.
     source::Any
 end
-SubmodelScope(path, binding, locals, per_cell) =
-    SubmodelScope(path, binding, locals, per_cell, nothing)
 
 function _scope_name_paths(scopes::Vector{SubmodelScope})
     paths = Dict{Symbol,Tuple{Vararg{Symbol}}}()
@@ -1289,7 +1260,7 @@ _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
 
 """
     StructuralPlan(responses, predictors, population_priors, parameters,
-                   assignments, derived, columns, n_obs)
+                   assignments, columns, n_obs; derived, roles, levelmaps, …)
 
 Complete emitter→thin-layer input. `columns` maps RAW-column names to plain
 vectors (derived columns are never bound — they compute in-graph from
@@ -1431,275 +1402,13 @@ function _canonical_response_ranges(responses)
         Expr(:call, :(:), first(r.range), last(r.range)))) : r for r in values]
 end
 
-# Full positional constructor used by existing programmatic plans.
-StructuralPlan(responses, predictors, population_priors, parameters, assignments,
-    derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
-    matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
-    external_observations, cell_broadcasts, named_values, factors, cell_priors, frozen,
-    cell_latents, cell_geometries, data_values, documentation, marginalized_integers,
-    nested_broadcasts, draw_source::Union{Nothing,_DrawSource}) =
-    StructuralPlan(responses, predictors, population_priors,
-        parameters, assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes, conditioned,
-        indexed_observations, external_observations, cell_broadcasts, named_values, factors,
-        cell_priors, frozen, cell_latents, cell_geometries, data_values, documentation,
-        marginalized_integers, nested_broadcasts, draw_source, Pair{Symbol,String}[])
-
-StructuralPlan(responses, predictors, population_priors, parameters, assignments,
-    derived, columns, n_obs, roles, levelmaps, plate_parameters, scans, vector_parameters,
-    matrices, array_parameters, submodel_scopes, conditioned, indexed_observations,
-    external_observations, cell_broadcasts, named_values, factors, cell_priors, frozen,
-    cell_latents, cell_geometries, data_values, documentation, marginalized_integers,
-    nested_broadcasts) = StructuralPlan(responses, predictors, population_priors,
-        parameters, assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes, conditioned,
-        indexed_observations, external_observations, cell_broadcasts, named_values, factors,
-        cell_priors, frozen, cell_latents, cell_geometries, data_values, documentation,
-        marginalized_integers, nested_broadcasts, nothing)
-
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues,
-    cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}},
-    cell_geometries::Dict{Symbol,CellGeometry}, data_values::Union{Nothing,_BindingData},
-    documentation::Vector{RKPPLDocumentation}, marginalized_integers::Vector{Symbol}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
-        cell_geometries, data_values, documentation, marginalized_integers, Set{Symbol}())
-
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues,
-    cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}},
-    cell_geometries::Dict{Symbol,CellGeometry}, data_values::Union{Nothing,_BindingData},
-    documentation::Vector{RKPPLDocumentation}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
-        cell_geometries, data_values, documentation, Symbol[])
-
-# Plans authored before retained docstrings carry no documentation.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues,
-    cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}},
-    cell_geometries::Dict{Symbol,CellGeometry}, data_values::Union{Nothing,_BindingData}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
-        cell_geometries, data_values, RKPPLDocumentation[])
-
-# The former all-fields constructor creates an unbound structural plan.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues,
-    cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}},
-    cell_geometries::Dict{Symbol,CellGeometry}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
-        cell_geometries, nothing)
-
-# Plans authored before joint cell latents carry none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues,
-    cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen, cell_latents,
-        Dict{Symbol,CellGeometry}())
-
-# Plans authored before dotted cell latents over arrays carry none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors, frozen::FrozenValues) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, frozen,
-        Dict{Symbol,Tuple{Symbol,Symbol}}())
-
-# Plans authored before frozen definitions carry none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors, cell_priors) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, cell_priors, FrozenValues())
-
-# Plans authored before cell-local conditional priors carry none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values, factors) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, named_values, factors, Symbol[])
-
-# Full-positional plans built before deterministic factors carry none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters, matrices, array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations,
-    cell_broadcasts, named_values) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps,
-        plate_parameters, scans, vector_parameters, matrices,
-        array_parameters, submodel_scopes, conditioned, indexed_observations,
-        external_observations, cell_broadcasts, named_values,
-        SampledParameter[])
-
-# The former full constructor has no optimized authored names.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices,
-    array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations, cell_broadcasts) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters,
-        matrices,
-        array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        cell_broadcasts, Pair{Symbol,Symbol}[])
-
-# The former full constructor has no dotted-cell observations.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices,
-    array_parameters, submodel_scopes,
-    conditioned, indexed_observations, external_observations) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters,
-        matrices,
-        array_parameters, submodel_scopes,
-        conditioned, indexed_observations, external_observations,
-        Dict{Symbol,Vector{Symbol}}())
-
-# The former full constructor has no external observations.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices,
-    array_parameters, submodel_scopes,
-    conditioned, indexed_observations) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters,
-        matrices,
-        array_parameters, submodel_scopes,
-        conditioned, indexed_observations, SampledParameter[])
-
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices,
-    array_parameters, submodel_scopes,
-    conditioned) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters,
-        matrices,
-        array_parameters, submodel_scopes,
-        conditioned, Set{Symbol}())
-
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices,
-    array_parameters, submodel_scopes) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-        scans, vector_parameters,
-        matrices,
-        array_parameters, submodel_scopes,
-        Set{Symbol}())
-
-# Existing full-positional plans have no lexical submodel metadata.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices, array_parameters) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps,
-        plate_parameters, scans,
-        vector_parameters, matrices,
-        array_parameters, SubmodelScope[])
-
-# Pre-array full-positional constructor: plans built before
-# `array_parameters` existed keep working with none.
-StructuralPlan(responses, predictors, population_priors, parameters,
-    assignments, derived, columns, n_obs, roles, levelmaps, plate_parameters,
-    scans, vector_parameters,
-    matrices) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, columns, n_obs, roles, levelmaps,
-        plate_parameters, scans,
-        vector_parameters, matrices,
-        ArrayParameter[])
-
-# Pre-extension full-positional constructor (9-arg): callers that built a plan
-# before `levelmaps`/`scans`/`vector_parameters`
-# nodes existed keep working with all empty.
-StructuralPlan(
-    responses::Vector{LikelihoodSpec},
-    predictors::Vector{PredictorSpec},
-    population_priors::Vector{PopulationPrior},
-    parameters::Vector{SampledParameter},
-    assignments::Vector{AssignmentSpec},
-    derived::Vector{VectorAssignmentSpec},
-    columns::AbstractDict{Symbol},
-    n_obs::Int,
-    roles::Dict{Symbol,Symbol}) =
-    StructuralPlan(responses, predictors, population_priors, parameters,
-        assignments, derived, _checked_columns(columns), n_obs, roles,
-        LevelMap[], PlateParameter[], ScanSpec[],
-        VectorParameter[],
-        DesignMatrix[])
-
 """Column roles: what a bound column IS (CV travel + program transforms read
 this). Inferred at bind; explicit roles override. Unbound plans carry none."""
 const COLUMN_ROLES =
     (:response, :predictor, :weight, :evidence, :trials, :group, :data)
 
-# Compatibility constructor: 7-arg positional construction (pre-roles,
-# pre-derived, pre-levelmaps) keeps working with empties; the
-# emitter/serializer path is unaffected.
+# A plan from the seven fields every plan has, with the others as keywords:
+# lowering's constructor, and that of a hand-written plan.
 function StructuralPlan(
         responses::Vector{LikelihoodSpec},
         predictors::Vector{PredictorSpec},
@@ -1736,7 +1445,8 @@ function StructuralPlan(
         vector_parameters, matrices,
         array_parameters, submodel_scopes, conditioned, indexed_observations,
         external_observations, cell_broadcasts, named_values, factors, cell_priors,
-        frozen, cell_latents, cell_geometries, nothing, documentation)
+        frozen, cell_latents, cell_geometries, nothing, documentation,
+        Symbol[], Set{Symbol}(), nothing, Pair{Symbol,String}[])
 end
 
 # Every definition of `plan`: its assignments, then its per-observation
@@ -11355,23 +11065,10 @@ end
 
 # Host evaluator for derived-response expressions: bound columns and
 # (transitive) deterministic definitions resolve; sampled, latent,
-# coefficient, and unknown names fail naming the response. Forms mirror
-# the contract walkers (`_collect_vector_refs!` /
-# `_collect_assignment_refs!`), which prove them before bind — anything
-# else fails closed here too.
-const _DERIVED_DOTTED_OPS = Dict{Symbol,Function}(
-    :.+ => +, :.- => -, :.* => *, :./ => /, :.^ => ^, :.% => %,
-    :.== => ==, :.!= => !=, :.< => <, :.> => >, :.<= => <=, :.>= => >=)
-const _DERIVED_MATH_FNS = Dict{Symbol,Function}(
-    :log => log, :log10 => log10, :log1p => log1p, :exp => exp,
-    :expm1 => expm1, :sqrt => sqrt, :abs => abs)
-const _DERIVED_SCALAR_FNS = Dict{Symbol,Function}(
-    :+ => +, :- => -, :* => *, :/ => /, :^ => ^,
-    :log => log, :log10 => log10, :log1p => log1p, :exp => exp,
-    :expm1 => expm1, :sqrt => sqrt, :abs => abs, :tanh => tanh,
-    :sum => sum, :mean => mean, :std => std, :var => var,
-    :minimum => minimum, :maximum => maximum, :length => length)
-
+# coefficient, and unknown names fail naming the response. The contract
+# walkers (`_collect_vector_refs!` / `_collect_assignment_refs!`) prove the
+# forms before bind, and `_eval_value_expr` evaluates them, as it does every
+# other data definition.
 function _eval_derived_name(plan::StructuralPlan, name::Symbol, det_exprs,
         columns, memo::Dict{Symbol,Any}, root::Symbol)
     haskey(memo, name) && return memo[name]
@@ -11379,71 +11076,9 @@ function _eval_derived_name(plan::StructuralPlan, name::Symbol, det_exprs,
     haskey(det_exprs, name) || throw(ContractValidationError(
         "[bind] derived response $root reads $name which is not bound " *
         "data (responses derive from bound columns only)"))
-    memo[name] = _eval_derived_node(
-        det_exprs[name], plan, det_exprs, columns, memo, root)
+    memo[name] = _eval_value_expr(det_exprs[name],
+        n -> _eval_derived_name(plan, n, det_exprs, columns, memo, root), root)
     return memo[name]
-end
-
-function _eval_derived_node(ex, plan::StructuralPlan, det_exprs, columns,
-        memo::Dict{Symbol,Any}, root::Symbol)
-    ex isa Number && return ex
-    ex isa _SourceRef && return _binding_value(ex)
-    ex isa Symbol &&
-        return _eval_derived_name(plan, ex, det_exprs, columns, memo, root)
-    ex isa Expr || throw(ContractValidationError(
-        "[bind] derived response $root: unsupported literal $(repr(ex)) " *
-        "(numeric literals only)"))
-    if _contains_module_call(ex)
-        # Functions as values: a module call (anywhere below) evaluates as
-        # plain Julia over the resolved inputs.
-        return _eval_value_expr(ex, nm -> _eval_derived_name(plan, nm,
-            det_exprs, columns, memo, root), root)
-    end
-    if ex.head === :ref
-        vals = Any[_eval_derived_node(a, plan, det_exprs, columns, memo, root)
-            for a in ex.args]
-        return getindex(vals...)
-    end
-    if ex.head === :call
-        fn = ex.args[1]
-        if fn isa Symbol && haskey(_DERIVED_DOTTED_OPS, fn)
-            f = _DERIVED_DOTTED_OPS[fn]
-            vals = Any[_eval_derived_node(a, plan, det_exprs, columns, memo, root)
-                for a in ex.args[2:end]]
-            return broadcast(f, vals...)
-        end
-        if fn isa Symbol && haskey(_DERIVED_SCALAR_FNS, fn)
-            f = _DERIVED_SCALAR_FNS[fn]
-            vals = Any[_eval_derived_node(a, plan, det_exprs, columns, memo, root)
-                for a in ex.args[2:end]]
-            return f(vals...)
-        end
-        return throw(ContractValidationError(
-            "[bind] derived response $root: `$fn` is not admitted in a " *
-            "derived response (elementwise operators, elementwise math, " *
-            "`ifelse`, and scalar/reduction calls only)"))
-    end
-    if ex.head === :.
-        # `f.(x)` / `ifelse.(c, x, y)` — the contract walker proves the
-        # `f.(tuple)` shape before bind.
-        f = ex.args[1]
-        args = ex.args[2].args
-        if f === :ifelse
-            vals = Any[_eval_derived_node(a, plan, det_exprs, columns, memo, root)
-                for a in args]
-            return ifelse.(vals...)
-        end
-        f isa Symbol && haskey(_DERIVED_MATH_FNS, f) && length(args) == 1 ||
-            throw(ContractValidationError(
-                "[bind] derived response $root: `$(repr(ex))` is not " *
-                "admitted in a derived response (single-argument " *
-                "elementwise math only)"))
-        return _DERIVED_MATH_FNS[f::Symbol].(
-            _eval_derived_node(args[1], plan, det_exprs, columns, memo, root))
-    end
-    return throw(ContractValidationError(
-        "[bind] derived response $root: unsupported expression head " *
-        "$(ex.head) in a derived response"))
 end
 
 """

@@ -3688,6 +3688,8 @@ function _assigned_names(st)
     name = _assigned_name(st)
     return name === nothing ? Symbol[] : Symbol[name]
 end
+# Whether a statement binds a name in `names`.
+_assigns_any(st, names) = any(n -> _symbol_in(n, names), _assigned_names(st))
 
 # Value names a generated statement reads: named call heads and keyword names
 # are skipped, but a constructed callable's arguments are reads too. A plate

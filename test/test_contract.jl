@@ -385,14 +385,14 @@ end
     @test !supports_term(:hsgp)
 end
 
-@testset "legacy positional plan construction preserves declared model semantics" begin
+@testset "direct plan construction preserves declared model semantics" begin
     p = lower_rkppl(quote
         a ~ Normal(0, 1)
         y .~ Normal.(a, 1)
     end, (:y,); conditioned = (:y,))
-    legacy = StructuralPlan(p.responses, p.predictors, p.population_priors,
-        p.parameters, p.assignments, p.derived, p.columns, p.n_obs, p.roles)
-    bound = bind_data(legacy, Dict(:y => [0.2, 0.4]))
+    direct = StructuralPlan(p.responses, p.predictors, p.population_priors,
+        p.parameters, p.assignments, p.columns, p.n_obs; derived = p.derived, roles = p.roles)
+    bound = bind_data(direct, Dict(:y => [0.2, 0.4]))
     @test validate_plan(bound) === nothing
     built = build_kernel(bound)
     @test coordinate_names(built.layout) == [:a]
@@ -2296,7 +2296,8 @@ _all_fields_spec() = LikelihoodSpec(OrderedLogisticFam, LogitLink, :y, :mu,
     :s, :w, _none_evidence(), :y_resp, 7, 1:5, nothing, :cuts, [:p2], [:c2],
     :cumulative, 2.0, [:tc], :tco, [:y2], :fs, :fc, GaussianFam,
     Union{Symbol,Real}[:l1], Union{Nothing,Symbol,Real,ScalePredictorRef}[:s1],
-    :mw, Union{Int,Symbol}[:n2], 4.0, 0.2, :jobs, (0.0, 2pi), :teffects)
+    :mw, Union{Int,Symbol}[:n2], 4.0, 0.2, :jobs, (0.0, 2pi), :teffects,
+    NamedTuple[(; family = :normal)], :ls, :matrix, :correlation)
 
 @testset "field-preserving rebuilds" begin
     r = _all_fields_spec()

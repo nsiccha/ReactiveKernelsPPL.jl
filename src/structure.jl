@@ -135,7 +135,7 @@ function _sr_scale_terms(terms, d::Union{Nothing,_SRData}; reads = Symbol[])
                      weight_reads = [t.weight_reads; reads])
         elseif t.form === :matrix
             _sr_term(t.array, :matrix; matrix = t.matrix,
-                     weight = d === nothing ? nothing : (t.weight === nothing ? d : _sr_mul(t.weight, d)),
+                     weight = _sr_mul(t.weight, d),
                      weight_reads = [t.weight_reads; reads])
         elseif t.index === :identity
             # Read as a whole (`_sr_scattered`).
@@ -186,7 +186,7 @@ function _sr_negate(a::_SRValue)
         t.form === :shared ? _sr_term(t.array, :shared; rows = _sr_neg(t.rows), columns = t.columns,
                                       weight_reads = t.weight_reads) :
         t.form === :matrix ? _sr_term(t.array, :matrix; matrix = t.matrix,
-            weight = t.weight === nothing ? _SRData(-1.0, 0) : _sr_neg(t.weight),
+            weight = _sr_neg(t.weight),
             weight_reads = t.weight_reads) : t
     end
     _SRValue(nothing, a.rank, terms, a.reads, a.nonlinear, a.unknown, a.shape)
@@ -433,7 +433,10 @@ function _structure_context(built, plan::StructuralPlan, def)
     for e in layout.entries
         e.kind === :integer && continue
         entries[e.name] = e
-        isempty(e.dims) && e.size == 1 && push!(scalars, e.name)
+        # A vector or an LKJ factor is never one number, whatever it packs: a
+        # simplex of two elements packs one coordinate.
+        isempty(e.dims) && e.size == 1 && !(e.kind in (:vector, :cholesky_corr)) &&
+            push!(scalars, e.name)
     end
     deps = _structure_dependencies(def, layout, Set(keys(entries)))
     lookup = _definition_lookup(plan, plan.columns, _definition_exprs(plan)...)
@@ -770,15 +773,34 @@ function _sr_follow(ctx::_SRContext, ex)
     return opaque()
 end
 
-# The number of elements of `ex`, as a data expression: a packed latent's
-# from its packed positions, a data value's `length`.
-function _sr_length(ctx::_SRContext, ex)
-    if ex isa Symbol && haskey(ctx.entries, ex)
-        e = ctx.entries[ex]
-        e.positions === nothing && return e.size
-        lo, hi = e.positions
-        return :($hi - $lo + 1)
+# The number of elements of a latent's value, as a data expression over the
+# program's own reads. Most latents hold one element per packed coordinate. A
+# simplex holds one more than it packs, in every slice, and an LKJ factor is
+# stored whole.
+function _sr_elements(e::LayoutEntry)
+    if e.kind === :cholesky_corr
+        K = e.axes === nothing ? _lkj_dim(e.size) : e.axes[1]
+        return _read_mul(K, K)
+    elseif _is_lkj_stack(e.transform)
+        e.axes === nothing && return prod(e.dims)
+        K, _, S = e.axes
+        return _read_mul(_read_mul(K, K), S)
+    elseif e.transform in (:simplex_rows, :simplex_cols)
+        e.axes === nothing && return prod(e.dims)
+        m, n = e.axes
+        return e.transform === :simplex_rows ? _read_mul(m, _read_add(n, 1)) :
+            _read_mul(_read_add(m, 1), n)
     end
+    extra = e.transform === :simplex ? 1 : 0
+    e.positions === nothing && return e.size + extra
+    lo, hi = e.positions
+    return :($hi - $lo + $(1 + extra))
+end
+
+# The number of elements of `ex`, as a data expression: a latent's
+# (`_sr_elements`), a data value's `length`.
+function _sr_length(ctx::_SRContext, ex)
+    ex isa Symbol && haskey(ctx.entries, ex) && return _sr_elements(ctx.entries[ex])
     v = _sr_expr(ctx, ex)
     _sr_isdata(v) && return :(length($(v.data.expr)))
     # A computed value of one latent's own axis has that latent's length.

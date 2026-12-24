@@ -3503,7 +3503,7 @@ end
     # Hand-built ranges use the same authored selection as surface syntax.
     off = let p = bare
         rs = [LikelihoodSpec(r.family, r.link, r.response, r.predictor,
-                r.scale, r.weights, r.evidence, r.label, 2:6)
+                r.scale, r.weights, r.evidence, r.label, nothing, 2:6)
             for r in p.responses]
         StructuralPlan(rs, p.predictors, p.population_priors, p.parameters,
             p.assignments, p.columns, p.n_obs; derived = p.derived)

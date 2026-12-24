@@ -39,8 +39,7 @@ function RKPPLProgram(block, mod, values, observed)
 end
 
 function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
-    isempty(m.marginalized) && isempty(m.chains) || _refuse(
-        "a model with marginalized arrays or Markov chains is not translated")
+    _refuse_integrated(m)
     isempty(m.rewrites) || _refuse_scoped_edit(first(m.rewrites))
     scoped = sort!(Symbol[k for k in Iterators.flatten((keys(m.fixed), keys(data),
         keys(m.conditioned))) if occursin('.', String(k))])
@@ -50,6 +49,13 @@ function _program(m::RKPPLModel, data = Dict{Symbol,Any}())
     return RKPPLProgram(m.ast, m.mod, values, Set{Symbol}(keys(m.conditioned)))
 end
 _program(b::RKPPLBoundModel) = _program(b.model, b.data)
+
+# The authored program still declares an array the model integrates out or
+# chains, so its translation would be another density.
+_refuse_integrated(m::RKPPLModel) = isempty(m.marginalized) && isempty(m.chains) ||
+    _refuse_integrated()
+_refuse_integrated() =
+    _refuse("a model with marginalized arrays or Markov chains is not translated")
 
 # A model's own pin, condition or replacement of a local of a submodel call,
 # named by its path (`var"k.b" = 0.25`, per cell `var"col.b" = [0.1, 0.2]`,
@@ -66,6 +72,11 @@ function _program(plan::StructuralPlan)
     source = plan.draw_source
     source === nothing && _refuse("this plan was not lowered from an `@rkppl` program")
     isempty(source.scoped_edits) || _refuse_scoped_edit(first(source.scoped_edits))
+    # The plan itself records summed-out integers only. A recurrence is
+    # rewritten before lowering; the model the plan was lowered from names it.
+    isempty(plan.marginalized_integers) || _refuse_integrated()
+    model = source.relower === nothing ? nothing : source.relower.source
+    model isa RKPPLModel && _refuse_integrated(model)
     values = Dict{Symbol,Any}(k => plan.columns[k] for k in source.inputs if haskey(plan.columns, k))
     # A conditioned declaration (`b[1:K] ~ MvNormal(…)` bound `| (; b)`) is stored
     # as `_rkppl_conditioned_b`, which the program reads as `b`: that column is

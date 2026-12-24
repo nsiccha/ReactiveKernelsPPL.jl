@@ -213,6 +213,10 @@ function _entry_transform(family::Symbol, override::BoundOverride,
     return (transform, NaN, NaN)
 end
 
+# Support transforms that act on each packed coordinate alone. The others
+# (`:ordered`, `:simplex`, `:lkj`, an external geometry) mix coordinates.
+const _CELL_TRANSFORMS = (:identity, :exp, :logistic, :interval, :bounded, :floored, :upper)
+
 # Per-coordinate labels made from a name and a packed shape (`_array_labels`:
 # `z.i`, `B.i.j`), built when an entry's `labels` are first read. A declared
 # array or vector has one Symbol per coordinate, and most readers of a layout
@@ -1124,6 +1128,8 @@ punctuation use Julia's `var"..."` spelling. Length equals `layout.total`.
 function coordinate_names(layout::LayoutTable)
     names = Symbol[]
     for e in layout.entries
+        # An integer parameter is runtime state, not a packed coordinate.
+        e.kind === :integer && continue
         if e.kind === :coefficient
             for label in e.labels
                 push!(names, Symbol(_draw_name(layout, e.predictor) * "." * string(label)))
@@ -1831,6 +1837,12 @@ function _logjac_elt(e::LayoutEntry, u, k::Integer = 1)
     # its precision; no rounded constrained value enters the logarithms.
     return log(oftype(u, _bound_at(e.hi, k) - _bound_at(e.lo, k))) + _logistic_logslope(u)
 end
+
+# The sign of d(constrained)/d(unconstrained): `hi - exp(u)` falls, every other
+# coordinate-wise transform rises.
+_slope_sign_elt(e::LayoutEntry, k::Integer = 1) = e.transform === :upper ||
+    (e.transform === :bounded && !isfinite(_bound_at(e.lo, k)) && isfinite(_bound_at(e.hi, k))) ?
+    -1.0 : 1.0
 
 # The program's check of its packed point (snag `rk-prepared-cut-0e0b98ed`):
 # `unconstrained` must hold the binding's packed total. A point of another

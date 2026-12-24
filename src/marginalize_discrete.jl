@@ -66,17 +66,7 @@ function _integer_marginal_program(plan, def)
     statements = Expr[s for s in def.args[2].args if s isa Expr && s.head !== :return]
     # Graph dependence, not source order: an assignment may precede a value
     # the planner supplies it. Keep every independent value as an outer node.
-    dependent = Set(names)
-    while true
-        before = length(dependent)
-        for st in statements
-            name = _assigned_name(st)
-            name === nothing && continue
-            reads = _statement_value_reads!(Set{Symbol}(), st.args[2])
-            isempty(intersect(reads, dependent)) || push!(dependent, name)
-        end
-        length(dependent) == before && break
-    end
+    dependent = _gibbs_dependents(statements, names)
     :log_jacobian in dependent && throw(ArgumentError(
         "marginalize cannot yet eliminate an integer that changes a continuous " *
         "parameter's transform: the same real coordinates would represent " *
@@ -92,7 +82,7 @@ function _integer_marginal_program(plan, def)
         # Element posteriors of summed-out arrays that read these integers
         # are recovered the same way, one record per joint state.
         name === :_ppl_integer_elements && name in dependent && continue
-        if name in dependent || name in (:prior, :likelihood, :pointwise)
+        if _assigns_any(st, dependent) || name in (:prior, :likelihood, :pointwise)
             push!(cell, st)
         else
             push!(outer, st)
@@ -150,17 +140,9 @@ function _integer_marginal_program(plan, def)
     # with the statements it needs; the result is its stacked columns.
     function conditional_columns(target)
         conditional = Symbol(target, :_conditional)
-        needed = Set([target])
-        while true
-            before = length(needed)
-            for st in statements
-                _assigned_name(st) in needed || continue
-                _statement_value_reads!(needed, st.args[2])
-            end
-            length(needed) == before && break
-        end
-        selected = filter(st -> _assigned_name(st) in needed &&
-            (_assigned_name(st) in dependent || _assigned_name(st) === target), statements)
+        needed = _gibbs_ancestors!(Set([target]), statements)
+        selected = filter(st -> _assigns_any(st, needed) &&
+            (_assigns_any(st, dependent) || _assigned_name(st) === target), statements)
         conditional_body = Expr(:block, LineNumberNode(0, :generator),
             prefix..., selected..., target)
         conditional_loop = Expr(:do, Expr(:call, :plate, :(vec(_ppl_integer_states))),
@@ -914,7 +896,7 @@ function _integer_array_marginal_program(plan, p, def)
     # queries of them are refused by name. The density aggregates follow the
     # values they read.
     aggregates = (:prior, :likelihood, :pointwise, :posterior)
-    out = Expr[st for st in statements if _assigned_name(st) ∉ dependent &&
+    out = Expr[st for st in statements if !_assigns_any(st, dependent) &&
         _assigned_name(st) ∉ aggregates]
     append!(out, added)
     if :_ppl_predictive in dependent
@@ -998,8 +980,8 @@ function _integer_shared_marginal!(added, owner_vars, owner_by_expr, plan, x, ex
                     Expr(:block, LineNumberNode(0, :generator), :(zeros(Float64, $n_elements)))))
         end
         needed = _gibbs_ancestors!(Set{Symbol}(term_plates), statements; stop = Set{Symbol}(roots))
-        body_stmts = Expr[st for st in statements if _symbol_in(_assigned_name(st), needed) &&
-            _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
+        body_stmts = Expr[st for st in statements if _assigns_any(st, needed) &&
+            _assigns_any(st, dependent) && !_assigns_any(st, roots)]
         red_stmts = Expr[]
         red_names = Symbol[]
         for (i, tp) in enumerate(term_plates)
@@ -1057,8 +1039,8 @@ function _integer_shared_marginal!(added, owner_vars, owner_by_expr, plan, x, ex
         pw_cells = Symbol(:_ppl_array_pw_cells_, x)
         pw_stack = Symbol(:_ppl_array_pw_stack_, x)
         pw_needed = _gibbs_ancestors!(Set{Symbol}(order), statements; stop = Set{Symbol}(roots))
-        pw_body_stmts = Expr[st for st in statements if _symbol_in(_assigned_name(st), pw_needed) &&
-            _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
+        pw_body_stmts = Expr[st for st in statements if _assigns_any(st, pw_needed) &&
+            _assigns_any(st, dependent) && !_assigns_any(st, roots)]
         pw_body = Expr(:block, LineNumberNode(0, :generator), candidate_prefix(pw_needed)...,
             pw_body_stmts..., Expr(:tuple, order...))
         pw_loop = Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), pw_body))
@@ -1089,8 +1071,8 @@ function _integer_array_predictive!(out, statements, dependent, roots, candidate
     needed = Set{Symbol}()
     foreach(f -> _statement_value_reads!(needed, f.args[2]), selected)
     _gibbs_ancestors!(needed, statements; stop = Set{Symbol}(roots))
-    cells = [st for st in statements if _symbol_in(_assigned_name(st), needed) &&
-        _symbol_in(_assigned_name(st), dependent) && !_symbol_in(_assigned_name(st), roots)]
+    cells = [st for st in statements if _assigns_any(st, needed) &&
+        _assigns_any(st, dependent) && !_assigns_any(st, roots)]
     conditional = Symbol(:_ppl_array_laws_, x)
     body = Expr(:block, LineNumberNode(0, :generator), candidate..., cells...,
         Expr(:tuple, selected...))

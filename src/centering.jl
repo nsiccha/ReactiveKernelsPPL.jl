@@ -182,10 +182,9 @@ function _centering_kernel(built, plan, endpoints::Tuple; on_error)
     end
 end
 
-# Support transforms that act on each packed coordinate alone. A cell on such
-# a latent is affine in its packed (unconstrained) coordinates: its location and
-# log-scale are on that scale, and the transform and its Jacobian follow.
-const _CELL_TRANSFORMS = (:identity, :exp, :interval, :bounded, :floored, :upper)
+# A cell on a latent whose transform acts on each packed coordinate alone
+# (`_CELL_TRANSFORMS`) is affine in its packed (unconstrained) coordinates: its
+# location and log-scale are on that scale, and the transform and its Jacobian follow.
 
 # A dotted plate array has two graph values. The user names the column of
 # arrays, but the support transform and all its readers use one packed site.

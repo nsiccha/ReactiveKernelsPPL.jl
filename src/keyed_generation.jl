@@ -30,10 +30,32 @@
     n = max(_keyed_count(location), _keyed_count(scale))
     return location .+ scale .* random_normals(random_fold(key, position), 0, n)
 end
+# A matrix operand makes the broadcast a matrix: a vector beside it spans the
+# rows, and a one-row or one-column operand is repeated.
+@traceable _keyed_normal_like(key, position, location::AbstractMatrix, scale::AbstractMatrix) =
+    _keyed_normal_grid(key, position, location, scale)
+@traceable _keyed_normal_like(key, position, location::AbstractMatrix, scale) =
+    _keyed_normal_grid(key, position, location, scale)
+@traceable _keyed_normal_like(key, position, location, scale::AbstractMatrix) =
+    _keyed_normal_grid(key, position, location, scale)
+@traceable function _keyed_normal_grid(key, position, location, scale)
+    m = max(_keyed_rows(location), _keyed_rows(scale))
+    n = max(_keyed_columns(location), _keyed_columns(scale))
+    return _keyed_normal_matrix(key, position, m, n, location, scale)
+end
 # The entries a broadcast operand spans: one for a number, whose `length`
-# the C++ entry has no translation of.
+# the C++ entry has no translation of. An array of three or more axes would
+# meet the draws along its first axis alone.
 @traceable _keyed_count(x::Real) = 1
+@traceable _keyed_count(x::AbstractVector) = length(x)
+@traceable _keyed_count(x::AbstractArray) = throw(ArgumentError(
+    "a keyed draw of a dotted law takes numbers, vectors and matrices; declare the \
+    axes of an array with more"))
 @traceable _keyed_count(x) = length(x)
+@traceable _keyed_rows(x::AbstractMatrix) = size(x, 1)
+@traceable _keyed_rows(x) = _keyed_count(x)
+@traceable _keyed_columns(x::AbstractMatrix) = size(x, 2)
+@traceable _keyed_columns(x) = 1
 
 # The rows of `eachrow(B[1:n, 1:k]) .~ MvNormalCholesky(location, factor)`,
 # one key per row. `location` is one vector, or a matrix holding row `i`'s in
