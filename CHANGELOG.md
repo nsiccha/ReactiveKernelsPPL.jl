@@ -64,7 +64,7 @@ are recorded in the git history only.
 - The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
   gradient, the shared density and the named values. A label that names no unit is
   refused there too. The guide "One unit's density as a kernel" shows how.
-- Needs ReactiveKernels 0.2.301. Earlier versions can give wrong values in
+- Needs ReactiveKernels 0.2.304. Versions before 0.2.301 can give wrong values in
   `prepare_nonallocating` for one form of `scan` in a kernel that a model calls, and in
   JAX code for a loop that assigns its own variable. JAX modules of some models stop with
   an error. Its changelog describes the repairs under 0.2.289, 0.2.296, 0.2.298 and 0.2.301.
