@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.147
+
+- A covariance or Cholesky factor that is data and that every observed row
+  shares is factored once, when the data are bound, also where the mean is
+  computed from parameters: `eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L))`,
+  the same with `MvNormal` or a one-element list `[S]`, and
+  `eachrow(Y) .~ MvNormal(mu, S)` or `y ~ MvNormal(mu, S)`. Every evaluation
+  inverted it again (96 or 192 bytes per log density and 96 to 448 per gradient
+  at two outcomes, whatever the number of rows) and now allocates nothing for
+  it. On Julia 1.13, Enzyme can still copy a data vector that the mean reads
+  once per gradient, a separate defect.
+  Values and gradients are unchanged. A matrix that has no factor is refused as
+  before, by the evaluation: a sampler target is `-Inf` there and other queries
+  throw, after a mean of the wrong length is reported.
+
 ## 0.2.146
 
 - `KernelBuildCache` replays a model that takes a function from

@@ -1292,10 +1292,22 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     ReactiveKernels._jax_call(ctx, _cholesky_factor_logdet, [F, k])
     ReactiveKernels._PyVal("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
 end
+# The module factors the matrix where it checks it, in the constructor above.
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_factored_covariance),typeof(_ppl_factored_cholesky)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error(
+        "`", nameof(f), "` in host code", ReactiveKernels._jax_where(ctx))
+    only(args)
+end
 function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         f::Union{typeof(_ppl_broadcast_shape_and_width),
                  typeof(_ppl_shared_shape_and_width),
                  typeof(_ppl_broadcast_present_info),
+                 typeof(_ppl_factor_mvnormal_shared),
+                 typeof(_ppl_factor_mvnormal_cholesky_shared),
+                 typeof(_ppl_factor_mvnormal_broadcast_cov),
+                 typeof(_ppl_factor_mvnormal_cholesky_broadcast_cov),
                  typeof(_ppl_prepare_mvnormal_broadcast_cov),
                  typeof(_ppl_prepare_mvnormal_cholesky_broadcast_cov)},
         args::Vector{ReactiveKernels._PyVal})
