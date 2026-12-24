@@ -79,14 +79,17 @@ function child_plan(xs, design)
     bind_data(lower(design; frozen=fit), design)
 end
 
-# Neither the data-only call nor the parameter call needs a global name.
+# Neither the data-only call nor the parameter calls need a global name. The
+# plate's cell calls its child inside an expression.
 function captured_plan(data)
     shift = KernelSpec(:(wrapped(a) = inner(a)); mod=@__MODULE__, bindings=(; inner=clipped))
     model = RKPPLModel(quote
         avg = fitted_mean(x)
         a ~ Normal(0, 1)
         offset = shift(a)
-        mu = offset .+ (x .- avg)
+        @plate for i in eachindex(x)
+            mu[i] = 0.5 * (offset + shift(a)) + (x[i] - avg)
+        end
         y .~ Normal.(mu, 1)
     end; mod=@__MODULE__, bindings=(; fitted_mean=DEFINITIONS.fitmean, shift))
     bind_data(lower_rkppl(model, data; conditioned=(:y,)), data)

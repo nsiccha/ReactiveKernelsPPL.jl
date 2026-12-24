@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.143
+
+- `KernelBuildCache` reuses its instructions for a child kernel supplied through
+  `RKPPLModel`'s `bindings` that the model calls inside a plate or a larger
+  expression, such as `mu = 2 * child(a)`. Since 0.2.94 only an assignment like
+  `v = child(a)` did, and one other call of such a child made every build of the
+  model construct its whole graph again. Each build still uses the current
+  child, and `spec` has the same named ports as before.
+- With such a child in a lazy branch, or one that returns several results, each
+  build expands the program again but reuses the assembly instructions.
+
 ## 0.2.142
 
 - A location that adds a number the model computes (`s = exp(b)`) to a value
