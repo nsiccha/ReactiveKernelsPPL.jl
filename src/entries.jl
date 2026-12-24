@@ -455,8 +455,8 @@ _cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
     ReactiveKernels.Value{T}(v.id, get(labels, v.name, v.name), v.declaration)
 
 # The one cut `cpp_source`, `cpp_entry` and `entry_kernel` take: RK's plan of
-# the entry, its inputs and outputs named by the caller's names, the types of
-# its inputs. `ports` are the inputs a gradient entry differentiates.
+# the entry, its inputs and outputs named by the caller's names, and the types
+# of its inputs. `ports` are the inputs a gradient entry differentiates.
 function _cpp_entry_plan(built, plan, want, ports, have)
     built, split, inputs = _entry_split(built, plan, "cpp_source")
     prepared = split.prepared
@@ -616,6 +616,7 @@ _declared_type(::ReactiveKernels.Value{T}) where {T} = T
 # Whether a data entry publishes a value binding computed (`data_split`'s
 # `keep`): every number and every array of numbers. A range is published as the
 # vector of its elements.
+_publishes(_) = false
 _publishes(::Number) = true
 _publishes(x::AbstractArray) = isconcretetype(eltype(x)) && eltype(x) <: Number
 
