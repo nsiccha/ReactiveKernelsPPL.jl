@@ -125,6 +125,22 @@ end
     sampler_value_and_gradient!(q, g, u)
     @allocated sampler_value_and_gradient!(q, g, u)
 end
+# What a gradient may allocate when the mean reads the data vector `x`. On Julia
+# 1.13, Enzyme without the dogfood repair `constant_merged_addresses` copies `x`
+# once per gradient (snag `Enzyme/const-slot-self-0d3818e5`). One more inverse
+# of the 2×2 factor, at least 96 bytes, still exceeds this limit.
+@noinline function copy_bytes(x)
+    y = copy(x)
+    y = copy(x)
+    bytes = @allocated(y = copy(x))
+    @assert y == x
+    return bytes
+end
+function gradient_byte_limit(x)
+    repaired = VERSION < v"1.13" || (isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:constant_merged_addresses))
+    return repaired ? 0 : copy_bytes(x)
+end
 
 @testset "a covariance every observed row shares" begin
     by_factor = @rkppl begin
@@ -175,7 +191,8 @@ end
                 sum(logpdf(MvNormal(scale[i] .* u, S), Y[i, :]) for i in 1:n)
             @test g ≈ -u .+ sum(scale[i] .* (S \ (Y[i, :] .- scale[i] .* u)) for i in 1:n)
             @test warm_value_bytes(q, u) == 0
-            @test warm_gradient_bytes(q, g, u) == 0
+            limit = haskey(inputs(x, S), :x) ? gradient_byte_limit(x) : 0
+            @test warm_gradient_bytes(q, g, u) <= limit
         end
         @test all(==(first(compiled_types)), compiled_types)
     end
