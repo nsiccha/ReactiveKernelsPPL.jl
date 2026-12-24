@@ -9,12 +9,12 @@
     
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/style.C555FxYd.css" as="style">
     <link rel="preload stylesheet" href="/ReactiveKernelsPPL.jl/dev/assets/vp-icons.139f4833.css" as="style">
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.5a0b4094.js"></script>
-    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.D8B-pef6.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/chunks/metadata.84a49e87.js"></script>
+    <script type="module" src="/ReactiveKernelsPPL.jl/dev/assets/app.DQBqQ36l.js"></script>
     <link rel="preload" href="/ReactiveKernelsPPL.jl/dev/assets/inter-roman-latin.BGqfVNJZ.woff2" as="font" type="font/woff2" crossorigin="">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/framework.CVI0971Z.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.Cr6n2nXr.js">
-    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.DUAlAPGD.lean.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/framework.YUSe1rls.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/chunks/theme.CSaRELQN.js">
+    <link rel="modulepreload" href="/ReactiveKernelsPPL.jl/dev/assets/jax-submodels.md.6p9JltBi.lean.js">
     <script src="/ReactiveKernelsPPL.jl/versions.js"></script>
     <script src="/ReactiveKernelsPPL.jl/dev/siteinfo.js"></script>
     <meta name="robots" content="noindex, nofollow">
@@ -244,7 +244,7 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    keep it packed.</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    &quot;&quot;&quot;</span></span>
 <span class="line"></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    __slots__ = (&quot;_buffers&quot;, &quot;_others&quot;, &quot;_layout&quot;, &quot;_values&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    __slots__ = (&quot;_buffers&quot;, &quot;_others&quot;, &quot;_layout&quot;, &quot;_index&quot;, &quot;_values&quot;)</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def __init__(self, values=(), scalars=None, /, **named):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        values = dict(values, **named)</span></span>
@@ -276,14 +276,14 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            buffers.append(buffer)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._buffers, self._others = tuple(buffers), tuple(others)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._layout = (names, tree, dtypes, tuple(spec))</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._values = None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._index, self._values = None, {}</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    @classmethod</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def _unflatten(cls, layout, children):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self = object.__new__(cls)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        count = len(layout[2])</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._buffers, self._others = tuple(children[:count]), tuple(children[count:])</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._layout, self._values = layout, None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        self._layout, self._index, self._values = layout, None, {}</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return self</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def _flatten(self):</span></span>
@@ -316,15 +316,19 @@
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        from jax.experimental.layout import Layout, with_layout_constraint</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return with_layout_constraint(value, Layout(major_to_minor=tuple(range(len(shape)))))</span></span>
 <span class="line"></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def _dict(self):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if self._values is None:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            names, tree, _, spec = self._layout</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            values = jax.tree_util.tree_unflatten(tree, [self._read(entry) for entry in spec])</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            self._values = {name: values[name] for name in names}</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return self._values</span></span>
-<span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def __getitem__(self, name):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return self._dict()[name]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if name in self._values:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return self._values[name]</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        _, tree, _, spec = self._layout</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if self._index is None:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            self._index = jax.tree_util.tree_unflatten(tree, range(len(spec)))</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        value = jax.tree_util.tree_map(lambda leaf: self._read(spec[leaf]), self._index[name])</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # A tracer belongs to the trace that made it, which may be one branch</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # or loop body of the caller&#39;s, so only a value without one is kept.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # Each read builds its own name alone: `**prepared` reads every name.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(value)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            self._values[name] = value</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return value</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def __iter__(self):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return iter(self._layout[0])</span></span>
