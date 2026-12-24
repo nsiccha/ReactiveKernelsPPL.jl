@@ -129,13 +129,10 @@ end
 # 1.13, Enzyme without the dogfood repair `constant_merged_addresses` copies `x`
 # once per gradient (snag `Enzyme/const-slot-self-0d3818e5`). One more inverse
 # of the 2×2 factor, at least 96 bytes, still exceeds this limit.
-@noinline function copy_bytes(x)
-    y = copy(x)
-    y = copy(x)
-    bytes = @allocated(y = copy(x))
-    @assert y == x
-    return bytes
-end
+# The copy is made in a call of its own: where it is inlined and does not
+# escape, Julia 1.13 leaves out the 32 bytes of its `Array` object.
+@noinline copied(x) = copy(x)
+@noinline copy_bytes(x) = (copied(x); copied(x); @allocated copied(x))
 function gradient_byte_limit(x)
     repaired = VERSION < v"1.13" || (isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:constant_merged_addresses))
