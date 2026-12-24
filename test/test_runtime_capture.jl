@@ -265,6 +265,51 @@ end
     @test builds.entry === entry
 end
 
+# A helper built at run time has a type that spells its argument names, its
+# defaults and a hash of its source; a record's type spells its field names.
+@testset "values with structured types replay ($name)" for (name, ast, bind, other) in (
+        ("a function from compile_helper", quote
+            a ~ Normal(0, 1)
+            b = helper(a)
+            @plate for i in eachindex(w)
+                mu[i] = 0.5 * (b + helper(a; shift=0.0)) + w[i]
+            end
+            y .~ Normal.(mu, 1)
+        end, c -> compile_helper(:(scaled(x; shift=none) = scale * x + shift);
+            mod=Provider, bindings=(; scale=c, none=0.0)),
+        c -> compile_helper(:(scaled(x; shift=none) = x * scale + shift);
+            mod=Provider, bindings=(; scale=c, none=0.0))),
+        ("a function that reads a module", quote
+            a ~ Normal(0, 1)
+            mu = helper(a) .+ w
+            y .~ Normal.(mu, 1)
+        end, c -> compile_helper(:(scaled(x) = scale * Tools.scale(x) / 5);
+            mod=Provider, bindings=(; scale=c, Tools=Provider.Tools)),
+        c -> compile_helper(:(scaled(x) = Tools.scale(x) * scale / 5);
+            mod=Provider, bindings=(; scale=c, Tools=Provider.Tools))),
+        ("a named tuple", quote
+            a ~ Normal(0, 1)
+            mu = helper.scale * a .+ w
+            y .~ Normal.(mu, 1)
+        end, c -> (; scale=c), c -> (; scale=c, unused=(1, true))))
+    cache, builds = LoweringCache(), KernelBuildCache()
+    data(n) = (; w=collect(range(0.1; step=0.2, length=n)), y=collect(range(-0.3; step=0.1, length=n)))
+    open_model(value, c, n) = check(() -> RKPPLModel(ast; mod=Provider, bindings=(; helper=value())),
+        data(n), c; intercept=data(n).w, cache, builds)
+    entry = nothing
+    for (c, n) in ((2.0, 3), (3.0, 7))
+        r = open_model(() -> bind(c), c, n)
+        entry === nothing && (entry = builds.entry)
+        @test haskey(entry, :definition)
+        @test builds.entry === entry
+        @test ReactiveKernelsPPL._replayed_build(r.built.spec.graph) !== nothing
+        @test r.built.spec.port_order == build_kernel(r.plan).spec.port_order
+    end
+    # Another type is another program.
+    open_model(() -> other(4.0), 4.0, 3)
+    @test haskey(builds.entry, :definition) && builds.entry !== entry
+end
+
 @kernel twofold(x::Float64) = begin
     lo = 2x
     hi = 5x

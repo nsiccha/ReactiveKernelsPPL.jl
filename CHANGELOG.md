@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.146
+
+- `KernelBuildCache` replays a model that takes a function from
+  `ReactiveKernels.compile_helper`, or a named tuple, through `RKPPLModel`'s
+  `bindings`. The type of such a value holds names, flags and a hash of the
+  function's source, which the cache refused to store, so every build of the
+  model expanded its program again. Builds share the instructions when the
+  values have the same types, as functions built from the same source do.
+
 ## 0.2.145
 
 - A model that takes functions or child kernels through
