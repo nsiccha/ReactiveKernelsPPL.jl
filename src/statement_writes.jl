@@ -26,7 +26,8 @@ function _check_writes(st, mod::Module, values::Set{Symbol}, counters::Set{Symbo
         for range in (Meta.isexpr(header, :block) ? header.args : Any[header])
             Meta.isexpr(range, :(=), 2) || continue
             _refuse_writes(range.args[2], range, mod, values, inner)
-            range.args[1] isa Symbol && push!(inner, range.args[1])
+            counter = range.args[1]
+            counter isa Symbol && push!(inner, counter)
         end
         _check_writes(body, mod, values, inner)
     elseif _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
@@ -53,11 +54,11 @@ end
 
 # Whether an expression holds a form that can write into an array: the name of
 # a function `f!`, called or passed on, or an assignment to an entry or a field.
-_may_write(ex) = false
-_may_write(ex::Symbol) = !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
-_may_write(ex::_SourceRef) = _may_write(ex.name)
-_may_write(ex::QuoteNode) = _may_write(ex.value)
-function _may_write(ex::Expr)
+function _may_write(ex)
+    ex isa Symbol && return !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
+    ex isa _SourceRef && return _may_write(ex.name)
+    ex isa QuoteNode && return _may_write(ex.value)
+    ex isa Expr || return false
     writes = ex.head === :(=) ? Meta.isexpr(ex.args[1], (:ref, :.)) :
         endswith(String(ex.head), '=')
     return writes || any(_may_write, ex.args)
