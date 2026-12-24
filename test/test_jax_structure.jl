@@ -616,7 +616,7 @@ const ALL_CASES = merge(CASES, COMPUTED_CASES, MATRIX_CASES)
 term_kind(t) = t["form"] == "index" ? "index " * t["weight"] : t["form"]
 
 # The elements of a parameter's value: a simplex has one more than it packs.
-elements(p) = p["stop"] - p["start"] + (p["transform"] == "simplex")
+element_count(p) = p["stop"] - p["start"] + (p["transform"] == "simplex")
 
 # Each table of the read-out has the shape its form states (`docs/src/jax-structure.md`,
 # "`observation_reads(prepared)`: data tables"): returns what does not.
@@ -624,7 +624,7 @@ function misshapen_tables(reads, parameters, n)
     bad = String[]
     for (array, terms) in reads, (k, t) in enumerate(terms)
         p = parameters[array]
-        P = elements(p)
+        P = element_count(p)
         at = "$array term $k ($(t["form"])): "
         shape(x) = size(from_py(x))
         if t["form"] == "index"

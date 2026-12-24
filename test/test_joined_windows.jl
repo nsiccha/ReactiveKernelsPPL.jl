@@ -125,7 +125,7 @@ end
 const CAPPED_STOCK = quote
     rate ~ Exponential(1)
     tau ~ Exponential(1)
-    s_in ~ truncated(Normal(2, 1), nothing, 20)
+    s_in ~ truncated(Normal(2, 1), -Inf, 20)
     @scan begin
         s[1] = s_in
         for t in 2:T
