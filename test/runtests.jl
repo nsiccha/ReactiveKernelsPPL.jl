@@ -527,6 +527,30 @@ const _PPL_TEST_FAILURES = _run_ppl_test_files(_PPL_TEST_FILES, ENV)
     # The version is checked against CHANGELOG.md (test_changelog.jl).
 end
 
+# A loop over cases with a failing first case, evaluated as `_run_ppl_test_files`
+# evaluates a file: outside every test set. Inside "test-file shards" its
+# failure would count against this run.
+const _PPL_LOOP_FIXTURE = let failures = Pair{String,Any}[], m = Module(:LoopFixture)
+    Core.eval(m, :(using Test))
+    Core.eval(m, :(const ran = Int[]))
+    loop = :(@testset "case $n" for n in 1:3
+        push!(ran, n)
+        @test n > 1
+    end)
+    redirect_stdout(() -> Core.eval(m, _continuing_tests(failures, "loop")(loop)), devnull)
+    (; failures, ran = Core.eval(m, :ran))
+end
+
+# The `@test…` calls `ex` runs when it is evaluated: those outside the
+# definitions of functions and macros and outside quoted code.
+_evaluated_tests(_) = Expr[]
+function _evaluated_tests(ex::Expr)
+    _is_test_macrocall(ex) && return Expr[ex]
+    Meta.isexpr(ex, (:function, :macro, :quote)) && return Expr[]
+    Meta.isexpr(ex, :(=)) && Meta.isexpr(ex.args[1], (:call, :where)) && return Expr[]
+    return reduce(vcat, map(_evaluated_tests, ex.args); init = Expr[])
+end
+
 @testset "test-file shards" begin
     # Each file belongs to exactly one shard for every shard count.
     minutes = _ppl_file_minutes()
@@ -566,6 +590,14 @@ end
         Test.@test false
         end
         isdefined(@__MODULE__, :StrippedModule) || include("nested.jl")
+        if haskey(ENV, "NOT_SET")
+            h() = 3
+            @testset "dropped too" begin end
+        elseif false
+            @test false
+        else
+            @test false
+        end
         """))
     code(exs) = filter(ex -> !(ex isa LineNumberNode), exs)
     body = code(stripped.args)
@@ -575,6 +607,17 @@ end
     @test Meta.isexpr(module_body[1], :(=)) && module_body[1].args[1] == :(g())
     @test module_body[2] === nothing
     @test body[4].args[2].args[1:2] == [:include, _without_tests]
+    # An `if` keeps its condition and its definitions.
+    branch = code(body[5].args[2].args)
+    @test Meta.isexpr(body[5], :if) && body[5].args[1] == :(haskey(ENV, "NOT_SET"))
+    @test Meta.isexpr(branch[1], :(=)) && branch[1].args[1] == :(h())
+    @test branch[2] === nothing
+    @test isempty(_evaluated_tests(body[5]))
+    # No file runs a test when it was not selected.
+    @test filter(_PPL_TEST_FILES) do file
+        text = read(joinpath(@__DIR__, file), String)
+        !isempty(_evaluated_tests(_without_tests(Meta.parseall(text; filename = file))))
+    end == ()
 
     # A thrown top-level test is recorded and the include continues.
     failures = Pair{String,Any}[]
@@ -589,6 +632,26 @@ end
     end
     @test failures == ["fixture" => ErrorException("boom")]
     @test m.after == 1
+    # A failing case does not end the loop over the others.
+    @test _PPL_LOOP_FIXTURE.ran == [1, 2, 3]
+    @test first.(_PPL_LOOP_FIXTURE.failures) == ["loop"]
+
+    # A file that was not selected and does not load fails the run only with a
+    # selected one, and is then listed beside it.
+    mktempdir() do dir
+        write(joinpath(dir, "absent.jl"), "using NoSuchPackageOfRKPPL\n")
+        write(joinpath(dir, "passes.jl"), "nothing\n")
+        write(joinpath(dir, "fails.jl"), "error(\"not as expected\")\n")
+        names = ("absent.jl", "passes.jl", "fails.jl")
+        failed(selected) = redirect_stdout(devnull) do
+            env = Dict{String,String}(selected)
+            [last(split(label)) for (label, _) in _run_ppl_test_files(names, env; dir)]
+        end
+        @test failed(["RKPPL_TEST_FILES" => "passes.jl"]) == []
+        @test failed(["RKPPL_TEST_FILES" => "absent.jl"]) == ["absent.jl"]
+        @test failed(["RKPPL_TEST_FILES" => "passes.jl,fails.jl"]) == ["fails.jl", "absent.jl"]
+        @test failed([]) == ["absent.jl", "fails.jl"]
+    end
     @test _throw_ppl_test_failures(Pair{String,Any}[]) === nothing
     @test_throws ErrorException redirect_stdout(() -> _throw_ppl_test_failures(failures), devnull)
 
