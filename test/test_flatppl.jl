@@ -5,13 +5,14 @@ module FlatPPLTests
 # assembles around that translation and the bundle it writes. No test
 # evaluates the program: whether its density agrees with native RK is not
 # checked for the current format, `RKPPL-FlatPPL-2`.
-using Test, ReactiveKernels, ReactiveKernelsPPL
+using Test, ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsFlatPPL
 using ReactiveKernels: @traceable
 using LogExpFunctions: logistic
 import JSON, SHA
 import Distributions as D
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
+const EXT = Base.get_extension(P, :ReactiveKernelsPPLFlatPPLExt)
 
 const REGRESSION = @rkppl begin
     a ~ Normal(0, 1)
@@ -60,35 +61,35 @@ regression() = REGRESSION(; x = [-0.8, 0.1, 0.6]) | (; y = [0.3, -0.2, 0.9])
 end
 
 @testset "flatppl_source: bound data" begin
-    @test P._flatppl_data(:k, 3) == ("integers", 3)
-    @test P._flatppl_data(:s, 0.5) == ("reals", 0.5)
-    @test P._flatppl_data(:x, [1.0, 2.0]) == ("cartpow(reals, 2)", [1.0, 2.0])
-    @test P._flatppl_data(:g, [2, 1]) == ("cartpow(integers, 2)", [2, 1])
+    @test EXT._flatppl_data(:k, 3) == ("integers", 3)
+    @test EXT._flatppl_data(:s, 0.5) == ("reals", 0.5)
+    @test EXT._flatppl_data(:x, [1.0, 2.0]) == ("cartpow(reals, 2)", [1.0, 2.0])
+    @test EXT._flatppl_data(:g, [2, 1]) == ("cartpow(integers, 2)", [2, 1])
     # JSON nests a matrix by row.
-    @test P._flatppl_data(:X, [1.0 2.0 3.0; 4.0 5.0 6.0]) ==
+    @test EXT._flatppl_data(:X, [1.0 2.0 3.0; 4.0 5.0 6.0]) ==
         ("cartpow(reals, [2, 3])", [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     # Ragged cells use RK's segment record, an empty cell included.
-    domain, value = P._flatppl_data(:m, [[1.0, 2.0], Float64[], [3.0]])
+    domain, value = EXT._flatppl_data(:m, [[1.0, 2.0], Float64[], [3.0]])
     @test domain == "cartprod(values = cartpow(reals, 4), starts = cartpow(integers, 4), " *
         "ends = cartpow(integers, 3))"
     s = RK.flatppl_segments([[1.0, 2.0], Float64[], [3.0]])
     @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends)
-    @test_throws "is empty" P._flatppl_data(:x, Float64[])
-    @test_throws "not finite" P._flatppl_data(:x, [1.0, NaN])
+    @test_throws "is empty" EXT._flatppl_data(:x, Float64[])
+    @test_throws "not finite" EXT._flatppl_data(:x, [1.0, NaN])
     # A cell latent's index cells and shapes, as RK's cell operations read
     # them: the integer segment record with each entry's cell, the widths of
     # one-dimensional shapes and the ranks (zeros) of scalar ones.
-    domain, value = P._flatppl_data(:pos, [[1, 2], [1]])
+    domain, value = EXT._flatppl_data(:pos, [[1, 2], [1]])
     s = RK.flatppl_segments([[1, 2], [1]])
     @test domain == "cartprod(values = cartpow(integers, 3), starts = cartpow(integers, 3), " *
         "ends = cartpow(integers, 2), cells = cartpow(integers, 3))"
     @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends,
         "cells" => s.cells)
-    @test_throws "empty index cell" P._flatppl_data(:pos, [[1, 2], Int[]])
-    @test P._flatppl_data(:dims, [(2,), (3,)]) == ("cartpow(integers, 2)", [2, 3])
-    @test P._flatppl_data(:dims, [(), (), ()]) == ("cartpow(nonnegintegers, 3)", [0, 0, 0])
-    @test P._flatppl_data(:y, [true, false]) == ("cartpow(booleans, 2)", [true, false])
-    @test P._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
+    @test_throws "empty index cell" EXT._flatppl_data(:pos, [[1, 2], Int[]])
+    @test EXT._flatppl_data(:dims, [(2,), (3,)]) == ("cartpow(integers, 2)", [2, 3])
+    @test EXT._flatppl_data(:dims, [(), (), ()]) == ("cartpow(nonnegintegers, 3)", [0, 0, 0])
+    @test EXT._flatppl_data(:y, [true, false]) == ("cartpow(booleans, 2)", [true, false])
+    @test EXT._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
 end
 
 # A range is data by its values, as in native execution.
@@ -103,15 +104,15 @@ end
 end
 
 @testset "flatppl_source: a scalar law's argument is a number" begin
-    Term = RK._FlatPPL.Term
+    Term = ReactiveKernelsFlatPPL.Operand
     scalar = Term("x", Float64, nothing, nothing, false)
-    @test RK._flatppl_function_call(nothing, P._one_distribution_argument,
+    @test ReactiveKernelsFlatPPL.translate_call(nothing, P._one_distribution_argument,
         Any[scalar, :refused]) === scalar
     mapped = Term("x", Float64, 3, nothing, true)
-    @test RK._flatppl_function_call(nothing, P._one_distribution_argument,
+    @test ReactiveKernelsFlatPPL.translate_call(nothing, P._one_distribution_argument,
         Any[mapped, :refused]) === mapped
     vector = Term("x", Float64, 3, nothing, false)
-    @test_throws "refused (it is 3 values)" RK._flatppl_function_call(nothing,
+    @test_throws "refused (it is 3 values)" ReactiveKernelsFlatPPL.translate_call(nothing,
         P._one_distribution_argument, Any[vector, :refused])
 end
 
@@ -121,15 +122,15 @@ end
     # offsets read at their length, and its value, their largest, sizes the
     # packed slice FlatPPL reads. Before, the density stopped there: "no
     # recorded source for last".
-    F = RK._FlatPPL
-    offsets = F.input("cells_offsets", [0, 3, 5])
-    total = RK._flatppl_function_call(nothing, P._ppl_cell_latent_size, (offsets,))
+    F = ReactiveKernelsFlatPPL
+    offsets = F.input_operand("cells_offsets", [0, 3, 5])
+    total = ReactiveKernelsFlatPPL.translate_call(nothing, P._ppl_cell_latent_size, (offsets,))
     @test total.code == "cells_offsets[lengthof(cells_offsets)]"
     @test total.element === Int && total.n === nothing && total.bounds == (5, 5)
     # Offsets that do not start at zero are not a cell latent's: the call
     # keeps its own translation.
-    @test RK._flatppl_function_call(nothing, P._ppl_cell_latent_size,
-        (F.input("other", [1, 3, 5]),)) === nothing
+    @test ReactiveKernelsFlatPPL.translate_call(nothing, P._ppl_cell_latent_size,
+        (F.input_operand("other", [1, 3, 5]),)) === nothing
     m = @rkppl begin
         sigma ~ Exponential(1.0)
         a ~ Normal(0, 1)
@@ -250,6 +251,36 @@ end
     @test occursin(r"L = likelihoodof\(K_model, record\(\w+ = bound\.\w+\)\)", out.code)
     @test occursin("Pi_post = bayesupdate(L, Pi_prior)", out.code)
     @test occursin("outputs = logdensityof(model.Pi_post, point)", out.main)
+end
+
+# FlatPPL has no Chi or Gumbel law: such a site is a value of its domain
+# weighted by its own density, and such a response its own density term.
+@testset "flatppl_model: a law FlatPPL has not is its own density term" begin
+    prior = @rkppl begin
+        s ~ Chi(3)
+        r[1:2] .~ Chi.(4)
+        y .~ Normal.(0.0, s .* r[g])
+    end
+    plan = prior(; g = [1, 2, 1]) | (; y = [0.3, -0.2, 0.9])
+    out = flatppl_model(build_kernel(plan), plan)
+    var = Dict(v => k for (k, v) in out.meta.sites)
+    for name in ("s", "r")
+        @test !occursin("$(var[name]) ~", out.code)
+        @test occursin("$(var[name]) = elementof(", out.code)
+        @test occursin(Regex("$(var[name]) = logweighted\\(term\\d+_$name"), out.code)
+    end
+    @test out.meta.point[var["s"]] == "interval(0.0, inf)"
+    response = @rkppl begin
+        mu ~ Normal(0, 1)
+        s ~ Exponential(1)
+        y .~ Gumbel.(mu, s)
+        z .~ Normal.(mu, s)
+    end
+    plan = response() | (; y = [0.3, -0.2, 0.9], z = [0.1, 0.4])
+    out = flatppl_model(build_kernel(plan), plan)
+    @test count(startswith("o_"), out.meta.observations) == 1
+    @test length(out.meta.observations) == 2
+    @test occursin(r"o_\w+_y = logweighted\(", out.code)
 end
 
 # Positive latent vectors whose laws read per-element data. With the FlatPPL
@@ -598,7 +629,7 @@ end
         y .~ Normal.(b[g], 1.0)
     end
     bound = model(; g = [1, 2, 2], v = 0.3) | (; y = [0.1, 0.5, -0.2])
-    sites, _ = P._flatppl_sites(P._bound_plan(bound))
+    sites, _ = EXT._flatppl_sites(P._bound_plan(bound))
     @test only(s for s in sites if s.name === :b).kernel === :term
 end
 
@@ -705,12 +736,12 @@ end
     obs = only(out.meta.observations)
     @test occursin(Regex("$obs ~ broadcast\\(x -> Poisson\\(exp\\(x\\)\\), "), out.code)
     @test occursin(Regex("record\\($obs = bound\\.\\w+\\.values\\)"), out.code)
-    @test P._flatppl_cell_observations([[1, 2], [0]])
-    @test !P._flatppl_cell_observations([[1, 2], Int[]])
+    @test EXT._flatppl_cell_observations([[1, 2], [0]])
+    @test !EXT._flatppl_cell_observations([[1, 2], Int[]])
     # With as many entries as cells, an argument per cell and one per entry
     # agree only when every cell has one entry.
-    @test P._flatppl_response_rows((; name = :y), [[0.1], [0.2]]) == (2,)
-    @test_throws "same count" P._flatppl_response_rows((; name = :y), [[0.1, 0.2], Float64[]])
+    @test EXT._flatppl_response_rows((; name = :y), [[0.1], [0.2]]) == (2,)
+    @test_throws "same count" EXT._flatppl_response_rows((; name = :y), [[0.1, 0.2], Float64[]])
 end
 
 # FlatPPL states no choice between laws: a choice on bound data is, for that
@@ -733,7 +764,7 @@ end
     gamma = P.SampledParameter(:s, :gamma, (arg1 = 2.0, arg2 = 0.5), nothing, :s, ())
     sampled = P.SampledParameter(:s, :branch, (arg1 = :c,), :positive, :s,
         ((:c, exponential), (true, gamma)))
-    @test P._flatppl_branch_arm(sampled, plan) === sampled
+    @test EXT._flatppl_branch_arm(sampled, plan) === sampled
 end
 
 # A simplex is drawn from its Dirichlet law over `stdsimplex(K)` and a
@@ -769,7 +800,7 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     c = Dict(v => k for (k, v) in out.meta.sites)["c"]
     @test occursin("Lebesgue(cartprod($c = ordered(3)))", sized(out))
-    site(family, args) = P._flatppl_vector_site(P.VectorParameter(:t, family, args, 3, :t))
+    site(family, args) = EXT._flatppl_vector_site(P.VectorParameter(:t, family, args, 3, :t))
     @test site(:vector_normal, (arg1 = 0.0, arg2 = 1.0)).kernel === :normal
     @test site(:vector_flat, (;)).kernel === :lebesgue
     @test site(:ordered_student_t, (arg1 = 3.0, arg2 = 0.0, arg3 = 1.0)).kernel === :term
@@ -813,20 +844,20 @@ end
     with(d) = P.LikelihoodSpec(r.family, r.link, r.response, r.predictor, r.scale, r.weights,
         r.evidence, r.label, r.trials, r.range; r.n_levels, r.thresholds,
         r.ordinal_structure, discrimination = d)
-    lawof(d) = P._flatppl_ordinal_law(P._flatppl_ordinal_site(with(d), plan).kernel,
+    lawof(d) = EXT._flatppl_ordinal_law(EXT._flatppl_ordinal_site(with(d), plan).kernel,
         "e", ["c1", "c2", "c3"])
     @test lawof(1.0) == lawof(nothing)
     @test occursin("interval(-inf, (1.5 * (c1 - e)))", lawof(1.5))
     @test !occursin("(c1 - e)))", replace(lawof(1.5), "(1.5 * (c1 - e))" => ""))
-    @test_throws "discrimination `w`" P._flatppl_ordinal_site(with(:w), plan)
-    @test_throws "discrimination `0.0`" P._flatppl_ordinal_site(with(0.0), plan)
+    @test_throws "discrimination `w`" EXT._flatppl_ordinal_site(with(:w), plan)
+    @test_throws "discrimination `0.0`" EXT._flatppl_ordinal_site(with(0.0), plan)
     cumulative_plan = P._bound_plan(cumulative(; x) | (; yo))
     rc = only(cumulative_plan.responses)
     scaled = P.LikelihoodSpec(rc.family, rc.link, rc.response, rc.predictor, rc.scale,
         rc.weights, rc.evidence, rc.label, rc.trials, rc.range; rc.n_levels, rc.thresholds,
         rc.ordinal_structure, discrimination = 1.5)
-    @test occursin("log(-expm1((1.5 * (c1 - c2))))", P._flatppl_ordinal_law(
-        P._flatppl_ordinal_site(scaled, cumulative_plan).kernel, "e", ["c1", "c2", "c3"]))
+    @test occursin("log(-expm1((1.5 * (c1 - c2))))", EXT._flatppl_ordinal_law(
+        EXT._flatppl_ordinal_site(scaled, cumulative_plan).kernel, "e", ["c1", "c2", "c3"]))
 end
 
 # A law from a caller's constructor has no FlatPPL law: each of its
@@ -967,7 +998,7 @@ end
         y .~ Normal.(real + positive + unit + above + across + floored + below + p[1], 1.0)
     end
     layout = build_kernel(m() | (; y = [0.1, 0.2])).layout
-    @test filter(n -> P._flatppl_nonnegative(layout, n), [e.name for e in layout.entries]) ==
+    @test filter(n -> EXT._flatppl_nonnegative(layout, n), [e.name for e in layout.entries]) ==
         [:positive, :unit, :above, :floored, :p]
 end
 
@@ -1127,7 +1158,7 @@ end
         catch e
             # RK 0.2.224 cannot emit even the observation's per-cell scan.
             # Once that cut translates, a missing prior is never acceptable.
-            e isa P._FlatPPLNoDraw && e.site === :y &&
+            e isa EXT._FlatPPLNoDraw && e.site === :y &&
                 occursin("scan needs real scalar fields", e.reason) || rethrow()
             @test_skip "ReactiveKernels lacks per-cell scan emission"
             continue
@@ -1213,45 +1244,45 @@ end
         out.code)
     # The entries in column-major order, a lower factor's above its diagonal
     # zero; the log-Jacobian's weights are `(j - i + 1) / 2`.
-    @test P._flatppl_lkj_entries(2, true, "u", j -> "ld[$j]") ==
+    @test EXT._flatppl_lkj_entries(2, true, "u", j -> "ld[$j]") ==
         ["1.0", "(tanh(u[1]))", "0.0", "exp(ld[2])"]
-    @test P._flatppl_lkj_entries(2, false, "u", j -> "ld[$j]") ==
+    @test EXT._flatppl_lkj_entries(2, false, "u", j -> "ld[$j]") ==
         ["1.0", "0.0", "(tanh(u[1]))", "exp(ld[2])"]
-    @test occursin("1.0 * (abs(u[1])", P._flatppl_lkj_logjac(3, "u")) &&
-        occursin("1.5 * (abs(u[2])", P._flatppl_lkj_logjac(3, "u"))
+    @test occursin("1.0 * (abs(u[1])", EXT._flatppl_lkj_logjac(3, "u")) &&
+        occursin("1.5 * (abs(u[2])", EXT._flatppl_lkj_logjac(3, "u"))
 end
 
 @testset "flatppl_source: RKPPL's LKJ chart translates at a known size" begin
     # The chart's helpers are loops in Julia, whose lowered code
     # ReactiveKernels does not translate: before, the density stopped at
     # `_ppl_lkj_logdiagonal`.
-    F = RK._FlatPPL
+    F = ReactiveKernelsFlatPPL
     ctx = (; name = "m", definitions = String[])
-    known(k) = F.Term(string(k), Int, nothing, (k, k))
-    u = F.Term("u", Float64, 3, nothing, false)
-    ld = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, known(3), known(3)))
+    known(k) = F.Operand(string(k), Int, nothing, (k, k))
+    u = F.Operand("u", Float64, 3, nothing, false)
+    ld = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal, (u, known(3), known(3)))
     @test ld.n == 3 && ld.element === Float64
     @test startswith(last(ctx.definitions), "m_lkj_logdiagonal1(u) = [0.0, (-((abs(u[1])")
-    L = RK._flatppl_function_call(ctx, P._ppl_lkj_lower, (u, ld, known(3), known(3)))
-    @test L isa F.MatrixTerm && (L.rows, L.cols) == (3, 3)
-    w = RK._flatppl_function_call(ctx, P._ppl_lkj_weights, (known(3), known(3)))
+    L = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_lower, (u, ld, known(3), known(3)))
+    @test L isa F.MatrixOperand && (L.rows, L.cols) == (3, 3)
+    w = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_weights, (known(3), known(3)))
     @test w.code == "[1.0, 1.5, 1.0]"
-    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logjac, (u, w)).element === Float64
-    d = RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
+    @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logjac, (u, w)).element === Float64
+    d = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), 2.0, -0.5))
     @test endswith(last(ctx.definitions), "(-0.5 + 3.0 * ld[2] + 2.0 * ld[3])")
     # The shape of a program is a named constant, not a number.
     named = (; ctx..., constants = ["m_c1" => 2.0])
-    RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
-        (ld, known(3), F.Term("bound.m_c1", Float64), F.Term("bound.m_c2", Float64)))
+    ReactiveKernelsFlatPPL.translate_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Operand("bound.m_c1", Float64), F.Operand("bound.m_c2", Float64)))
     @test endswith(last(ctx.definitions), "(c + 3.0 * ld[2] + 2.0 * ld[3])")
     # A size not known at binding keeps the call's own translation.
-    unknown = F.Term("k", Int, nothing, nothing)
-    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
-    @test RK._flatppl_function_call(ctx, P._ppl_lkj_logdiagonal_density,
-        (ld, known(3), F.Term("eta", Float64), -0.5)) === nothing
-    @test RK._flatppl_function_call(named, P._ppl_lkj_logdiagonal_density,
-        (ld, known(3), F.Term("bound.eta", Float64), -0.5)) === nothing
+    unknown = F.Operand("k", Int, nothing, nothing)
+    @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
+    @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Operand("eta", Float64), -0.5)) === nothing
+    @test ReactiveKernelsFlatPPL.translate_call(named, P._ppl_lkj_logdiagonal_density,
+        (ld, known(3), F.Operand("bound.eta", Float64), -0.5)) === nothing
     m = @rkppl begin
         L ~ LKJCholesky(3, 2.0)
         y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, 1.0)
@@ -1347,13 +1378,13 @@ struct ScaledFit
     geometry::NamedTuple{(:z, :width),Tuple{Vector{Float64},Int}}
     scale::Float64
 end
-# A package's own type gives its FlatPPL form with `_flatppl_input`.
+# A package's own type gives its FlatPPL form with `translate_input`.
 struct EdgeList
     edges::Vector{Pair{Int,Int}}
 end
 Base.getproperty(g::EdgeList, k::Symbol) = k === :from ? first.(getfield(g, :edges)) :
     k === :to ? last.(getfield(g, :edges)) : getfield(g, k)
-RK._flatppl_input(g::EdgeList) = (; from = g.from, to = g.to, n = length(g.edges))
+ReactiveKernelsFlatPPL.translate_input(g::EdgeList) = (; from = g.from, to = g.to, n = length(g.edges))
 table_design(x, index, n) = TableDesign(x, index, n, "unread")
 nested_design(x, s) = (; x, scale = s, inner = (; unread = [NaN], n = 4))
 block_design(n, s) = (; rows = n, scale = s)
@@ -1376,23 +1407,23 @@ record_programs(m) = (built = build_kernel(m);
 record_field(out, input) = only(k for (k, v) in out.meta.inputs if v == input)
 
 @testset "a record is bound by its parts" begin
-    b = P._flatppl_binding(:d, table_design(RECORD_X, [3, 1, 2], 2), "bound.d1")
+    b = EXT._flatppl_binding(:d, table_design(RECORD_X, [3, 1, 2], 2), "bound.d1")
     @test b.domain == "cartprod(x = cartpow(reals, 3), index = cartpow(integers, 3))"
     @test b.value == Dict("x" => RECORD_X, "index" => [3, 1, 2])
     # An integer is a number: FlatPPL needs sizes when it compiles.
     @test b.text == "record(x = bound.d1.x, index = bound.d1.index, rows = 2)"
     @test first.(b.out) == ["label"]
     # A record of data alone is its field.
-    b = P._flatppl_binding(:d, (; x = RECORD_X, s = 0.5), "bound.d1")
+    b = EXT._flatppl_binding(:d, (; x = RECORD_X, s = 0.5), "bound.d1")
     @test b.text == "bound.d1" && isempty(b.out)
     # Integers alone need no data.
-    b = P._flatppl_binding(:d, (; n = 3), "bound.d1")
+    b = EXT._flatppl_binding(:d, (; n = 3), "bound.d1")
     @test b.domain === nothing && b.text == "record(n = 3)"
-    b = P._flatppl_binding(:d, two_fits(RECORD_X), "bound.d1")
+    b = EXT._flatppl_binding(:d, two_fits(RECORD_X), "bound.d1")
     @test sort(collect(keys(b.value))) == ["v1", "v2"]
     @test b.value["v2"] == Dict("geometry" => Dict("z" => 2 .* RECORD_X), "scale" => 1.5)
-    @test b.text == P._flatppl_binding(:d, two_fits_tuple(RECORD_X), "bound.d1").text
-    @test first.(P._flatppl_binding(:d, nested_design(RECORD_X, 1.2), "bound.d1").out) ==
+    @test b.text == EXT._flatppl_binding(:d, two_fits_tuple(RECORD_X), "bound.d1").text
+    @test first.(EXT._flatppl_binding(:d, nested_design(RECORD_X, 1.2), "bound.d1").out) ==
         ["inner.unread"]
 end
 

@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.147"
+version = "0.2.148"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -31,6 +31,7 @@ LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
@@ -45,6 +46,7 @@ ReactiveKernelsPPLJSONExt = "JSON"
 ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", "EnzymeCore", "ReactiveKernels", "MutatingFunctions"]
 ReactiveKernelsPPLJAXExt = "ReactiveKernelsJAX"
 ReactiveKernelsPPLCppExt = "ReactiveKernelsCpp"
+ReactiveKernelsPPLFlatPPLExt = "ReactiveKernelsFlatPPL"
 ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
 ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
 ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
@@ -151,7 +153,7 @@ Preferences = "1.4"
 # selectors rebuild without evaluating generated Julia code.
 # From 0.2.200 (0.1.40 below) a distribution argument can be checked as a
 # trial: `_checked_trial_distribution_parameter`, `DistributionParameterFailure`.
-# From 0.2.202 `flatppl_source` translates a plan and `_flatppl_function_call`
+# From 0.2.202 `flatppl_source` translates a plan and `translate_call`
 # lets RKPPL translate its own helpers (the FlatPPL entries); 0.2.204 keeps
 # packed matrices column-major and selects matrix rows in a plate; from
 # 0.2.207 it runs a cut's checks on every input and lists only the inputs
@@ -163,9 +165,10 @@ Preferences = "1.4"
 # the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
 # From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
-# structs) and a package's own form of a value (`_flatppl_input`).
+# structs) and a package's own form of a value (`translate_input`).
 ReactiveKernels = "0.2.301"
 ReactiveKernelsCpp = "0.1"
+ReactiveKernelsFlatPPL = "0.1"
 ReactiveKernelsJAX = "0.1"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a

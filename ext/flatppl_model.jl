@@ -101,68 +101,11 @@ end
 struct _FlatPPLText
     text::String
 end
-_gamma_rate(v::_FlatPPLText) = _FlatPPLText("(1.0 / $(v.text))")
+ReactiveKernelsPPL._gamma_rate(v::_FlatPPLText) = _FlatPPLText("(1.0 / $(v.text))")
 _flatppl_text(v::_FlatPPLText) = v.text
 
-"""
-    flatppl_model(built, plan; name = :model)
-
-The bound `plan` as a core FlatPPL program in the language's own idiom:
-the prior measure `Pi_prior`, the observation kernel `K_model`, its
-likelihood `L` at the data, `Pi_post = bayesupdate(L, Pi_prior)`, and
-`outputs` its log density at `point`, a record of the sites' constrained
-values. FlatPPL chooses the transforms. `built` is the
-[`build_kernel`](@ref) output for `plan`.
-
-Each site takes the first of these that states it:
-
-1. A draw `x ~ L(args...)` from the exact law its typed record declares,
-   printed from the distribution kernel RKPPL's lowering evaluates
-   (`ReactiveKernelsDistributionKernels.flatppl_law`). Half and literal
-   truncations normalize the law on their window.
-2. A value of its domain, `x = elementof(domain)`: under `Lebesgue(domain)`
-   for a flat law, else weighted by the site's own density in constrained
-   values (`logweighted`), the term RKPPL records for it
-   ([`density_factors`](@ref)).
-3. Its packed block, for a site whose values FlatPPL has no set for (an
-   `LKJCholesky` factor): a value of `cartpow(reals, P)`, the block's
-   coordinates in RKPPL's chart, weighted by the law's FlatPPL density at the
-   value they give plus that map's log-Jacobian. The other sites and the
-   observations read the value, computed from the coordinates.
-
-A plate latent and a dotted cell latent are vector sites drawn elementwise.
-For a stochastic `@scan` inside a plate, the packed sites hold the draws.
-The joint prior is weighted once by the scan's initial and transition
-densities summed over cells.
-An observed response is a draw from its law. A response with no draw
-(another law, a link, per-index data in a plate), and an observation under a
-caller's law, is its own term: the density the lowering states for it,
-weighting a point mass at zero that the likelihood observes
-(`o_y = logweighted(…, Dirac(0))` beside the drawn responses, observed at 0).
-
-A law argument or density that is neither a literal, a site nor bound data
-is the graph value ReactiveKernels translates, cut with the sites it reads
-given. A part of the prior that reads an earlier part is a kernel of every
-earlier site (`jointchain`).
-
-As for `ReactiveKernels.flatppl_source`, checks on bound data are settled while
-translating, so the program belongs to that data. The model's array sizes, and a
-truncation bound given as data, are inputs the main program passes. Two forms
-have text for one size: an `LKJCholesky` factor, stated entry by entry, and a
-recurrence whose elements have different supports, such as a positive first
-value, stated as one set per element. A site used as a distribution
-parameter that must not be negative needs a prior whose support is nonnegative.
-
-Returns `(; code, main, data, meta)` like `ReactiveKernels.flatppl_source`, with
-`meta.program = "generative"`,
-`meta.sites` (each point field holding a site's value, and its RKPPL site),
-`meta.packed` (each point field holding a packed block instead, with its
-`site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
-them) and `meta.point` (each field's FlatPPL domain). A site with no FlatPPL form yet is refused with its reason.
-"""
-flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
-    flatppl_model(built, _bound_plan(m); kwargs...)
-function flatppl_model(built::NamedTuple, plan::StructuralPlan; name::Symbol = :model)
+function ReactiveKernels.Emission.emission(::ReactiveKernelsFlatPPL.FlatPPLTarget,
+        ::typeof(flatppl_model), built::NamedTuple, plan::StructuralPlan; name::Symbol = :model)
     built = _entry_build(built, plan, "flatppl_model")
     sites, undrawn = _flatppl_sites(plan)
     # The arguments' cuts read each site's value, never a view of its packed
@@ -360,7 +303,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
             end
             if haskey(data, a)
                 x = data[a]
-                _flatppl_parts(ReactiveKernels._flatppl_input(x)) === nothing ||
+                input_parts(translate_input(x)) === nothing ||
                     _no_draw(s.name, "a law argument that is a record")
                 return _FlatPPLText(rows(s, bound!(a, x), size(x), k)), x isa AbstractArray
             end
@@ -485,7 +428,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         """
     main = _flatppl_main(sizes, _flatppl_record(point), "logdensityof(model.Pi_post, point)")
     meta = (; format = "RKPPL-FlatPPL-2", program = "generative",
-        rkppl = string(pkgversion(@__MODULE__)),
+        rkppl = string(pkgversion(ReactiveKernelsPPL)),
         sites = Dict(var[n] => string(n) for n in latent if !(n in packed_sites)),
         packed = Dict(var[n] => (; site = string(n),
             coordinates = _flatppl_block_coordinates(layout, n)) for n in packed_sites),
@@ -1031,8 +974,22 @@ function _flatppl_prior_site(p, args, support)
         support isa Tuple && support[1] === :truncated && length(support) == 3 &&
             bound(support[2]) !== nothing && bound(support[3]) !== nothing ?
             (bound(support[2]), bound(support[3])) : return term
-    haskey(_PRIOR_ENDPOINTS, p.family) || return term
+    _flatppl_states(p.family, Any[args...]) || return term
     return _FlatPPLSite(p.name, p.family, Any[args...], nothing, window)
+end
+
+# Whether FlatPPL has the law of a prior family or a response's kernel with
+# these arguments: `flatppl_law` has no row for some of them (`Chi`, `Gumbel`).
+function _flatppl_states(kernel, args)
+    kernel isa Symbol && !haskey(_PRIOR_ENDPOINTS, kernel) && return false
+    endpoint, converted = _flatppl_endpoint(kernel, args)
+    try
+        flatppl_law(endpoint, Tuple("a$j" for j in eachindex(converted)))
+    catch e
+        e isa ArgumentError || rethrow()
+        return false
+    end
+    return true
 end
 
 # A law chosen by conditions (`s ~ flag ? A : B`) whose conditions are bound
@@ -1069,7 +1026,9 @@ function _flatppl_vector_site(v::VectorParameter)
     element === :flat && return _FlatPPLSite(v.name, :lebesgue, Any[], nothing, nothing)
     _is_ordered_parameter(f) && return _FlatPPLSite(v.name, :term, Any[], nothing, nothing)
     haskey(_PRIOR_ENDPOINTS, element) || _no_draw(v.name, "a `$element` element law")
-    return _FlatPPLSite(v.name, element, Any[values(v.args)...], nothing, nothing)
+    args = Any[values(v.args)...]
+    _flatppl_states(element, args) || return _FlatPPLSite(v.name, :term, Any[], nothing, nothing)
+    return _FlatPPLSite(v.name, element, args, nothing, nothing)
 end
 
 # A mixture over rows: one normalized superposition per row, its components'
@@ -1134,8 +1093,9 @@ function _flatppl_coefficient_site(pred::PredictorSpec, shape, plan::StructuralP
     family === :flat && return _FlatPPLSite(name, :lebesgue, Any[], nothing, nothing)
     # Uniform coefficients split the block into interval runs.
     family === :uniform && _no_draw(name, "uniform coefficients")
-    haskey(_PRIOR_ENDPOINTS, family) || _no_draw(name, "a `$family` coefficient law")
     lanes = [_population_endpoint_args(s) for s in specs]
+    _flatppl_states(family, collect(Any, first(lanes))) ||
+        _no_draw(name, "a `$family` coefficient law")
     args = Any[_flatppl_lane(name, [l[k] for l in lanes]) for k in eachindex(first(lanes))]
     return _FlatPPLSite(name, family, args, nothing, nothing)
 end
@@ -1252,6 +1212,7 @@ function _flatppl_response_site(r::LikelihoodSpec, plan::StructuralPlan)
     args = student ? Any[_flatppl_positive_argument(r, r.nu, "degrees of freedom"),
         location, scale] : Any[location, scale]
     kernel = getglobal(law.binding.mod, law.binding.name)
+    _flatppl_states(kernel, args) || _no_draw(r.response, "a `$(r.family)` observation")
     return _FlatPPLSite(r.response, kernel, args, r.response, nothing)
 end
 

@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.148
+
+- **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end
+  loaded: `using ReactiveKernelsFlatPPL` before the first call. Without it the call stops and
+  names the package to add. It is in the ReactiveKernels.jl repository, under `packages/`.
+  The calls themselves, their arguments and the programs they return are unchanged.
+- A package that gives its own type a FlatPPL form adds a method to
+  `ReactiveKernelsFlatPPL.translate_input`. The older name `ReactiveKernels._flatppl_input`
+  still works with this version.
+- `flatppl_model` writes a model with a law that FlatPPL does not have, such as a `Chi` prior
+  or a `Gumbel` response: the site takes its own density term. It stopped with
+  "no FlatPPL law for this distribution kernel".
+
 ## 0.2.147
 
 - `ReactiveKernelsPPL.model_text(model)` returns the program of an `RKPPLModel` or

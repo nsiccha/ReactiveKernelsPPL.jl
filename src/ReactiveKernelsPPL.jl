@@ -194,7 +194,7 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 @compat public model_text
 
 include("documentation.jl")
-import ReactiveKernelsDistributionKernels: DistributionKernelSources, flatppl_law
+import ReactiveKernelsDistributionKernels: DistributionKernelSources
 include("capture.jl")
 include("contract.jl")
 include("structural_cache.jl")
@@ -263,9 +263,6 @@ include("emission.jl")
 include("entries.jl")
 include("partition_events.jl")
 include("partition_kernels.jl")
-# The FlatPPL entries cut the bound program as the C++ entry does.
-include("flatppl.jl")
-include("flatppl_model.jl")
 include("mutating.jl")
 include("translation.jl")
 
