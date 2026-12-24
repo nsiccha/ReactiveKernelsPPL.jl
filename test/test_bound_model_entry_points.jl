@@ -166,7 +166,7 @@ end
 end
 
 # Every function whose second argument is a bound plan has the binding form:
-# the list in `surface.jl` (and `jax_source` in `jax.jl`) must name each one.
+# the list in `surface.jl` (and `jax_source` in `emission.jl`) must name each one.
 @testset "every function of a bound plan takes a binding" begin
     PPL = ReactiveKernelsPPL
     second(m) = (p = Base.unwrap_unionall(m.sig).parameters; length(p) >= 3 ? p[3] : nothing)
