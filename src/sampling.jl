@@ -751,6 +751,19 @@ function _external_observation_names(p)
     return sort!(collect(names))
 end
 
+# The two statements that prepare a shared covariance or Cholesky factor
+# (`vector_observations.jl`): its factor, then the check against the mean.
+function _mvnormal_preparation!(pre, prepared, stem, obs_shape, mu_shape, matrix, pres_info)
+    factor = Symbol(prepared, :_factor)
+    presence = pres_info === nothing ? () : (pres_info,)
+    push!(pre, Expr(:(=), factor, Expr(:call,
+        GlobalRef(@__MODULE__, Symbol(:_ppl_factor_, stem)), obs_shape, matrix, presence...)))
+    push!(pre, Expr(:(=), prepared, Expr(:call,
+        GlobalRef(@__MODULE__, Symbol(:_ppl_prepare_, stem)),
+        obs_shape, mu_shape, matrix, factor, presence...)))
+    return pre
+end
+
 function _external_density_statements(p; observation = p.name, present = nothing, law = nothing,
         node = Symbol(:_ppl_prior_, p.name), pointwise = Symbol(:_ppl_pw_prior_, p.name))
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
@@ -799,6 +812,8 @@ function _external_density_statements(p; observation = p.name, present = nothing
     end
     # Hoist shared covariance factorization / Cholesky validation once before
     # the observation plate for dotted `MvNormal.(...)` / `MvNormalCholesky.(...)`.
+    # The factor is a statement of its own that reads no mean, so a binding
+    # whose matrix is data computes it once (`_ppl_factor_*`).
     # Only pure-integer `(axes, width)` tuples from observations and means (and
     # `(axes, has_any)` from presence masks) enter preparation, keeping active
     # mean floats and bound `RowSlices` out of covariance preparation.
@@ -870,11 +885,8 @@ function _external_density_statements(p; observation = p.name, present = nothing
                 push!(pre, :($raw_sym = $inner_cov))
                 inner_cov = raw_sym
             end
-            prep_fn = GlobalRef(@__MODULE__, is_chol ?
-                :_ppl_prepare_mvnormal_cholesky_shared : :_ppl_prepare_mvnormal_shared)
-            push!(pre, pres_info_sym === nothing ?
-                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $inner_cov)) :
-                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $inner_cov, $pres_info_sym)))
+            _mvnormal_preparation!(pre, prep_sym, is_chol ? :mvnormal_cholesky_shared :
+                :mvnormal_shared, obs_shape_sym, mu_shape_sym, inner_cov, pres_info_sym)
             inputs[cov_input_idx] = Expr(:call, GlobalRef(Base, :Ref), prep_sym)
         else
             cov_arg = if cov_in isa Symbol
@@ -885,12 +897,8 @@ function _external_density_statements(p; observation = p.name, present = nothing
                 inputs[cov_input_idx] = raw_sym
                 raw_sym
             end
-            prep_fn = GlobalRef(@__MODULE__, is_chol ?
-                :_ppl_prepare_mvnormal_cholesky_broadcast_cov :
-                :_ppl_prepare_mvnormal_broadcast_cov)
-            push!(pre, pres_info_sym === nothing ?
-                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $cov_arg)) :
-                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $cov_arg, $pres_info_sym)))
+            _mvnormal_preparation!(pre, prep_sym, is_chol ? :mvnormal_cholesky_broadcast_cov :
+                :mvnormal_broadcast_cov, obs_shape_sym, mu_shape_sym, cov_arg, pres_info_sym)
             push!(inputs, Expr(:call, GlobalRef(Base, :Ref), prep_sym))
             push!(args, _dovar(length(inputs)))
             sum_fn = GlobalRef(@__MODULE__, is_chol ?

@@ -1,9 +1,10 @@
 module BindTimeNormalizerTests
 # A law's normalizer over bound data is computed once when the data is bound:
 # a count likelihood's binomial coefficient and a Beta prior's beta function
-# beside their validity checks, and a Student-t normalizer over degrees of
-# freedom shared by every cell of an array prior.
-using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels,
+# beside their validity checks, a Student-t normalizer over degrees of
+# freedom shared by every cell of an array prior, and the inverse factor and
+# log determinant of a covariance every observed row shares.
+using DifferentiationInterface, Distributions, Enzyme, LinearAlgebra, ReactiveKernels,
       ReactiveKernelsPPL, Test
 
 const backend = AutoEnzyme(; mode = Enzyme.Reverse)
@@ -23,14 +24,15 @@ special_calls(q) = count(f -> occursin(f, program(q)), ("loggamma", "logbeta", "
 expression_size(x::Expr) = 1 + sum(expression_size, x.args; init = 0)
 expression_size(x) = 1
 
-# One sampler per binding, with its value and gradient at each point.
-function evaluations(model, points)
+# One sampler per binding, with its value and gradient at each point. `agree`
+# compares the sampler's own value with the one beside the gradient.
+function evaluations(model, points; agree = ==)
     built = build_kernel(model)
     q = prepare_sampler(built, model, first(points); backend)
     q, map(points) do u
         g = zeros(length(u))
         value, _ = sampler_value_and_gradient!(q, g, u)
-        @test q(u) == value
+        @test agree(q(u), value)
         (u, value, g)
     end
 end
@@ -113,6 +115,97 @@ end
     @test special_calls(q) > 0
     @test value ≈ logpdf(LogNormal(1, 0.5), 3.0) + log(3.0) + reference(3.0, u[2:3]) +
         logpdf(Normal(sum(exp, u[2:3]), 1.0), 0.5)
+end
+
+# Snag `data-factor-inve-fecbbcfa`: the call that inverted the factor also
+# checked the mean, so every evaluation inverted a constant again.
+@noinline warm_value_bytes(q, u) = (q(u); q(u); @allocated q(u))
+@noinline function warm_gradient_bytes(q, g, u)
+    sampler_value_and_gradient!(q, g, u)
+    sampler_value_and_gradient!(q, g, u)
+    @allocated sampler_value_and_gradient!(q, g, u)
+end
+
+@testset "a covariance every observed row shares" begin
+    by_factor = @rkppl begin
+        a[1:2] .~ Normal.(0, 1)
+        M = a' .+ x .* a'
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L))
+    end
+    by_covariance = @rkppl begin
+        a[1:2] .~ Normal.(0, 1)
+        M = a' .+ x .* a'
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))
+    end
+    by_list = @rkppl begin
+        a[1:2] .~ Normal.(0, 1)
+        M = a' .+ x .* a'
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ss)
+    end
+    one_law = @rkppl begin
+        a[1:2] .~ Normal.(0, 1)
+        eachrow(Y) .~ MvNormal(a, S)
+    end
+    one_law_factor = @rkppl begin
+        a[1:2] .~ Normal.(0, 1)
+        eachrow(Y) .~ MvNormalCholesky(a, L)
+    end
+    lower(S) = Matrix(cholesky(S).L)
+    S1, S2 = [1.4 0.2; 0.2 0.8], [2.1 -0.3; -0.3 1.2]
+    outcomes(n) = [0.1k * sin(i + k) for i in 1:n, k in 1:2]
+    slopes(n) = collect(range(-0.5, 0.5; length = n))
+    u = [0.3, -0.2]
+    for (model, inputs, row_scale) in (
+            (by_factor, (x, S) -> (; x, L = lower(S)), x -> 1 .+ x),
+            (by_covariance, (x, S) -> (; x, S), x -> 1 .+ x),
+            (by_list, (x, S) -> (; x, Ss = [S]), x -> 1 .+ x),
+            (one_law, (x, S) -> (; S), x -> one.(x)),
+            (one_law_factor, (x, S) -> (; L = lower(S)), x -> one.(x)))
+        compiled_types = Any[]
+        # The second binding has another matrix, the third more rows.
+        for (n, S) in ((3, S1), (3, S2), (40, S1))
+            x, Y = slopes(n), outcomes(n)
+            # The derivative's compiled code may add 40 rows in another order
+            # than the value's, which moves the sum by a few last digits.
+            q, ((_, value, g),) = evaluations(model(; inputs(x, S)...) | (; Y), (u,);
+                agree = isapprox)
+            push!(compiled_types, typeof(q.kernel.f))
+            scale = row_scale(x)
+            @test value ≈ sum(logpdf.(Normal(), u)) +
+                sum(logpdf(MvNormal(scale[i] .* u, S), Y[i, :]) for i in 1:n)
+            @test g ≈ -u .+ sum(scale[i] .* (S \ (Y[i, :] .- scale[i] .* u)) for i in 1:n)
+            @test warm_value_bytes(q, u) == 0
+            @test warm_gradient_bytes(q, g, u) == 0
+        end
+        @test all(==(first(compiled_types)), compiled_types)
+    end
+
+    # A matrix of data that has no factor prepares, and is refused where the
+    # density reads it: a sampler rejects the point and a query throws. The
+    # mean's length is reported first, and no rows read no matrix.
+    x, Y = slopes(3), outcomes(3)
+    asymmetric, indefinite = [1.0 0.5; 0.1 1.0], [1.0 0.0; 0.0 -1.0]
+    infinite = [1.0 0.0; 0.0 Inf]
+    refusal(model, data) = (built = build_kernel(model | data);
+        prepare_query(built, model | data, :likelihood))
+    for (S, exception) in ((indefinite, ReactiveKernels.FactorizationFailure),
+            (infinite, ReactiveKernels.FactorizationFailure), (asymmetric, ArgumentError),
+            (ones(3, 3), DimensionMismatch))
+        for model in (by_covariance(; x, S), by_list(; x, Ss = [S]), one_law(; S),
+                by_factor(; x, L = S), one_law_factor(; L = S))
+            q = refusal(model, (; Y))
+            @test_throws exception q(u)
+        end
+    end
+    for model in (by_covariance(; x, S = indefinite), one_law(; S = indefinite))
+        plan = model | (; Y)
+        # Preparation warns that the program throws at its exemplar.
+        q = @test_logs min_level=Base.CoreLogging.Error prepare_sampler(
+            build_kernel(plan), plan, u; backend)
+        @test q(u) == -Inf
+    end
+    none = by_covariance(; x = Float64[], S = indefinite)
+    @test refusal(none, (; Y = zeros(0, 2)))(u) == 0
 end
 
 end
