@@ -16,7 +16,7 @@ kept. It does not have what the model holds beside its block: fixed values,
 observations and changes inside a submodel. Displaying the model lists those
 below the text, as comments.
 
-```julia
+```
 print(ReactiveKernelsPPL.model_text(model))
 ```
 
