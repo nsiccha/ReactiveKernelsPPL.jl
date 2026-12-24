@@ -3,63 +3,8 @@
 # graph (`ReactiveKernels.flatppl_source(::Plan, inputs)`); this file selects
 # the cut, supplies its data and assembles the program around it.
 
-"""
-    ReactiveKernels.flatppl_source(built, plan; want = :sampler, name = :model)
-
-A core FlatPPL program for the entry `want` of a bound `plan`, as
-[`cpp_source`](@ref ReactiveKernels.cpp_source) cuts it: the sampler's log
-density over `unconstrained` by default, or another entry (`:prior`,
-`:likelihood`, `:log_jacobian`, a named value) over the same point.
-`built` is the [`build_kernel`](@ref) output for `plan`.
-
-ReactiveKernels translates the entry's graph, with its transforms and
-Jacobians in RKPPL's own coordinates. The program is two files. The model binds
-what [`entry_data`](@ref) returns as the record `bound`, loaded from
-`data.json`. The main program loads the model and declares one free point,
-`point.unconstrained`, of the sampler's [`coordinate_names`](@ref) length. Its
-`outputs` is the entry's value at `point`.
-
-Returns `(; code, main, data, meta)`:
-
-- `code`: the text of `model.flatppl`. Its array sizes are declared inputs
-  (`n_d1_x = external(integers)`), because FlatPPL needs them when it compiles,
-  before it reads data. Data of another size with the same structure give the
-  same text.
-- `main`: the text of `main.flatppl`, which loads the model with this data set's
-  sizes (`load_module("model.flatppl", n_d1_x = 3)`).
-- `data`: the `data.json` record, one field per entry input except the scalar
-  integers; a record is a field with one entry per part. Field names are
-  sanitized; `meta.inputs` maps each field to the entry input it holds. A scalar
-  integer that is not observed, such as a number of groups, is a size as above.
-- `meta`: `format = "RKPPL-FlatPPL-2"`, the RKPPL version, `want`, the
-  `coordinates` map from each FlatPPL coordinate (`"unconstrained[j]"`) to
-  RKPPL's coordinate name, `inputs`, `observations` (the fields holding
-  observed values) and `correlation_factors` (none: transforms are
-  RKPPL's arithmetic).
-
-Inputs must be `Float64` or `Int` scalars, nonempty vectors or matrices of
-them, or nonempty vectors of `Float64` vectors (bound as
-`ReactiveKernels.flatppl_segments`). A definition computed from data alone may
-also be a named tuple, an immutable struct, or a tuple or vector of structs: the
-program holds its value as a record of such parts, with `v1`, `v2`, ... for the
-entries of a tuple or vector, and does not repeat the call that makes it. A
-scalar integer in a record is a size. A type of another package
-can give the value that stands for it with `ReactiveKernels._flatppl_input`. A
-part without such a form, such as a string, is refused only if the program reads
-it. Anything else, and any operation the translation does not support, is
-refused with the construct it names. `name` and its underscore prefix are
-reserved in the model. A model with an `LKJCholesky` factor states the factor
-entry by entry, so its text belongs to the factor's dimension.
-
-FlatPPL has no exceptions. A check on bound data, such as a shape that must be
-positive, is settled while translating and leaves no text, so the program
-belongs to the values in `data` and does not check others: write it again for
-other data. A distribution parameter computed from the point is checked in the
-program, which gives NaN where Julia rejects the point.
-"""
-ReactiveKernels.flatppl_source(built::NamedTuple, m::_PlanSource; kwargs...) =
-    ReactiveKernels.flatppl_source(built, _bound_plan(m); kwargs...)
-function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
+function ReactiveKernels.Emission.emission(::ReactiveKernelsFlatPPL.FlatPPLTarget,
+        ::typeof(ReactiveKernels.flatppl_source), built::NamedTuple, plan::StructuralPlan;
         want = :sampler, name = :model)
     built = _entry_build(built, plan, "flatppl_source")
     layout = built.layout::LayoutTable
@@ -120,7 +65,7 @@ function ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan;
         "model.$(name)_logdensity(point.unconstrained)")
     names = coordinate_names(layout)
     meta = (; format = "RKPPL-FlatPPL-2", program = "density",
-        rkppl = string(pkgversion(@__MODULE__)), want = string(want),
+        rkppl = string(pkgversion(ReactiveKernelsPPL)), want = string(want),
         coordinates = Dict("unconstrained[$j]" => string(names[j]) for j in eachindex(names)),
         inputs, observations, correlation_factors = String[])
     return (; code, main, data = record, meta)
@@ -168,29 +113,6 @@ _flatppl_main(sizes, point, outputs) = """
     outputs = $outputs
     """
 
-"""
-    write_flatppl(built, plan, destination; program = :density, want = :sampler,
-        name = :model, cli = nothing)
-
-Write a FlatPPL program of `plan` as a bundle in the new directory
-`destination`: the density program
-`ReactiveKernels.flatppl_source(built, plan; want, name)`, or with
-`program = :generative` the generative one [`flatppl_model`](@ref)`(built,
-plan; name)`. The bundle holds
-
-- `model.flatppl`, the model. It declares its array sizes as inputs, so data of
-  another size with the same structure give the same file.
-- `main.flatppl`, the program to load: the model with this data set's sizes,
-  its point and its log density.
-- `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over the four
-  other files.
-
-With `cli`, the path of the FlatPPL command line compiler, the program must
-pass `cli infer` before the directory appears. Returns the directory's
-absolute path. Requires the JSON package to be loaded.
-"""
-function write_flatppl end
-
 _flatppl_record(fields) = join(("$k = $v" for (k, v) in fields), ", ")
 
 # The data an entry reads, a range as the vector of its values:
@@ -212,7 +134,7 @@ function _flatppl_program_data(built, plan)
     records = Pair{Symbol,Any}[]
     for nm in names
         v = lookup(nm)
-        _flatppl_parts(ReactiveKernels._flatppl_input(v)) === nothing || push!(records, nm => v)
+        _flatppl_parts(ReactiveKernelsFlatPPL.translate_input(v)) === nothing || push!(records, nm => v)
     end
     return merge(data, (; records...)), Tuple(first.(records))
 end
@@ -221,7 +143,7 @@ end
 # that read them with their values; it needs no such statement for integers and
 # flags, and takes none for a real matrix or ragged cells.
 _flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
-    if haskey(data, v.name) && _flatppl_fixes(ReactiveKernels._flatppl_input(data[v.name])))
+    if haskey(data, v.name) && _flatppl_fixes(ReactiveKernelsFlatPPL.translate_input(data[v.name])))
 _flatppl_fixes(y) = y isa Union{Float64,Vector{Float64}} || _flatppl_parts(y) !== nothing
 
 # A FlatPPL identifier for an entry input: input names include generated
@@ -281,7 +203,7 @@ end
 _flatppl_data(input, x::AbstractVector{Tuple{Int}}, owner, sizes) =
     _flatppl_data(input, first.(x), owner, sizes)
 # A scalar cell latent's shapes are their ranks, zeros: ReactiveKernels selects
-# one value from each block (`_FlatPPL.cell_block`).
+# one value from each block (`cell_block`).
 function _flatppl_data(input, x::AbstractVector{Tuple{}}, owner, sizes)
     isempty(x) && throw(ContractValidationError("[flatppl] input $input is empty"))
     (_flatppl_cartpow(sizes, owner, "nonnegintegers", size(x)), length.(x))
@@ -292,16 +214,17 @@ _flatppl_data(input, x, owner, sizes) = throw(ContractValidationError(
     "vectors, or cell shapes of rank zero or one"))
 
 # The parts of a value that the program holds as a record, as ReactiveKernels
-# names them (`_FlatPPL.bind_input!`): the fields of a named tuple or an
+# names them: the fields of a named tuple or an
 # immutable struct, and `v1`, `v2`, ... for the entries of a tuple or of a
 # vector of structs. `nothing` for a number or an array.
 function _flatppl_parts(y)
-    F = ReactiveKernels._FlatPPL
-    F.is_structured(y) &&
+    F = ReactiveKernelsFlatPPL
+    structured = ReactiveKernels._FlatPPL.is_structured
+    structured(y) &&
         return Pair{Symbol,Any}[n => getfield(y, n) for n in fieldnames(typeof(y))]
-    y isa Tuple && !F.is_constant(y) || y isa Vector && !isempty(y) &&
+    y isa Tuple && !ReactiveKernels._FlatPPL.is_constant(y) || y isa Vector && !isempty(y) &&
         !(eltype(y) <: Union{Real,AbstractArray,Tuple}) &&
-        all(z -> F.is_structured(ReactiveKernels._flatppl_input(z)), y) || return nothing
+        all(z -> structured(ReactiveKernelsFlatPPL.translate_input(z)), y) || return nothing
     return Pair{Symbol,Any}[Symbol(:v, j) => z for (j, z) in enumerate(y)]
 end
 
@@ -318,7 +241,7 @@ end
 # integer in a record is a value the model is loaded with, beside the parts read
 # from data: `record(x = bound.d1_table.x, rows = n_d1_table_rows)`.
 function _flatppl_binding(input, x, path, sizes = nothing)
-    y = ReactiveKernels._flatppl_input(x)
+    y = ReactiveKernelsFlatPPL.translate_input(x)
     parts = _flatppl_parts(y)
     if parts === nothing
         domain, value = _flatppl_data(input, y, chopprefix(path, "bound."), sizes)
@@ -332,7 +255,7 @@ function _flatppl_binding(input, x, path, sizes = nothing)
             push!(out, name => "FlatPPL cannot spell this name")
             continue
         end
-        w = ReactiveKernels._flatppl_input(z)
+        w = ReactiveKernelsFlatPPL.translate_input(z)
         if w isa Int
             push!(texts, name => _flatppl_size!(sizes, chopprefix("$path.$name", "bound."), w))
             continue
@@ -369,10 +292,10 @@ end
 # are ReactiveKernels' cell operations: the block ranges from bound offsets,
 # and the block's one value for a scalar shape or the block itself for a
 # one-dimensional one.
-ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_blocks), args) =
-    ReactiveKernels._FlatPPL.block_ranges(ctx, only(args))
-ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
-    ReactiveKernels._FlatPPL.cell_block(args...)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_cell_blocks), args) =
+    ReactiveKernelsFlatPPL.block_ranges(ctx, only(args))
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
+    ReactiveKernelsFlatPPL.cell_block(args...)
 # A cell latent's packed total (`_ppl_cell_latent_size`) is its last offset:
 # the offsets read at their length, as ReactiveKernels translates `length` and
 # a checked index. Binding counts the offsets up from zero by the cells' sizes
@@ -380,48 +303,48 @@ ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_block), ar
 # ReactiveKernels reads from the data: the total is that number, which sizes
 # the latent's packed slice. Offsets in any other form keep the translation
 # of the call.
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_cell_latent_size), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_cell_latent_size), args)
+    F = ReactiveKernelsFlatPPL
     x = only(args)
-    x isa F.Term && x.element === Int && !x.mapped && x.n !== nothing && x.n >= 1 &&
+    x isa F.Operand && x.element === Int && !x.mapped && x.n !== nothing && x.n >= 1 &&
         x.bounds !== nothing && first(x.bounds) == 0 || return nothing
-    last_offset = F.gather(x, F.Term("lengthof($x)", Int, nothing, (x.n, x.n)))
+    last_offset = F.gather(x, F.Operand("lengthof($x)", Int, nothing, (x.n, x.n)))
     total = last(x.bounds)
-    return F.Term(last_offset.code, Int, nothing, (total, total))
+    return F.Operand(last_offset.code, Int, nothing, (total, total))
 end
 # A response's rows of a value (`_ppl_range_values`): a number has no rows and
 # is shared, and ReactiveKernels reads a cell value or a vector per cell at
 # the positions. Any other value keeps the translation of the gather itself.
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_range_values), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_range_values), args)
+    F = ReactiveKernelsFlatPPL
     x, i = args
-    (x isa Number || x isa F.Term && x.n === nothing) && return x
+    (x isa Number || x isa F.Operand && x.n === nothing) && return x
     (x isa F.CellOperand || i isa F.CellOperand ||
-        x isa F.Term && x.element === Vector{Float64}) || return nothing
+        x isa F.Operand && x.element === Vector{Float64}) || return nothing
     F.read_index(ctx, x, i)
 end
 
 # The row count of bound values (`_observation_rows`), read from the value that
 # has the rows. A number has one row. Other values keep their own translation.
-_flatppl_rows(x::ReactiveKernels._FlatPPL.MatrixTerm) = x.rows
-_flatppl_rows(x::ReactiveKernels._FlatPPL.Term) = x.mapped ? nothing : something(x.n, 1)
+_flatppl_rows(x::ReactiveKernelsFlatPPL.MatrixOperand) = x.rows
+_flatppl_rows(x::ReactiveKernelsFlatPPL.Operand) = x.mapped ? nothing : something(x.n, 1)
 _flatppl_rows(x) = nothing
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_observation_rows), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_observation_rows), args)
+    F = ReactiveKernelsFlatPPL
     counts = map(_flatppl_rows, args)
     any(isnothing, counts) && return nothing
     n = maximum(counts; init = 1)
     all(c -> c == 1 || c == n, counts) || return nothing
-    i = findfirst(j -> counts[j] == n && !(args[j] isa F.Term && args[j].n === nothing), eachindex(args))
-    i === nothing && return F.Term("1", Int, nothing, (1, 1))
+    i = findfirst(j -> counts[j] == n && !(args[j] isa F.Operand && args[j].n === nothing), eachindex(args))
+    i === nothing && return F.Operand("1", Int, nothing, (1, 1))
     x = args[i]
-    return F.Term(x isa F.MatrixTerm ? "lengthof($x[:, 1])" : "lengthof($x)", Int, nothing, (n, n))
+    return F.Operand(x isa F.MatrixOperand ? "lengthof($x[:, 1])" : "lengthof($x)", Int, nothing, (n, n))
 end
 
 # A location with one real entry per row is that location (`_ppl_rows`). The
 # program is written for these sizes, so the comparison is settled here. Any
 # other location keeps the translation of the call.
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_rows), args)
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_rows), args)
     x, n = args
     rows = _flatppl_known_int(n)
     return rows !== nothing && _flatppl_real_vector(x, rows) ? x : nothing
@@ -433,12 +356,12 @@ end
 # every observation and no index is clamped; FlatPPL refuses an index beyond the
 # vector if the data change. In a broadcast, FlatPPL's own
 # `Categorical(softmax(logits))` gives -Inf once a probability underflows.
-function ReactiveKernels._flatppl_function_call(ctx,
+function ReactiveKernelsFlatPPL.translate_call(ctx,
         ::typeof(_ppl_categorical_logit_logdensity), args)
-    F = ReactiveKernels._FlatPPL
+    F = ReactiveKernelsFlatPPL
     y, x = args
-    y isa F.Term && y.element === Int && y.n === nothing && y.bounds !== nothing &&
-        x isa F.Term && x.n !== nothing && x.n > 0 && _flatppl_real_vector(x, x.n) ||
+    y isa F.Operand && y.element === Int && y.n === nothing && y.bounds !== nothing &&
+        x isa F.Operand && x.n !== nothing && x.n > 0 && _flatppl_real_vector(x, x.n) ||
         return nothing
     lo, hi = y.bounds
     1 <= lo && hi <= x.n + 1 || throw(ContractValidationError(
@@ -446,23 +369,23 @@ function ReactiveKernels._flatppl_function_call(ctx,
         "$(x.n + 1) classes: its density is zero at every point"))
     id = _flatppl_definition!(ctx, :categorical_logit, ("y", "x"),
         "cat([0.0], x)[y] - logsumexp(cat([0.0], x))")
-    return F.Term("$id($y, $x)", Float64)
+    return F.Operand("$id($y, $x)", Float64)
 end
 
 # A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
 # to it.
-ReactiveKernels._flatppl_function_call(ctx, ::typeof(_conditioned_scalar_value), args) =
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_conditioned_scalar_value), args) =
     only(args)
 
 # RKPPL's `logistic` (`_ppl_logistic`), which picks a stable form by the
 # sign of its argument, is FlatPPL's `invlogit` of a real number. Any other
 # argument keeps the translation of the call.
-function ReactiveKernels._flatppl_function_call(ctx,
+function ReactiveKernelsFlatPPL.translate_call(ctx,
         ::typeof(PPLGeneratedModels._ppl_logistic), args)
-    F = ReactiveKernels._FlatPPL
+    F = ReactiveKernelsFlatPPL
     x = only(args)
-    x isa F.Term && x.element === Float64 && x.n === nothing || return nothing
-    return F.Term("invlogit($x)", Float64)
+    x isa F.Operand && x.element === Float64 && x.n === nothing || return nothing
+    return F.Operand("invlogit($x)", Float64)
 end
 
 # RKPPL's LKJ chart in FlatPPL (`_flatppl_lkj_entries`), for a factor whose
@@ -473,9 +396,9 @@ end
 # Julia bodies are loops. A call of other sizes or a shape that is not a
 # number keeps its own translation.
 _flatppl_known_int(x) = x isa Integer ? Int(x) :
-    x isa ReactiveKernels._FlatPPL.Term && x.element === Int && x.n === nothing &&
+    x isa ReactiveKernelsFlatPPL.Operand && x.element === Int && x.n === nothing &&
         x.bounds !== nothing && first(x.bounds) == last(x.bounds) ? first(x.bounds) : nothing
-_flatppl_real_vector(x, n) = x isa ReactiveKernels._FlatPPL.Term && x.element === Float64 &&
+_flatppl_real_vector(x, n) = x isa ReactiveKernelsFlatPPL.Operand && x.element === Float64 &&
     !x.mapped && x.n == n
 # The size of a factor of `P` packed coordinates `u`, or `nothing`.
 function _flatppl_lkj_size(u, K, P)
@@ -489,71 +412,71 @@ function _flatppl_definition!(ctx, kind, formals, body)
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $body")
     return id
 end
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logdiagonal), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_lkj_logdiagonal), args)
+    F = ReactiveKernelsFlatPPL
     u, K, P = args
     k = _flatppl_lkj_size(u, K, P)
     k === nothing && return nothing
     ld = _flatppl_lkj_logdiagonal(k, "u")
     id = _flatppl_definition!(ctx, :lkj_logdiagonal, ("u",), "[$(join(ld.(1:k), ", "))]")
-    return F.Term("$id($u)", Float64, k)
+    return F.Operand("$id($u)", Float64, k)
 end
 for (f, lower) in ((_ppl_lkj_lower, true), (_ppl_lkj_upper, false))
-    @eval function ReactiveKernels._flatppl_function_call(ctx, ::typeof($f), args)
-        F = ReactiveKernels._FlatPPL
+    @eval function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof($f), args)
+        F = ReactiveKernelsFlatPPL
         u, ld, K, P = args
         k = _flatppl_lkj_size(u, K, P)
         k === nothing || _flatppl_real_vector(ld, k) || return nothing
         values = "[$(join(_flatppl_lkj_entries(k, $lower, "u", j -> "ld[$j]"), ", "))]"
         id = _flatppl_definition!(ctx, :lkj_factor, ("u", "ld"), values)
         # Column-major entries as a matrix, as ReactiveKernels stacks one.
-        return F.stack_columns(F.Term("$id($u, $ld)", Float64, k * k),
-            F.Term(string(k), Int, nothing, (k, k)), k, k, Matrix{Float64})
+        return F.stack_columns(F.Operand("$id($u, $ld)", Float64, k * k),
+            F.Operand(string(k), Int, nothing, (k, k)), k, k, Matrix{Float64})
     end
 end
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_weights), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_lkj_weights), args)
+    F = ReactiveKernelsFlatPPL
     k, p = _flatppl_known_int.(args)
     (k === nothing || p === nothing || k < 2 || p != k * (k - 1) ÷ 2) && return nothing
     w = [_flatppl_number((j - i + 1) / 2) for j in 2:k for i in 1:j - 1]
-    return F.Term("[$(join(w, ", "))]", Float64, p)
+    return F.Operand("[$(join(w, ", "))]", Float64, p)
 end
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_ppl_lkj_logjac), args)
-    F = ReactiveKernels._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_lkj_logjac), args)
+    F = ReactiveKernelsFlatPPL
     u, w = args
-    u isa F.Term && u.n !== nothing && u.n > 0 && _flatppl_real_vector(u, u.n) &&
+    u isa F.Operand && u.n !== nothing && u.n > 0 && _flatppl_real_vector(u, u.n) &&
         _flatppl_real_vector(w, u.n) || return nothing
     terms = ("w[$p] * $(_flatppl_logcosh("u[$p]"))" for p in 1:u.n)
     id = _flatppl_definition!(ctx, :lkj_logjac, ("u", "w"), "(-2.0 * ($(join(terms, " + "))))")
-    return F.Term("$id($u, $w)", Float64)
+    return F.Operand("$id($u, $w)", Float64)
 end
-function ReactiveKernels._flatppl_function_call(ctx,
+function ReactiveKernelsFlatPPL.translate_call(ctx,
         ::typeof(_ppl_lkj_logdiagonal_density), args)
-    F = ReactiveKernels._FlatPPL
+    F = ReactiveKernelsFlatPPL
     ld, K, eta, normalizer = args
     k = _flatppl_known_int(K)
     # ReactiveKernels names a real number of the program, `bound.model_c3`.
-    e = eta isa Real ? eta : F.literal_value(ctx, eta)
+    e = eta isa Real ? eta : F.literal(ctx, eta)
     (k === nothing || e === nothing || !(isfinite(e) && e > 0)) && return nothing
     _flatppl_real_vector(ld, k) || return nothing
     c = normalizer isa Real ? _flatppl_number(normalizer) :
-        normalizer isa F.Term && normalizer.element === Float64 && normalizer.n === nothing ?
+        normalizer isa F.Operand && normalizer.element === Float64 && normalizer.n === nothing ?
         "c" : return nothing
     terms = ("$(_flatppl_number(Float64(k - i + 2e - 2))) * ld[$i]" for i in 2:k)
     id = _flatppl_definition!(ctx, :lkj_density, ("ld", "c"), "($c" * join(" + " * t for t in terms) * ")")
-    return F.Term("$id($ld, $normalizer)", Float64)
+    return F.Operand("$id($ld, $normalizer)", Float64)
 end
 
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes
 # unchanged, and an array is refused by the message lowering wrote.
-function ReactiveKernels._flatppl_function_call(ctx, ::typeof(_one_distribution_argument),
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_one_distribution_argument),
         args)
     v = first(args)
-    v isa ReactiveKernels._FlatPPL.Term && v.element in (Int, Float64) &&
+    v isa ReactiveKernelsFlatPPL.Operand && v.element in (Int, Float64) &&
         (v.n === nothing || v.mapped) && return v
     refusal = length(args) == 2 && args[2] isa Symbol ? args[2] : nothing
-    shown = v isa ReactiveKernels._FlatPPL.Term ?
+    shown = v isa ReactiveKernelsFlatPPL.Operand ?
         (v.n === nothing ? "a `$(v.element)`" : "$(v.n) values") : "not a number"
     refusal === nothing || throw(ContractValidationError("$refusal (it is $shown)"))
     throw(ContractValidationError(

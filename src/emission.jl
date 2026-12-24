@@ -1,12 +1,14 @@
 # Requests for code. The extension that loads with a back end answers them, so
 # that no printer is part of this package's image: `ReactiveKernelsPPLJAXExt` with
-# `ReactiveKernelsJAX`, `ReactiveKernelsPPLCppExt` with `ReactiveKernelsCpp`.
+# `ReactiveKernelsJAX`, `ReactiveKernelsPPLCppExt` with `ReactiveKernelsCpp`,
+# `ReactiveKernelsPPLFlatPPLExt` with `ReactiveKernelsFlatPPL`.
+const _EMISSION_EXTENSIONS = (jax = :ReactiveKernelsPPLJAXExt, cpp = :ReactiveKernelsPPLCppExt,
+    flatppl = :ReactiveKernelsPPLFlatPPLExt)
 
 # The answer of the back end `target` to `request` for a program of this package.
 # Without the extension the request stops and names the package to load.
 function _emit(target::Symbol, request, program...; options...)
-    extension = target === :jax ? :ReactiveKernelsPPLJAXExt : :ReactiveKernelsPPLCppExt
-    isnothing(Base.get_extension(@__MODULE__, extension)) &&
+    isnothing(Base.get_extension(@__MODULE__, _EMISSION_EXTENSIONS[target])) &&
         throw(ReactiveKernels.Emission.MissingTargetError(target, nameof(request)))
     ReactiveKernels.Emission.emit(target, request, program...; options...)
 end
@@ -373,3 +375,147 @@ ReactiveKernels.cpp_header(q::_KeyedDrawQuery; kwargs...) =
 ReactiveKernels.cpp_entry(q::_KeyedDrawQuery; name = :generated) =
     ReactiveKernels.cpp_entry(q.built, q.plan; want = _keyed_wants(q), name,
         have = _keyed_have(q))
+
+"""
+    ReactiveKernels.flatppl_source(built, plan; want = :sampler, name = :model)
+
+A core FlatPPL program for the entry `want` of a bound `plan`, as
+[`cpp_source`](@ref ReactiveKernels.cpp_source) cuts it: the sampler's log
+density over `unconstrained` by default, or another entry (`:prior`,
+`:likelihood`, `:log_jacobian`, a named value) over the same point.
+`built` is the [`build_kernel`](@ref) output for `plan`.
+
+ReactiveKernels translates the entry's graph, with its transforms and
+Jacobians in RKPPL's own coordinates. The program is two files. The model binds
+what [`entry_data`](@ref) returns as the record `bound`, loaded from
+`data.json`. The main program loads the model and declares one free point,
+`point.unconstrained`, of the sampler's [`coordinate_names`](@ref) length. Its
+`outputs` is the entry's value at `point`.
+
+Returns `(; code, main, data, meta)`:
+
+- `code`: the text of `model.flatppl`. Its array sizes are declared inputs
+  (`n_d1_x = external(integers)`), because FlatPPL needs them when it compiles,
+  before it reads data. Data of another size with the same structure give the
+  same text.
+- `main`: the text of `main.flatppl`, which loads the model with this data set's
+  sizes (`load_module("model.flatppl", n_d1_x = 3)`).
+- `data`: the `data.json` record, one field per entry input except the scalar
+  integers; a record is a field with one entry per part. Field names are
+  sanitized; `meta.inputs` maps each field to the entry input it holds. A scalar
+  integer that is not observed, such as a number of groups, is a size as above.
+- `meta`: `format = "RKPPL-FlatPPL-2"`, the RKPPL version, `want`, the
+  `coordinates` map from each FlatPPL coordinate (`"unconstrained[j]"`) to
+  RKPPL's coordinate name, `inputs`, `observations` (the fields holding
+  observed values) and `correlation_factors` (none: transforms are
+  RKPPL's arithmetic).
+
+Inputs must be `Float64` or `Int` scalars, nonempty vectors or matrices of
+them, or nonempty vectors of `Float64` vectors (bound as
+`ReactiveKernels.flatppl_segments`). A definition computed from data alone may
+also be a named tuple, an immutable struct, or a tuple or vector of structs: the
+program holds its value as a record of such parts, with `v1`, `v2`, ... for the
+entries of a tuple or vector, and does not repeat the call that makes it. A
+scalar integer in a record is a size. A type of another package
+can give the value that stands for it with a method of
+`ReactiveKernelsFlatPPL.translate_input`. A
+part without such a form, such as a string, is refused only if the program reads
+it. Anything else, and any operation the translation does not support, is
+refused with the construct it names. `name` and its underscore prefix are
+reserved in the model. A model with an `LKJCholesky` factor states the factor
+entry by entry, so its text belongs to the factor's dimension.
+
+FlatPPL has no exceptions. A check on bound data, such as a shape that must be
+positive, is settled while translating and leaves no text, so the program
+belongs to the values in `data` and does not check others: write it again for
+other data. A distribution parameter computed from the point is checked in the
+program, which gives NaN where Julia rejects the point.
+"""
+ReactiveKernels.flatppl_source(built::NamedTuple, plan::StructuralPlan; options...) =
+    _emit(:flatppl, ReactiveKernels.flatppl_source, built, plan; options...)
+ReactiveKernels.flatppl_source(built::NamedTuple, m::_PlanSource; kwargs...) =
+    ReactiveKernels.flatppl_source(built, _bound_plan(m); kwargs...)
+
+"""
+    flatppl_model(built, plan; name = :model)
+
+The bound `plan` as a core FlatPPL program in the language's own idiom:
+the prior measure `Pi_prior`, the observation kernel `K_model`, its
+likelihood `L` at the data, `Pi_post = bayesupdate(L, Pi_prior)`, and
+`outputs` its log density at `point`, a record of the sites' constrained
+values. FlatPPL chooses the transforms. `built` is the
+[`build_kernel`](@ref) output for `plan`.
+
+Each site takes the first of these that states it:
+
+1. A draw `x ~ L(args...)` from the exact law its typed record declares,
+   printed from the distribution kernel RKPPL's lowering evaluates
+   (`ReactiveKernelsDistributionKernels.flatppl_law`). Half and literal
+   truncations normalize the law on their window.
+2. A value of its domain, `x = elementof(domain)`: under `Lebesgue(domain)`
+   for a flat law, else weighted by the site's own density in constrained
+   values (`logweighted`), the term RKPPL records for it
+   ([`density_factors`](@ref)).
+3. Its packed block, for a site whose values FlatPPL has no set for (an
+   `LKJCholesky` factor): a value of `cartpow(reals, P)`, the block's
+   coordinates in RKPPL's chart, weighted by the law's FlatPPL density at the
+   value they give plus that map's log-Jacobian. The other sites and the
+   observations read the value, computed from the coordinates.
+
+A plate latent and a dotted cell latent are vector sites drawn elementwise.
+For a stochastic `@scan` inside a plate, the packed sites hold the draws.
+The joint prior is weighted once by the scan's initial and transition
+densities summed over cells.
+An observed response is a draw from its law. A response with no draw
+(another law, a link, per-index data in a plate), and an observation under a
+caller's law, is its own term: the density the lowering states for it,
+weighting a point mass at zero that the likelihood observes
+(`o_y = logweighted(…, Dirac(0))` beside the drawn responses, observed at 0).
+
+A law argument or density that is neither a literal, a site nor bound data
+is the graph value ReactiveKernels translates, cut with the sites it reads
+given. A part of the prior that reads an earlier part is a kernel of every
+earlier site (`jointchain`).
+
+As for `ReactiveKernels.flatppl_source`, checks on bound data are settled while
+translating, so the program belongs to that data. The model's array sizes, and a
+truncation bound given as data, are inputs the main program passes. Two forms
+have text for one size: an `LKJCholesky` factor, stated entry by entry, and a
+recurrence whose elements have different supports, such as a positive first
+value, stated as one set per element. A site used as a distribution
+parameter that must not be negative needs a prior whose support is nonnegative.
+
+Returns `(; code, main, data, meta)` like `ReactiveKernels.flatppl_source`, with
+`meta.program = "generative"`,
+`meta.sites` (each point field holding a site's value, and its RKPPL site),
+`meta.packed` (each point field holding a packed block instead, with its
+`site` and its sampler `coordinates`, as [`coordinate_names`](@ref) names
+them) and `meta.point` (each field's FlatPPL domain). A site with no FlatPPL form yet is refused with its reason.
+"""
+flatppl_model(built::NamedTuple, plan::StructuralPlan; options...) =
+    _emit(:flatppl, flatppl_model, built, plan; options...)
+flatppl_model(built::NamedTuple, m::_PlanSource; kwargs...) =
+    flatppl_model(built, _bound_plan(m); kwargs...)
+
+"""
+    write_flatppl(built, plan, destination; program = :density, want = :sampler,
+        name = :model, cli = nothing)
+
+Write a FlatPPL program of `plan` as a bundle in the new directory
+`destination`: the density program
+`ReactiveKernels.flatppl_source(built, plan; want, name)`, or with
+`program = :generative` the generative one [`flatppl_model`](@ref)`(built,
+plan; name)`. The bundle holds
+
+- `model.flatppl`, the model. It declares its array sizes as inputs, so data of
+  another size with the same structure give the same file.
+- `main.flatppl`, the program to load: the model with this data set's sizes,
+  its point and its log density.
+- `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over the four
+  other files.
+
+With `cli`, the path of the FlatPPL command line compiler, the program must
+pass `cli infer` before the directory appears. Returns the directory's
+absolute path. Requires the packages JSON and ReactiveKernelsFlatPPL to be loaded.
+"""
+function write_flatppl end

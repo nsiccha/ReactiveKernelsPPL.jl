@@ -1,6 +1,6 @@
 module BackendTests
 using Test, ReactiveKernels, ReactiveKernelsPPL
-using ReactiveKernelsCpp, ReactiveKernelsJAX
+using ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJAX
 
 # In a fresh process, as this one has the back ends loaded: ReactiveKernelsPPL
 # loads none, a request for code names the package to load, and the request works
@@ -16,36 +16,39 @@ model = @rkppl begin
 end
 plan = model() | (; y = [0.4, -0.1])
 built = build_kernel(plan)
-for request in (jax_source, cpp_source, cpp_header, cpp_entry)
+for request in (jax_source, cpp_source, cpp_header, cpp_entry, ReactiveKernels.flatppl_source, flatppl_model)
     message = try
         request(built, plan)
         "no error"
     catch e
         string(typeof(e), " ", sprint(showerror, e))
     end
-    println("WITHOUT ", request, ": ", message)
+    println("WITHOUT ", nameof(request), ": ", message)
 end
-using ReactiveKernelsJAX, ReactiveKernelsCpp
+using ReactiveKernelsJAX, ReactiveKernelsCpp, ReactiveKernelsFlatPPL
 println("WITH ", occursin("def log_density", string(jax_source(built, plan))), " ",
-    occursin("kernel", cpp_header(built, plan)))
+    occursin("kernel", cpp_header(built, plan)), " ",
+    occursin("model_logdensity", ReactiveKernels.flatppl_source(built, plan).code), " ",
+    occursin("bayesupdate", flatppl_model(built, plan).code))
 """
 
 @testset "a back end is loaded only when it is asked for" begin
     lines = readlines(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $FRESH`)
     @test "LOADED " in lines
     for (request, package) in (("jax_source", "ReactiveKernelsJAX"), ("cpp_source", "ReactiveKernelsCpp"),
-            ("cpp_header", "ReactiveKernelsCpp"), ("cpp_entry", "ReactiveKernelsCpp"))
+            ("cpp_header", "ReactiveKernelsCpp"), ("cpp_entry", "ReactiveKernelsCpp"),
+            ("flatppl_source", "ReactiveKernelsFlatPPL"), ("flatppl_model", "ReactiveKernelsFlatPPL"))
         line = only(filter(startswith("WITHOUT $request:"), lines))
         @test occursin("MissingTargetError", line)
         @test occursin("using $package", line)
     end
-    @test "WITH true true" in lines
+    @test "WITH true true true true" in lines
 end
 
 # The translations of the package's own functions use the declared names of
 # ReactiveKernels' back ends, whose private names go when their files move.
 @testset "no private printer name of ReactiveKernels" begin
-    private = r"\b(?:ReactiveKernels|RK|rk)\.(_(?:jax|cpp|js|Jax|Cpp|JAX|CPP|PyVal|py|host)\w*!?)"
+    private = r"\b(?:ReactiveKernels|RK|rk)\.(_(?:jax|cpp|js|flatppl|Jax|Cpp|JAX|CPP|FlatPPL|PyVal|py|host)\w*!?)"
     found = Set{String}()
     for dir in ("src", "ext"), file in readdir(joinpath(pkgdir(ReactiveKernelsPPL), dir); join = true)
         endswith(file, ".jl") || continue
@@ -55,7 +58,8 @@ end
         end
     end
     # Used by the split into prepared data and the rest (`_entry_data_split`),
-    # until ReactiveKernels has one that needs no printer.
-    @test found == Set(["_cpp_crosses_abi", "_cpp_gradient_ports"])
+    # until ReactiveKernels has one that needs no printer; and three questions
+    # about a FlatPPL input that have no declared name yet (`_flatppl_parts`).
+    @test found == Set(["_cpp_crosses_abi", "_cpp_gradient_ports", "_FlatPPL"])
 end
 end

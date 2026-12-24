@@ -31,6 +31,7 @@ Profile = "9abbd945-dff8-562f-b5e8-e1ebf5ef1b79"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
@@ -78,7 +79,7 @@ Preferences = "1.4"
 # selectors rebuild without evaluating generated Julia code.
 # From 0.2.200 (0.1.40 below) a distribution argument can be checked as a
 # trial: `_checked_trial_distribution_parameter`, `DistributionParameterFailure`.
-# From 0.2.202 `flatppl_source` translates a plan and `_flatppl_function_call`
+# From 0.2.202 `flatppl_source` translates a plan and `translate_call`
 # lets RKPPL translate its own helpers (the FlatPPL entries); 0.2.204 keeps
 # packed matrices column-major and selects matrix rows in a plate; from
 # 0.2.207 it runs a cut's checks on every input and lists only the inputs
@@ -90,9 +91,10 @@ Preferences = "1.4"
 # the other common laws; 0.2.256 translates `transpose`, the normal log CDF of
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
 # From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
-# structs) and a package's own form of a value (`_flatppl_input`).
+# structs) and a package's own form of a value (`translate_input`).
 ReactiveKernels = "0.2.290"
 ReactiveKernelsCpp = "0.1"
+ReactiveKernelsFlatPPL = "0.1"
 ReactiveKernelsJAX = "0.1"
 ReactiveKernelsJS = "0.1"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
@@ -135,6 +137,7 @@ Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa64
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac"}
 ReactiveKernelsCpp = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac", subdir = "packages/ReactiveKernelsCpp"}
+ReactiveKernelsFlatPPL = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac", subdir = "packages/ReactiveKernelsFlatPPL"}
 ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac", subdir = "packages/ReactiveKernelsJAX"}
 ReactiveKernelsJS = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac", subdir = "packages/ReactiveKernelsJS"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "da82365b61c1d489160d4c1b741947332bed38ac", subdir = "packages/ReactiveKernelsDistributionKernels"}
