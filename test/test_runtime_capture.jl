@@ -463,6 +463,80 @@ end
     end
 end
 
+# Binding builds some plate columns as kernels of their own: to infer the rank
+# of an absent response's cells, and to evaluate a data-only plate that holds
+# another plate or has no cells (snag bind-data-builds-8bf0335d).
+module PlateColumns
+using ReactiveKernels
+curve(rate, t) = exp.(-rate .* t)
+# Several recipes, so that the graph is large beside the cell's own source.
+@kernel spread(loc, s) = begin
+    second = loc .* loc
+    third = second .* loc
+    fourth = second .* second
+    even = 1.0 .+ second .+ fourth
+    odd = loc .+ third
+    ratio = odd ./ even
+    bounded = ratio .* ratio
+    inflated = even .+ bounded
+    sd = s .* sqrt.(inflated)
+    return sd
+end
+twice(x) = 2x
+@kernel double(x) = begin
+    y = 2x
+    return y
+end
+end
+@testset "captured callees in a plate column built while binding" begin
+    cells = quote
+        a ~ Normal(0, 1); s ~ LogNormal(0, 1)
+        @plate for i in eachindex(t)
+            loc = curve(a, t[i])
+            y[i] .~ Normal.(loc, spread(loc, s))
+        end
+    end
+    data = (; t=[[0.5, 1.0], [2.0], [0.1, 0.3, 0.9]])
+    visible, captured = map((RKPPLModel(cells; mod=PlateColumns),
+            RKPPLModel(cells; mod=Provider,
+                bindings=(; PlateColumns.curve, PlateColumns.spread)))) do model
+        lowered = lower_rkppl(model, data; conditioned=(:y,))
+        plan = bind_data(lowered, data)
+        y = prepare_predictive(build_kernel(plan), plan)([0.3, 0.2], Xoshiro(3)).y
+        (; y, absent=typeof(plan.columns[:y]), bytes=@allocated(bind_data(lowered, data)))
+    end
+    @test length.(captured.y) == length.(data.t)
+    @test captured.y == visible.y
+    @test captured.absent === visible.absent
+    # An opaque callee put its whole graph into the source of each recipe.
+    @test captured.bytes < 1.5 * visible.bytes
+
+    plain = quote
+        @plate for i in eachindex(x)
+            z[i] = f(x[i])
+        end
+        a ~ Normal(0, 1); y ~ Normal(a + sum(z), 1)
+    end
+    nested = quote
+        @plate for i in eachindex(x)
+            @plate for j in eachindex(x)
+                z[i][j] = f(x[i]) + x[j]
+            end
+        end
+        a ~ Normal(0, 1); y ~ Normal(a + sum(sum.(z)), 1)
+    end
+    for f in (PlateColumns.twice, PlateColumns.double), x in ([1.0, 2.0, 3.0], Float64[]),
+            (ast, z) in ((plain, 2 .* x), (nested, [2xi .+ x for xi in x]))
+        d = (; x, y=0.5)
+        plan = bind_data(lower_rkppl(RKPPLModel(ast; mod=Provider, bindings=(; f)), d;
+            conditioned=(:y,)), d)
+        value = frozen_values(plan, (:z,)).values.z
+        @test value == z && typeof(value) === typeof(z)
+        @test prepare_query(build_kernel(plan), plan, :sampler)([0.3]) ≈
+            logpdf(Normal(), 0.3) + logpdf(Normal(0.3 + sum(sum.(z)), 1), 0.5)
+    end
+end
+
 @testset "captured helpers inside comprehensions" begin
     # A comprehension reaches the program as written. Its body must read a
     # capture through the same input as an ordinary call, at every size.

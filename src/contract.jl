@@ -9216,12 +9216,20 @@ _contains_endpoint_call(ex) = ex isa Expr &&
     (_constructed_endpoint_call(ex) || any(_contains_endpoint_call, ex.args))
 
 # A retained column as its native kernel, used for both binding data-only
-# plates and inferring the result type of a sampled location.
+# plates and inferring the result type of a sampled location, and the values
+# of its last arguments: the functions the model captured that the cell calls.
+# A captured child kernel is spliced, as in the model's program. Left as a
+# `_CapturedRef`, a callee has no result type to infer, and its whole graph
+# is hashed with the source of every recipe that names it (snag
+# `bind-data-builds-8bf0335d`).
 function _plate_column_kernel(ex, names)
-    result = _cell_scan_fresh!(Set(names), :_ppl_bound_cells)
-    signature = Expr(:call, :_ppl_bound_plate, names...)
+    captured = Dict{Symbol,Any}()
+    ex = _capture_reads(ex; inputs = captured, splice = true)
+    ports = sort!(collect(Symbol, keys(captured)))
+    result = _cell_scan_fresh!(union!(Set{Symbol}(names), ports), :_ppl_bound_cells)
+    signature = Expr(:call, :_ppl_bound_plate, names..., ports...)
     body = Expr(:block, Expr(:(=), result, ex), Expr(:return, result))
-    return _eval_kernel_def(Expr(:(=), signature, body))
+    return _eval_kernel_def(Expr(:(=), signature, body)), Any[captured[n] for n in ports]
 end
 
 # A data-only plate column at binding: the cell, once per index, over the
@@ -9236,8 +9244,8 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
     # and so is a cell holding a data-only `@scan` (`a[t] = 0.5a[t - 1] + x[t, j]`).
     if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
         names = sort!(collect(_plate_column_reads(ex)))
-        spec = _plate_column_kernel(ex, names)
-        return _call_value(applied, spec, Any[lookup(name) for name in names])
+        spec, captured = _plate_column_kernel(ex, names)
+        return _call_value(applied, spec, append!(Any[lookup(name) for name in names], captured))
     end
     call, lam = ex.args
     lanes = Any[_eval_value_expr(a, lookup, label; applied) for a in call.args[2:end]]
@@ -9252,8 +9260,8 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
         # the same typed empty-domain evaluation as a nested plate, without
         # evaluating an otherwise inactive cell just to obtain an exemplar.
         names = sort!(collect(_plate_column_reads(ex)))
-        spec = _plate_column_kernel(ex, names)
-        return spec((lookup(name) for name in names)...)
+        spec, captured = _plate_column_kernel(ex, names)
+        return spec((lookup(name) for name in names)..., captured...)
     end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin

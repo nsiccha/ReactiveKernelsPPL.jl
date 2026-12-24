@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.145
+## 0.2.146
 
 - **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of
   a built model need their back end loaded: `using ReactiveKernelsJAX` or
@@ -24,12 +24,53 @@ are recorded in the git history only.
   the package to add. Both packages are in the ReactiveKernels.jl repository, under
   `packages/`. The calls themselves, their arguments and the code they return are unchanged.
   A change to this package's own JAX or C++ translation rebuilds only that extension.
+- **Breaking:** `model(; data...) | (; name = value)` refuses a name that the program never
+  mentions. A misspelt response was ignored and left unobserved. Correct the name.
+- **Breaking:** `StructuralPlan` takes its 7 arguments or all of its fields, `LikelihoodSpec`
+  8 arguments, 10 with keywords, or all of its fields, and `SubmodelScope` all of its fields.
+  The positional forms in between, kept for older callers, are gone.
 - The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
   gradient, the shared density and the named values. A label that names no unit is
   refused there too. The guide "One unit's density as a kernel" shows how.
 - Needs ReactiveKernels 0.2.290. Versions 0.2.281 to 0.2.288 can give wrong values in
   `prepare_nonallocating` for one form of `scan` in a kernel that a model calls; its
   changelog describes it under 0.2.289.
+- `to_wren` and `wren_source` refuse a bound plan that sums a parameter or a chain out, as
+  they refuse such a model. The Wren model had the parameter back.
+- `prepare_filter` refuses a scan that reads an input at another time than the current one,
+  such as `x[t] - x[1]`. The filter holds the current value only and read that instead.
+- `prepare_joined_windows` returns the right gradient through a boundary input that has only
+  an upper bound. Its sign was wrong.
+- `coordinate_names` leaves out integer parameters, which have no coordinates. Every name
+  after one was shifted.
+- The structure read-out of a JAX module counts the elements of a simplex, one more than its
+  coordinates, and no longer reports a matrix as a parameter's weight when another parameter
+  scales it.
+- A keyed draw of a dotted `Normal` without declared axes has the broadcast shape of its
+  arguments, matrices included.
+- A definition that binds several names, `(a, b) = f(x)`, is kept when an integer is updated
+  by `prepare_gibbs` or summed out by `marginalize`.
+- A parameter on the unit interval, such as a `Beta` one, can be a cell of a chart or of
+  adaptive centering.
+- An observed definition may use every function that other definitions may, such as `logistic`.
+
+## 0.2.145
+
+- A model that takes functions or child kernels through
+  `RKPPLModel(…; bindings)` and omits a response observed in cells
+  (`y[i] .~ Normal.(loc, spread(loc, s))`) now binds that response with one
+  array per index, as the same model does with those names in its module. The
+  binding could not see through a callee supplied in `bindings`, so it took
+  one value per index, and predictive draws were refused with "the binding
+  could not prove the cells' rank" unless `response_cell_ranks` declared it.
+- Such a binding no longer hashes the whole graph of each child kernel for
+  every recipe that calls it. In a test model with two child kernels,
+  `bind_data` took 172 ms and now takes 17 ms, about the 16 ms it takes with
+  the names in the module.
+- A nested `@plate` over data alone may call a function or kernel from
+  `bindings`. It failed with "objects of type `_CapturedRef` are not callable".
+  Over no cells, a data-only plate that calls one keeps its element type
+  (`Vector{Float64}`, not `Vector{Any}`).
 
 ## 0.2.144
 
