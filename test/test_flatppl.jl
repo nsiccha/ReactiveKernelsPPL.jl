@@ -273,7 +273,7 @@ end
     response = @rkppl begin
         mu ~ Normal(0, 1)
         s ~ Exponential(1)
-        y .~ Chi.(s)
+        y .~ InverseGaussian.(1.0, s)
         z .~ Normal.(mu, s)
     end
     plan = response() | (; y = [0.3, 0.2, 0.9], z = [0.1, 0.4])

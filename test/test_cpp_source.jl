@@ -576,6 +576,24 @@ end
     binding = CPP_BOUNDS(; lo = [0.0, 0.1], hi = [Inf, 2.0], y = [0.3, 0.5])
     @test entry_data(binding) == entry_data(bind_data(binding)) ==
           (; hi = [Inf, 2.0], lo = [0.0, 0.1], y = [0.3, 0.5])
+    # What the data entry prepares from a range is what it prepares from the
+    # vector of its values, an array too; the range itself stays one.
+    slope = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .+ 0.5 .* x, 1.0)
+    end
+    records = map((1:3, [1, 2, 3], 0.0:0.5:1.0, [0.0, 0.5, 1.0])) do x
+        b = slope(; x) | (; y = [0.3, -0.2, 0.9])
+        built = build_kernel(b)
+        d = entry_data(built, b)
+        @test d.x === x
+        @test prepare(entry_kernel(built, b))([0.1], d) ≈ prepare_query(built, b, :sampler)([0.1]) rtol = 1e-13
+        d
+    end
+    for (ranged, plain) in ((records[1], records[2]), (records[3], records[4]))
+        @test length(plain) == 3 && keys(ranged) == keys(plain)
+        @test last(ranged) isa Vector{Float64} && last(ranged) == last(plain)
+    end
 
     k = ENTRY_K
     @test k.have_names == [:unconstrained, :data]

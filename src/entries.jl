@@ -207,7 +207,8 @@ function _entry_split_record(split, plan::StructuralPlan, inputs)
         values = df(raw_values...)
         vals = length(prepared) == 1 ? (values,) : values
         for (p, v) in zip(prepared, vals)
-            haskey(bound, p) || (computed[p] = v)
+            # `split.types` has an array for a range computed from a range.
+            haskey(bound, p) || (computed[p] = v isa AbstractRange ? collect(v) : v)
         end
     end
     ports = Symbol[first.(raw); prepared]
@@ -599,17 +600,23 @@ function _entry_data_split(plan, spec, callees, want; varying = (;))
                types = merge(base_types, kept_types))
         end
     else
-        _absent_refusal(plan, spec, base_have, want isa Tuple ? want : (want,)) do
+        # A range is data by its values: what is prepared from it is what is
+        # prepared from the vector of them. The input itself stays a range.
+        found = _absent_refusal(plan, spec, base_have, want isa Tuple ? want : (want,)) do
             ReactiveKernels.data_split(spec;
                 data = data_inputs,
                 have = base_have,
                 want,
-                types = base_types,
+                types = map(_range_as_vector, base_types),
                 keep = Tuple(keep))
         end
+        (; found.data, found.varying, found.prepared, types = merge(found.types, base_types))
     end
     split, inputs
 end
+
+_range_as_vector(T) = T
+_range_as_vector(::Type{T}) where {T<:AbstractRange} = Vector{eltype(T)}
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
 
