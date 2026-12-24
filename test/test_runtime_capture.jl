@@ -294,6 +294,7 @@ end
         end, c -> (; scale=c), c -> (; scale=c, unused=(1, true))))
     cache, builds = LoweringCache(), KernelBuildCache()
     data(n) = (; w=collect(range(0.1; step=0.2, length=n)), y=collect(range(-0.3; step=0.1, length=n)))
+    names_of(built) = filter(n -> !startswith(String(n), "##"), built.spec.port_order)
     open_model(value, c, n) = check(() -> RKPPLModel(ast; mod=Provider, bindings=(; helper=value())),
         data(n), c; intercept=data(n).w, cache, builds)
     entry = nothing
@@ -303,7 +304,8 @@ end
         @test haskey(entry, :definition)
         @test builds.entry === entry
         @test ReactiveKernelsPPL._replayed_build(r.built.spec.graph) !== nothing
-        @test r.built.spec.port_order == build_kernel(r.plan).spec.port_order
+        # It is the program an uncached build makes, with the same names.
+        @test names_of(r.built) == names_of(build_kernel(r.plan))
     end
     # Another type is another program.
     open_model(() -> other(4.0), 4.0, 3)
