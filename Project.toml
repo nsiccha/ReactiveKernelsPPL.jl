@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.150"
+version = "0.2.151"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "bb8026378de8b6bb993e8f784770513fa5519967"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "bb8026378de8b6bb993e8f784770513fa5519967", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -166,7 +166,7 @@ Preferences = "1.4"
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
 # From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
 # structs) and a package's own form of a value (`translate_input`).
-ReactiveKernels = "0.2.304"
+ReactiveKernels = "0.2.313"
 ReactiveKernelsCpp = "0.1"
 ReactiveKernelsFlatPPL = "0.1.1"
 ReactiveKernelsJAX = "0.1"
@@ -176,6 +176,6 @@ ReactiveKernelsJAX = "0.1"
 # a two-parameter response's law at its mean, scale or logit port beside its
 # natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44; a
 # parameter check at the trial point translates from 0.1.45.
-ReactiveKernelsDistributionKernels = "0.1.45"
+ReactiveKernelsDistributionKernels = "0.1.48"
 SpecialFunctions = "2"
 julia = "1.10"

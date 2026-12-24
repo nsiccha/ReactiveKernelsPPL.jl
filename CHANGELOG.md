@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.151
+
+- Needs ReactiveKernels 0.2.313 and ReactiveKernelsDistributionKernels 0.1.48.
+  **Breaking** in ReactiveKernels 0.2.305: `@kernel` refuses a statement that writes into an
+  array it did not make. Make the array and write into it in one statement.
+- `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
+  that reads data alone. Preparation computes it once for all cells, so it does more work.
+- `flatppl_model` writes a model with a `Gumbel` response. It was refused.
+
 ## 0.2.150
 
 - **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end

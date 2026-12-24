@@ -1156,10 +1156,7 @@ end
         src
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         law = CPP_LAW(; fam = 1, a = 0.5, b = 0.8) | (; y = CPP_LAW_Y)
@@ -1168,19 +1165,10 @@ end
                      cpp_source(law_built, law; name = :law_lp, gradient = :unconstrained),
                      cpp_source(law_built, law; want = :data, name = :law_data), scale_sources...), "\n")
         mktempdir() do dir
-            file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
-            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-            write(file, unit)
-            # At -O2, as a consumer compiles it. The toy allocates `eta` and
-            # has a parameter with two finite bounds, so it needs libEnzyme
-            # 105f4496 or later (RK `docs/src/cpp-gradient.md`).
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
-            log = joinpath(dir, "enzyme.log")
-            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-            run(`$clang -shared -fPIC $optimized -o $library`)
-            handle = Libdl.dlopen(library)
+            # The toy allocates `eta` and has a parameter with two finite
+            # bounds, so it needs libEnzyme 105f4496 or later (RK
+            # `docs/src/cpp-gradient.md`).
+            handle = Libdl.dlopen(cpp_library(unit; dir))
             try
                 lp, lp_gradient, data =
                     (Libdl.dlsym(handle, s) for s in (:toy_lp, :toy_lp_gradient, :toy_data))
@@ -1363,23 +1351,11 @@ end
     @test cpp_source(build_kernel(other), other; name = :rec_lp, gradient = :unconstrained) == source
     @test_throws r"`gradient` names `basis`, a data input" cpp_source(built, bound; gradient = :basis)
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            file, library = joinpath(dir, "entries.cpp"), joinpath(dir, "entries." * Libdl.dlext)
-            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $CPP_EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
-            log = joinpath(dir, "enzyme.log")
-            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-            run(`$clang -shared -fPIC $optimized -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(source; dir, flags = ["-isystem", CPP_EIGEN_INCLUDE]))
             try
                 lp, lp_gradient = Libdl.dlsym(handle, :rec_lp), Libdl.dlsym(handle, :rec_lp_gradient)
                 record(u, t, y, basis, K) = CppRecInputs(CppRecVector(pointer(u), length(u)), K,
@@ -1493,23 +1469,11 @@ end
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            file, library = joinpath(dir, "ordered.cpp"), joinpath(dir, "ordered." * Libdl.dlext)
-            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-            write(file, first(sources))
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
-            log = joinpath(dir, "enzyme.log")
-            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-            run(`$clang -shared -fPIC $optimized -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(first(sources); dir))
             try
                 lp_gradient = Libdl.dlsym(handle, :ordered_lp_gradient)
                 gradient(u, n, value, du) = ccall(lp_gradient, Cint, (Ptr{Cdouble}, Int64, Int64,
@@ -1597,26 +1561,14 @@ end
         end
     end
 
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         for ((model, _), source) in zip(CPP_SAME_FAMILY, gradient_sources)
             b = cpp_same_family(model)
             bb = build_kernel(b)
             mktempdir() do dir
-                file, library = joinpath(dir, "same.cpp"), joinpath(dir, "same." * Libdl.dlext)
-                primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-                write(file, source)
-                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $primal`)
-                log = joinpath(dir, "enzyme.log")
-                success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-                    stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-                run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-                run(`$clang -shared -fPIC $optimized -o $library`)
-                handle = Libdl.dlopen(library)
+                handle = Libdl.dlopen(cpp_library(source; dir))
                 try
                     lp_gradient = Libdl.dlsym(handle, :same_lp_gradient)
                     for u in points
@@ -1982,24 +1934,12 @@ end
     @test occursin("f.PHI", cpp_wasm_bindings(lp_entry).js)
 
     # Compiled C++ value + static Enzyme reverse gradient across two sizes from one binary.
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    if isempty(plugin) || clang === nothing || opt === nothing
+    if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         unit = join((lp_entry.source, data_entry.source), "\n")
         mktempdir() do dir
-            file, library = joinpath(dir, "hsgp.cpp"), joinpath(dir, "hsgp." * Libdl.dlext)
-            primal, reverse, optimized = (joinpath(dir, f) for f in ("p.ll", "e.ll", "o.bc"))
-            write(file, unit)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $CPP_EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
-            log = joinpath(dir, "enzyme.log")
-            success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse`;
-                stderr = log)) || error("static Enzyme failed:\n" * read(log, String))
-            run(`$opt -passes=default\<O2\> $reverse -o $optimized`)
-            run(`$clang -shared -fPIC $optimized -o $library`)
-            handle = Libdl.dlopen(library)
+            handle = Libdl.dlopen(cpp_library(unit; dir, flags = ["-isystem", CPP_EIGEN_INCLUDE]))
             try
                 lp = Libdl.dlsym(handle, :hsgp_lp)
                 lp_grad = Libdl.dlsym(handle, :hsgp_lp_gradient)
