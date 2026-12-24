@@ -32,9 +32,10 @@ are recorded in the git history only.
 - The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
   gradient, the shared density and the named values. A label that names no unit is
   refused there too. The guide "One unit's density as a kernel" shows how.
-- Needs ReactiveKernels 0.2.290. Versions 0.2.281 to 0.2.288 can give wrong values in
-  `prepare_nonallocating` for one form of `scan` in a kernel that a model calls; its
-  changelog describes it under 0.2.289.
+- Needs ReactiveKernels 0.2.301. Earlier versions can give wrong values in
+  `prepare_nonallocating` for one form of `scan` in a kernel that a model calls, and in
+  JAX code for a loop that assigns its own variable. JAX modules of some models stop with
+  an error. Its changelog describes the repairs under 0.2.289, 0.2.296, 0.2.298 and 0.2.301.
 - `to_wren` and `wren_source` refuse a bound plan that sums a parameter or a chain out, as
   they refuse such a model. The Wren model had the parameter back.
 - `prepare_filter` refuses a scan that reads an input at another time than the current one,
