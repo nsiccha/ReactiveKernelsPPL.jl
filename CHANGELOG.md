@@ -23,7 +23,7 @@ are recorded in the git history only.
   `using ReactiveKernelsCpp` before the first call. Without it the call stops and names
   the package to add. Both packages are in the ReactiveKernels.jl repository, under
   `packages/`. The calls themselves, their arguments and the code they return are unchanged.
-  A change to one of these code printers no longer rebuilds ReactiveKernelsPPL.
+  A change to this package's own JAX or C++ translation rebuilds only that extension.
 - The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
   gradient, the shared density and the named values. A label that names no unit is
   refused there too. The guide "One unit's density as a kernel" shows how.
