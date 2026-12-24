@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.147
+
+- `ReactiveKernelsPPL.model_text(model)` returns the program of an `RKPPLModel` or
+  `RKPPLSubmodel` as text: the statements as written, each docstring above its statement,
+  and a submodel under its signature. After `merge` it has the replaced statements. The name
+  is public and not exported.
+- Displaying a model or a submodel prints that text, and below it, as comments, the names of
+  its fixed values and observations and the changes made inside submodels. It printed every
+  internal field.
+- `initialize_gibbs` keeps to `max_tree_depth` during warm-up too. Warm-up used trees of up to
+  depth 10, whatever limit was given, and tuned the step size with them.
+
 ## 0.2.146
 
 - **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of

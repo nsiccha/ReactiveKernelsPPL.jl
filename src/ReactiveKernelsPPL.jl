@@ -191,6 +191,7 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 # family of names, and short names such as `to_wren` belong to whoever loads
 # both languages.
 @compat public from_wren, to_wren, rkppl_source, wren_source, TranslationError
+@compat public model_text
 
 include("documentation.jl")
 import ReactiveKernelsDistributionKernels: DistributionKernelSources, flatppl_law
@@ -238,6 +239,7 @@ include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
+include("model_text.jl")
 include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")

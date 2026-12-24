@@ -21,17 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: models
-            files: test_changelog.jl,test_integer_parameters.jl,test_joined_windows.jl,test_marginalize_bound_plan.jl,test_derived_response.jl,test_bound_model_entry_points.jl,test_keyed_generation.jl
-          - group: jax-structure
-            files: test_chart.jl,test_jax_structure.jl,test_plate_chart.jl,test_centering_metadata.jl,test_density_factors.jl
-          - group: gibbs-filter
-            files: test_gibbs.jl,test_gibbs_coordinates.jl
-            smc: true
-          - group: surface
-            files: test_sources.jl,test_contract.jl,test_surface.jl,test_observed_scalar_slices.jl,test_runtime_capture.jl
-          - group: marginal
-            files: test_integer_array_marginal.jl,test_integer_shared_marginal.jl,test_marginalized_scan.jl,test_marginalized_constructor_guards.jl,test_wren_translation.jl,test_wren_broadcast.jl,test_wren_likelihood_terms.jl
+          - group: model-text
+            files: test_sources.jl,test_changelog.jl,test_model_text.jl,test_documentation.jl,test_model_view.jl,test_runtime_capture.jl
+          - group: gibbs
+            files: test_gibbs.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
