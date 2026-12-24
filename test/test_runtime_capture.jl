@@ -400,7 +400,6 @@ twice(x) = 2x
 end
 end
 @testset "captured callees in a plate column built while binding" begin
-    using .PlateColumns: curve, spread, twice, double
     cells = quote
         a ~ Normal(0, 1); s ~ LogNormal(0, 1)
         @plate for i in eachindex(t)
@@ -410,7 +409,8 @@ end
     end
     data = (; t=[[0.5, 1.0], [2.0], [0.1, 0.3, 0.9]])
     visible, captured = map((RKPPLModel(cells; mod=PlateColumns),
-            RKPPLModel(cells; mod=Provider, bindings=(; curve, spread)))) do model
+            RKPPLModel(cells; mod=Provider,
+                bindings=(; PlateColumns.curve, PlateColumns.spread)))) do model
         lowered = lower_rkppl(model, data; conditioned=(:y,))
         plan = bind_data(lowered, data)
         y = prepare_predictive(build_kernel(plan), plan)([0.3, 0.2], Xoshiro(3)).y
@@ -436,7 +436,7 @@ end
         end
         a ~ Normal(0, 1); y ~ Normal(a + sum(sum.(z)), 1)
     end
-    for f in (twice, double), x in ([1.0, 2.0, 3.0], Float64[]),
+    for f in (PlateColumns.twice, PlateColumns.double), x in ([1.0, 2.0, 3.0], Float64[]),
             (ast, z) in ((plain, 2 .* x), (nested, [2xi .+ x for xi in x]))
         d = (; x, y=0.5)
         plan = bind_data(lower_rkppl(RKPPLModel(ast; mod=Provider, bindings=(; f)), d;
