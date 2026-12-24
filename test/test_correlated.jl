@@ -6,6 +6,7 @@
 import LinearAlgebra
 using LinearAlgebra: Diagonal, LowerTriangular, diagm
 using Distributions: MvNormal, Normal, Exponential, logpdf
+using ReactiveKernelsJAX
 
 _corr_data2() = Dict{Symbol,AbstractVector}(
     :y1 => [0.5, -0.2, 0.8, 0.1],

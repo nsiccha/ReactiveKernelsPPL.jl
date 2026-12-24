@@ -1,5 +1,6 @@
 module RuntimeCaptureTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
+using ReactiveKernelsJAX
 using Distributions: Normal, LogNormal, logpdf
 using Random: Xoshiro
 
@@ -215,6 +216,94 @@ end
     plan = bind_data(lower_rkppl(model, data; conditioned=(:y,)), data)
     names_of(built) = filter(n -> !startswith(String(n), "##"), built.spec.port_order)
     @test names_of(build_kernel(plan; cache=KernelBuildCache())) == names_of(build_kernel(plan))
+end
+
+@kernel doubled(x::Float64) = begin
+    part = 1.5x
+    y = part + 0.5x
+    return y
+end
+# A build that finds no stored instructions constructs the whole graph again,
+# with the same values and densities, so each case asserts the replay itself.
+@testset "nested calls to bound kernels replay ($name)" for (name, ast, slope, intercept) in (
+        # A plate cell: a whole statement, a call inside one and the cell's value.
+        ("plate cell", quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(w)
+                v = helper(a)
+                r = 0.5 * helper(v + w[i])
+                mu[i] = helper(r)
+            end
+            y .~ Normal.(mu, 1)
+        end, c -> c^3 / 2, (c, w) -> c^2 / 2 .* w),
+        ("inside an expression", quote
+            a ~ Normal(0, 1)
+            mu = w .+ (1 + 2 * helper(helper(a) + 1))
+            y .~ Normal.(mu, 1)
+        end, c -> 2c^2, (c, w) -> w .+ (1 + 2c)))
+    cache, builds = LoweringCache(), KernelBuildCache()
+    model(f) = RKPPLModel(ast; mod=Provider, bindings=(; helper=f))
+    data(n) = (; w=collect(range(0.1; step=0.2, length=n)), y=collect(range(-0.3; step=0.1, length=n)))
+    names_of(built) = filter(n -> !startswith(String(n), "##"), built.spec.port_order)
+    child = deepcopy(doubled)
+    entry = nothing
+    for (f, c, n) in ((child, 2.0, 3), (thrice, 3.0, 7))
+        d = data(n)
+        r = check(() -> model(f), d, slope(c); intercept=intercept(c, d.w), cache, builds)
+        entry === nothing && (entry = builds.entry)
+        @test haskey(entry, :definition)
+        @test builds.entry === entry
+        @test ReactiveKernelsPPL._replayed_build(r.built.spec.graph) !== nothing
+        # It is the program an uncached build makes, with the same names.
+        uncached = build_kernel(r.plan)
+        @test names_of(r.built) == names_of(uncached)
+        @test jax_source(r.built, r.plan).text == jax_source(uncached, r.plan).text
+    end
+    # The next replay reads an edited child's current graph, here `1.5x`.
+    child.ports[:y] = child.ports[:part]
+    d = data(3)
+    check(() -> model(child), d, slope(1.5); intercept=intercept(1.5, d.w), cache, builds)
+    @test builds.entry === entry
+end
+
+@kernel twofold(x::Float64) = begin
+    lo = 2x
+    hi = 5x
+    return lo, hi
+end
+@kernel threefold(x::Float64) = begin
+    lo = 3x
+    hi = 5x
+    return lo, hi
+end
+
+# Neither call can wait for its child: each build expands the current program.
+@testset "$name reuses the assembly instructions" for (name, ast, children) in (
+        ("a bound kernel in a lazy branch", quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(w)
+                mu[i] = w[i] > 0 ? helper(a) : w[i]
+            end
+            y .~ Normal.(mu, 1)
+        end, (twice, thrice)),
+        ("an element of a bound kernel's several results", quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(w)
+                mu[i] = helper(a * w[i])[1] / w[i]
+            end
+            y .~ Normal.(mu, 1)
+        end, (twofold, threefold)))
+    cache, builds = LoweringCache(), KernelBuildCache()
+    constructor = nothing
+    for (f, c) in zip(children, (2.0, 3.0))
+        r = check(() -> RKPPLModel(ast; mod=Provider, bindings=(; helper=f)),
+            (; w=[0.1, 0.2], y=[0.7, -0.4]), c; cache, builds)
+        constructor === nothing && (constructor = builds.entry.constructor)
+        @test haskey(builds.entry, :form)
+        @test builds.entry.constructor === constructor
+        @test filter(n -> !startswith(String(n), "##"), r.built.spec.port_order) ==
+            filter(n -> !startswith(String(n), "##"), build_kernel(r.plan).spec.port_order)
+    end
 end
 
 # Kernels a model reads either from its module or as captured bindings.

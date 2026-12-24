@@ -50,7 +50,7 @@ end
     @test allequal(programs)
     src = string(first(programs))
     @test occursin("eachrow(E)", src)
-    @test occursin("categorical_logit_ref", src)
+    @test occursin("_ppl_categorical_logit_logdensity", src)
     @test !occursin(r"ifelse\(\w+ == \d", src)
     @test allequal(typeof(prepare_query(l, b, :sampler))
         for (b, l) in zip(bounds, builds))

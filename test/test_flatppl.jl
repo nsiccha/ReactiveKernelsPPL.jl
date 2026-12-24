@@ -19,6 +19,12 @@ const REGRESSION = @rkppl begin
     y .~ Normal.(mu, sigma)
 end
 
+# The model's text with the numbers its main program loads it with.
+sized(out) = foldl(eachmatch(r", (\w+) = ([^,()]+)",
+        match(r"load_module\(\"model\.flatppl\"(.*)\)", out.main)[1]); init = out.code) do code, m
+    replace(code, Regex("\\b$(m[1])\\b(?! = external)") => m[2])
+end
+
 regression() = REGRESSION(; x = [-0.8, 0.1, 0.6]) | (; y = [0.3, -0.2, 0.9])
 
 # The predictor entry (`want = :mu`) is the cut's deterministic part over the
@@ -28,10 +34,11 @@ regression() = REGRESSION(; x = [-0.8, 0.1, 0.6]) | (; y = [0.3, -0.2, 0.9])
     built = build_kernel(plan)
     out = RK.flatppl_source(built, plan; want = :mu)
     n = built.layout.total
-    @test occursin("point = elementof(cartprod(unconstrained = cartpow(reals, $n)))", out.code)
-    @test occursin("inputs = point", out.code)
-    @test occursin(r"outputs = model\(point\.unconstrained", out.code)
-    @test out.meta.format == "RKPPL-FlatPPL-1"
+    @test occursin("point = elementof(cartprod(unconstrained = cartpow(reals, $n)))", out.main)
+    @test occursin("inputs = point", out.main)
+    @test occursin("outputs = model.model_logdensity(point.unconstrained)", out.main)
+    @test occursin(r"model_logdensity\(u\) = model\(u", out.code)
+    @test out.meta.format == "RKPPL-FlatPPL-2"
     @test out.meta.want == "mu"
     @test out.meta.coordinates ==
         Dict("unconstrained[$j]" => string(c) for (j, c) in enumerate(coordinate_names(built.layout)))
@@ -152,7 +159,7 @@ end
     end
     bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
     out = RK.flatppl_source(build_kernel(bound), bound)
-    @test occursin("point.unconstrained", out.code)
+    @test occursin("model_logdensity(u) = model(u", out.code)
     @test occursin("bound.", out.code)
     # Coefficients declared one by one share a prior plate over their tuple
     # `(a, b)`, which ReactiveKernels translates from 0.2.253.
@@ -172,9 +179,12 @@ end
     mktempdir() do root
         dest = joinpath(root, "bundle")
         @test write_flatppl(built, plan, dest; want = :mu) == dest
-        @test sort(readdir(dest)) == ["SHA256SUMS", "data.json", "main.flatppl", "map.json"]
+        @test sort(readdir(dest)) == ["SHA256SUMS", "data.json", "main.flatppl",
+            "map.json", "model.flatppl"]
         out = RK.flatppl_source(built, plan; want = :mu)
-        @test read(joinpath(dest, "main.flatppl"), String) == out.code
+        @test read(joinpath(dest, "main.flatppl"), String) == out.main
+        @test read(joinpath(dest, "model.flatppl"), String) == out.code
+        @test length(readlines(joinpath(dest, "SHA256SUMS"))) == 4
         @test JSON.parsefile(joinpath(dest, "map.json"))["coordinates"] == out.meta.coordinates
         for line in readlines(joinpath(dest, "SHA256SUMS"))
             digest, file = split(line, "  ")
@@ -189,7 +199,9 @@ end
         @test readdir(root) == ["bundle"]
         generative = joinpath(root, "generative")
         write_flatppl(built, plan, generative; program = :generative)
-        @test read(joinpath(generative, "main.flatppl"), String) == flatppl_model(built, plan).code
+        out = flatppl_model(built, plan)
+        @test read(joinpath(generative, "main.flatppl"), String) == out.main
+        @test read(joinpath(generative, "model.flatppl"), String) == out.code
         @test JSON.parsefile(joinpath(generative, "map.json"))["program"] == "generative"
     end
 end
@@ -221,8 +233,8 @@ end
     @test occursin("$(var["s"]) ~ Gamma(2.0, (1.0 / 0.5))", out.code)
     # A law with scalar arguments repeats over the site's shape, after the
     # sites it reads.
-    @test occursin("$(var["z"]) ~ iid(Normal($(var["m"]), $(var["tau"])), 3)", out.code)
-    draw(name) = findfirst("$(var[name]) ~", out.code).start
+    @test occursin("$(var["z"]) ~ iid(Normal($(var["m"]), $(var["tau"])), 3)", sized(out))
+    draw(name) = findfirst("$(var[name]) ~", sized(out)).start
     @test draw("m") < draw("z") && draw("tau") < draw("z")
     @test out.meta.point[var["tau"]] == "interval(0.0, inf)"
     @test out.meta.point[var["m"]] == "interval(-1.0, 3.0)"
@@ -236,7 +248,7 @@ end
     @test occursin("Pi_prior = Pi_1", out.code)
     @test occursin(r"L = likelihoodof\(K_model, record\(\w+ = bound\.\w+\)\)", out.code)
     @test occursin("Pi_post = bayesupdate(L, Pi_prior)", out.code)
-    @test occursin("outputs = logdensityof(Pi_post, point)", out.code)
+    @test occursin("outputs = logdensityof(model.Pi_post, point)", out.main)
 end
 
 # Positive latent vectors whose laws read per-element data. With the FlatPPL
@@ -287,13 +299,11 @@ end
     @test occursin("Pi_prior = Pi_2", out.code)
 end
 
-# A truncation whose bounds are data. With the FlatPPL tools of this writing,
-# a truncated law keeps its interval chart only for bounds set one by one as
-# compiler inputs, not for loaded data or one record (FlatPPLRust snag
-# construct-the-de-2585fc25), so each bound is an external real whose value
-# the bundle carries. The free chart against native RK is checked by the
-# FlatPPL consumer.
-@testset "flatppl_model: a truncation with data bounds reads externals" begin
+# A truncation bound named by data is a number the main program passes to the
+# model. FlatPPL keeps the map from the interval to free coordinates for a bound
+# known when it compiles, not for one it loads as data (FlatPPLRust snag
+# construct-the-de-2585fc25).
+@testset "flatppl_model: a truncation bound given as data is passed to the model" begin
     model = @rkppl begin
         m ~ truncated(Normal(0.0, 2.0), lo, hi)
         s ~ Exponential(1.0)
@@ -305,8 +315,8 @@ end
     @test occursin("$(var["m"]) ~ normalize(truncate(Normal(0.0, 2.0), interval(x_lo, x_hi)))", out.code)
     @test count("x_lo = external(reals)", out.code) == 1
     @test count("x_hi = external(reals)", out.code) == 1
-    @test out.meta.point[var["m"]] == "interval(x_lo, x_hi)"
-    @test out.meta.externals == Dict("x_lo" => -1.0, "x_hi" => 2.5)
+    @test occursin(r"load_module\(.*, x_lo = -1\.0, x_hi = 2\.5\b", out.main)
+    @test out.meta.point[var["m"]] == "interval(-1.0, 2.5)"
     @test sort!(collect(values(out.meta.inputs))) == ["y"]
 end
 
@@ -342,7 +352,7 @@ end
     plan = design_plan()
     out = flatppl_model(build_kernel(plan), plan)
     var = Dict(v => k for (k, v) in out.meta.sites)
-    @test occursin(r"\w+ = cartpow\(reals, \[6, 3\]\)", out.code)
+    @test occursin(r"\w+ = cartpow\(reals, \[6, 3\]\)", sized(out))
     @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(p1, p2\\) -> Normal\\(p1, p2\\), " *
         "\\w+\\(bound\\.\\w+, $(var["mu_coef"])\\), $(var["sigma"])\\)"), out.code)
     @test out.meta.point[var["mu_coef"]] == "cartpow(reals, 3)"
@@ -400,7 +410,7 @@ end
     bound = bernoulli(; x = [-0.5, 0.5]) | (; y = [true, false])
     out = flatppl_model(build_kernel(bound), bound)
     @test occursin("x -> Bernoulli(invlogit(x))", out.code)
-    @test occursin(r"\w+_y = cartpow\(booleans, 2\)", out.code)
+    @test occursin(r"\w+_y = cartpow\(booleans, 2\)", sized(out))
     binomial = @rkppl begin
         a ~ Normal(0.0, 1.0)
         y .~ Binomial.(n, logistic.(a .+ x))
@@ -415,7 +425,7 @@ end
     bound = rate() | (; y = [0, 2, 1])
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
-    @test occursin("$(only(out.meta.observations)) ~ iid(Poisson($(var["lam"])), 3)", out.code)
+    @test occursin("$(only(out.meta.observations)) ~ iid(Poisson($(var["lam"])), 3)", sized(out))
     # FlatPPL's Binomial takes positive trials: a zero-trial row is the point
     # mass at zero, one trial that never succeeds (FlatPPL's formulas).
     bound = binomial(; x = [-0.5, 0.5], n = [3, 0]) | (; y = [1, 0])
@@ -607,7 +617,7 @@ end
     bound = plate(; r = [1.0, 0.75], g = [1, 2, 2]) | (; y = [0.1, 0.2, -0.3])
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
-    @test occursin("$(var["e"]) ~ iid(Normal(0, $(var["s"])), 3)", out.code)
+    @test occursin("$(var["e"]) ~ iid(Normal(0, $(var["s"])), 3)", sized(out))
     @test occursin(Regex("$(var["w"]) ~ broadcast\\(p1 -> Exponential\\(1\\.0 / \\(p1\\)\\), bound\\.\\w+\\)"), out.code)
     @test out.meta.point[var["e"]] == "cartpow(reals, 3)"
     @test out.meta.point[var["w"]] == "cartpow(interval(0.0, inf), 2)"
@@ -632,9 +642,9 @@ end
     var = Dict(v => k for (k, v) in out.meta.sites)
     tau, w = var["tau"], var["w"]
     domain = "cartpow(interval(0.0, 2.0), 2)"
-    @test occursin("$w = elementof($domain)", out.code)
+    @test occursin("$w = elementof($domain)", sized(out))
     term = match(Regex("logweighted\\(functionof\\((\\w+)\\($w, $tau\\), $tau = $tau, $w = $w\\), " *
-        "joint\\(Pi_1, joint\\($w = Lebesgue\\(\\Q$domain\\E\\)\\)\\)\\)"), out.code)
+        "joint\\(Pi_1, joint\\($w = Lebesgue\\(\\Q$domain\\E\\)\\)\\)\\)"), sized(out))
     @test term !== nothing
     # The term reads the plate's argument from the program's own data.
     call = match(Regex("$(term[1])\\($w, $tau\\) = \\w+\\(([^)]*)\\)"), out.code)
@@ -739,7 +749,7 @@ end
     var = Dict(v => k for (k, v) in out.meta.sites)
     p = var["p"]
     @test occursin(Regex("$p ~ Dirichlet\\(bound\\.\\w+\\)"), out.code)
-    @test occursin(Regex("$(only(out.meta.observations)) ~ iid\\(Categorical\\($p\\), 5\\)"), out.code)
+    @test occursin(Regex("$(only(out.meta.observations)) ~ iid\\(Categorical\\($p\\), 5\\)"), sized(out))
     @test out.meta.point[p] == "stdsimplex(3)"
     ordered = @rkppl begin
         c ~ Ordered(Normal(0.5, 2.0), 3)
@@ -748,8 +758,8 @@ end
     bound = ordered(; g = [1, 2, 3, 2, 1]) | (; y = [-0.4, 0.3, 1.2, 0.5, -1.0])
     out = flatppl_model(build_kernel(bound), bound)
     c = Dict(v => k for (k, v) in out.meta.sites)["c"]
-    @test occursin("$c = elementof(ordered(3))", out.code)
-    @test occursin(Regex("$c = logweighted\\(\\w+, Lebesgue\\(ordered\\(3\\)\\)\\)"), out.code)
+    @test occursin("$c = elementof(ordered(3))", sized(out))
+    @test occursin(Regex("$c = logweighted\\(\\w+, Lebesgue\\(ordered\\(3\\)\\)\\)"), sized(out))
     flat = @rkppl begin
         c ~ Ordered(Flat(), 3)
         y .~ Normal.(c[g], 0.7)
@@ -757,7 +767,7 @@ end
     bound = flat(; g = [1, 2, 3, 2, 1]) | (; y = [-0.4, 0.3, 1.2, 0.5, -1.0])
     out = flatppl_model(build_kernel(bound), bound)
     c = Dict(v => k for (k, v) in out.meta.sites)["c"]
-    @test occursin("Lebesgue(cartprod($c = ordered(3)))", out.code)
+    @test occursin("Lebesgue(cartprod($c = ordered(3)))", sized(out))
     site(family, args) = P._flatppl_vector_site(P.VectorParameter(:t, family, args, 3, :t))
     @test site(:vector_normal, (arg1 = 0.0, arg2 = 1.0)).kernel === :normal
     @test site(:vector_flat, (;)).kernel === :lebesgue
@@ -793,7 +803,7 @@ end
     bound = stopping(; x) | (; yo)
     out = flatppl_model(build_kernel(bound), bound)
     t = Dict(v => k for (k, v) in out.meta.sites)["t"]
-    @test occursin("$t ~ iid(Normal(0.0, 1.0), 3)", out.code)
+    @test occursin("$t ~ iid(Normal(0.0, 1.0), 3)", sized(out))
     @test occursin("totalmass(truncate(Normal(0.0, 1.0), interval(-inf, (c1 - e))))", out.code)
     # A literal discrimination scales every cutpoint distance (BRM states an
     # omitted one as 1.0); one read from data varies by row: no draw yet.
@@ -926,7 +936,7 @@ end
     end
     out = generative(positive() | (; y = 2))
     @test sort(collect(values(out.meta.sites))) == ["a", "s"]
-    @test occursin("point.unconstrained", density(positive() | (; y = 2)).code)
+    @test occursin("model_logdensity(u) = model(u", density(positive() | (; y = 2)).code)
     # A site given a value is data.
     for write in (density, generative)
         out = write(positive() | (; y = 2, s = 1.5))
@@ -1005,7 +1015,7 @@ P.sampling_distribution_graph(::Type{LevelLaw}, args::Tuple) = level_density
     out = flatppl_model(build_kernel(bound), bound)
     w = only(k for (k, v) in out.meta.sites if v == "w")
     @test out.meta.point[w] == "cartpow(reals, 3)"
-    @test occursin("$w = elementof(cartpow(reals, 3))", out.code)
+    @test occursin("$w = elementof(cartpow(reals, 3))", sized(out))
     # The law's own coordinates do not enter the program.
     @test !occursin("log1p", out.code)
     # In a plate the site holds one value per cell.
@@ -1049,8 +1059,8 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
     z = var["_ppl_scan_z_h"]
-    @test occursin("$z = elementof(cartpow(reals, 3))", out.code)
-    @test occursin(Regex("$z = logweighted\\(term\\d+__ppl_scan_z_h, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"), out.code)
+    @test occursin("$z = elementof(cartpow(reals, 3))", sized(out))
+    @test occursin(Regex("$z = logweighted\\(term\\d+__ppl_scan_z_h, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"), sized(out))
     @test occursin("scan(", out.code)
     @test out.meta.point[z] == "cartpow(reals, 3)"
     # A centered recurrence is its states.
@@ -1067,7 +1077,7 @@ end
     bound = centered(; T = 3) | (; y = [0.1, 0.2, -0.1])
     out = flatppl_model(build_kernel(bound), bound)
     h = Dict(v => k for (k, v) in out.meta.sites)["h"]
-    @test occursin("$h = elementof(cartpow(reals, 3))", out.code)
+    @test occursin("$h = elementof(cartpow(reals, 3))", sized(out))
     # A recurrence whose seed packs on its own scale is a vector of its
     # blocks' sets, one per element.
     positive = @rkppl begin
@@ -1086,10 +1096,10 @@ end
     z = Dict(v => k for (k, v) in out.meta.sites)["_ppl_scan_z_h"]
     domain = "cartprod(interval(0.0, inf), reals, reals)"
     @test out.meta.point[z] == domain
-    @test occursin("$z = elementof($domain)", out.code)
+    @test occursin("$z = elementof($domain)", sized(out))
     # The function its term calls keeps the seed density's support check:
     # -inf where the first element is below zero.
-    fn = only(match(r"^term\d+__ppl_scan_z_h\(.*\) = (t\d+)\("m, out.code).captures)
+    fn = only(match(r"^term\d+__ppl_scan_z_h\(.*\) = (t\d+)\("m, sized(out)).captures)
     @test occursin(Regex("^$fn\\(.*\\) = \\(ifelse\\(.*port\\d+\\[1\\].* <= 0.*, \\(-inf\\), ", "m"), out.code)
 end
 
@@ -1148,8 +1158,8 @@ end
         (; y = [0.2, -0.3, 0.5, 0.1])
     out = flatppl_model(build_kernel(bound), bound)
     x = Dict(v => k for (k, v) in out.meta.sites)["x"]
-    @test occursin("$x ~ iid(Normal(0, 1.0), 3)", out.code) ||
-        occursin(Regex("$x ~ .*Normal"), out.code)
+    @test occursin("$x ~ iid(Normal(0, 1.0), 3)", sized(out)) ||
+        occursin(Regex("$x ~ .*Normal"), sized(out))
     @test occursin(Regex("factor1_total\\($x\\) = "), out.code)
     @test occursin(Regex("Pi_(\\d+) = logweighted\\(r -> factor1_total\\(r\\.$x\\), Pi_\\d+\\)\nPi_prior = Pi_\\1"), out.code)
 
@@ -1179,14 +1189,14 @@ end
     f = only(keys(out.meta.packed))
     @test out.meta.packed[f] == (; site = "L", coordinates = ["L.1", "L.2", "L.3"])
     @test !haskey(out.meta.sites, f) && out.meta.point[f] == "cartpow(reals, 3)"
-    @test occursin("$f = elementof(cartpow(reals, 3))", out.code)
+    @test occursin("$f = elementof(cartpow(reals, 3))", sized(out))
     @test occursin("lkj_$f(u) = colstack(splitblocks([1.0, (tanh(u[1])), (tanh(u[2])), 0.0,", out.code)
     @test occursin(Regex("term\\d+_L\\($f\\) = logdensityof\\(LKJCholesky\\(3, 2.0\\), " *
         "lkj_$f\\($f\\)\\) \\+ \\(-2.0 \\* \\(1.0 \\* "), out.code)
     # The observations read the factor, not its coordinates.
     @test occursin(Regex("~ broadcast\\(.*lkj_$f\\($f\\)"), out.code)
     @test occursin(Regex("$f = logweighted\\(term\\d+_L, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"),
-        out.code)
+        sized(out))
     # An upper factor is read as such; the law's density reads its transpose,
     # the lower factor of the same coordinates. A shape given as data is bound.
     upper = @rkppl begin
@@ -1254,7 +1264,7 @@ end
     @test occursin("_lkj_density", RK.flatppl_source(built, bound).code)
 end
 
-@testset "flatppl_source: a scalar integer is a number in the text" begin
+@testset "a scalar integer is a number the model is loaded with" begin
     # FlatPPL needs array sizes when it compiles. Read from `data.json`, a
     # group count stopped its compiler at `zeros requires a static size`.
     m = @rkppl begin
@@ -1264,10 +1274,13 @@ end
     end
     for J in (3, 4)
         bound = m(; J, g = [1, 2, 3, 1]) | (; y = [0.1, 1.3, -0.4, 0.2])
-        out = RK.flatppl_source(build_kernel(bound), bound)
-        call = match(r"outputs = model\((.*)\)", out.code)
-        @test call !== nothing && string(J) in split(call[1], ", ")
-        @test !any(v -> v isa Int, values(out.data)) && "J" ∉ values(out.meta.inputs)
+        built = build_kernel(bound)
+        for out in (RK.flatppl_source(built, bound), flatppl_model(built, bound))
+            @test !any(v -> v isa Int, values(out.data)) && "J" ∉ values(out.meta.inputs)
+        end
+        out = RK.flatppl_source(built, bound)
+        @test occursin(r"\bn_d\d+_J = external\(integers\)", out.code)
+        @test occursin(Regex("\\bn_d\\d+_J = $J\\b"), out.main)
     end
     # An observed count is data, not a size.
     count = @rkppl begin
@@ -1278,6 +1291,234 @@ end
     out = RK.flatppl_source(build_kernel(bound), bound)
     field = only(out.meta.observations)
     @test out.data[field] == 3 && occursin("bound.$field", out.code)
+end
+
+# Each number that depends on the size of the data is an input of the model, so
+# data of other sizes load the same model. Every size differs here: rows,
+# coefficients, groups, categories, and the cells of a plate and their entries.
+@testset "one model text serves data of any size" begin
+    groups = @rkppl begin
+        b[1:p] .~ Normal.(0.0, 1.0)
+        s[1:J] .~ Exponential.(1.0)
+        z[1:J, 1:L] .~ Normal.(0.0, 1.0)
+        w ~ Dirichlet(alpha)
+        k .~ Categorical.(Ref(w))
+        mu = X * b .+ z[:, 1][g]
+        y .~ Normal.(mu, s[g])
+    end
+    set(n, p, J, L, K) = groups(; X = [cos(i * j) for i in 1:n, j in 1:p], p, J, L,
+        g = [mod1(i, J) for i in 1:n], alpha = fill(1.5, K)) |
+        (; k = [mod1(i, K) for i in 1:n + 1], y = [sin(i) for i in 1:n])
+    cells = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        @plate for i in eachindex(y)
+            e[i] ~ Normal(a, 1.0)
+            y[i] .~ Normal.(e[i], 0.5)
+        end
+    end
+    ragged(widths) = cells() | (; y = [[sin(i + j) for j in 1:n] for (i, n) in enumerate(widths)])
+    packed(b, m) = RK.flatppl_source(b, m)
+    grown = (set(5, 2, 3, 2, 3), set(8, 3, 4, 5, 6))
+    # ReactiveKernels translates no ragged plate for the packed density.
+    for (write, bounds) in ((packed, grown), (flatppl_model, grown),
+            (flatppl_model, (ragged([2, 3]), ragged([1, 4, 2]))))
+        a, b = (write(build_kernel(m), m) for m in bounds)
+        @test a.code == b.code
+        @test a.main != b.main
+        @test keys(a.data) == keys(b.data)
+        # The main program passes every number the model declares.
+        for out in (a, b)
+            declared = [m[1] for m in eachmatch(r"^(\w+) = external"m, out.code)]
+            @test all(name -> occursin(", $name = ", out.main), declared)
+        end
+    end
+end
+
+# Data a model holds as records: a data-only helper returns a struct, a named
+# tuple, or a tuple or vector of them, and a location reads its parts.
+struct TableDesign
+    x::Vector{Float64}
+    index::Vector{Int}
+    rows::Int
+    label::String
+end
+struct ScaledFit
+    geometry::NamedTuple{(:z, :width),Tuple{Vector{Float64},Int}}
+    scale::Float64
+end
+# A package's own type gives its FlatPPL form with `_flatppl_input`.
+struct EdgeList
+    edges::Vector{Pair{Int,Int}}
+end
+Base.getproperty(g::EdgeList, k::Symbol) = k === :from ? first.(getfield(g, :edges)) :
+    k === :to ? last.(getfield(g, :edges)) : getfield(g, k)
+RK._flatppl_input(g::EdgeList) = (; from = g.from, to = g.to, n = length(g.edges))
+table_design(x, index, n) = TableDesign(x, index, n, "unread")
+nested_design(x, s) = (; x, scale = s, inner = (; unread = [NaN], n = 4))
+block_design(n, s) = (; rows = n, scale = s)
+two_fits(x) = [ScaledFit((; z = x, width = 3), 0.5), ScaledFit((; z = 2 .* x, width = 3), 1.5)]
+two_fits_tuple(x) = Tuple(two_fits(x))
+edge_list(from, to) = EdgeList(from .=> to)
+indexed_location(a, d) = a .* d.x[d.index]
+scaled_location(a, d) = a .* d.x .* d.scale
+block_location(z, d) = vec(sum(reshape(z, :, d.rows); dims = 2)) .* d.scale
+fits_location(a, fits) = a .* fits[1].geometry.z .+ fits[2].scale
+edge_differences(z, g) = z[g.to] .- z[g.from]
+labelled_location(a, d) = a .* ncodeunits(d.label) .+ d.x
+weighted_total(z, d) = sum(z .* d.x) * d.scale
+shifted_location(a, x) = a .+ x
+
+const RECORD_X, RECORD_Y = [-0.5, 0.5, 1.0], (; y = [0.1, 1.3, -0.4])
+# The packed density and the generative program of one bound model.
+record_programs(m) = (built = build_kernel(m);
+    (RK.flatppl_source(built, m), flatppl_model(built, m)))
+record_field(out, input) = only(k for (k, v) in out.meta.inputs if v == input)
+
+@testset "a record is bound by its parts" begin
+    b = P._flatppl_binding(:d, table_design(RECORD_X, [3, 1, 2], 2), "bound.d1")
+    @test b.domain == "cartprod(x = cartpow(reals, 3), index = cartpow(integers, 3))"
+    @test b.value == Dict("x" => RECORD_X, "index" => [3, 1, 2])
+    # An integer is a number: FlatPPL needs sizes when it compiles.
+    @test b.text == "record(x = bound.d1.x, index = bound.d1.index, rows = 2)"
+    @test first.(b.out) == ["label"]
+    # A record of data alone is its field.
+    b = P._flatppl_binding(:d, (; x = RECORD_X, s = 0.5), "bound.d1")
+    @test b.text == "bound.d1" && isempty(b.out)
+    # Integers alone need no data.
+    b = P._flatppl_binding(:d, (; n = 3), "bound.d1")
+    @test b.domain === nothing && b.text == "record(n = 3)"
+    b = P._flatppl_binding(:d, two_fits(RECORD_X), "bound.d1")
+    @test sort(collect(keys(b.value))) == ["v1", "v2"]
+    @test b.value["v2"] == Dict("geometry" => Dict("z" => 2 .* RECORD_X), "scale" => 1.5)
+    @test b.text == P._flatppl_binding(:d, two_fits_tuple(RECORD_X), "bound.d1").text
+    @test first.(P._flatppl_binding(:d, nested_design(RECORD_X, 1.2), "bound.d1").out) ==
+        ["inner.unread"]
+end
+
+@testset "a location reads the parts of a record" begin
+    table = @rkppl begin
+        d = table_design(x, index, n)
+        a ~ Normal(0.0, 1.0)
+        mu = indexed_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    nested = @rkppl begin
+        d = nested_design(x, s)
+        a ~ Normal(0.0, 1.0)
+        mu = scaled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    blocks = @rkppl begin
+        d = block_design(n, s)
+        z[1:6] .~ Normal.(0.0, 1.0)
+        mu = block_location(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    fits = @rkppl begin
+        d = two_fits(x)
+        a ~ Normal(0.0, 1.0)
+        mu = fits_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    tupled = @rkppl begin
+        d = two_fits_tuple(x)
+        a ~ Normal(0.0, 1.0)
+        mu = fits_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    edges = @rkppl begin
+        d = edge_list(from, to)
+        z[1:4] .~ Normal.(0.0, 1.0)
+        mu = edge_differences(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    x = RECORD_X
+    for (bound, parts, text) in (
+            (table(; x, index = [3, 1, 2], n = 2) | RECORD_Y, ["index", "x"], "rows = 2"),
+            (nested(; x, s = 1.2) | RECORD_Y, ["scale", "x"], "inner = record(n = 4)"),
+            (blocks(; n = 2, s = 0.7) | RECORD_Y, ["scale"], "rows = 2"),
+            (fits(; x) | RECORD_Y, ["v1", "v2"], "width = 3"),
+            (tupled(; x) | RECORD_Y, ["v1", "v2"], "width = 3"),
+            (edges(; from = [1, 2, 3], to = [2, 3, 4]) | RECORD_Y, ["from", "to"], "n = 3"))
+        for out in record_programs(bound)
+            field = record_field(out, "d")
+            @test sort(collect(keys(out.data[field]))) == parts
+            @test occursin("bound.$field.", out.code) && occursin(text, sized(out))
+        end
+    end
+end
+
+@testset "a part without a FlatPPL form is refused where it is read" begin
+    labelled = @rkppl begin
+        d = table_design(x, index, n)
+        a ~ Normal(0.0, 1.0)
+        mu = labelled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = labelled(; x = RECORD_X, index = [3, 1, 2], n = 2) | RECORD_Y
+    @test_throws "label" RK.flatppl_source(build_kernel(bound), bound)
+    nested = @rkppl begin
+        d = nested_design(x, s)
+        a ~ Normal(0.0, 1.0)
+        mu = scaled_location(a, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = nested(; x = [NaN, 1.0, 2.0], s = 1.2) | RECORD_Y
+    @test_throws r"reads `x` of input d, .* not finite" RK.flatppl_source(build_kernel(bound), bound)
+end
+
+# A joint density is cut from the program that records each density. It binds
+# the same record as the other laws.
+@testset "flatppl_model: a joint density reads a record" begin
+    m = @rkppl begin
+        d = nested_design(x, s)
+        z[1:3] .~ Normal.(0.0, 1.0)
+        total = weighted_total(z, d)
+        total ~ Normal(0.0, 0.5)
+        mu = scaled_location(z, d)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = m(; x = RECORD_X, s = 1.2) | RECORD_Y
+    out = flatppl_model(build_kernel(bound), bound)
+    field = record_field(out, "d")
+    @test occursin("factor1_total(", out.code)
+    @test count("$field = cartprod(", out.code) == 1
+end
+
+# The rows of a location that a call computes are checked against the data.
+@testset "a location computed by a call" begin
+    m = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        mu = shifted_location(a, x)
+        y .~ Normal.(mu, 1.0)
+    end
+    bound = m(; x = RECORD_X) | RECORD_Y
+    for out in record_programs(bound)
+        @test out.data[record_field(out, "x")] == RECORD_X
+        @test !occursin("ifelse", out.code)
+    end
+end
+
+# A class count is the logit slice's length, so the term's text is the same for
+# every count. The classes are data: their range is settled while writing.
+@testset "a categorical response over the rows of a logit matrix" begin
+    m = @rkppl begin
+        B[1:2, 1:Km1] .~ Normal.(0, 1)
+        E = X * B
+        y .~ CategoricalLogit.(eachrow(E))
+    end
+    X = [1.0 0.2; 1.0 -0.4; 1.0 0.9; 1.0 -1.3]
+    term = "cat([0.0], x)[y] - logsumexp(cat([0.0], x))"
+    for y in ([1, 2, 1, 2], [3, 1, 2, 3], [5, 1, 4, 2])
+        bound = m(; X, Km1 = maximum(y) - 1) | (; y)
+        for out in record_programs(bound)
+            @test occursin(term, out.code)
+            @test out.data[record_field(out, "y")] == y
+        end
+    end
+    # Julia's density is -Inf at every point for a class beyond the logits.
+    bound = m(; X, Km1 = 2) | (; y = [1, 2, 4, 3])
+    @test_throws "classes from 1 to 4, outside its 3 classes" RK.flatppl_source(build_kernel(bound), bound)
 end
 
 # ReactiveKernels refuses a loop on purpose.

@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.144
+## 0.2.145
 
 - **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of
   a built model need their back end loaded: `using ReactiveKernelsJAX` or
@@ -27,7 +27,50 @@ are recorded in the git history only.
 - The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
   gradient, the shared density and the named values. A label that names no unit is
   refused there too. The guide "One unit's density as a kernel" shows how.
-- Needs ReactiveKernels 0.2.286.
+- Needs ReactiveKernels 0.2.290. Versions 0.2.281 to 0.2.288 can give wrong values in
+  `prepare_nonallocating` for one form of `scan` in a kernel that a model calls; its
+  changelog describes it under 0.2.289.
+
+## 0.2.144
+
+- **Breaking:** a FlatPPL program is two files, so that one model serves data of
+  any size. `flatppl_source` and `flatppl_model` return `(; code, main, data,
+  meta)`: `code` is the model, `model.flatppl`, which declares each array size
+  as an input, and `main` is `main.flatppl`, which loads the model with this data
+  set's sizes. `write_flatppl` writes both and lists them in `SHA256SUMS`. Load
+  `main.flatppl` as before. A caller that writes `code` to `main.flatppl` itself
+  must write both files. The format in `map.json` is `RKPPL-FlatPPL-2`. Two
+  forms still have text for one size: an `LKJCholesky` factor, and in
+  `flatppl_model` a recurrence whose elements have different supports.
+- `flatppl_model` no longer returns `meta.externals`: `main.flatppl` passes a
+  truncation bound given as data to the model, and nothing is left to set before
+  compiling.
+- `flatppl_source` and `flatppl_model` write a model whose data-only helper
+  returns a named tuple, an immutable struct, or a tuple or vector of structs,
+  as in `d = design(x, index, n)` and `mu = location(a, b, d)`. They tried to
+  translate the helper itself and stopped. The value is now a record in
+  `data.json`, and its scalar integers are sizes. A package's own type works
+  once it has a method of `ReactiveKernels._flatppl_input`. A part without a
+  FlatPPL form, such as a string, is refused only where the program reads it.
+- `y .~ CategoricalLogit.(eachrow(E))` (or `eachcol`) is written as a FlatPPL
+  program for any number of classes. It was refused as `a for loop`. A class
+  beyond the logits is refused while writing, since its density is zero
+  everywhere.
+- A location computed by an undotted call, `mu = f(a, x)`, translates to
+  FlatPPL. It stopped at `_observation_rows` or at `axes`.
+- Needs ReactiveKernels 0.2.277. Its breaking changes since 0.2.257 are listed
+  in its changelog under 0.2.261, 0.2.270, 0.2.274 and 0.2.276.
+
+## 0.2.143
+
+- `KernelBuildCache` reuses its instructions for a child kernel supplied through
+  `RKPPLModel`'s `bindings` that the model calls inside a plate or a larger
+  expression, such as `mu = 2 * child(a)`. Since 0.2.94 only an assignment like
+  `v = child(a)` did, and one other call of such a child made every build of the
+  model construct its whole graph again. Each build still uses the current
+  child, and `spec` has the same named ports as before.
+- With such a child in a lazy branch, or one that returns several results, each
+  build expands the program again but reuses the assembly instructions.
 
 ## 0.2.142
 
