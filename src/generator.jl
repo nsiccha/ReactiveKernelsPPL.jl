@@ -31,12 +31,16 @@ so a build over another number gets instructions of its own. Bind a number that
 changes between builds, such as a fitted constant, as data: with `c = f(loc)`,
 builds over any `loc` of one type share the instructions, also those kept in a
 package image, and their samplers share one preparation. A child kernel with computed
-arguments, including one inside a plate, is described by its ports alone, so
-each build splices the current child without expanding the program again.
+arguments, including one inside a plate or an expression such as
+`mu = 2 * child(a)`, is described by its ports alone, so each build splices the
+current child without expanding the program again. That holds for a child of the
+model's module and for one supplied through `bindings`.
 Each plate's cell is prepared once and reused by later builds while the
 child kernels it calls are unchanged; each build still edits its own copy.
-For a child in a lazy branch and other nested calls, each build expands the
-current program and supplies its operands to reusable assembly instructions.
+For a child in a lazy branch, a child from `bindings` that has several results
+and is called inside a plate or an expression, and other nested calls, each build
+expands the current program and supplies its operands to reusable assembly
+instructions.
 A library kernel that the program inlines, such as the normalizer of a
 truncated prior, is reused while its binding and graph revision are unchanged.
 Quoted arrays and callables
@@ -445,10 +449,12 @@ function _build_call(rhs, index; nested=false)
     trial = _is_trial_kernel_head(head)
     ref = trial ? head.args[2] : head
     if ref isa KernelSpec
-        # _capture_reads splices the child itself. A direct assignment names
-        # its result, so only the slot needs a stable label. A nested call
-        # would expose that label as a new port instead of an anonymous value.
-        nested && return nothing
+        # A slot keeps the types of the child's results but not their names,
+        # which a nested call can read (`child(a).b`).
+        nested && length(outputs(ref)) != 1 && return nothing
+        # _capture_reads splices the child itself, so the slot needs a label.
+        # It names no value: an assignment names the child's result, and a
+        # nested call gets an assignment of its own (`_lift_captured_calls!`).
         f, name = ref, Symbol("##rkppl_child")
     elseif ref isa GlobalRef && !_build_module(ref.mod) && isdefined(ref.mod, ref.name)
         f, name = _binding_value(ref), ref.name
@@ -497,7 +503,50 @@ function _build_call_template(x, calls; nested=true)
         return Expr(:call, ReactiveKernels._build_call_expr(call.slot),
                     Any[_build_call_template(a, calls) for a in x.args[2:end]]...)
     end
+    if x.head === :block
+        statements = Any[]
+        foreach(a -> _build_statement!(statements, a, calls), x.args)
+        return Expr(:block, statements...)
+    end
     Expr(x.head, Any[_build_call_template(a, calls) for a in x.args]...)
+end
+
+# A captured child called inside a larger expression, as in `mu = 2 * child(a)`,
+# has no name to show, so a build without a cache holds its result in an unnamed
+# value. ReactiveKernels names the result of a nested slot after the slot, which
+# would add a port to `spec` and, in a plate cell, keep the statement's source
+# from being inlined. Assign the result to an unnamed value in front of the
+# statement instead, in the program's body and in each cell's. ReactiveKernels
+# lifts the same calls the same way: a lazy arm, a local scope or a block keeps
+# its calls in place.
+function _lift_captured_calls!(statements, x, calls; root=true)
+    x isa Expr && !(x.head in (:quote, :inert, :block)) || return x
+    x = Expr(x.head, Any[ReactiveKernels._kernel_straight_child(x, i) ?
+        _lift_captured_calls!(statements, a, calls; root=false) : a
+        for (i, a) in enumerate(x.args)]...)
+    !root && _calls_captured_kernel(x) && _build_call(x, 1; nested=true) !== nothing || return x
+    # The name a build without a cache gives it, which exported source spells
+    # without the counter. A `gensym` counter has no leading zero.
+    name = Symbol("##endpoint_value#0", length(calls)+1)
+    push!(statements, Expr(:(=), name, _build_call_template(x, calls; nested=false)))
+    name
+end
+function _build_statement!(statements, x, calls; nested=true)
+    if Meta.isexpr(x, :(=), 2)
+        lhs, rhs = x.args
+        # The body of a local function (`g(x) = 2 * child(x)`) stays in it.
+        ReactiveKernels._kernel_straight_child(x, 2) &&
+            (rhs = _lift_captured_calls!(statements, rhs, calls))
+        x = Expr(:(=), lhs, _build_call_template(rhs, calls; nested))
+    else
+        x = _build_call_template(_lift_captured_calls!(statements, x, calls), calls; nested)
+    end
+    push!(statements, x)
+end
+function _calls_captured_kernel(x)
+    Meta.isexpr(x, :call) || return false
+    head = first(x.args)
+    (_is_trial_kernel_head(head) ? head.args[2] : head) isa KernelSpec
 end
 
 function _build_template(def)
@@ -510,11 +559,11 @@ function _build_template(def)
         recipe = Meta.isexpr(stmt, :macrocall, 3) && stmt.args[1] === Symbol("@recipe")
         assignment = recipe ? stmt.args[3] : stmt
         if Meta.isexpr(assignment, :(=), 2)
-            lhs, rhs = assignment.args
-            assignment = Expr(:(=), lhs, _build_call_template(rhs, calls; nested=false))
-            stmt = recipe ? Expr(:macrocall, stmt.args[1], stmt.args[2], assignment) : assignment
+            _build_statement!(statements, assignment, calls; nested=false)
+            recipe && push!(statements, Expr(:macrocall, stmt.args[1], stmt.args[2], pop!(statements)))
+        else
+            push!(statements, stmt)
         end
-        push!(statements, stmt)
     end
     template = Expr(:(=), def.args[1], Expr(:block, statements...))
     # A nested call can refer to e.g. Base.transpose through the author's
@@ -606,6 +655,7 @@ _stage_source!(globals, x::ReactiveKernels._KernelBuildCall) =
 # binding nor the parts of its graph spliced into a plate may enter the cache.
 _current_build_source!(globals, x) = _stage_source!(globals, x)
 _current_build_source!(globals, x::Type) = true
+_current_build_source!(globals, x::KernelSpec) = true
 _current_build_source!(globals, x::QuoteNode) = _current_build_source!(globals, x.value)
 _current_build_source!(globals, x::Expr) = all(a -> _current_build_source!(globals, a), x.args)
 _current_build_source!(globals, name::Symbol) = _current_build_source!(globals, GlobalRef(PPLGeneratedModels, name))
