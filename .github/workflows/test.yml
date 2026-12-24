@@ -19,8 +19,8 @@ env:
   JULIA_CPU_TARGET: 'haswell,-rdrnd'
 jobs:
   # Compiles the test environment once and saves it; the shards restore it.
-  # `ci-test.yml` has the same job and the same cache name, so that its runs
-  # start from the packages `master` compiled.
+  # `ci-test.yml` uses the same cache name, so that its runs start from the
+  # packages `master` compiled.
   build:
     name: build the test environment
     runs-on: ubuntu-latest

@@ -13,29 +13,12 @@ permissions:
 env:
   JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
 jobs:
-  # Compiles the test environment once and saves it; the groups restore it. The
-  # cache name is the one in `test.yml`: a `ci/` branch can restore what
-  # `master` saved, so this job compiles only what the commit changed.
-  build:
-    name: build the test environment
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
-        with:
-          version: '1'
-      - uses: julia-actions/cache@v3
-        with:
-          cache-name: julia-cache;tests
-          include-matrix: false
-      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
-      # packages for each setting of that flag.
-      - name: Compile the test environment
-        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
+  # Each group restores the packages `master` compiled (the cache name is the one
+  # in `test.yml`) and compiles what the commit changed. One build job for all
+  # groups, as in `test.yml`, would save about 15 minutes in each, but the groups
+  # would wait for a runner twice: 93 to 108 more minutes on 24 December 2026.
   test:
     name: ${{ matrix.group }}
-    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -80,6 +63,8 @@ jobs:
           python -c "from jax.experimental import checkify; checkify.Error.has_error"
           python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
           echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
       - name: Resolve the test environment
         run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test the group
