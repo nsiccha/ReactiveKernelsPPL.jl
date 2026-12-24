@@ -887,7 +887,7 @@ end
     Core.eval(here, :(using ReactiveKernelsPPL))
     include_string(here, _JAX_CALLER_IMPORTS)
     @test Base.invokelatest(here.caller_summary) == expected
-    script = "using ReactiveKernelsPPL\n" * _JAX_CALLER_IMPORTS * "\nforeach(println, caller_summary())\n"
+    script = "using ReactiveKernelsPPL, ReactiveKernelsJAX\n" * _JAX_CALLER_IMPORTS * "\nforeach(println, caller_summary())\n"
     project = dirname(Base.active_project())
     out = read(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $script`, String)
     @test split(strip(out), "\n") == expected
