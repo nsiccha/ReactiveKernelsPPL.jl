@@ -4,7 +4,7 @@
 # inputs, so one source serves every binding of the program. An entry takes the
 # model's own data names. The split into a once-per-data-set preparation entry
 # (`want = :data`) and parameter-dependent entries delegates to
-# `ReactiveKernels.cpp_data_split` (snag `cpp-entry-gradie-35444b0c`, decision
+# `ReactiveKernels.data_split` (snag `cpp-entry-gradie-35444b0c`, decision
 # `07f4ibi`): binding-derived values (`keep`) plus data-only arrays and looped
 # values across the graph (including submodels, called kernels, likelihood
 # normalizer sums and Dirichlet prior terms) are prepared once per data set and
@@ -22,12 +22,14 @@ ReactiveKernels.Emission.emission(::ReactiveKernelsCpp.CppTarget, ::typeof(React
         built::NamedTuple, plan::StructuralPlan; want = :sampler,
         name = :kernel, gradient = (), have = ()) =
     ReactiveKernels.Emission.in_latest_world(ReactiveKernels.CppEntry) do
-        entry, types, ports = _cpp_entry_plan(built, plan, want, gradient, have)
+        ports = ReactiveKernelsCpp.gradient_ports(gradient)
+        entry, types = _cpp_entry_plan(built, plan, want, ports, have)
         ReactiveKernels.cpp_entry(entry; types, name, gradient = ports)
     end
 
 function _cpp_source_of(built, plan, want, name, runtime, gradient, have)
-    entry, types, ports = _cpp_entry_plan(built, plan, want, gradient, have)
+    ports = ReactiveKernelsCpp.gradient_ports(gradient)
+    entry, types = _cpp_entry_plan(built, plan, want, ports, have)
     ReactiveKernels.cpp_source(entry; types, name, runtime, gradient = ports)
 end
 

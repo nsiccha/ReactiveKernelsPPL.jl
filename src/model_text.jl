@@ -71,10 +71,15 @@ function _write_statement(io::IO, st, indent::Int, merged)
         println(io)
         return _write_statement(io, last(st.args), indent, merged)
     end
+    # A statement that binds several names has a record for each, and takes one
+    # docstring.
+    texts = String[]
     for name in _documentation_names(_documentation_lhs(st))
         k = findfirst(d -> d.path == _documentation_path(name), merged)
-        k === nothing && continue
-        _write_docstring(io, popat!(merged, k).markdown, indent)
+        k === nothing || push!(texts, popat!(merged, k).markdown)
+    end
+    if !isempty(texts)
+        _write_docstring(io, join(unique!(texts), "\n\n"), indent)
         println(io)
     end
     print(io, " "^indent)
@@ -118,6 +123,8 @@ function _plain_syntax(ex::Expr)
         Any[_plain_syntax(a) for a in ex.args[3:end]]...)
     Meta.isexpr(ex, :if, 3) && !any(a -> Meta.isexpr(a, :block), ex.args[2:3]) &&
         return _Conditional(map(_plain_syntax, ex.args)...)
+    Meta.isexpr(ex, :call, 2) && ex.args[1] in (:.-, :.+, :.!, :.~) &&
+        return _DottedSign(ex.args[1], _plain_syntax(ex.args[2]))
     # The function of a `do` call keeps its block, which Julia's printer reads.
     ex.head === :do && return Expr(:do, _plain_syntax(ex.args[1]),
         Expr(:->, map(_plain_syntax, ex.args[2].args)...))
@@ -136,11 +143,36 @@ struct _Conditional
     no::Any
 end
 function Base.show(io::IO, c::_Conditional)
-    for (before, x) in (("(", c.condition), (" ? ", c.yes), (" : ", c.no))
-        print(io, before)
-        Base.show_unquoted(io, x, 0, 1)
-    end
+    print(io, "(")
+    Base.show_unquoted(io, c.condition, 0, 1)
+    # Between `?` and `:` Julia reads a range only in parentheses.
+    range = _is_open_range(c.yes)
+    print(io, range ? " ? (" : " ? ")
+    Base.show_unquoted(io, c.yes, 0, 1)
+    print(io, range ? ") : " : " : ")
+    Base.show_unquoted(io, c.no, 0, 1)
     print(io, ")")
+end
+
+# Whether `x` prints with a range outside every bracket: `1:3`, `i in 1:n`.
+_is_open_range(x) = false
+function _is_open_range(x::Expr)
+    infix = x.head in (:comparison, :&&, :||) ||
+        x.head === :call && x.args[1] isa Symbol && Base.isbinaryoperator(x.args[1])
+    return Meta.isexpr(x, :call) && x.args[1] === :(:) ||
+        infix && any(_is_open_range, x.args)
+end
+
+# `.-(x)`, which Julia prints as `(.-)(x)`: read back, that calls a function.
+# The outer parentheses keep `(.-(x)) .^ 2` apart from `.-(x) .^ 2`.
+struct _DottedSign
+    operator::Symbol
+    argument::Any
+end
+function Base.show(io::IO, s::_DottedSign)
+    print(io, "(", s.operator, "(")
+    Base.show_unquoted(io, s.argument)
+    print(io, "))")
 end
 
 # A docstring of whole lines is a block, any other a string on one line. The

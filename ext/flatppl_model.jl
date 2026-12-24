@@ -553,7 +553,7 @@ end
 # `_flatppl_program_data` of `built`.
 function _flatppl_value!(definitions, built, plan, value::Symbol, latent, values,
         (data, records), var, bound!, constant!, fname)
-    entry, _, _ = _cpp_entry_plan(built, plan, value, (),
+    entry, _ = _cpp_entry_plan(built, plan, value, (),
         (latent..., (nm for nm in records if nm !== value)...))
     # Every input of the cut takes an example in its own type, so RK runs the
     # cut's checks; the call binds only the inputs RK lists as read

@@ -16,7 +16,7 @@ function ReactiveKernels.Emission.emission(::ReactiveKernelsFlatPPL.FlatPPLTarge
     # only those the entry reads: the sampler cut also takes data it does not
     # read (a factor's raw labels beside the positions prepared from them).
     data, records = _flatppl_program_data(built, plan)
-    entry, _, _ = _cpp_entry_plan(built, plan, want, (), records)
+    entry, _ = _cpp_entry_plan(built, plan, want, (), records)
     src = ReactiveKernels.flatppl_source(entry,
         merge((; unconstrained = zeros(layout.total)), data);
         name, fixed = _flatppl_fixed(entry, data))

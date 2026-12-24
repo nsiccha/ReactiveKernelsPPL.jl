@@ -566,8 +566,10 @@ const _JAX_CASES = (
                                  [log(0.5) log(0.5); -Inf 0.0]; dims = 3),
            log_initial = [0.0, -Inf]) | (; y = [0.3, 0.1, -0.4, 0.2]),
     # A plate cell's scan over `2:H`, `H` a top-level data integer the cells
-    # share: a `StaticInt` of the prepared data, static in the cell too (snag
-    # jax-source-refus-206a8219). A cell recipe that reads a parameter beside
+    # share, a `StaticInt` of the prepared data (snag
+    # jax-source-refus-206a8219). `prepare_data` computes the scan that reads
+    # data alone. The one with a parameter in its step stays in the cell, where
+    # `H` is static too. A cell recipe that reads a parameter beside
     # `H` (a range and an allocation to `H`), which `prepare_data` cannot
     # compute; and a per-cell stop `n[g]`, whose ranges `prepare_data`
     # computes per cell (padded).
@@ -1545,6 +1547,7 @@ end
                 sprint(showerror, err)
             end
             @test occursin("ValueError", message)
+            @test occursin(r"BoundsError|packed length", message)
             # The module runs the length check after it reads the point, so a
             # read past the end refuses the shorter one first (snag
             # `ReactiveKernels:jax-input-check-feb452e9`).
@@ -1725,21 +1728,26 @@ end
 end
 
 # A cell's scan over `2:H`, `H` the shared data integer (snag
-# jax-source-refus-206a8219): the cell reads `H` as the `StaticInt`
-# `prepare_data` returns, which `jax.vmap` passes to it unmapped, so the range
-# stays in the cell as a static `jnp.arange` (no prepared copy of it) and one
-# module serves every size. Parity: `_JAX_CASES.plate_scan_shared_length_parameter`.
+# jax-source-refus-206a8219), is written for no size: `H` is the `StaticInt`
+# `prepare_data` returns. With a parameter in its step the scan stays in the
+# cell, to which `jax.vmap` passes `H` unmapped, so the range is a static
+# `jnp.arange` there (no prepared copy of it). Parity: the two
+# `_JAX_CASES.plate_scan_shared_length` cases.
 @testset "jax_source(built, plan): a cell's scan over a shared data length" begin
-    texts = map(((5, 3), (8, 4))) do (H, J)
-        plan = jax_plate_scan_plan(H, J; model = _JAX_PLATE_SCAN_PARAMETER)
-        string(jax_source(build_kernel(plan), plan))
+    @testset "$what" for (what, model) in (("data alone", _JAX_PLATE_SCAN),
+            ("a parameter in its step", _JAX_PLATE_SCAN_PARAMETER))
+        texts = map(((5, 3), (8, 4))) do (H, J)
+            plan = jax_plate_scan_plan(H, J; model)
+            string(jax_source(build_kernel(plan), plan))
+        end
+        @test texts[1] == texts[2]
+        @test occursin(r"\"H\": StaticInt\(H\w*\)", texts[1])
+        @test !occursin("\"scan_argument\"", texts[1])
+        model === _JAX_PLATE_SCAN && continue
+        # The cells map over their index and their start; `H`, `a` and `x` are shared.
+        @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, 0, None, None, None\)\)\(.*, H, a, x\)", texts[1])
+        @test occursin(r"scan_argument = jnp\.arange\(2, H\w* \+ 1\)", texts[1])
     end
-    @test texts[1] == texts[2]
-    @test occursin(r"\"H\": StaticInt\(H\w*\)", texts[1])
-    # The cells map over their index and their start; `H`, `a` and `x` are shared.
-    @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, 0, None, None, None\)\)\(.*, H, a, x\)", texts[1])
-    @test occursin(r"scan_argument = jnp\.arange\(2, H\w* \+ 1\)", texts[1])
-    @test !occursin("\"scan_argument\"", texts[1])
 end
 
 # The LogNormal variance graphs are still refused: a plate child spliced under

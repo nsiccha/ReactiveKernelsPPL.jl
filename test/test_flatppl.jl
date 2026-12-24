@@ -209,8 +209,8 @@ end
 end
 
 # The generative program states each site's law from its typed record and the
-# shared distribution table. Its values and gradients against native RK are
-# checked by the FlatPPL consumer, outside Julia.
+# shared distribution table. No test compares its values and gradients with
+# native RK (see the top of this file).
 const DRAWS = @rkppl begin
     tau ~ HalfNormal(1.3)
     m ~ truncated(Normal(0.5, 2.0), -1.0, 3.0)
@@ -287,8 +287,8 @@ end
 # tools of this writing, a dotted positive law (`Exponential.(r)`) infers real
 # support, so the named posterior's free chart maps zero to zero; a function
 # broadcast keeps the support (BRM's RB-4 reproducer, FlatPPLRust snag
-# infer-the-suppor-06b0146f). The free chart's round trip, score and gradient
-# against native RK are checked by the FlatPPL consumer.
+# infer-the-suppor-06b0146f). No test compares the free chart's round
+# trip, score and gradient with native RK.
 const POSITIVE = @rkppl begin
     sigma[1:2] .~ Exponential.(scale)
     lam[1:2] .~ Gamma.(shape, 0.5)

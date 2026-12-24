@@ -120,7 +120,7 @@ and an observation inside its plate.
 
 ## The data entry
 
-From RKPPL 0.2.61, [`ReactiveKernels.cpp_data_split`](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-data-split)
+[`ReactiveKernels.data_split`](https://nsiccha.github.io/ReactiveKernels.jl/dev/cpp-data-split)
 finds the data-only work that feeds `:sampler`.
 Call `want = :data` once per data set and pass its outputs to the other
 entries as constant inputs. Along with binding-derived values such as

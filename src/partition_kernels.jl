@@ -139,6 +139,10 @@ build its derivative kernel:
     ReactiveKernels.ad_value_and_gradient_kernel(k.unit_log_density, AutoEnzyme();
         active = :unconstrained, want = :unit_log_density)
 
+To translate a kernel with `ReactiveKernels.cpp_source` or
+`ReactiveKernels.jax_source`, load the back end first: `using ReactiveKernelsCpp`
+or `using ReactiveKernelsJAX`.
+
 The kernels depend on which sites have an event of a unit and which are the
 global density's, not on the labels, the sizes or which unit owns an event.
 Data of another binding are valid while both stay the same. When one changes,

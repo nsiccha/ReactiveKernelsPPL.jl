@@ -1,12 +1,3 @@
-using ReactiveKernelsPPL
-# The back ends the tests ask for code; their extensions hold this package's translations.
-using ReactiveKernelsCpp, ReactiveKernelsJAX, ReactiveKernelsJS
-# The link enum is public but not exported. Importing it here keeps its values
-# printing unqualified in every file's output and golden.
-using ReactiveKernelsPPL: LinkFunction, IdentityLink, LogitLink, LogLink, ProbitLink,
-    CloglogLink
-using Test
-
 # Every test file, in execution order. Later files reuse helper functions,
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
@@ -521,6 +512,21 @@ const _PPL_TEST_FILES = (
 )
 
 include("sharding.jl")
+# Before the packages load: a run that ends while they compile has named its files.
+_print_queued_files(_PPL_TEST_FILES, ENV)
+
+using ReactiveKernelsPPL
+# The back ends the tests ask for code; their extensions hold this package's translations.
+using ReactiveKernelsCpp, ReactiveKernelsJAX, ReactiveKernelsJS
+# The link enum is public but not exported. Importing it here keeps its values
+# printing unqualified in every file's output and golden.
+using ReactiveKernelsPPL: LinkFunction, IdentityLink, LogitLink, LogLink, ProbitLink,
+    CloglogLink
+using Test
+# What most files load, so that the first one does not wait for it.
+import DifferentiationInterface, Distributions, Enzyme
+include("constructor_checks.jl")
+
 const _PPL_TEST_FAILURES = _run_ppl_test_files(_PPL_TEST_FILES, ENV)
 
 @testset "package skeleton" begin
@@ -652,6 +658,20 @@ end
         @test failed(["RKPPL_TEST_FILES" => "absent.jl"]) == ["absent.jl"]
         @test failed(["RKPPL_TEST_FILES" => "passes.jl,fails.jl"]) == ["fails.jl", "absent.jl"]
         @test failed([]) == ["absent.jl", "fails.jl"]
+        # The progress of a run: its selected files alone, each when it ends.
+        env = Dict("RKPPL_TEST_FILES" => "passes.jl,fails.jl")
+        log = joinpath(dir, "log")
+        open(log; write = true) do io
+            redirect_stdout(io) do
+                _print_queued_files(names, env; minutes = Dict("fails.jl" => 0.25))
+                _run_ppl_test_files(names, env; dir)
+            end
+        end
+        progress = replace.(filter(startswith("TEST_FILE "), readlines(log)),
+            r"(passed|failed) (\S+) \d+\.\d s$" => s"\1 \2 in s")
+        @test progress == ["TEST_FILE queued test/passes.jl", "TEST_FILE queued test/fails.jl 15.0 s",
+            "TEST_FILE start test/passes.jl", "TEST_FILE passed test/passes.jl in s",
+            "TEST_FILE start test/fails.jl", "TEST_FILE failed test/fails.jl in s"]
     end
     @test _throw_ppl_test_failures(Pair{String,Any}[]) === nothing
     @test_throws ErrorException redirect_stdout(() -> _throw_ppl_test_failures(failures), devnull)

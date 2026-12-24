@@ -364,7 +364,7 @@ _threshold_name(name::Symbol) = name
 _threshold_name(rows::ThresholdRows) = rows.name
 
 """
-    LikelihoodSpec(family, link, response, predictor, scale, weights, evidence, label[, trials[, range]])
+    LikelihoodSpec(family, link, response, predictor, scale, weights, evidence, label[, trials, range; keywords...])
 
 One independent response. `scale` is the response's auxiliary —
 Gaussian sigma, NB2 dispersion phi, Gamma shape alpha, hurdle p_zero,

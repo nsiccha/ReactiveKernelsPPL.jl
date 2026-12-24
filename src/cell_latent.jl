@@ -1348,7 +1348,7 @@ _ppl_cell_latent_shapes(::Symbol, cells::AbstractVector, rank::Int) =
 # Extents of one integer tuple type at every index, as a column of each
 # index's dimensions gives them: the table's type follows from the cells'
 # type, so inference over the binding's types gives it concretely, and a data
-# split keeps that type for the table it prepares (`cpp_data_split`), as for
+# split keeps that type for the table it prepares (`data_split`), as for
 # a joint latent's shapes (`_ppl_cell_joint_shapes`).
 _ppl_cell_latent_shapes(::Symbol, cells::AbstractVector{<:NTuple{N,Integer}}) where {N} =
     NTuple{N,Int}[map(Int, d) for d in cells]
@@ -1511,7 +1511,7 @@ end
 
 # Every index's entries, in plate order, in one fresh vector. Entries of one
 # element type give it concretely, so a data split keeps the vector's type
-# (`cpp_data_split`); otherwise it is the entries' promoted type.
+# (`data_split`); otherwise it is the entries' promoted type.
 _ppl_cell_latent_flatten(cells::AbstractVector, n::Int) = _ppl_cell_latent_flatten!(
     Vector{isempty(cells) ? Float64 : mapreduce(eltype, promote_type, cells)}(undef, n), cells)
 _ppl_cell_latent_flatten(cells::AbstractVector{<:AbstractArray{T}}, n::Int) where {T} =
@@ -1548,7 +1548,7 @@ end
 # Extents of one integer tuple type at every index, as the geometry's shape
 # expressions give them: the table's type follows from the cells' type, so
 # inference over the binding's types gives it concretely. A data split keeps
-# that type for the table it prepares (`cpp_data_split`); the rank, a number,
+# that type for the table it prepares (`data_split`); the rank, a number,
 # would not give it.
 function _ppl_cell_joint_shapes(name::Symbol, cells::AbstractVector{<:NTuple{N,Integer}},
         rank::Int) where {N}

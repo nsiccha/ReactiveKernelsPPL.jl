@@ -112,7 +112,12 @@ only their ratios matter).
 `RKPPL_TEST_FILES=a.jl,b.jl` runs only the named files; earlier files still
 load, with their tests removed, for the helpers later files use. A failing
 test or test file does not stop the suite: every later file still runs, and
-the run then fails, listing each recorded failure.
+the run then fails, listing each recorded failure. An earlier file that does
+not load is printed, and is listed as a failure only if a chosen file failed too.
+
+The lines that begin with `TEST_FILE` say how far a run has got: `queued` for
+each chosen file, with the seconds it took in the whole-suite run, then `start`
+and `passed` or `failed`, with its seconds, as each one runs.
 
 `julia --project=. -e 'using Pkg; Pkg.test()'` runs the whole suite in one
 process and reads the same `[sources]`, but with registered Enzyme.

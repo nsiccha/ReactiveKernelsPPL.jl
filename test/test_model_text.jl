@@ -91,6 +91,22 @@ end
     @test described(again) == described(steps)
 end
 
+# Julia's own printer writes these so that they read back as something else, or
+# not at all.
+@testset "dotted signs and ranges in a conditional read back" begin
+    signs = @rkppl begin
+        b ~ Normal(0, 1)
+        mu = .-(x .* b)
+        nu = (.-x) .^ 2 .+ .+(x)
+        rows = n > 1 ? (1:3) : (2:4)
+        some = n > 1 ? (n in 1:3) : false
+        y .~ Normal.(mu .+ nu, 1)
+    end
+    again = reread(model_text(signs))
+    @test Base.remove_linenums!(again.ast) == Base.remove_linenums!(deepcopy(signs.ast))
+    @test model_text(again) == model_text(signs)
+end
+
 @testset "a submodel has its signature and its docstring" begin
     text = "\"A slope with its own scale.\"\n@rkppl scaled_slope(x; scale = 1.0) = begin\n" *
         "    \"Unscaled slope.\"\n    raw ~ Normal(0, scale)\n    return raw .* x\nend"
@@ -108,6 +124,17 @@ end
     end)
     @test occursin("\"Another intercept.\"\n    a ~ Normal(0, 9)", model_text(renamed))
     @test !occursin("\"Intercept.\"", model_text(renamed))
+
+    # One docstring stands above a statement that binds two names.
+    joint = @rkppl begin
+        a ~ Normal(0, 1)
+        "Two outcomes."
+        eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(a .* x, x)), Ref(L))
+    end
+    wider = merge(joint,
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(x, a .* x)), Ref(L))))
+    @test count("Two outcomes.", model_text(wider)) == 1
+    @test described(reread(model_text(wider))) == described(wider)
 
     # What the block does not hold stands below it when the model is displayed.
     held = condition(merge(CELLS, (; tau = 0.5), :(mu.raw ~ Normal(0, 3))); y = [0.1, 0.2, 0.3])

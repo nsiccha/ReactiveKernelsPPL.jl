@@ -104,6 +104,10 @@ end
     @test F.snapshot(production) == before
     @test init == zeros(2)
     @test rand(copy(rng),UInt64,8) == rand(rng_before,UInt64,8)
+    # A tree of depth one is one leapfrog step, for the pilot as for the kernels.
+    shallow = tune_smc(t; rng=Xoshiro(817),init,pilot_steps=12,temperatures=(0.0,1.0),
+        options=SMCOptions(max_tree_depth=1))
+    @test all(w -> w.evaluations <= 13, shallow.pilot.work)
     options = SMCOptions(tuning=schedule,nthreads=Threads.nthreads())
     partial = smc(t;rng=Xoshiro(911),particles=97,options,stages=1)
     @test all(h.kernel == schedule.kernels[h.tuning_index] for h in partial.history)

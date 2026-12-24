@@ -508,6 +508,7 @@ _cq_doubled(x) = (_CQ_DATA_CALLS[] += 1; 2x)
     _CQ_DATA_CALLS[] = 0
     cells = [Base.invokelatest(q, u, i) for i in (3, 5)]
     @test_broken _CQ_DATA_CALLS[] == 0
+    @test _CQ_DATA_CALLS[] <= 2
     @test cells ≈ values[[3, 5]]
 end
 

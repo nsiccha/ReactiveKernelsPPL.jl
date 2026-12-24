@@ -776,8 +776,10 @@ end
 # The number of elements of a latent's value, as a data expression over the
 # program's own reads. Most latents hold one element per packed coordinate. A
 # simplex holds one more than it packs, in every slice, and an LKJ factor is
-# stored whole.
+# stored whole. A caller's own geometry (`ParameterGeometry`) packs as many as it
+# says, beside the shape its value is declared with.
 function _sr_elements(e::LayoutEntry)
+    e.kind === :external && return foldl(_read_mul, something(e.axes, e.dims); init = 1)
     if e.kind === :cholesky_corr
         K = e.axes === nothing ? _lkj_dim(e.size) : e.axes[1]
         return _read_mul(K, K)

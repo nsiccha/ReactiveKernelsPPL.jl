@@ -16,6 +16,20 @@ model = @rkppl begin
 end
 plan = model() | (; y = [0.4, -0.1])
 built = build_kernel(plan)
+# The data of a program do not depend on the back ends that are loaded. A number
+# among them reaches the program through a value of its own.
+scaled = @rkppl begin
+    mu ~ Normal(0, s)
+    y .~ Normal.(mu .+ x, s)
+end
+bound = scaled(; s = 2.0, x = [0.1, 0.2]) | (; y = [0.4, -0.1])
+program = build_kernel(bound)
+function record()
+    data = entry_data(program, bound)
+    data, prepare(entry_kernel(program, bound))([0.3], data)
+end
+alone = record()
+println("DATA ", join(keys(first(alone)), " "))
 for request in (jax_source, cpp_source, cpp_header, cpp_entry, ReactiveKernels.flatppl_source, flatppl_model)
     message = try
         request(built, plan)
@@ -26,6 +40,7 @@ for request in (jax_source, cpp_source, cpp_header, cpp_entry, ReactiveKernels.f
     println("WITHOUT ", nameof(request), ": ", message)
 end
 using ReactiveKernelsJAX, ReactiveKernelsCpp, ReactiveKernelsFlatPPL
+println("SAME ", isequal(record(), alone))
 println("WITH ", occursin("def log_density", string(jax_source(built, plan))), " ",
     occursin("kernel", cpp_header(built, plan)), " ",
     occursin("model_logdensity", ReactiveKernels.flatppl_source(built, plan).code), " ",
@@ -42,6 +57,8 @@ println("WITH ", occursin("def log_density", string(jax_source(built, plan))), "
         @test occursin("MissingTargetError", line)
         @test occursin("using $package", line)
     end
+    @test startswith(only(filter(startswith("DATA "), lines)), "DATA s x y")
+    @test "SAME true" in lines
     @test "WITH true true true true" in lines
 end
 
@@ -57,8 +74,6 @@ end
             union!(found, (m[1] for m in eachmatch(private, line)))
         end
     end
-    # Used by the split into prepared data and the rest (`_entry_data_split`),
-    # until ReactiveKernels has one that needs no printer.
-    @test found == Set(["_cpp_crosses_abi", "_cpp_gradient_ports"])
+    @test isempty(found)
 end
 end

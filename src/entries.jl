@@ -112,7 +112,7 @@ The data of the binding `plan` as one record, as the entries of
 the model's data under the names the model reads them, in sorted order, then
 what binding computed from them (data-only definitions, presence masks, plate
 extents and response ranges), in sorted order, then any further data-only arrays
-and looped values prepared by `ReactiveKernels.cpp_data_split` (such as
+and looped values prepared by `ReactiveKernels.data_split` (such as
 likelihood normalizer sums, Dirichlet prior terms, and basis matrices inside
 submodels or called kernels), in the split's deterministic order. These are the
 inputs `cpp_header` declares after `unconstrained`, in its order.
@@ -131,14 +131,14 @@ frozen from another binding ([`frozen_values`](@ref)) is an input too, under
 its own name. This record is also what the data entry (`want = :data`) takes.
 
 `derived = :binding` gives the data, then what binding computed from them, and
-leaves out what `ReactiveKernels.cpp_data_split` prepares. Binding has stored
+leaves out what `ReactiveKernels.data_split` prepares. Binding has stored
 these values already, so this is as cheap as `derived = false`. The names it
 adds are the computed inputs of the program. A definition that binding leaves
 to the program, such as an elementwise transform of a column, is not one.
 
 `plan` is a bound plan, a model bound to its data, or a model with nothing to
 bind, as for `cpp_source`. Raw data and binding-derived values come from the
-binding; values prepared by `ReactiveKernels.cpp_data_split` outside the
+binding; values prepared by `ReactiveKernels.data_split` outside the
 binding are evaluated on the split's data kernel from `built`, the
 `build_kernel` output of the program. Without `built`, `derived = true` builds
 the program (a retained `@rkppl` model reuses its last build); pass the build
@@ -244,6 +244,9 @@ Pass the result of [`build_kernel`](@ref) for the same program. Binding
 helpers can rebuild the graph from `plan`, so compose after this call.
 The native `built.spec` stays unchanged and may itself be returned when
 there are no calls to bind.
+
+To translate the graph or a cut of it, load the back end first:
+`using ReactiveKernelsCpp` or `using ReactiveKernelsJAX`.
 """
 export_spec(built::NamedTuple, m::_PlanSource) = export_spec(built, _bound_plan(m))
 function export_spec(built::NamedTuple, plan::StructuralPlan)
@@ -263,7 +266,7 @@ a value of the program by name, or a tuple or named tuple of those. The
 outputs are their ports, in that order (`workflow_wants(:sampler)` for
 `:sampler`). `want = :data` is the data entry: its only input is the record of
 the data alone (`entry_data(plan; derived = false)`), and it returns what the
-data entry prepares (`ReactiveKernels.cpp_data_split`), in `entry_data`'s
+data entry prepares (`ReactiveKernels.data_split`), in `entry_data`'s
 order.
 
 The kernel reads each datum from the record by its name, and the record is a
@@ -284,7 +287,9 @@ the record, in the order `have` names them, and are not fields of it:
     k = entry_kernel(built, bound; have = (:k,), want = :traj)
     prepare(k)(u, data, k_value)
 
-It is built with `ReactiveKernels.record_input` and evaluates no source.
+It is built with `ReactiveKernels.record_input` and evaluates no source. Its
+translation needs the back end, `using ReactiveKernelsCpp` or
+`using ReactiveKernelsJAX`; everything else here works without one.
 `plan` is as for `cpp_entry`, and so are the refusals. `record` names the
 record's input; a program value of that name is refused, naming the keyword.
 """
@@ -328,7 +333,7 @@ _cpp_base(plan, callees = _capture_callees(plan)) = isempty(callees) ? _query_ha
 # definition the graph computes), and the observed value of a conditioned
 # declaration `y` as `_rkppl_conditioned_y`. `derived` are the ports binding
 # computes from the data: data-only definitions, presence masks, plate extents
-# and response ranges (passed as `keep` to `ReactiveKernels.cpp_data_split`).
+# and response ranges (passed as `keep` to `ReactiveKernels.data_split`).
 # Frozen values stay inputs by their own names: they come from another binding.
 function _cpp_boundary(plan::StructuralPlan, base)
     b = _data_boundary(plan, base)
@@ -451,13 +456,11 @@ _cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
 
 # The one cut `cpp_source`, `cpp_entry` and `entry_kernel` take: RK's plan of
 # the entry, its inputs and outputs named by the caller's names, the types of
-# its inputs, and the gradient ports.
-function _cpp_entry_plan(built, plan, want, gradient, have)
+# its inputs. `ports` are the inputs a gradient entry differentiates.
+function _cpp_entry_plan(built, plan, want, ports, have)
     built, split, inputs = _entry_split(built, plan, "cpp_source")
     prepared = split.prepared
     given = _entry_given(split.varying, inputs, prepared, want, have)
-    # RK's own reading of `gradient`: a name or a tuple of names, none twice.
-    ports = ReactiveKernels._cpp_gradient_ports(gradient)
     _cpp_check_gradient(ports, want, inputs, prepared)
     _, entry_have, wants, p = _entry_selection(plan, split, inputs, want, given)
     input_types = _entry_input_types(built, plan, split, entry_have, given, p)
@@ -478,7 +481,7 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
         p.candidates, p.checks)
     _cpp_check_cell_callbacks(plan, entry)
-    entry, input_types, ports
+    entry, input_types
 end
 
 function _entry_input_types(built, plan, split, entry_have, given, p)
@@ -535,7 +538,7 @@ function _entry_build(built, plan, what)
 end
 
 # The build of a bound `plan` and its model-wide data-versus-varying split
-# (`ReactiveKernels.cpp_data_split`) around the sampler boundary, checked as
+# (`ReactiveKernels.data_split`) around the sampler boundary, checked as
 # every entry checks it; `what` names the caller in the refusal of an unbound
 # plan. Deriving the split once against `:sampler` keeps `want = :data`,
 # `entry_data`, `entry_kernel`, `:sampler`, `:prior`, `:likelihood`,
@@ -555,11 +558,10 @@ end
 function _entry_data_split(plan, spec, callees, want; varying = (;))
     inputs, keep, b = _cpp_boundary(plan, _cpp_base(plan, callees))
     bound = _query_bound(plan)
-    # A binding-derived value the C ABI does not carry (a dotted cell latent's
-    # blocks, a vector of ranges) is no output of the data entry: the sampler
-    # computes it from the prepared values it reads, as RK's split does for
-    # every value it does not prepare (`cpp_data_split`).
-    filter!(d -> _cpp_publishes(bound[d]), keep)
+    # A binding-derived value that is no number and no array of numbers (a
+    # dotted cell latent's blocks, a vector of ranges) is left to the split,
+    # which prepares it or has the sampler compute it from what it prepares.
+    filter!(d -> _publishes(bound[d]), keep)
     # A function the model captured (`bindings`) is no input: every entry,
     # the data entry included, translates its calls with the function the
     # definition bound, as a module's function translates.
@@ -598,7 +600,7 @@ function _entry_data_split(plan, spec, callees, want; varying = (;))
         end
     else
         _absent_refusal(plan, spec, base_have, want isa Tuple ? want : (want,)) do
-            ReactiveKernels.cpp_data_split(spec;
+            ReactiveKernels.data_split(spec;
                 data = data_inputs,
                 have = base_have,
                 want,
@@ -611,11 +613,11 @@ end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
 
-# Whether a data entry publishes a value binding computed: one the C ABI
-# carries, or a unit range of integers, which it publishes as the vector of its
-# elements (`cpp_data_split`'s `keep`).
-_cpp_publishes(x) = x isa AbstractUnitRange{<:Integer} ||
-    ReactiveKernels._cpp_crosses_abi(_entry_type(x))
+# Whether a data entry publishes a value binding computed (`data_split`'s
+# `keep`): every number and every array of numbers. A range is published as the
+# vector of its elements.
+_publishes(::Number) = true
+_publishes(x::AbstractArray) = isconcretetype(eltype(x)) && eltype(x) <: Number
 
 # The type an entry's caller passes a given value as: an array dense, as the
 # C ABI takes it (a value the program computes may be a view), a tuple

@@ -1539,12 +1539,15 @@ end
 
 # A value given with `|` for a name the program never mentions would be data
 # that nothing reads: the response it was meant for stays unobserved. A plan
-# refuses it (`_condition`). Scoped paths (`z.y`) are checked where their
-# statement is resolved (`_prepare_model_source`).
-function _check_conditioned_names(m::RKPPLModel)
+# refuses it (`_condition`). `ast` is the program with its submodels written
+# out, whose bodies may read the caller's data; their own names are renamed
+# there. Scoped paths (`z.y`) are checked where their statement is resolved
+# (`_prepare_model_source`).
+function _check_conditioned_names(m::RKPPLModel, ast)
     for name in keys(m.conditioned)
         _untyped(occursin)('.', String(name)) || _mentions_symbol(m.ast, name) ||
             any(edit -> _mentions_symbol(edit, name), m.rewrites) ||
+            _mentions_symbol(ast, name) ||
             _sfail("condition `$name` matches no sampling statement")
     end
     return nothing
@@ -1553,7 +1556,6 @@ end
 function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
         frozen::Union{FrozenValues,Nothing} = nothing,
         cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
-    _check_conditioned_names(m)
     values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
     # Each input the frozen record describes and no value supplies is data of
     # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
@@ -1565,6 +1567,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     used = Set{Symbol}()
     ast, draw_source, scopes, ctx, data, observing = _prepare_model_source(
         m, values, observing, scoped_values, documentation, used, cache)
+    _check_conditioned_names(m, ast)
     captures = draw_source.bindings
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)

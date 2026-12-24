@@ -15,8 +15,10 @@
 # A file that was not selected and cannot be loaded fails the run only together
 # with a selected one (`_ppl_run_failures`).
 
+# `_run_ppl_test_files` also uses `PPLConstructionChecks` (`constructor_checks.jl`),
+# which loads ReactiveKernels; the plan of a run needs no package.
+
 using TOML, Test
-isdefined(@__MODULE__, :PPLConstructionChecks) || include("constructor_checks.jl")
 
 function _ppl_test_shard(spec::AbstractString)
     isempty(spec) && return nothing
@@ -140,6 +142,23 @@ function _ppl_run_failures(failures, setup)
     return failures
 end
 
+# One line of a run's progress, for a program that reads the log: what became of
+# a selected file, with its seconds. Several processes may share the log, so the
+# line is written in one piece.
+function _print_file_status(status, file, seconds = nothing)
+    took = seconds === nothing ? "" : string(" ", round(seconds; digits = 1), " s")
+    print(stdout, string("TEST_FILE ", status, " test/", file, took, "\n"))
+    flush(stdout)
+end
+
+# The selected files in the order they run, with the seconds each has taken.
+function _print_queued_files(all_files, env; minutes = _ppl_file_minutes())
+    files, selected = _ppl_test_plan(all_files, env; minutes)
+    for file in files[selected]
+        _print_file_status("queued", file, haskey(minutes, file) ? 60 * minutes[file] : nothing)
+    end
+end
+
 # Returns the recorded `label => exception` failures.
 function _run_ppl_test_files(all_files, env; dir = @__DIR__)
     files, selected = _ppl_test_plan(all_files, env)
@@ -150,9 +169,11 @@ function _run_ppl_test_files(all_files, env; dir = @__DIR__)
         path = joinpath(dir, files[i])
         label = "test file $i/$(length(files)): $(files[i])"
         before = PPLConstructionChecks.count_generated()
+        started, recorded = time(), length(failures)
         try
             if i in selected
                 println("RKPPL ", label)
+                _print_file_status("start", files[i])
                 started = time()
                 include(_continuing_tests(failures, label), path)
                 println("RKPPL ", label, " took ", round(time() - started; digits = 1), " s")
@@ -168,6 +189,8 @@ function _run_ppl_test_files(all_files, env; dir = @__DIR__)
             # top level. Keep this failure even when the file also threw.
             PPLConstructionChecks.check_file!(failures, label, before)
         end
+        i in selected && _print_file_status(length(failures) == recorded ? "passed" : "failed",
+            files[i], time() - started)
     end
     return _ppl_run_failures(failures, setup)
 end

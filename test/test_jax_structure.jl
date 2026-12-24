@@ -586,12 +586,36 @@ end
 simplex_mean(K, n = 8) = SIMPLEX_MEAN(; alpha = ones(K), d = collect(1.0:K), x = cos.(1:n)) |
     (; y = sin.(1:n))
 
+# The same mean of a latent with a geometry of its own (`ParameterGeometry`),
+# which packs one coordinate fewer than it has elements.
+module OwnGeometry
+using ReactiveKernelsPPL
+struct Shares{N}
+    n::N
+end
+shares(u) = (e = exp.(vcat(u, zero(eltype(u)))); e ./ sum(e))
+ReactiveKernelsPPL.sampling_logdensity(d::Shares, w) = sum(log, w)
+ReactiveKernelsPPL.sampling_geometry(::Type{Shares}, args, shape) =
+    ParameterGeometry(shape, :($(args[1]) - 1); support = :simplex,
+        constrain = (u, shape, n) -> shares(u),
+        unconstrain = (w, shape, n) -> log.(w[1:(end - 1)] ./ w[end]),
+        logjac = (u, shape, n) -> sum(log, shares(u)))
+const MODEL = @rkppl begin
+    sigma ~ HalfNormal(1)
+    w[1:4] ~ Shares(4)
+    mu = x .* mean(w .* d)
+    y .~ Normal.(mu, sigma)
+end
+end
+own_geometry_mean(n = 8) = OwnGeometry.MODEL(; d = collect(1.0:4), x = cos.(1:n)) | (; y = sin.(1:n))
+
 const MATRIX_CASES = (
     scaled_matrix = (scaled_matrix, Dict(("y", "location", "a") => ["shared"],
                                          ("y", "location", "tau") => ["shared"],
                                          ("y", "location", "b") => ["matrix"])),
     simplex_mean = (() -> simplex_mean(3), Dict(("y", "location", "w") => ["shared"])),
     simplex_pair = (() -> simplex_mean(2), Dict(("y", "location", "w") => ["shared"])),
+    own_geometry_mean = (own_geometry_mean, Dict(("y", "location", "w") => ["shared"])),
     columns = (columns, Dict(("y", "location", "b") => ["index data", "index data"])),
     columns_wide = (columns_wide,
         Dict(("y", "location", "b") => ["index data", "index data"])),
@@ -615,8 +639,10 @@ const ALL_CASES = merge(CASES, COMPUTED_CASES, MATRIX_CASES)
 
 term_kind(t) = t["form"] == "index" ? "index " * t["weight"] : t["form"]
 
-# The elements of a parameter's value: a simplex has one more than it packs.
-element_count(p) = p["stop"] - p["start"] + (p["transform"] == "simplex")
+# The elements of a parameter's value: a simplex has one more than it packs, and
+# so has the one external geometry of these cases (`OwnGeometry`).
+is_simplex(p) = p["transform"] in ("simplex", "external")
+element_count(p) = p["stop"] - p["start"] + is_simplex(p)
 
 # Each table of the read-out has the shape its form states (`docs/src/jax-structure.md`,
 # "`observation_reads(prepared)`: data tables"): returns what does not.
@@ -658,7 +684,7 @@ function predicted_reads(reads, parameters, n, D, described = Dict())
         cols = (p["start"] + 1):p["stop"]
         identity = p["transform"] == "identity"
         # Every coordinate of a simplex moves its elements together.
-        if p["transform"] == "simplex"
+        if is_simplex(p)
             P[:, cols] .= true
             exact = false
             continue
@@ -765,7 +791,7 @@ points(layout) = [0.3 .* sin.(1:layout.total), 0.4 .* cos.(2:layout.total+1)]
         term = only(statements["y"]["roles"]["location"]["arrays"]["b"])
         @test term["weight"] == "none"
         @test term["weight_reads"] == ["tau"]
-    elseif name in (:simplex_mean, :simplex_pair)
+    elseif name in (:simplex_mean, :simplex_pair, :own_geometry_mean)
         # The tables rebuild the location from the simplex itself.
         term = only(r.reads["y"]["location"]["w"])
         for (k, q) in enumerate(qs)

@@ -28,6 +28,12 @@ are recorded in the git history only.
 - `flatppl_model` writes a model with a law that FlatPPL does not have, such as a `Chi` prior
   or a `Gumbel` response: the site takes its own density term. It stopped with
   "no FlatPPL law for this distribution kernel".
+- `entry_data`, `entry_kernel` and `partition_kernels` need no back end. What the data entry
+  prepares follows from the model's Julia code (`ReactiveKernels.data_split`), where it
+  followed from the C++ translation, so its list of prepared values can differ from the one
+  of an earlier version. Generate C++ headers, sources and bindings again together.
+- `tune_smc` with `pilot = :continuous` keeps to the `max_tree_depth` of its options. The
+  pilot used trees of up to depth 10 and tuned the step size with them.
 
 ## 0.2.147
 
@@ -70,7 +76,7 @@ are recorded in the git history only.
 - `coordinate_names` leaves out integer parameters, which have no coordinates. Every name
   after one was shifted.
 - The structure read-out of a JAX module counts the elements of a simplex, one more than its
-  coordinates, and no longer reports a matrix as a parameter's weight when another parameter
+  coordinates, and those of a latent with its own `ParameterGeometry`, and no longer reports a matrix as a parameter's weight when another parameter
   scales it.
 - A keyed draw of a dotted `Normal` without declared axes has the broadcast shape of its
   arguments, matrices included.

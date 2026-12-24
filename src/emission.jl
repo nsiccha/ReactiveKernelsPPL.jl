@@ -277,7 +277,7 @@ entry returns status 2, the length error, as native evaluation throws.
 What binding computes from the data (data-only definitions such as
 `lnrm = log(sum(cases) / length(cases))`, presence masks, plate extents and
 response ranges) and every data-only array or looped value that
-`ReactiveKernels.cpp_data_split` prepares from the graph — including likelihood
+`ReactiveKernels.data_split` prepares from the graph — including likelihood
 normalizer sums, Dirichlet prior terms, and basis matrices or index arrays
 computed inside submodels and called kernels — are computed once per data set by
 the data entry (`want = :data`). Every other entry takes them as constant inputs
