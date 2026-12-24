@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.148
+## 0.2.149
 
 - **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end
   loaded: `using ReactiveKernelsFlatPPL` before the first call. Without it the call stops and
@@ -36,7 +36,7 @@ are recorded in the git history only.
 - `tune_smc` with `pilot = :continuous` keeps to the `max_tree_depth` of its options. The
   pilot used trees of up to depth 10 and tuned the step size with them.
 
-## 0.2.147
+## 0.2.148
 
 - `ReactiveKernelsPPL.model_text(model)` returns the program of an `RKPPLModel` or
   `RKPPLSubmodel` as text: the statements as written, each docstring above its statement,
@@ -48,7 +48,7 @@ are recorded in the git history only.
 - `initialize_gibbs` keeps to `max_tree_depth` during warm-up too. Warm-up used trees of up to
   depth 10, whatever limit was given, and tuned the step size with them.
 
-## 0.2.146
+## 0.2.147
 
 - **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of
   a built model need their back end loaded: `using ReactiveKernelsJAX` or
@@ -86,6 +86,15 @@ are recorded in the git history only.
 - A parameter on the unit interval, such as a `Beta` one, can be a cell of a chart or of
   adaptive centering.
 - An observed definition may use every function that other definitions may, such as `logistic`.
+
+## 0.2.146
+
+- `KernelBuildCache` replays a model that takes a function from
+  `ReactiveKernels.compile_helper`, or a named tuple, through `RKPPLModel`'s
+  `bindings`. The type of such a value holds names, flags and a hash of the
+  function's source, which the cache refused to store, so every build of the
+  model expanded its program again. Builds share the instructions when the
+  values have the same types, as functions built from the same source do.
 
 ## 0.2.145
 
