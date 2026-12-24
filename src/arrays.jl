@@ -1000,7 +1000,9 @@ end
 function _inferred_plate_type(plan::StructuralPlan, ex, name::Symbol, seen::Set{Symbol})
     names = sort!(collect(_plate_column_reads(ex)))
     types = Any[_plate_input_type(plan, n, name, seen) for n in names]
-    p = ReactiveKernels.plan(_plate_column_kernel(ex, names))
+    spec, captured = _plate_column_kernel(ex, names)
+    append!(types, Any[typeof(f) for f in captured])
+    p = ReactiveKernels.plan(spec)
     inferred = ReactiveKernels._cell_value_types(p; argument_types = types)
     return inferred[ReactiveKernels.canon_id(p.graph, only(p.want).id)]
 end
