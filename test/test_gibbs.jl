@@ -117,6 +117,9 @@ end
     a2 = initialize_gibbs(Xoshiro(9), problem, u; discrete, warmup=50)
     @test gibbs_draws(a1, 10) == gibbs_draws(a2, 10)
     @test a1.warmup == a2.warmup
+    # A tree of depth one is one leapfrog step, in warm-up as afterwards.
+    shallow = initialize_gibbs(Xoshiro(9), problem, u; discrete, warmup=50, max_tree_depth=1)
+    @test shallow.warmup.evaluations <= 50 < a1.warmup.evaluations
 end
 
 @testset "exact finite Gibbs transition preserves the joint law" begin

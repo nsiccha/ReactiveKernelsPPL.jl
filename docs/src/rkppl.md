@@ -177,6 +177,13 @@ JavaScript. [`WORKFLOW_WANTS`](@ref) lists the fields and coverage.
 
 ## Inspection
 
+`model_text` returns a captured model or submodel as its author wrote it, with
+the docstrings. Displaying a model prints the same text.
+
+```@example ppl
+print(ReactiveKernelsPPL.model_text(outcomes))
+```
+
 The model view shows the bound model's generated program and graph.
 
 ```@example ppl

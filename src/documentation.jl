@@ -114,11 +114,7 @@ function _documentation_statement(ex, docs, file, line, definition)
         if length(ex.args) >= 2 && ex.args[2] isa LineNumberNode
             file, line = ex.args[2].file, ex.args[2].line
         end
-        lhs = _documentation_lhs(st)
-        # A docstring before rows of columns documents each column.
-        names = Meta.isexpr(lhs, :tuple) ? lhs.args :
-            _is_row_columns(lhs) ? lhs.args[2].args[2:end] : (lhs,)
-        for name in names
+        for name in _documentation_names(_documentation_lhs(st))
             path = _documentation_path(name)
             path === nothing && continue
             push!(docs, RKPPLDocumentation(path, :declaration, ex.args[3],
@@ -140,6 +136,10 @@ end
 
 _documentation_lhs(st) = st isa Expr && (_is_sample(st) ||
     _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)) ? _stmt_lhs(st) : nothing
+
+# The names a docstring before `lhs` documents: of rows of columns, each column.
+_documentation_names(lhs) = Meta.isexpr(lhs, :tuple) ? lhs.args :
+    _is_row_columns(lhs) ? lhs.args[2].args[2:end] : (lhs,)
 
 function _merge_documentation(old, new)
     out = copy(old)

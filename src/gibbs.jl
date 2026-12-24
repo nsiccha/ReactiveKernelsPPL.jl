@@ -627,8 +627,8 @@ sweeps. Each sweep draws the integers exactly and then takes one transition of
 WarmupHMC's continuously adapting kernel (`ContinuousNUTSState`, started at
 `u0` with a unit diagonal scale), which follows the continuous conditional as
 the integers change. The chain starts at the last warm-up state, and its kernel
-is then fixed: the adapted diagonal scale and step size. `state.warmup`
-reports the warm-up sweeps, their divergences and gradient evaluations.
+is then fixed: the adapted diagonal scale and step size. `max_tree_depth` limits
+the trees of warm-up and of the fixed kernel alike. `state.warmup` reports the warm-up sweeps, their divergences and gradient evaluations.
 
 With `stepsize`, that fixed kernel is used from the start and no warm-up runs;
 `metric` is then a scale L (covariance L*L'), defaulting to identity. A
