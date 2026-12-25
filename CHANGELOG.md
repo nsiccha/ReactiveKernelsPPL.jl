@@ -16,20 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.152
+## 0.2.153
 
 - **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log
   density and gradient at extreme predictors. An observed 0 at a predictor of 9 had log density
   `-Inf`, and it is -43.63. Export JAX modules and C++ sources again to get this.
-- Needs ReactiveKernels 0.2.332 and ReactiveKernelsDistributionKernels 0.1.50.
+- Needs ReactiveKernels 0.2.340 and ReactiveKernelsDistributionKernels 0.1.51.
   **Breaking** there: since 0.2.305 `@kernel` refuses a statement that writes into an array it
   did not make. Make the array and write into it in one statement. Since 0.2.316 `jax_source`
   refuses the reading of an array after a store that it cannot give to that name.
-- Generate JAX modules and portable C++ sources again: ReactiveKernels 0.2.315 to 0.2.321
+- Generate JAX modules and portable C++ sources again: ReactiveKernels 0.2.315 to 0.2.339
   repair wrong results of both. Its changelog lists the programs that were affected.
 - `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
   that reads data alone. Preparation computes it once for all cells, so it does more work.
 - `flatppl_model` writes a model with a `Gumbel` response. It was refused.
+
+## 0.2.152
+
+- `jax_source(built, plan; runtime_checks = :debug_check)` writes a module that runs on a
+  released JAX. The call stopped with an `ArgumentError` for every model. In the other modes a
+  model that can fail numerically needs our JAX fork, for example one with an ODE solve or with
+  `k .~ BetaBinomial.(n, a, b)` and sampled `a` and `b`. The cost of this mode: a failed check
+  goes unnoticed unless the caller runs the function through JAX's `checkify`. The value of a
+  density is then what the arithmetic gives: NaN, infinite or a finite wrong number.
 
 ## 0.2.151
 

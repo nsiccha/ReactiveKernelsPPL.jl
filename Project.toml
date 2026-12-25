@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.152"
+version = "0.2.153"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "2288df03874392987fed0cd57c4794a94b115577"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "2288df03874392987fed0cd57c4794a94b115577", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -166,9 +166,11 @@ Preferences = "1.4"
 # censored and truncated terms, `eachrow` plates and data-sized `fill`.
 # From 0.2.273 it reads records (named tuples, structs, tuples and vectors of
 # structs) and a package's own form of a value (`translate_input`).
-ReactiveKernels = "0.2.322"
+# From 0.2.340 `jax_source` finds the data parts of a plate whose name is
+# generated, as a cell's shared local is here.
+ReactiveKernels = "0.2.340"
 ReactiveKernelsCpp = "0.1"
-ReactiveKernelsFlatPPL = "0.1.1"
+ReactiveKernelsFlatPPL = "0.1.4"
 ReactiveKernelsJAX = "0.1"
 # Infinite Poisson rates and log rates give a log density of -Inf (0.1.37);
 # `flatppl_law` prints a kernel's law for FlatPPL from 0.1.41, and at a
@@ -176,6 +178,6 @@ ReactiveKernelsJAX = "0.1"
 # a two-parameter response's law at its mean, scale or logit port beside its
 # natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44; a
 # parameter check at the trial point translates from 0.1.45.
-ReactiveKernelsDistributionKernels = "0.1.50"
+ReactiveKernelsDistributionKernels = "0.1.51"
 SpecialFunctions = "2"
 julia = "1.10"
