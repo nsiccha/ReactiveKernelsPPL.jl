@@ -2168,3 +2168,53 @@ end
         end
     end
 end
+
+const CPP_PROBIT = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    eta = a .+ b .* x
+    k .~ Binomial.(n, normcdf.(eta))
+end
+const CPP_PROBIT_FLAGS = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    y .~ Bernoulli.(normcdf.(a .+ b .* x))
+end
+
+# The entries read the predictor, as Julia does: the probability has rounded to
+# one or zero at the outer points, and the count it speaks against then had the
+# log density `-Inf`.
+@testset "cpp_source of a probit response" begin
+    x = [-1.0, 1.0]
+    flags = CPP_PROBIT_FLAGS(; x) | (; y = [true, false])
+    @test occursin("probit_flags_lp", cpp_source(build_kernel(flags), flags; name = :probit_flags_lp))
+    n, k = [3, 3], [3, 0]
+    plan = CPP_PROBIT(; x, n) | (; k)
+    built = build_kernel(plan)
+    query = prepare_query(built, plan, :sampler)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entry"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "probit.cpp"), joinpath(dir, "probit." * Libdl.dlext)
+            write(file, cpp_source(built, plan; name = :probit_lp))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                entry = Libdl.dlsym(handle, :probit_lp)
+                # The last input is the sum of the log binomial coefficients.
+                for b in (-40.0, -9.0, 0.3, 9.0, 40.0)
+                    u, value = [0.0, b], Ref(NaN)
+                    @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Int64}, Int64,
+                        Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}), u, length(u), k, length(k),
+                        n, length(n), x, length(x), 0.0, value) == 0
+                    @test isfinite(value[])
+                    @test value[] ≈ query(u) rtol = 1e-13
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end

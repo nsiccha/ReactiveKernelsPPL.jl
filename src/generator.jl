@@ -4543,7 +4543,7 @@ _mu_name(label::Symbol) = Symbol(:_ppl_mu_, label)
 # Bind the predictor to an input of the law's declared inverse-link recipe.
 # This also works when a new law gives that coordinate a different port name.
 const _LINK_OPERATIONS = Dict(LogLink => exp, LogitLink => LogExpFunctions.logistic,
-    ProbitLink => PPLGeneratedModels._ppl_normcdf, CloglogLink => LogExpFunctions.cexpexp)
+    ProbitLink => DistributionKernelSources._normal_cdf, CloglogLink => LogExpFunctions.cexpexp)
 
 function _law_coordinate(graph, parameter, link)
     inverse_link = get(_LINK_OPERATIONS, link, nothing)

@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "5f11de9e669623b22c96d594c3e9e22e89e7eabe"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "5f11de9e669623b22c96d594c3e9e22e89e7eabe", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "2288df03874392987fed0cd57c4794a94b115577"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "2288df03874392987fed0cd57c4794a94b115577", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -176,6 +176,6 @@ ReactiveKernelsJAX = "0.1"
 # a two-parameter response's law at its mean, scale or logit port beside its
 # natural auxiliary (negative binomial, Gamma, Beta, Weibull) from 0.1.44; a
 # parameter check at the trial point translates from 0.1.45.
-ReactiveKernelsDistributionKernels = "0.1.49"
+ReactiveKernelsDistributionKernels = "0.1.50"
 SpecialFunctions = "2"
 julia = "1.10"

@@ -18,7 +18,10 @@ are recorded in the git history only.
 
 ## 0.2.151
 
-- Needs ReactiveKernels 0.2.322 and ReactiveKernelsDistributionKernels 0.1.49.
+- **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log
+  density and gradient at extreme predictors. An observed 0 at a predictor of 9 had log density
+  `-Inf`, and it is -43.63. Export JAX modules and C++ sources again to get this.
+- Needs ReactiveKernels 0.2.332 and ReactiveKernelsDistributionKernels 0.1.50.
   **Breaking** there: since 0.2.305 `@kernel` refuses a statement that writes into an array it
   did not make. Make the array and write into it in one statement. Since 0.2.316 `jax_source`
   refuses the reading of an array after a store that it cannot give to that name.
