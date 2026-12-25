@@ -27,7 +27,11 @@ jobs:
       matrix:
         include:
           - group: links
-            files: test_sources.jl,test_changelog.jl,test_gathered_link_folding.jl,test_plate_link_folding.jl,test_bernoulli_links.jl,test_activity_roles.jl,test_logistic_values.jl,test_corpus.jl,test_evidence_compositions.jl
+            files: test_sources.jl,test_changelog.jl,test_gathered_link_folding.jl,test_bernoulli_links.jl,test_link_coordinates.jl,test_distributional_links.jl,test_emitted_names.jl,test_index_endpoints.jl
+          - group: plates
+            files: test_plate_link_folding.jl,test_plates.jl,test_plate_cells.jl,test_plate_response_values.jl,test_plate_data_locals.jl,test_scan_linked_families.jl,test_indexed_response_families.jl
+          - group: nested
+            files: test_nested_broadcast_replanning.jl,test_nested_observation_selections.jl,test_nested_subject_plate.jl,test_cell_factor_nested.jl,test_corpus.jl,test_activity_roles.jl,test_logistic_values.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

@@ -18,11 +18,17 @@ are recorded in the git history only.
 
 ## 0.2.151
 
-- A response reads the predictor also where the gather of an inverse link has a name of its
-  own: `p = logistic.(eta)`, `q = p[rows]`, `y .~ Bernoulli.(q)`. It read the rounded
-  probability, so an observed 0 at a predictor of 40 had the log density `-Inf` in place of
-  about -40. `Bernoulli.(p[rows])` was right. The same holds for `Binomial` and `Poisson`, and
-  for the links `exp` and `cexpexp`.
+- A likelihood reads the predictor also where the model names or indexes the probability or
+  rate on the way: `p = logistic.(eta)`, then `q = p[rows]` and `y .~ Bernoulli.(q)`, or a
+  `@plate` cell `y[i] ~ Bernoulli(p[i])`, `Bernoulli(p[rows[i]])` or `Bernoulli(q[i])`. These
+  forms read the rounded probability, so an observed 0 at a predictor of 40 had the log density
+  `-Inf` in place of about -40. The forms without the extra name, and those that apply the
+  link in the cell, were right. The same holds for the links `exp`, `cexpexp` and `normcdf`,
+  and for each law whose mean, rate or probability can be given through its link, such as
+  `Binomial` and `Poisson`. A name for such a gather stays a value of the model. Its argument
+  becomes one too: `logit_q` for `q`.
+- A model with nested plates keeps its nested observations when a definition is split into its
+  link and the link's argument.
 
 ## 0.2.150
 
