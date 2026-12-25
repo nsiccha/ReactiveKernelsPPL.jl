@@ -2808,7 +2808,8 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = _normalize_scalar_sampling(ast, data, mod;
         observing = get(kwargs, :observing, Set{Symbol}()), unbound_scalars = true)
     ast = _fold_literal_positions(ast)
-    ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data)
+    ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data, mod;
+        array_entries = get(kwargs, :array_entries, Set{Symbol}()))
     # A `@scan` carried array that is observed data observes its entries
     # (`observed_scan.jl`); the rewrite is an ordinary program. A cell's
     # array observed per margin is a nested dotted observation.
@@ -8884,9 +8885,10 @@ end
 # Preserve a recognized inverse link in a plate cell's distribution slot so
 # response lowering binds the law's link-space port (e.g. `logit_mu`, `log_rate`,
 # `log_scale`) instead of materializing the link in an opaque plate column.
+# `column` says that `arg` makes a column of the operand whatever it reads.
 function _cell_preserve_link(ex, link_names, broadcast::Bool, locals, lnames::Set{Symbol},
         ivar::Symbol, scalars::Set{Symbol}, mod::Module, arg; force_dotted::Bool = false,
-        model = nothing)
+        column::Bool = false, model = nothing)
     checked = _checked_distribution_argument(ex)
     raw = checked === nothing ? ex : checked
     link, definition, aliased = _cell_alias_link(raw, locals, mod)
@@ -8896,7 +8898,7 @@ function _cell_preserve_link(ex, link_names, broadcast::Bool, locals, lnames::Se
         (!aliased || allunique(first.(locals))) || return nothing
     known_scalar = _cell_known_scalar(link.arg, scalars, lnames)
     if !broadcast
-        (_expr_has_sym(link.arg, ivar) ||
+        (column || _expr_has_sym(link.arg, ivar) ||
          !isdisjoint(_value_symbols(link.arg), lnames) ||
          checked !== nothing) || return nothing
         operand = checked === nothing || known_scalar ? link.arg :
@@ -15723,6 +15725,7 @@ function _inverse_link_head(ref::_SourceRef)
     fn === exp && return :exp
     fn === LogExpFunctions.logistic && return :logistic
     fn === LogExpFunctions.cexpexp && return :cexpexp
+    fn === PPLGeneratedModels._ppl_normcdf && return :normcdf
     Base.root_module_exists(_STATSFUNS_ID) &&
         fn === getglobal(Base.root_module(_STATSFUNS_ID), :normcdf) && return :normcdf
     return nothing
@@ -16311,17 +16314,21 @@ end
 # Distribution arguments are values. Named affine predictors retain their
 # design representation; other expressions share the ordinary assignment
 # graph, including scalar calls and per-observation broadcasts.
-# Link maps are ordinary functions in a value argument. The generator's
-# value-math rewrite resolves logistic to its stable mathematical binding.
+# Link maps are ordinary functions in a value argument.
 const _AUXILIARY_LINKS = Dict(:exp => LogLink, :logistic => LogitLink,
     :normcdf => ProbitLink, :cexpexp => CloglogLink)
+
+# The function an inverse link's name calls in a value. Generated code runs in
+# a module of its own, where `logistic` is a distribution and `normcdf` and
+# `cexpexp` are not defined.
+_link_function(head) = head === :logistic ? GlobalRef(PPLGeneratedModels, :_ppl_logistic) :
+    head === :normcdf ? GlobalRef(PPLGeneratedModels, :_ppl_normcdf) :
+    head === :cexpexp ? GlobalRef(LogExpFunctions, :cexpexp) : head
 
 function _argument_value_calls(ex, resolve = identity)
     ex isa Expr || return resolve(ex)
     args = Any[_argument_value_calls(a, resolve) for a in ex.args]
-    if ex.head in (:call, :.) && !isempty(args) && args[1] === :logistic
-        args[1] = GlobalRef(PPLGeneratedModels, :_ppl_logistic)
-    end
+    ex.head in (:call, :.) && !isempty(args) && (args[1] = _link_function(args[1]))
     return Expr(ex.head, args...)
 end
 

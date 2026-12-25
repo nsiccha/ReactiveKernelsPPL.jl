@@ -20,13 +20,17 @@ are recorded in the git history only.
 
 - A likelihood reads the predictor also where the model names or indexes the probability or
   rate on the way: `p = logistic.(eta)`, then `q = p[rows]` and `y .~ Bernoulli.(q)`, or a
-  `@plate` cell `y[i] ~ Bernoulli(p[i])`, `Bernoulli(p[rows[i]])` or `Bernoulli(q[i])`. These
-  forms read the rounded probability, so an observed 0 at a predictor of 40 had the log density
-  `-Inf` in place of about -40. The forms without the extra name, and those that apply the
-  link in the cell, were right. The same holds for the links `exp`, `cexpexp` and `normcdf`,
-  and for each law whose mean, rate or probability can be given through its link, such as
-  `Binomial` and `Poisson`. A name for such a gather stays a value of the model. Its argument
-  becomes one too: `logit_q` for `q`.
+  `@plate` cell `y[i] ~ Bernoulli(p[i])`, `Bernoulli(p[rows[i]])` or `Bernoulli(q[i])`, also
+  in nested plates (`y[i][j] ~ Bernoulli(p[i])`). These forms read the rounded probability, so
+  an observed 0 at a predictor of 40 had the log density `-Inf` in place of about -40. The same
+  holds for the links `exp`, `cexpexp` and `normcdf`, and for each law whose mean, rate or
+  probability can be given through its link, such as `Binomial` and `Poisson`. A name for such
+  a gather stays a value of the model. Its argument becomes one too: `logit_q` for `q`.
+- A model reads the values of a definition with `cexpexp` or `normcdf`, `p = cexpexp.(eta)`
+  and `q = p[rows]`. The generated code called these functions by a name that it does not
+  define.
+- An inner cell of nested plates takes a link written in its law,
+  `y[i][j] ~ Bernoulli(logistic(eta[i]))`. It stopped with "takes a number".
 - A model with nested plates keeps its nested observations when a definition is split into its
   link and the link's argument.
 
