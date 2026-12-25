@@ -8,6 +8,7 @@ A normal population distribution connects the school effects. The population loc
 
 ```@example schools
 using ReactiveKernelsPPL, Distributions, AlgebraOfVega
+using DocsFits: fit_figure
 using Main.Tutorials
 
 y = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
@@ -74,9 +75,10 @@ The figure displays these computed contributions. A lower value means that the o
 plot = data((; school=string.(eachindex(y)), contribution=contributions)) *
     mapping(:school => "School (index)",
             :contribution => "Log likelihood contribution (natural-log units)") *
-    visual(BarPlot; color="#2a78d6")
-Tutorials.figure(plot, "school-contributions",
-    "Likelihood contributions at the supplied parameter point; each bar is one observed school, including its reported standard error.")
+    visual(BarPlot; color="#2a78d6") *
+    config(width=440, height=300)
+fit_figure(plot;
+    caption="Likelihood contributions at the supplied parameter point; each bar is one observed school, including its reported standard error.")
 ```
 
 ## Diagnostics

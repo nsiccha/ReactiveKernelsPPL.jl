@@ -8,6 +8,7 @@ A seeded random number generator makes the simulated observations reproducible. 
 
 ```@example latents
 using ReactiveKernelsPPL, Random, AlgebraOfVega
+using DocsFits: fit_figure
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal_hmm_logdensity
 using Main.Tutorials
 
@@ -79,9 +80,10 @@ The figure follows the probability of the second state across the sequence. Valu
 plot = data((; step=collect(eachindex(y)), probability=probabilities[:, 2])) *
     mapping(:step => "Sequence step (index)",
             :probability => "Conditional probability of state 2") *
-    visual(Lines; color="#2a78d6")
-Tutorials.figure(plot, "conditional-states",
-    "Conditional probability of state 2 given the complete observation sequence and the supplied transition and emission parameters.")
+    visual(Lines; color="#2a78d6") *
+    config(width=440, height=300)
+fit_figure(plot;
+    caption="Conditional probability of state 2 given the complete observation sequence and the supplied transition and emission parameters.")
 ```
 
 ## Diagnostics

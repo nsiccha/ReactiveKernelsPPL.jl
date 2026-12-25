@@ -8,6 +8,7 @@ The data are 60 draws from three normal clusters with unit noise. The generating
 
 ```@example dpmm
 using ReactiveKernelsPPL, Distributions, Random, AlgebraOfVega
+using DocsFits: fit_figure
 using Main.Tutorials
 
 rng = Xoshiro(2026)
@@ -107,9 +108,10 @@ The figure shows the posterior distribution of the number of occupied clusters. 
 shown = 1:maximum(occupied)
 plot = data((; clusters=collect(shown), probability=probability[shown])) *
     mapping(:clusters => "Occupied clusters", :probability => "Posterior probability") *
-    visual(BarPlot; color="#2a78d6")
-Tutorials.figure(plot, "dpmm-occupied-clusters",
-    "Posterior distribution of the number of occupied clusters among the 60 observations, truncation K = 50.")
+    visual(BarPlot; color="#2a78d6") *
+    config(width=440, height=300)
+fit_figure(plot;
+    caption="Posterior distribution of the number of occupied clusters among the 60 observations, truncation K = 50.")
 ```
 
 Whether two observations belong together is also label invariant, and better determined than the number of clusters: a split of a generating cluster into a large and a small part leaves most pairs of its observations together. The first pair below comes from one generating cluster, the second from two clusters four units apart.
