@@ -15716,8 +15716,14 @@ function _definition_link(value, family, ctx)
     name = indexed ? value.args[1] : value
     name isa Symbol || return value
     target = _alias_target(name, ctx)
-    link = _inverse_link_call(get(ctx.detmap, target, nothing), ctx.mod)
-    link === nothing && return value
+    definition = get(ctx.detmap, target, nothing)
+    link = _inverse_link_call(definition, ctx.mod)
+    if link === nothing
+        # A name for a gather (`q = p[rows]`) reads what the gather reads.
+        !indexed && Meta.isexpr(definition, :ref) || return value
+        gathered = _definition_link(definition, family, ctx)
+        return gathered === definition ? value : gathered
+    end
     haskey(_link_names(family), link.head) || return value
     if indexed
         # A gather commutes with an elementwise link, never a whole-array

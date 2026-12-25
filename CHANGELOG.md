@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.151
+
+- A response reads the predictor also where the gather of an inverse link has a name of its
+  own: `p = logistic.(eta)`, `q = p[rows]`, `y .~ Bernoulli.(q)`. It read the rounded
+  probability, so an observed 0 at a predictor of 40 had the log density `-Inf` in place of
+  about -40. `Bernoulli.(p[rows])` was right. The same holds for `Binomial` and `Poisson`, and
+  for the links `exp` and `cexpexp`.
+
 ## 0.2.150
 
 - **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end
