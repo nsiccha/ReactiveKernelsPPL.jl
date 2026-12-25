@@ -1,7 +1,7 @@
 module GatheredLinkTests
 
 using DifferentiationInterface: AutoEnzyme
-using Distributions: Exponential, Normal, Poisson, logpdf
+using Distributions: Exponential, Normal, Poisson, cdf, logpdf
 using Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
 
 const computed = @rkppl begin
@@ -139,6 +139,261 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
         @test prepare_query(built, plan, :likelihood)([800.0]) ≈ -1600.0
         prob = prepare_query(built, plan, (:prob,))
         @test prob([0.25]) ≈ inv.(1 .+ exp.(-0.25 .* x))
+    end
+    # Each form selects the observations' predictors as its inline twin does,
+    # so value and gradient agree also where the probability rounds to 0 or 1.
+    x, rows = [1.0, -0.5, 0.25], [2, 1, 3, 1]
+    function sampler(model, y, link; data=(; x, rows))
+        plan = model(; data...) | (; y)
+        @test all(r -> r.link === link, plan.responses)
+        built = build_kernel(plan)
+        n = built.layout.total
+        prepared = prepare_sampler(built, plan, zeros(n); backend=AutoEnzyme(; mode=Enzyme.Reverse))
+        return u -> (g = zeros(n); (first(sampler_value_and_gradient!(prepared, g, u)), g))
+    end
+    (; LogitLink, ProbitLink, CloglogLink, LogLink) = ReactiveKernelsPPL
+    @testset "Named and indexed links keep the predictor: $kind" for (kind, link, points, inline, forms) in (
+            ("Bernoulli", LogitLink, (0.3, 9.0, 40.0, -800.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(logistic.(eta[rows]))
+                end),
+                ["a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end),
+                "a plate over a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(q[i])
+                    end
+                end),
+                "a plate that gathers" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    p = logistic.(eta)
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows[i]])
+                    end
+                end),
+                "a cell's name for the gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    @plate for i in eachindex(y)
+                        q = p[rows[i]]
+                        y[i] ~ Bernoulli(q)
+                    end
+                end)]),
+            ("Bernoulli, gathered twice", LogitLink, (0.3, 40.0, -800.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    near = eta[rows]
+                    y .~ Bernoulli.(logistic.(near[again]))
+                end),
+                ["named" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    r = q[again]
+                    alias = r
+                    y .~ Bernoulli.(alias)
+                end),
+                "in a plate" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(q[again[i]])
+                    end
+                end)]),
+            ("Bernoulli, complementary log-log", CloglogLink, (0.3, 2.0, -9.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(cexpexp.(eta[rows]))
+                end),
+                ["a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    p = cexpexp.(eta)
+                    q = p[rows]
+                    own = q
+                    y .~ Bernoulli.(own)
+                end),
+                "a plate" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = cexpexp.(effect .* x)
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows[i]])
+                    end
+                end)]),
+            ("Bernoulli, probit", ProbitLink, (0.3, 5.0, -9.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(normcdf.(eta[rows]))
+                end),
+                ["a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = normcdf.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end),
+                "a plate over a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = normcdf.(effect .* x)
+                    q = p[rows]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(q[i])
+                    end
+                end)]),
+            ("Binomial", LogitLink, (0.3, 40.0, -800.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Binomial.(4, logistic.(eta[rows]))
+                end),
+                ["a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    y .~ Binomial.(4, q)
+                end),
+                "a plate" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    @plate for i in eachindex(y)
+                        y[i] ~ Binomial(4, p[rows[i]])
+                    end
+                end)]),
+            ("Poisson", LogLink, (0.3, 2.0, -9.0),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Poisson.(exp.(eta[rows]))
+                end),
+                ["a named gather" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    rate = exp.(effect .* x)
+                    own = rate[rows]
+                    y .~ Poisson.(own)
+                end),
+                "a plate" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    rate = exp.(effect .* x)
+                    @plate for i in eachindex(y)
+                        y[i] ~ Poisson(rate[rows[i]])
+                    end
+                end)]))
+        # At 40 a probability rounds to 1, at -800 it is 0.
+        y = [0, 0, 1, 1]
+        data = kind == "Bernoulli, gathered twice" ? (; x, rows, again=[4, 2, 1, 3]) : (; x, rows)
+        direct = sampler(inline, y, link; data)
+        @testset "$form" for (form, model) in forms
+            named = sampler(model, y, link; data)
+            for u in points
+                (value, gradient), (expected, slope) = named([u]), direct([u])
+                @test isfinite(value)
+                @test value ≈ expected rtol=1e-13
+                @test gradient ≈ slope rtol=1e-12
+            end
+        end
+    end
+    @testset "Other readers of a gathered link get its values" begin
+        eta = 0.3 .* x[rows]
+        for (model, expected) in (
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end) => inv.(1 .+ exp.(.-eta)),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = cexpexp.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end) => 1 .- exp.(.-exp.(eta)),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = normcdf.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end) => cdf.(Normal(), eta))
+            plan = model(; x, rows) | (; y=[0, 0, 1, 1])
+            @test prepare_query(build_kernel(plan), plan, (:q,))([0.3]) ≈ expected
+        end
+    end
+    @testset "Cells with several observations" begin
+        # A cell's gather holds one entry per observation of its group.
+        groups, y = [[2, 1], [3], Int[]], [[0, 1], [1], Int[]]
+        ragged = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            @plate for i in eachindex(y)
+                y[i] .~ Bernoulli.(p[groups[i]])
+            end
+        end), y, LogitLink; data=(; x, groups))
+        nested = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            q = p[rows]
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(q[groups[i][j]])
+                end
+            end
+        end), y, LogitLink; data=(; x, rows=[1, 2, 3], groups))
+        named = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    own = p[groups[i][j]]
+                    y[i][j] ~ Bernoulli(own)
+                end
+            end
+        end), y, LogitLink; data=(; x, groups))
+        direct = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            eta = effect .* x
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(logistic(eta[groups[i][j]]))
+                end
+            end
+        end), y, LogitLink; data=(; x, groups))
+        # One probability for all observations of a group.
+        shared = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(p[i])
+                end
+            end
+        end), y, LogitLink; data=(; x))
+        flat = @rkppl begin
+            effect ~ Normal(0, 1)
+            eta = effect .* x
+            y .~ Bernoulli.(logistic.(eta[rows]))
+        end
+        gathered = sampler(flat, [0, 1, 1], LogitLink; data=(; x, rows=[2, 1, 3]))
+        grouped = sampler(flat, [0, 1, 1], LogitLink; data=(; x, rows=[1, 1, 2]))
+        for u in (0.3, 40.0, -800.0), (reference, forms) in (
+                gathered => (ragged, nested, named, direct), grouped => (shared,))
+            value, gradient = reference([u])
+            for cells in forms
+                @test first(cells([u])) ≈ value rtol=1e-13
+                @test last(cells([u])) ≈ gradient rtol=1e-12
+            end
+        end
     end
 end
 
