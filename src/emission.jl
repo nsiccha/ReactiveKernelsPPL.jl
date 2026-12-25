@@ -139,10 +139,10 @@ fork too: one with an ODE solve, a covariance factored at the point, or a
 distribution argument computed from it, as in `y ~ BetaBinomial(n, a, b)`
 with sampled `a` and `b`. With `runtime_checks = :debug_check` no module
 needs it, and the checks do not slow down a compiled loop. The cost: a failed
-check goes unnoticed, and a density function is not `-inf` there. Its value is
-what the arithmetic gives, which can be NaN, infinite or a finite wrong
-number, so a sampler may accept a point the other modes reject. To look for a
-failure at a point, run the function through JAX's `checkify`:
+check goes unnoticed. The value of a density function is then what the
+arithmetic gives, which can be NaN, infinite or a finite wrong number, so a
+sampler may accept a point where the other modes give `-inf` or NaN, or raise.
+To look for a failure at a point, run the function through JAX's `checkify`:
 `error, value = checkify.checkify(m.log_density)(u, **prepared)`, then
 `error.throw()`, which raises the first failed check, a numerical failure too.
 

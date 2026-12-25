@@ -22,8 +22,8 @@ are recorded in the git history only.
   released JAX. The call stopped with an `ArgumentError` for every model. In the other modes a
   model that can fail numerically needs our JAX fork, for example one with an ODE solve or with
   `k .~ BetaBinomial.(n, a, b)` and sampled `a` and `b`. The cost of this mode: a failed check
-  goes unnoticed, so a density is not `-inf` there. Its value can be NaN, infinite or a finite
-  wrong number, unless the caller runs the function through JAX's `checkify`.
+  goes unnoticed unless the caller runs the function through JAX's `checkify`. The value of a
+  density is then what the arithmetic gives: NaN, infinite or a finite wrong number.
 
 ## 0.2.150
 
