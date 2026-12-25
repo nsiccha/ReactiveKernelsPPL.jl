@@ -140,6 +140,91 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
         prob = prepare_query(built, plan, (:prob,))
         @test prob([0.25]) ≈ inv.(1 .+ exp.(-0.25 .* x))
     end
+    @testset "A named gather keeps the predictor: $label" for (label, link, inline, model) in (
+            ("Bernoulli", ReactiveKernelsPPL.LogitLink,
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(logistic.(eta[rows]))
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end)),
+            ("Bernoulli, complementary log-log", ReactiveKernelsPPL.CloglogLink,
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(cexpexp.(eta[rows]))
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    p = cexpexp.(eta)
+                    q = p[rows]
+                    again = q
+                    y .~ Bernoulli.(again)
+                end)),
+            ("Binomial", ReactiveKernelsPPL.LogitLink,
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Binomial.(4, logistic.(eta[rows]))
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    y .~ Binomial.(4, q)
+                end)),
+            ("Poisson", ReactiveKernelsPPL.LogLink,
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Poisson.(exp.(eta[rows]))
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    rate = exp.(effect .* x)
+                    own = rate[rows]
+                    y .~ Poisson.(own)
+                end)),
+            ("a plate", ReactiveKernelsPPL.LogitLink,
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    y .~ Bernoulli.(logistic.(eta[rows]))
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(q[i])
+                    end
+                end)))
+        # At 40 the probability rounds to 1, at -800 it is 0.
+        data = (; x = [1.0, -0.5, 0.25], rows = [2, 1, 3, 1])
+        y = [0, 0, 1, 1]
+        sampler(model) = let plan = model(; data...) | (; y), built = build_kernel(plan)
+            @test only(plan.responses).link === link
+            built, prepare_sampler(built, plan, zeros(1); backend=AutoEnzyme(; mode=Enzyme.Reverse))
+        end
+        (built, gathered), (_, direct) = sampler(model), sampler(inline)
+        points = link === ReactiveKernelsPPL.LogitLink ? (0.3, 9.0, 40.0, -800.0) : (0.3, 2.0, -9.0)
+        for u in points
+            grad, expected = zeros(1), zeros(1)
+            value = sampler_value_and_gradient!(gathered, grad, [u])
+            @test first(value) ≈ first(sampler_value_and_gradient!(direct, expected, [u])) rtol=1e-13
+            @test isfinite(first(value))
+            @test grad ≈ expected rtol=1e-12
+        end
+        # Another reader of the gathered values still gets them.
+        label == "Bernoulli" && @test prepare_query(built, model(; data...) | (; y), (:q,))([0.3]) ≈
+            inv.(1 .+ exp.(-0.3 .* data.x[data.rows]))
+    end
 end
 
 end
