@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.153
+## 0.2.154
 
 - **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log
   density and gradient at extreme predictors. An observed 0 at a predictor of 9 had log density
@@ -30,6 +30,13 @@ are recorded in the git history only.
 - `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
   that reads data alone. Preparation computes it once for all cells, so it does more work.
 - `flatppl_model` writes a model with a `Gumbel` response. It was refused.
+
+## 0.2.153
+
+- `cpp_source` and `cpp_entry` write the C++ of a model whose observations are written as a
+  `@plate` that reads a number, such as `y[i] ~ Normal(mu, 1)` or `y[i] ~ Normal(m[i], s)`.
+  The call stopped with "call to `_ppl_range_values` … has no C++ translation or captured
+  source yet". The dotted form `y .~ Normal.(mu, 1)` was not affected.
 
 ## 0.2.152
 

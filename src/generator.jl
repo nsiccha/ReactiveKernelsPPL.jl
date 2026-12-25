@@ -3788,8 +3788,9 @@ end
 _mi_row_value(x::Number, i) = x
 @traceable _mi_row_value(x::AbstractVector, i) = x[i]
 
-_ppl_range_values(x::Number, indices) = x
-# Its source lets a non-allocating kernel gather into a buffer of its own.
+# `cpp_source` translates both methods from their recorded sources, and the
+# gather's lets a non-allocating kernel gather into a buffer of its own.
+@traceable _ppl_range_values(x::Number, indices) = x
 @traceable _ppl_range_values(x::AbstractArray, indices) = x[indices]
 # It reads `x` at `indices` only, so a cell or partition query computes `x` at
 # the selected rows (`ReactiveKernels._cell_gather_call`) and reads that window
