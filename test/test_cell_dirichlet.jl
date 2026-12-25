@@ -1,6 +1,7 @@
 module CellDirichletTests
 
 using Test, Distributions, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

@@ -241,7 +241,7 @@ function _window_input_entry(layout::LayoutTable, input::Symbol, k::Int)
         !_is_slice_transform(e.transform) && !_is_lkj_stack(e.transform) &&
         prod(e.dims; init = 1) == e.size && !haskey(layout.cell_latents, e.name) &&
         !haskey(layout.cell_geometries, e.name))
-    elementwise && e.transform in (:identity, :exp, :logistic, :interval, :floored, :upper, :bounded) ||
+    elementwise && e.transform in _CELL_TRANSFORMS ||
         throw(ContractValidationError(
             "[windows] window $k: the boundary input $input must be a scalar or an array " *
             "of independent entries (support transform $(e.transform), kind $(e.kind))"))
@@ -366,8 +366,10 @@ function _window_forward!(w::JoinedWindows, x::AbstractVector{<:Real})
                 # The coordinate's own element of the input, for a bound per element.
                 at = i - e.offset + 1
                 u[i] = _unconstrain_elt(e, Float64(v isa Number ? v : vec(v)[j]), at)
-                # d(unconstrained)/d(output) of the input's support.
-                w.scale[k][i] = exp(-_logjac_elt(e, u[i], at))
+                # d(unconstrained)/d(output) of the input's support. The log
+                # Jacobian is of the size alone: below an upper bound the
+                # input falls as its coordinate grows.
+                w.scale[k][i] = _slope_sign_elt(e, at) * exp(-_logjac_elt(e, u[i], at))
             end
         end
     end

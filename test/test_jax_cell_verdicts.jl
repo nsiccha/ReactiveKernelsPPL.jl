@@ -9,6 +9,7 @@ module JAXCellVerdictTests
 # data keep the check and raise when the function runs, in program order.
 
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

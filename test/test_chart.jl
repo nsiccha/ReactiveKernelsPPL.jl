@@ -8,6 +8,7 @@
 module ChartTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 include("chart_oracle.jl")
 
 # Scalar and latent-shaped endpoints, and two cells sharing a log-scale.
@@ -179,6 +180,25 @@ end
     moved[gi] .= 1.0 .* loc.location .+ exp.(1.0 .* loc.log_scale) .*
         (q[gi] .- 0.3 .* loc.location) .* exp.(-0.3 .* loc.log_scale)
     @test native_chart_value(n, :to_model, moved, (z_g = 1.0, z_u = 0.6)) ≈ u rtol = 1e-12
+end
+
+# A latent on the unit interval: its cell is affine in the logit coordinates.
+const UNIT_INTERVAL = @rkppl begin
+    mu ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    p[1:N] .~ Beta.(2, 3)
+    log_scale = log(sigma)
+    y .~ Normal.(mu .+ sigma .* p, 0.7)
+end
+
+@testset "chart: a latent on the unit interval" begin
+    plan = UNIT_INTERVAL(; N = 3) | (; y = [0.1, 0.4, -0.2])
+    built = build_kernel(plan)
+    s = (; built, plan, layout = assign_layout(plan))
+    cells = (p = (location = :mu, log_scale = :log_scale),)
+    for t in TARGETS
+        test_against_oracle(s, with_target(cells, t), [chart_of(cells, c) for c in CHARTS])
+    end
 end
 
 @testset "chart: a matrix-shaped latent" begin

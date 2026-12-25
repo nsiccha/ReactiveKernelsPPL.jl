@@ -20,10 +20,6 @@ function _oss_direct_plan(seed, response, route)
         return StructuralPlan(responses, seed.predictors, seed.population_priors,
             seed.parameters, seed.assignments, seed.columns, seed.n_obs;
             roles = seed.roles, derived = seed.derived)
-    elseif route === :nine
-        return StructuralPlan(responses, seed.predictors, seed.population_priors,
-            seed.parameters, seed.assignments, seed.derived, seed.columns,
-            seed.n_obs, seed.roles)
     end
     return ReactiveKernelsPPL._with(seed; responses)
 end
@@ -34,7 +30,7 @@ end
         y .~ Normal.(t, 1)
     end, (:y,); conditioned = (:y,))
     data = (; y = [8.0, -0.3, 0.6, 9.0])
-    for route in (:seven, :nine, :copy), rows in (2:3, 1:0)
+    for route in (:seven, :copy), rows in (2:3, 1:0)
         raw = ReactiveKernelsPPL._with(only(seed.responses); range = rows)
         plan = _oss_direct_plan(seed, raw, route)
         @test raw.range == rows
@@ -74,7 +70,7 @@ end
     for rows in (0:2, 2:5)
         raw = ReactiveKernelsPPL._with(only(seed.responses); range = rows)
         @test_throws BoundsError data.y[rows]
-        for route in (:seven, :nine, :copy)
+        for route in (:seven, :copy)
             @test_throws ContractValidationError bind_data(_oss_direct_plan(seed, raw, route), data)
         end
     end
@@ -89,7 +85,7 @@ end
     # Assign mi metadata after the range, before entering the plan boundary.
     ranged = ReactiveKernelsPPL._with(only(seed.responses); range = 2:4)
     raw = ReactiveKernelsPPL._with(ranged; mi_jobs = :Jobs)
-    for route in (:seven, :nine, :copy)
+    for route in (:seven, :copy)
         plan = _oss_direct_plan(seed, raw, route)
         @test only(plan.responses).range == 2:4
         @test only(plan.responses).mi_jobs === :Jobs

@@ -78,7 +78,7 @@ function _record_jacobian!(sites, stmts, e::LayoutEntry, total;
     elseif e.kind === :external_plate
         _record_density!(sites, stmts, :log_jacobian, site, total;
             pointwise = _plate_logjac_name(e.name), count = e.size, owner = e)
-    elseif e.kind !== :external && e.transform in (:exp, :logistic, :interval, :floored, :upper, :bounded)
+    elseif e.kind !== :external && e.transform !== :identity && e.transform in _CELL_TRANSFORMS
         # The same scalar Jacobian emitter used by the sampler. Parameters
         # of bounds remain graph inputs, so their support is retained. A bound
         # per element is a cell input beside the coordinate.

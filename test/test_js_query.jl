@@ -1,11 +1,12 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJS
 
 # JavaScript modules of an RKPPL prediction query: the query `prepare_query`
 # returns for a bound model, emitted on its own and called from a picture's
 # kernel, keeps the binding's data and the model's transforms (snag
 # emit-an-rk-pictu-b9fa64e8).
 
-const JS_QUERY_NODE = ReactiveKernels._js_default_node() !== nothing
+const JS_QUERY_NODE = ReactiveKernelsJS.default_node() !== nothing
 
 const JS_QUERY_MODEL = @rkppl begin
     e ~ Gamma(1.0, 1.0)

@@ -15,6 +15,7 @@
 # triangular and the cells' model values follow level by level.
 
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 

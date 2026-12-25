@@ -28,7 +28,7 @@ _chart_q_name(x::Symbol) = Symbol(:_ppl_chart_q_, x)
 _chart_endpoint_name(x::Symbol, role::Symbol) = Symbol(:_ppl_chart_, role, :_, x)
 
 # One cell's chart value. A Python caller passes the chart as a dict by cell
-# name; the JAX translation (`jax.jl`) reads it by name, or by position from
+# name; the JAX translation (`ext/jax_models.jl`) reads it by name, or by position from
 # RK's tuple form of a named tuple.
 _chart_value(chart::NamedTuple, name::Symbol) = getfield(chart, name)
 

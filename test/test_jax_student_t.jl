@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Random, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme, gradient
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: _student_log_tail
 using SpecialFunctions: logbeta

@@ -6,6 +6,7 @@
 # SciMLBase, SciMLSensitivity: test extras). Moved from ReactiveKernels.jl's
 # packages/ReactiveKernelsPPLExamples/test/.
 using ReactiveKernels, ReactiveKernelsPPL, Test, Enzyme
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 # Loads ReactiveKernels' native RK45 solve (ReactiveKernelsLowOrderRKExt).
 import OrdinaryDiffEqLowOrderRK, SciMLBase, SciMLSensitivity

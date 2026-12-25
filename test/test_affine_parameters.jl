@@ -1,4 +1,5 @@
 using Distributions
+using ReactiveKernelsJAX
 
 _affine_whole(value) = value
 

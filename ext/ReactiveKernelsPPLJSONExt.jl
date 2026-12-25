@@ -1,6 +1,7 @@
 module ReactiveKernelsPPLJSONExt
 
-# The FlatPPL bundle writer: the program's data and map are JSON files.
+# The FlatPPL bundle writer: the program's data and map are JSON files. The
+# program itself comes from `ReactiveKernelsPPLFlatPPLExt`.
 import JSON, SHA
 import ReactiveKernels
 import ReactiveKernelsPPL: write_flatppl, flatppl_model, ContractValidationError

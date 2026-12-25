@@ -191,9 +191,10 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 # family of names, and short names such as `to_wren` belong to whoever loads
 # both languages.
 @compat public from_wren, to_wren, rkppl_source, wren_source, TranslationError
+@compat public model_text
 
 include("documentation.jl")
-import ReactiveKernelsDistributionKernels: DistributionKernelSources, flatppl_law
+import ReactiveKernelsDistributionKernels: DistributionKernelSources
 include("capture.jl")
 include("contract.jl")
 include("structural_cache.jl")
@@ -238,6 +239,7 @@ include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
 include("surface.jl")
+include("model_text.jl")
 include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
@@ -257,14 +259,10 @@ include("marginalize_vector.jl")
 include("merged_observations.jl")
 include("chains.jl")
 # After the scan lowerings: it translates their helpers.
-include("jax.jl")
-include("jax_indexed_value.jl")
-include("jax_partition.jl")
-include("cpp.jl")
+include("emission.jl")
+include("entries.jl")
+include("partition_events.jl")
 include("partition_kernels.jl")
-# The FlatPPL entries cut the bound program as the C++ entry does.
-include("flatppl.jl")
-include("flatppl_model.jl")
 include("mutating.jl")
 include("translation.jl")
 

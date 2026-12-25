@@ -166,7 +166,7 @@ end
 end
 
 # Every function whose second argument is a bound plan has the binding form:
-# the list in `surface.jl` (and `jax_source` in `jax.jl`) must name each one.
+# the list in `surface.jl` (and `jax_source` in `emission.jl`) must name each one.
 @testset "every function of a bound plan takes a binding" begin
     PPL = ReactiveKernelsPPL
     second(m) = (p = Base.unwrap_unionall(m.sig).parameters; length(p) >= 3 ? p[3] : nothing)
@@ -191,4 +191,43 @@ end
         :prepare_gibbs, :prepare_discrete_latents, :prepare_partition, :jax_source,
         :cpp_source], checked)
     @test isempty(lacking)
+end
+
+# A submodel that reads the data `x` of the program that calls it.
+@rkppl reads_callers_x(scale) = begin
+    slope ~ Normal(0, scale)
+    return slope .* x
+end
+
+# A value conditioned under a name the program never mentions would leave its
+# response unobserved; the model and its binding refuse it, as a plan does.
+@testset "a condition that names nothing in the program is refused" begin
+    one = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .+ x, 1)
+    end
+    two = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(a, 1)
+        z .~ Normal.(a, 2)
+    end
+    x, v = [0.1, 0.2], [0.3, 0.4]
+    @test_throws r"condition `yy` matches no sampling statement" one(; x) | (; yy = v)
+    @test_throws r"condition `yy` matches no sampling statement" one(; x) | (; y = v, yy = v)
+    @test_throws r"condition `zz` matches no sampling statement" two() | (; y = v, zz = v)
+    @test_throws r"condition `yy` matches no sampling statement" (one(; x) | (; y = v)) | (; yy = v)
+    # Data the program reads may be given beside the response, also where only
+    # the body of a submodel names it.
+    @test isbound(one() | (; y = v, x))
+    reading = @rkppl begin
+        m ~ reads_callers_x(1.0)
+        y .~ Normal.(m, 1)
+    end
+    together, before = reading() | (; y = v, x), reading(; x) | (; y = v)
+    @test isbound(together)
+    @test Base.invokelatest(prepare_query(build_kernel(together), together, :sampler), [0.3]) ==
+        Base.invokelatest(prepare_query(build_kernel(before), before, :sampler), [0.3])
+    # A name of the submodel's own is no name of the program.
+    @test_throws r"condition `slope` matches no sampling statement" reading(; x) |
+        (; y = v, slope = 0.1)
 end

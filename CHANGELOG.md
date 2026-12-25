@@ -16,6 +16,77 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.150
+
+- **Breaking:** `flatppl_source`, `flatppl_model` and `write_flatppl` need their back end
+  loaded: `using ReactiveKernelsFlatPPL` before the first call. Without it the call stops and
+  names the package to add. It is in the ReactiveKernels.jl repository, under `packages/`.
+  The calls themselves, their arguments and the programs they return are unchanged.
+- A package that gives its own type a FlatPPL form adds a method to
+  `ReactiveKernelsFlatPPL.translate_input`. The older name `ReactiveKernels._flatppl_input`
+  still works with this version.
+- `flatppl_model` writes a model with a law that FlatPPL does not have, such as a `Chi` prior
+  or an `InverseGaussian` response: the site takes its own density term. It stopped with
+  "no FlatPPL law for this distribution kernel". `Gumbel` and `VonMises` responses are still
+  refused, with the statement that ReactiveKernels does not translate yet.
+- `entry_data`, `entry_kernel` and `partition_kernels` need no back end. What the data entry
+  prepares follows from the model's Julia code (`ReactiveKernels.data_split`), where it
+  followed from the C++ translation, so its list of prepared values can differ from the one
+  of an earlier version. Generate C++ headers, sources and bindings again together.
+- `tune_smc` with `pilot = :continuous` keeps to the `max_tree_depth` of its options. The
+  pilot used trees of up to depth 10 and tuned the step size with them.
+
+## 0.2.149
+
+- `ReactiveKernelsPPL.model_text(model)` returns the program of an `RKPPLModel` or
+  `RKPPLSubmodel` as text: the statements as written, each docstring above its statement,
+  and a submodel under its signature. After `merge` it has the replaced statements. The name
+  is public and not exported.
+- Displaying a model or a submodel prints that text, and below it, as comments, the names of
+  its fixed values and observations and the changes made inside submodels. It printed every
+  internal field.
+- `initialize_gibbs` keeps to `max_tree_depth` during warm-up too. Warm-up used trees of up to
+  depth 10, whatever limit was given, and tuned the step size with them.
+
+## 0.2.148
+
+- **Breaking:** `jax_source`, `cpp_source`, `cpp_header`, `cpp_entry` and the C++ bindings of
+  a built model need their back end loaded: `using ReactiveKernelsJAX` or
+  `using ReactiveKernelsCpp` before the first call. Without it the call stops and names
+  the package to add. Both packages are in the ReactiveKernels.jl repository, under
+  `packages/`. The calls themselves, their arguments and the code they return are unchanged.
+  A change to this package's own JAX or C++ translation rebuilds only that extension.
+- **Breaking:** `model(; data...) | (; name = value)` refuses a name that the program never
+  mentions. A misspelt response was ignored and left unobserved. Correct the name.
+- **Breaking:** `StructuralPlan` takes its 7 arguments or all of its fields, `LikelihoodSpec`
+  8 arguments, 10 with keywords, or all of its fields, and `SubmodelScope` all of its fields.
+  The positional forms in between, kept for older callers, are gone.
+- The kernels of `partition_kernels` translate to C++ and JAX: one unit's density with its
+  gradient, the shared density and the named values. A label that names no unit is
+  refused there too. The guide "One unit's density as a kernel" shows how.
+- Needs ReactiveKernels 0.2.304. Versions before 0.2.301 can give wrong values in
+  `prepare_nonallocating` for one form of `scan` in a kernel that a model calls, and in
+  JAX code for a loop that assigns its own variable. JAX modules of some models stop with
+  an error. Its changelog describes the repairs under 0.2.289, 0.2.296, 0.2.298 and 0.2.301.
+- `to_wren` and `wren_source` refuse a bound plan that sums a parameter or a chain out, as
+  they refuse such a model. The Wren model had the parameter back.
+- `prepare_filter` refuses a scan that reads an input at another time than the current one,
+  such as `x[t] - x[1]`. The filter holds the current value only and read that instead.
+- `prepare_joined_windows` returns the right gradient through a boundary input that has only
+  an upper bound. Its sign was wrong.
+- `coordinate_names` leaves out integer parameters, which have no coordinates. Every name
+  after one was shifted.
+- The structure read-out of a JAX module counts the elements of a simplex, one more than its
+  coordinates, and those of a latent with its own `ParameterGeometry`, and no longer reports a matrix as a parameter's weight when another parameter
+  scales it.
+- A keyed draw of a dotted `Normal` without declared axes has the broadcast shape of its
+  arguments, matrices included.
+- A definition that binds several names, `(a, b) = f(x)`, is kept when an integer is updated
+  by `prepare_gibbs` or summed out by `marginalize`.
+- A parameter on the unit interval, such as a `Beta` one, can be a cell of a chart or of
+  adaptive centering.
+- An observed definition may use every function that other definitions may, such as `logistic`.
+
 ## 0.2.147
 
 - A covariance or Cholesky factor that is data and that every observed row

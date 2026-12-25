@@ -1,4 +1,5 @@
 using Test, Random, Distributions, ReactiveKernels, ReactiveKernelsPPL, Statistics, Libdl
+using ReactiveKernelsCpp
 using Serialization, LinearAlgebra
 import Eigen_jll
 
@@ -436,15 +437,22 @@ end
         fresh .~ Normal.(mu .+ x, sigma)
         literal .~ Normal.(mu .+ x, 1)
         spread .~ Normal.(mu, sigma .* x)
+        # A matrix argument makes the draw a matrix, a single row included.
+        grid .~ Normal.(mu .+ reshape(x, 1, 3), sigma)
+        rows .~ Normal.(mu .+ x, reshape(x, 1, 3))
     end
     x = [0.5, 1.0, 1.5]
     fit = model(; x) | (; y = [0.3, 1.1])
     u = unconstrain(build_kernel(fit).layout, (; mu = 0.4, sigma = 0.7))
     queries = (fresh = prepare_generated(fit, (:fresh,); keyed = true),
         literal = prepare_generated(fit, (:literal,); keyed = true),
-        spread = prepare_generated(fit, (:spread,); keyed = true))
+        spread = prepare_generated(fit, (:spread,); keyed = true),
+        grid = prepare_generated(fit, (:grid,); keyed = true),
+        rows = prepare_generated(fit, (:rows,); keyed = true))
     z = random_normals(random_fold(5, 2), 0, 3)
-    expected = (fresh = 0.4 .+ x .+ 0.7 .* z, literal = 0.4 .+ x .+ z, spread = 0.4 .+ 0.7 .* x .* z)
+    expected = (fresh = 0.4 .+ x .+ 0.7 .* z, literal = 0.4 .+ x .+ z, spread = 0.4 .+ 0.7 .* x .* z,
+        grid = 0.4 .+ x' .+ 0.7 .* z',
+        rows = 0.4 .+ x .+ x' .* reshape(random_normals(random_fold(5, 2), 0, 9), 3, 3))
     for (name, q) in pairs(queries)
         @test getproperty(q(u, NamedTuple{(name,)}((5,)), 2), name) ≈ expected[name]
     end
@@ -460,6 +468,8 @@ end
             try
                 y = [0.3, 1.1]
                 for (name, q) in pairs(queries), position in (1, 1_000_003)
+                    # A matrix result has another C signature (compiled above).
+                    name in (:grid, :rows) && continue
                     @test collect(Base.keys(entry_data(q))) == [:x, :y]
                     out, len = fill(NaN, 3), Ref(Int64(-1))
                     @test ccall(Libdl.dlsym(handle, name), Cint, (Ptr{Cdouble}, Int64,

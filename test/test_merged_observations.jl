@@ -1,5 +1,6 @@
 module MergedObservationTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, LinearAlgebra
+using ReactiveKernelsJAX
 import DifferentiationInterface as DI
 import Enzyme
 import Random

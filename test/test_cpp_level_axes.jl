@@ -1,6 +1,7 @@
 module CppLevelAxes
 
 using Test, Libdl, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp
 using ReactiveKernelsPPL: _ppl_levels, _ppl_unique
 
 # The first axis of a grouped effect counts labels in the fitted column.

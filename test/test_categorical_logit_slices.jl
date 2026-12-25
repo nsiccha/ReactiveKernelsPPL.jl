@@ -6,6 +6,7 @@
 # type and sampler type therefore serve every class count (CONTRIBUTING.md
 # "Runtime values and sizes"; snag `rkppl-categorica-6f3d4ba0`).
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions
+using ReactiveKernelsJAX
 using DifferentiationInterface, Enzyme
 using LogExpFunctions: logsumexp
 
@@ -231,10 +232,14 @@ end
         sum(_cls_oracle(E[i, :], d.y[i]) for i in (1:3..., 5:9...)) rtol = 1e-12
 end
 
-# JAX parity uses the helpers test_jax_source.jl loads (it runs earlier).
+# JAX parity uses the helpers of test_jax_source.jl.
+isdefined(@__MODULE__, :rk_jax_evaluate) ||
+    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+isdefined(@__MODULE__, :jax_raw_data) || include("jax_ppl_data.jl")
+
 @testset "categorical logit slices: JAX module log density and gradient" begin
-    if !(@isdefined(rk_jax_available) && @isdefined(jax_raw_data) && rk_jax_available())
-        @info "RK_JAX_PYTHON or the JAX test helpers are missing: categorical logit slice JAX parity skipped"
+    if !rk_jax_available()
+        @info "RK_JAX_PYTHON is not set: categorical logit slice JAX parity skipped"
         @test_skip false
     else
         d = (; _cls_data(9, 4)..., lo = fill(2.0, 9), hi = fill(3.0, 9))

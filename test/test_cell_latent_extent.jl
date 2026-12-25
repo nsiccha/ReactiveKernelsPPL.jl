@@ -1,5 +1,6 @@
 module CellLatentExtentTests
 using ReactiveKernels, ReactiveKernelsPPL, Distributions, DifferentiationInterface, Enzyme, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 const MODEL = quote

@@ -18,6 +18,7 @@ included.
 
 ```@example lawvalues
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using Distributions: LogNormal, cdf
 
 @traceable function day_masses(d; D::Int)

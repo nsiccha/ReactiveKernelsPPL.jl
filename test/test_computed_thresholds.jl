@@ -1,4 +1,5 @@
 using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 import SpecialFunctions
 using Statistics: mean
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))

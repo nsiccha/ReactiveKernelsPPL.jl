@@ -1,6 +1,7 @@
 module LinkCoordinateTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 using SpecialFunctions: logbeta
 using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK

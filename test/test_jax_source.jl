@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Random, Test, LinearAlgebra
+using ReactiveKernelsJAX
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal_hmm_log_weights_logdensity,
     lower_truncated_lognormal, upper_truncated_lognormal
 
@@ -159,9 +160,23 @@ const _JAX_PLATE_SCAN = @rkppl begin
         y[j] ~ Normal(a + s[H], 1)
     end
 end
-function jax_plate_scan_plan(H, J)
+# The same recurrence with a parameter in its step, so the scan stays in the
+# cell: `prepare_data` computes one that reads data alone.
+const _JAX_PLATE_SCAN_PARAMETER = @rkppl begin
+    a ~ Normal(0, 1)
+    @plate for j in eachindex(y)
+        @scan begin
+            s[1] = x[1, j]
+            for t in 2:H
+                s[t] = a * s[t - 1] + x[t, j]
+            end
+        end
+        y[j] ~ Normal(s[H], 1)
+    end
+end
+function jax_plate_scan_plan(H, J; model = _JAX_PLATE_SCAN)
     rng = Xoshiro(H + 10J)
-    _JAX_PLATE_SCAN(; x = randn(rng, H, J), H) | (; y = randn(rng, J))
+    model(; x = randn(rng, H, J), H) | (; y = randn(rng, J))
 end
 
 jax_monotonic_plan(levels) = (@rkppl(begin
@@ -551,12 +566,16 @@ const _JAX_CASES = (
                                  [log(0.5) log(0.5); -Inf 0.0]; dims = 3),
            log_initial = [0.0, -Inf]) | (; y = [0.3, 0.1, -0.4, 0.2]),
     # A plate cell's scan over `2:H`, `H` a top-level data integer the cells
-    # share: a `StaticInt` of the prepared data, static in the cell too (snag
-    # jax-source-refus-206a8219). A cell recipe that reads a parameter beside
+    # share, a `StaticInt` of the prepared data (snag
+    # jax-source-refus-206a8219). `prepare_data` computes the scan that reads
+    # data alone. The one with a parameter in its step stays in the cell, where
+    # `H` is static too. A cell recipe that reads a parameter beside
     # `H` (a range and an allocation to `H`), which `prepare_data` cannot
     # compute; and a per-cell stop `n[g]`, whose ranges `prepare_data`
     # computes per cell (padded).
     plate_scan_shared_length = () -> jax_plate_scan_plan(5, 3),
+    plate_scan_shared_length_parameter =
+        () -> jax_plate_scan_plan(5, 3; model = _JAX_PLATE_SCAN_PARAMETER),
     plate_shared_length_parameter = () -> (@rkppl(begin
         b ~ Normal(0, 1)
         @plate for j in eachindex(y)
@@ -752,9 +771,9 @@ end
     @test occursin("return {\"a\": ", text)
     ragged = _JAX_CASES.ragged_recurrence()
     rsrc = jax_source(build_kernel(ragged), ragged)
-    # The module carries the ragged-row helper as `src/jax_host.jl` defines
-    # it, and pads `R` (one vector per cell, so rank 1) through it.
-    @test occursin(rstrip(ReactiveKernels._JAX_PAD_ROWS), string(rsrc))
+    # The module defines the ragged-row helper, and pads `R` (one vector per
+    # cell, so rank 1) through it.
+    @test occursin("\ndef _rk_pad_rows(", string(rsrc))
     @test occursin(r"= _rk_pad_rows\([^\n]*, 1\)\n", string(rsrc))
     @test "R_lengths" in first.(rsrc.functions[2].inputs)
     @test occursin("\"ragged\": True", string(rsrc))
@@ -886,7 +905,7 @@ end
     Core.eval(here, :(using ReactiveKernelsPPL))
     include_string(here, _JAX_CALLER_IMPORTS)
     @test Base.invokelatest(here.caller_summary) == expected
-    script = "using ReactiveKernelsPPL\n" * _JAX_CALLER_IMPORTS * "\nforeach(println, caller_summary())\n"
+    script = "using ReactiveKernelsPPL, ReactiveKernelsJAX\n" * _JAX_CALLER_IMPORTS * "\nforeach(println, caller_summary())\n"
     project = dirname(Base.active_project())
     out = read(`$(Base.julia_cmd()) --startup-file=no --project=$project -e $script`, String)
     @test split(strip(out), "\n") == expected
@@ -1367,19 +1386,19 @@ end
 # so on a fresh binding it is unheld. It is an input of `prepare_data` there,
 # named in `UNTRANSLATED`, as it is after a query ran on the binding.
 # `jax_source` raised on the fresh binding (snag jax-source-raise-32cad379).
-# A helper builds the design, so the submodel's `X * beta` is `Base.:*`, such
-# a parameter-dependent call. A design written `hcat(...)` keeps the
-# product's bare `*` (bd83b5857): binding then needs the design whole and
-# holds `X` and everything it reads, `calibration` included.
+# The submodel applies the design with a function of its own, such a
+# parameter-dependent call. Arithmetic is none (7e62dfe56): for `X * beta`
+# binding computes `X` and everything it reads, `calibration` included.
 const jax_ppl_scale_calls = Ref(0)
 function jax_ppl_opaque_scale(x)
     jax_ppl_scale_calls[] += 1
     sum(abs2, x) + 0.5
 end
 jax_ppl_design(s) = hcat(ones(length(s)), s)
+@traceable jax_ppl_apply(X, beta) = X * beta
 @rkppl jax_ppl_hold_effects(X, ncoef) = begin
     beta[1:ncoef] .~ Normal.(0, 1)
-    return X * beta
+    return jax_ppl_apply(X, beta)
 end
 @testset "jax_source(built, plan): a definition only preparation reads, without a translation" begin
     model = @rkppl begin
@@ -1520,9 +1539,19 @@ end
         query = prepare_query(build_kernel(small), small, :sampler)
         @test rk_jax_evaluate(src, "log_density", (u, jax_raw_data(small, src)...);
             prepare = true).value ≈ query(u) rtol = 1e-10
-        for n in (5, 8)
-            @test_throws "packed length" rk_jax_evaluate(src, "log_density",
-                (0.1 .* collect(1:n), jax_raw_data(small, src)...); prepare = true)
+        @testset "a point of $n coordinates is refused" for n in (5, 8)
+            message = try
+                string(rk_jax_evaluate(src, "log_density",
+                    (0.1 .* collect(1:n), jax_raw_data(small, src)...); prepare = true))
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("ValueError", message)
+            @test occursin(r"BoundsError|packed length", message)
+            # The module runs the length check after it reads the point, so a
+            # read past the end refuses the shorter one first (snag
+            # `ReactiveKernels:jax-input-check-feb452e9`).
+            @test occursin("packed length", message) broken = n == 5
         end
     end
 end
@@ -1699,20 +1728,26 @@ end
 end
 
 # A cell's scan over `2:H`, `H` the shared data integer (snag
-# jax-source-refus-206a8219): the cell reads `H` as the `StaticInt`
-# `prepare_data` returns, which `jax.vmap` passes to it unmapped, so the range
-# stays in the cell as a static `jnp.arange` (no prepared copy of it) and one
-# module serves every size. Parity: `_JAX_CASES.plate_scan_shared_length`.
+# jax-source-refus-206a8219), is written for no size: `H` is the `StaticInt`
+# `prepare_data` returns. With a parameter in its step the scan stays in the
+# cell, to which `jax.vmap` passes `H` unmapped, so the range is a static
+# `jnp.arange` there (no prepared copy of it). Parity: the two
+# `_JAX_CASES.plate_scan_shared_length` cases.
 @testset "jax_source(built, plan): a cell's scan over a shared data length" begin
-    texts = map(((5, 3), (8, 4))) do (H, J)
-        plan = jax_plate_scan_plan(H, J)
-        string(jax_source(build_kernel(plan), plan))
+    @testset "$what" for (what, model) in (("data alone", _JAX_PLATE_SCAN),
+            ("a parameter in its step", _JAX_PLATE_SCAN_PARAMETER))
+        texts = map(((5, 3), (8, 4))) do (H, J)
+            plan = jax_plate_scan_plan(H, J; model)
+            string(jax_source(build_kernel(plan), plan))
+        end
+        @test texts[1] == texts[2]
+        @test occursin(r"\"H\": StaticInt\(H\w*\)", texts[1])
+        @test !occursin("\"scan_argument\"", texts[1])
+        model === _JAX_PLATE_SCAN && continue
+        # The cells map over their index and their start; `H`, `a` and `x` are shared.
+        @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, 0, None, None, None\)\)\(.*, H, a, x\)", texts[1])
+        @test occursin(r"scan_argument = jnp\.arange\(2, H\w* \+ 1\)", texts[1])
     end
-    @test texts[1] == texts[2]
-    @test occursin(r"\"H\": StaticInt\(H\w*\)", texts[1])
-    @test occursin(r"jax\.vmap\(\w+_cell, in_axes=\(0, None, None, None\)\)\(\w+, x, H, a\)", texts[1])
-    @test occursin(r"scan_argument = jnp\.arange\(2, H\w* \+ 1\)", texts[1])
-    @test !occursin("\"scan_argument\"", texts[1])
 end
 
 # The LogNormal variance graphs are still refused: a plate child spliced under

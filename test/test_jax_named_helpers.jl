@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # A plain authored helper broadcast in a model is a named, documented Python
@@ -97,7 +98,7 @@ end
     y = [[0.3, -0.1, 0.8], [0.0], Float64[], [0.6, 0.1]]
     plan = jax_layout_offsets(; x) | (; y)
     emit() = (dir = pkgdir(ReactiveKernelsPPL),
-              internal = ReactiveKernels._jax_internal_function(
+              internal = ReactiveKernels.Emission.is_internal_function(
                   ReactiveKernelsPPL._ppl_cell_latent_block),
               text = string(jax_source(build_kernel(plan), plan)))
     # The installed layout first, so nothing it emits was cached by the other.

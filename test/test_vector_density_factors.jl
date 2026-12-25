@@ -1,5 +1,6 @@
 module VectorDensityFactorTests
 using Test, Random, LinearAlgebra, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using Distributions: Exponential, MvNormal, Normal, logpdf
 import DifferentiationInterface as DI
 import Enzyme

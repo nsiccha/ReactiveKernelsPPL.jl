@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface, Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
@@ -250,11 +251,11 @@ lkj_rows_helper(text) = only(eachmatch(r"(?ms)^def _ppl_lkj_rows\(.*?(?=^\S|\z)"
                  Base.invokelatest(native, u - h * direction)) / (2h)
         for layout in (:padded, :groups)
             src = jax_source(built, bound; plate_layout = layout)
-            # The rows are one exclusive cumulative product per row, with no
-            # loop whose trips follow K.
+            # The rows' remainders are one cumulative sum of logarithms per
+            # row, with no loop whose trips follow K.
             helper = lkj_rows_helper(src.text)
             push!(helpers, helper)
-            @test occursin("jnp.cumprod(", helper)
+            @test occursin("jnp.cumsum(", helper)
             @test !any(p -> occursin(p, helper), ("lax.scan", "while_loop", "fori_loop"))
             if rk_jax_available()
                 names = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)

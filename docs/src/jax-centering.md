@@ -25,6 +25,7 @@ field is refused, because the centering is a runtime argument.
 
 ```@example jax_centering
 using ReactiveKernels, ReactiveKernelsPPL, Random
+using ReactiveKernelsJAX
 
 model = @rkppl begin
     beta[1:K] .~ Normal.(0, 1)

@@ -467,7 +467,8 @@ function PPL.tune_smc(@nospecialize(target::AbstractSMCTarget); rng::Xoshiro, in
     end
     options = _options(options, d, source, target)
     chain = ContinuousNUTSState(copy(rng), BridgeTarget(source, target, first(grid), d);
-        init=(; position=Vector{Float64}(init), squared_scale=scale.^2))
+        init=(; position=Vector{Float64}(init), squared_scale=scale.^2),
+        max_tree_depth=options.max_tree_depth)
     kernels = typeof(_kernel(options, d))[]
     work = NamedTuple{(:transitions, :evaluations, :divergences),Tuple{Int,Int,Int}}[]
     for beta in grid

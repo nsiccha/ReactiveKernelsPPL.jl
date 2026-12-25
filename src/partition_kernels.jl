@@ -14,8 +14,9 @@ const _UNIT_BUCKET = :_ppl_unit_bucket
 const _GLOBAL_BUCKET = :_ppl_global_bucket
 _unit_owners(i::Int) = Symbol(:_ppl_unit_owners_, i)
 
-# The bucket of a unit's label: `labels` is sorted and has no duplicates.
-function _unit_bucket(label::Int, labels::Vector{Int})
+# The bucket of a unit's label: `labels` is sorted and has no duplicates. C++
+# translates this body.
+@traceable function _unit_bucket(label::Int, labels::Vector{Int})
     i = searchsortedfirst(labels, label)
     i <= length(labels) && labels[i] == label ||
         throw(ArgumentError("unknown partition label"))
@@ -138,6 +139,10 @@ build its derivative kernel:
     ReactiveKernels.ad_value_and_gradient_kernel(k.unit_log_density, AutoEnzyme();
         active = :unconstrained, want = :unit_log_density)
 
+To translate a kernel with `ReactiveKernels.cpp_source` or
+`ReactiveKernels.jax_source`, load the back end first: `using ReactiveKernelsCpp`
+or `using ReactiveKernelsJAX`.
+
 The kernels depend on which sites have an event of a unit and which are the
 global density's, not on the labels, the sizes or which unit owns an event.
 Data of another binding are valid while both stay the same. When one changes,
@@ -151,7 +156,7 @@ refused here too.
 function partition_kernels(built::NamedTuple, plan::StructuralPlan, observations;
         by, partitioned = (), global_factors::FactorSelection, unit_factors,
         expected_layout::LayoutTable, values = (), label::Symbol = :label, record::Symbol = :data)
-    ReactiveKernels._translate_in_latest_world(NamedTuple) do
+    ReactiveKernels.Emission.in_latest_world(NamedTuple) do
         _partition_kernels(built, plan, observations; by, partitioned, global_factors,
             unit_factors, expected_layout, values, label, record)
     end

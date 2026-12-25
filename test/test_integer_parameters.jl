@@ -323,4 +323,24 @@ end
     @test discrete_latent_draws(latent, u, Xoshiro(12)).parameters.z.k in 0:5
 end
 
+@testset "coordinate names name the packed coordinates, which hold no integers" begin
+    model = @rkppl begin
+        k ~ Binomial(n, 0.4)
+        z[axes(y, 1)] .~ Categorical(w)
+        @plate for i in eachindex(y)
+            c[i] ~ Bernoulli(0.5)
+        end
+        mu ~ Normal(0, 1)
+        b[1:2] .~ Normal.(0, 1)
+        y .~ Normal.(mu .+ b[1] .+ k .+ z .+ c, 1.0)
+    end
+    plan = model(; n = 3, w = [0.3, 0.7]) | (; y = [0.2, 1.4])
+    layout = build_kernel(plan).layout
+    names = coordinate_names(layout)
+    @test length(names) == layout.total == 3
+    @test names == [:mu, Symbol("b.1"), Symbol("b.2")]
+    @test [Symbol(join((id.path..., id.index...), ".")) for id in
+        coordinate_identities(layout)] == names
+end
+
 end

@@ -66,7 +66,8 @@ function PPL.initialize_gibbs(rng::AbstractRNG, problem::PPL.GibbsProblem,
         target = problem.continuous
         target.discrete = values
         adapting = WH.ContinuousNUTSState(Xoshiro(rand(owned_rng, UInt64)), target;
-            init=(; position=copy(position), squared_scale=ones(length(position))))
+            init=(; position=copy(position), squared_scale=ones(length(position))),
+            max_tree_depth)
         divergent = 0
         for _ in 1:warmup
             values = _draw_integers(problem, owned_rng, adapting.position, values)

@@ -9,6 +9,7 @@ observation, `global_factors` the prior events the units share and
 
 ```@example cppunits
 using ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 visits = @rkppl begin
     mu ~ Normal(0, 1)
     b[1:K] .~ Normal.(mu, 0.5)
@@ -41,3 +42,32 @@ with `ReactiveKernels.ad_value_and_gradient_kernel`.
 The kernels fit one choice of prior events per unit. When that choice changes,
 call `partition_kernels` again and use its kernels with its data: older data
 are not detected and can leave events out of a sum.
+
+## The kernels in C++ and JAX
+
+ReactiveKernels' `cpp_source` and `jax_source` translate all three kernels, once
+`ReactiveKernelsCpp` or `ReactiveKernelsJAX` is loaded.
+Pass the types of the arguments, as `data` is a record:
+
+```@example cppunits
+types = (; unconstrained = Vector{Float64}, label = Int, data = typeof(kernels.data))
+cpp = cpp_source(kernels.unit_log_density; name = :unit, types, runtime = :portable,
+    gradient = :unconstrained)
+jax = jax_source(kernels.unit_log_density; name = :unit, want = :unit_log_density, types,
+    data = (:data,))
+nothing # hide
+```
+
+- **C++** needs `runtime = :portable`, because only that runtime takes a
+  record as an argument. `gradient = :unconstrained` adds the entry
+  `unit_gradient`, which needs static Enzyme when it is compiled. A label that
+  names no unit makes the entry return a nonzero status.
+- **JAX** needs `data = (:data,)`: the number of parameters follows from the
+  data, and JAX must know it when it traces. Call
+  `prepared = prepare_data(data)` once per data set, with `data` a `dict` of
+  the record's fields, and then `unit(u, label, **prepared)`. It works under
+  `jax.jit`, `jax.grad` and `jax.vmap` over labels. A label that names no unit
+  raises an error at run time.
+
+One translation serves data sets of any size, as long as the same priors are
+selected: a record with other fields belongs to other kernels.

@@ -1,7 +1,9 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsCpp, ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Enzyme, Libdl
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("partition_targets.jl")
 
 function _partition_reference(f, u)
     h = 1e-5
@@ -40,6 +42,74 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
         return tilted_log_density
     end); mod = @__MODULE__, bindings = (; k.unit_log_density))
 
+# The bucket of a unit's label, natively, in C++ and in JAX.
+@kernel _unit_bucket_of(label::Int, labels::Vector{Int}) = begin
+    bucket::Int = ReactiveKernelsPPL._unit_bucket(label, labels)
+end
+
+@testset "a unit's label is looked up in C++ and JAX as natively" begin
+    labels = [-5, 10, 21, 42]
+    bucket = prepare(_unit_bucket_of)
+    @test [bucket(k, labels) for k in labels] == 2:5
+    unknown = (-6, 0, 43)
+    for k in unknown
+        @test_throws "unknown partition label" bucket(k, labels)
+    end
+    @test_throws "unknown partition label" bucket(1, Int[])
+    source = cpp_source(_unit_bucket_of; name = :unit_bucket, want = :bucket,
+        types = (; label = Int, labels = Vector{Int}), runtime = :portable)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to run the lookup in C++"
+    else
+        mktempdir() do dir
+            file, library = joinpath(dir, "bucket.cpp"), joinpath(dir, "bucket." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                find(label, labels) = (out = Ref{Int64}(-1);
+                    (ccall(Libdl.dlsym(handle, :unit_bucket), Cint,
+                        (Int64, Ptr{Int64}, Int64, Ref{Int64}), label, labels, length(labels), out),
+                     out[]))
+                @test [find(k, labels) for k in labels] == [(0, i) for i in 2:5]
+                @test all(first(find(k, labels)) != 0 for k in unknown)
+                @test first(find(1, Int[])) != 0
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "model.py"),
+                jax_source(_unit_bucket_of; name = :bucket, want = :bucket))
+            write(joinpath(dir, "run.py"), """
+                import jax
+                import jax.numpy as jnp
+                import numpy as np
+                import model
+                labels = np.array($(_rk_py(labels)))
+                find = jax.jit(jax.vmap(model.bucket, (0, None)))
+                np.testing.assert_array_equal(find(labels, labels), np.arange(2, 6))
+                for unknown, known in [(k, labels) for k in $(_rk_py(collect(unknown)))] + [
+                        (1, np.zeros(0, dtype=np.int64))]:
+                    try:
+                        jax.block_until_ready(jax.jit(model.bucket)(unknown, known))
+                        jax.effects_barrier()
+                    except Exception as error:
+                        assert "unknown partition label" in str(error), error
+                    else:
+                        raise AssertionError(f"label {unknown} was accepted")
+                """)
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "run.py"))`;
+                stdout = stdout, stderr = stderr))
+        end
+    else
+        @test_skip "set RK_JAX_PYTHON to run the lookup in JAX"
+    end
+end
+
 @testset "partitioned JAX sampler and owned atomic events" begin
     model = @rkppl begin
         location ~ Normal(0.3, 1.7)
@@ -58,11 +128,15 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
     original, built = build_kernel(plan), build_kernel(bound)
     catalogue = density_factors(original, plan)
     shared = select_factors(catalogue; site = :location)
-    units = Dict(i => select_factors(catalogue,
-            [f for f in catalogue if f.site in (:z, :bounded) && f.entry == j])
-        for (j, i) in enumerate([10, 21, 42]))
-    units[-5] = select_factors(catalogue; site = :joint)
-    units[99] = select_factors(catalogue, [])
+    function owned(catalogue)
+        units = Dict(i => select_factors(catalogue,
+                [f for f in catalogue if f.site in (:z, :bounded) && f.entry == j])
+            for (j, i) in enumerate([10, 21, 42]))
+        units[-5] = select_factors(catalogue; site = :joint)
+        units[99] = select_factors(catalogue, [])
+        units
+    end
+    units = owned(catalogue)
     @test length(units[-5]) == 2  # one joint prior and one whole simplex Jacobian
     kwargs = (; by = :station, global_factors = shared, unit_factors = units,
         expected_layout = original.layout)
@@ -100,6 +174,19 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
     @test_throws ContractValidationError partition_kernels(built, bound, :y; kwargs...,
         values = (:absent,))
 
+    # In C++ and in JAX one program per kernel serves data sets of any size
+    # whose units own events of the same sites.
+    larger = partition_kernels(build_kernel(more_bound), more_bound, :y; by = :station,
+        global_factors = select_factors(more_catalogue; site = :location),
+        unit_factors = owned(more_catalogue), expected_layout = more_original.layout)
+    two_points(n) = [collect(range(-0.2, 0.3; length = n)), [0.1 * (-1)^i * mod1(i, 7) for i in 1:n]]
+    cases = map((kernels => original, larger => more_original)) do (k, built)
+        (; k.data, labels = [-5, 10, 21, 42, 99], points = two_points(built.layout.total))
+    end
+    native = _native_partition(kernels)
+    _test_partition_cpp(kernels, native, cases, 7)
+    _test_partition_jax(kernels, native, cases, 7)
+
     if rk_jax_available()
         sampler = prepare_query(original, plan, :sampler)
         batch_labels = [99, 21, 42, -5, 10, 21]
@@ -110,7 +197,7 @@ _tilted_unit(k) = KernelSpec(:(tilted(unconstrained::Vector{Float64}, label::Int
         # The derivative kernel, of the density and through a caller's kernel.
         gradient(spec, want) = ReactiveKernels.ad_value_and_gradient_kernel(
             spec, AutoEnzyme(); active = :unconstrained, want)
-        unit_gradient = gradient(kernels.unit_log_density, :unit_log_density)
+        unit_gradient = native.gradient
         tilted = gradient(_tilted_unit(kernels), :tilted_log_density)
         by_kernel = [unit_gradient(p, k, kernels.data) for (p, k) in zip(points, batch_labels)]
         for (p, k, (value, slope)) in zip(points, batch_labels, by_kernel)

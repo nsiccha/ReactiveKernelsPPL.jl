@@ -119,10 +119,9 @@ function prepare_gibbs(built, plan::StructuralPlan, u0::AbstractVector;
         _gibbs_ancestors!(needed, statements; stop=Set{Symbol}(names))
         outer, cell = Expr[], Expr[]
         for st in statements
-            name = _assigned_name(st)
-            name in names && continue # supplied by the support's current state
-            name in needed || continue
-            push!(name in dependent ? cell : outer, st)
+            _assigns_any(st, names) && continue # supplied by the support's current state
+            _assigns_any(st, needed) || continue
+            push!(_assigns_any(st, dependent) ? cell : outer, st)
         end
         prefix = Expr[:($(name) = _ppl_gibbs_state[$i]) for (i, name) in enumerate(names)]
         push!(outer, :(_ppl_gibbs_states = collect(Iterators.product($(supports...)))))
@@ -563,8 +562,8 @@ function _gibbs_ancestors!(needed, statements; stop=Set{Symbol}())
     while true
         before = length(needed)
         for st in statements
-            name = _assigned_name(st)
-            _symbol_in(name, needed) && !_symbol_in(name, stop) && _statement_value_reads!(needed, st.args[2])
+            any(n -> _symbol_in(n, needed) && !_symbol_in(n, stop), _assigned_names(st)) &&
+                _statement_value_reads!(needed, st.args[2])
         end
         length(needed) == before && return needed
     end
@@ -628,8 +627,8 @@ sweeps. Each sweep draws the integers exactly and then takes one transition of
 WarmupHMC's continuously adapting kernel (`ContinuousNUTSState`, started at
 `u0` with a unit diagonal scale), which follows the continuous conditional as
 the integers change. The chain starts at the last warm-up state, and its kernel
-is then fixed: the adapted diagonal scale and step size. `state.warmup`
-reports the warm-up sweeps, their divergences and gradient evaluations.
+is then fixed: the adapted diagonal scale and step size. `max_tree_depth` limits
+the trees of warm-up and of the fixed kernel alike. `state.warmup` reports the warm-up sweeps, their divergences and gradient evaluations.
 
 With `stepsize`, that fixed kernel is used from the start and no warm-up runs;
 `metric` is then a scale L (covariance L*L'), defaulting to identity. A

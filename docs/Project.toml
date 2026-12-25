@@ -8,6 +8,7 @@ Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterInterLinks = "d12716ef-a0f6-4df4-a9f1-a5a34e75c656"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 MCMCDiagnosticTools = "be115224-59cd-429b-ad48-344e309966f0"
@@ -16,6 +17,8 @@ NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
@@ -35,7 +38,9 @@ NodeJS = "2.0.2"
 Optim = "2"
 LogDensityProblems = "2"
 MCMCDiagnosticTools = "0.3"
-ReactiveKernels = "0.2.277"
+ReactiveKernels = "0.2.304"
+ReactiveKernelsCpp = "0.1"
+ReactiveKernelsJAX = "0.1"
 ReactiveKernelsDistributionKernels = "0.1.45"
 WarmupHMC = "0.2.21, 0.3"
 WrenCore = "0.1.1, 0.2"
@@ -49,14 +54,20 @@ WrenDists = "0.1"
 # Distributions fork pins both at their `dogfood` branch, and this package
 # declares SpecialFunctions there too, so without them the site would compute
 # with other commits of both than the tests pin.
+# HTMXObjects is named only to fix its commit: AlgebraOfVega follows its branch
+# `devibe`, which since 0.1.337 needs Treebars 0.1.18. ReactiveKernels and this
+# package pin Treebars 0.1.14, so drop this pin when they raise that one.
 [sources]
 ReactiveKernelsPPL = {path = ".."}
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "70c2430b918c3c85254104d1e6effd787c3efc42"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "70c2430b918c3c85254104d1e6effd787c3efc42", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8"}
+ReactiveKernelsCpp = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsCpp"}
+ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsJAX"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "f30b39c3fb88c815b519dd82ac257cf775cb9da8", subdir = "packages/ReactiveKernelsDistributionKernels"}
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
+HTMXObjects = {url = "https://github.com/nsiccha/HTMXObjects.jl", rev = "390f35c43e19666cd460bfd4b182c4816a6f6080"}
 AlgebraOfVega = {url = "https://github.com/nsiccha/AlgebraOfVega.jl.git", rev = "61735aecd76dc4a88f36cbe243627d92fbcff7ea"}
 DocumenterVitepress = {url = "https://github.com/nsiccha/DocumenterVitepress.jl.git", rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"}
 NodeJS = {url = "https://github.com/nsiccha/NodeJS.jl.git", rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"}

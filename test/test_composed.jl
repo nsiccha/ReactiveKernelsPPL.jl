@@ -1003,9 +1003,10 @@ const _CMP_DS_RESPONSES = (; v = [0.6, 1.2, 0.8, 0.4, 1.9, 0.7],
 
 # `lower_rkppl` takes column names alone, so the number `dose` binds through
 # the model, as a caller binds it.
-function _cmp_ds_check(prog, q::NamedTuple, want)
-    bound = condition(RKPPLModel(prog, @__MODULE__)();
-        _CMP_DS_COVARIATES..., _CMP_DS_RESPONSES...)
+# `columns` are the covariates and responses the program reads: it refuses a
+# name it never mentions.
+function _cmp_ds_check(prog, q::NamedTuple, want, columns::NamedTuple)
+    bound = condition(RKPPLModel(prog, @__MODULE__)(); columns...)
     built = build_kernel(bound)
     lay = built.layout
     u = unconstrain(lay, q)
@@ -1031,9 +1032,9 @@ end
         return log(dose) .- ke .* x .+ log.(1 .- exp.(.-ke .* x))
     end
     shared(q) = logpdf(Normal(0, 1), q.a) + logpdf(LogNormal(-1.5, 0.5), q.s)
-    for (label, q, head, eta, mean, spellings, priors) in (
+    for (label, covariates, q, head, eta, mean, spellings, priors) in (
             # An affine value, scaled.
-            ("affine", (a = 0.4, b = -0.3, s = 0.6),
+            ("affine", (; x, dose), (a = 0.4, b = -0.3, s = 0.6),
                 quote
                     a ~ Normal(0, 1); b ~ Normal(0, 1); s ~ LogNormal(-1.5, 0.5)
                     eta = log(dose) .+ b .* x
@@ -1043,7 +1044,8 @@ end
                     named = :(begin m = a .* eta; y .~ Normal.(m, s) end)),
                 q -> shared(q) + logpdf(Normal(0, 1), q.b)),
             # The reported pharmacokinetic curve over subject effects.
-            ("curve over a declared array", (a = -0.4, t = 0.6, s = 0.5, z = [0.3, -0.8, 1.1]),
+            ("curve over a declared array", (; x, g, dose),
+                (a = -0.4, t = 0.6, s = 0.5, z = [0.3, -0.8, 1.1]),
                 quote
                     a ~ Normal(0, 1); t ~ LogNormal(-1, 0.5); s ~ LogNormal(-1.5, 0.5)
                     z[1:3] .~ Normal.(0, 1)
@@ -1067,9 +1069,10 @@ end
         reader = :(begin v .~ LogNormal.(eta, s) end)
         for (spelling, location) in pairs(spellings)
             @testset "$label, $spelling" begin
-                _cmp_ds_check(program(head, location), q, of_y)
-                _cmp_ds_check(program(head, reader, location), q, of_both)
-                _cmp_ds_check(program(head, location, reader), q, of_both)
+                both = (; covariates..., v, y)
+                _cmp_ds_check(program(head, location), q, of_y, (; covariates..., y))
+                _cmp_ds_check(program(head, reader, location), q, of_both, both)
+                _cmp_ds_check(program(head, location, reader), q, of_both, both)
             end
         end
     end

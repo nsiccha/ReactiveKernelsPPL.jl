@@ -309,7 +309,7 @@ function _smc_coordinate_records(layout::LayoutTable)
         path = _smc_output_path(layout, entry)
         sampling = _smc_sampling_id(entry.sampling)
         coupled = entry.kind !== :external_plate &&
-            (!(entry.transform in (:identity, :exp, :logistic, :interval, :floored, :upper, :bounded)) ||
+            (!(entry.transform in _CELL_TRANSFORMS) ||
              entry.sampling !== nothing || haskey(layout.cell_geometries, entry.name))
         event_shape = coupled ? (entry.size, Tuple(entry.dims)) : nothing
         if entry.kind === :array && _is_slice_transform(entry.transform)

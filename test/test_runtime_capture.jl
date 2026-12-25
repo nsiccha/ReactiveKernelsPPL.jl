@@ -1,5 +1,6 @@
 module RuntimeCaptureTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
+using ReactiveKernelsJAX
 using Distributions: Normal, LogNormal, logpdf
 using Random: Xoshiro
 

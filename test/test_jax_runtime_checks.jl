@@ -1,5 +1,6 @@
 module JAXRuntimeChecks
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # The arithmetic stays finite even on a failed check.

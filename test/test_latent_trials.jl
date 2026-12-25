@@ -5,6 +5,7 @@ module LatentTrialsTests
 # `@plate` spellings. The references are independent `Distributions` laws plus
 # the log-Jacobians of `lam = exp(u[1])` and `p = logistic(u[2])`.
 using Test, ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 
 exprnodes(x) = 1

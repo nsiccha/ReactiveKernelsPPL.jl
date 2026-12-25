@@ -1,4 +1,5 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJS
 
 const _OP_MODEL = @rkppl begin
     a ~ Normal(0, 1)

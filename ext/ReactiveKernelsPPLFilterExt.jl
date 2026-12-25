@@ -256,6 +256,23 @@ function _group_domain_value(c,ex,axis)
     return nothing
 end
 
+# The input or observation of which `ex` reads one entry by index (`x[1]`, or
+# `x[g][1]` in the plate over `g`), else `nothing`. The program binds the
+# port's name to the current step's value, so such a read is not the series'.
+function _stream_port(c, ex; group=nothing)
+    Meta.isexpr(ex, :ref) || return nothing
+    port = ex.args[1]
+    group !== nothing && Meta.isexpr(port, :ref, 2) && port.args[2] == group &&
+        (port = port.args[1])
+    return port isa Symbol && port in (c.inputs..., c.observations...) ? port : nothing
+end
+# Outside a scan a step's value may be a whole event or one value per group,
+# with entries of its own. A number has none: `x[1]` would be the current value.
+_event_entries(value) = value
+_event_entries(::Number) = _fail("a model reads one entry of a stream whose step " *
+    "holds a single number; a step does not keep earlier values. Carry the entry in a " *
+    "scan state, or pass it as an input")
+
 # Single-time-slice projection. Every carried read is either current or a
 # statically bounded lag. Whole-trajectory work is not silently truncated.
 function _value(c, ex; time=nothing, seed=false, group=nothing, scalarize=false)
@@ -359,6 +376,14 @@ function _value(c, ex; time=nothing, seed=false, group=nothing, scalarize=false)
     if group !== nothing && Meta.isexpr(ex, :ref, 2) &&
             ex.args[1] in c.inputs && ex.args[2] == group
         return ex.args[1]
+    end
+    port = _stream_port(c, ex; group)
+    if port !== nothing
+        time === nothing || port in c.events || _fail("$ex reads another time of " *
+            "the stream $port, and a step holds only its current value; carry that value " *
+            "in a scan state, or pass it as an input")
+        return Expr(:ref, _call(_global(:_event_entries), port),
+            (_value(c, i; time, seed, group, scalarize) for i in ex.args[2:end])...)
     end
     ex.head === :quote && return ex
     if ex.head === :kw && length(ex.args) == 2
@@ -472,7 +497,9 @@ function _scan!(c, ex, group)
             lhs.args[2] == index || continue
             key, _, lane = c.states[lhs.args[1]]
             dest = _ref(_field(:_filter_next, key), depth, lane)
-            site = _site(c, lhs.args[1], rhs, sampled; group, time=scan.loopvar, seed=true)
+            # A seed's own time is its literal index: `x[1]` in the first seed
+            # is the current input.
+            site = _site(c, lhs.args[1], rhs, sampled; group, time=index, seed=true)
             push!(body, site, Expr(:(=), dest, lhs.args[1]))
         end
         push!(branches, :(_filter_time == $index && begin $(body...); nothing end))

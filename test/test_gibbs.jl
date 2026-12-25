@@ -117,6 +117,9 @@ end
     a2 = initialize_gibbs(Xoshiro(9), problem, u; discrete, warmup=50)
     @test gibbs_draws(a1, 10) == gibbs_draws(a2, 10)
     @test a1.warmup == a2.warmup
+    # A tree of depth one is one leapfrog step, in warm-up as afterwards.
+    shallow = initialize_gibbs(Xoshiro(9), problem, u; discrete, warmup=50, max_tree_depth=1)
+    @test shallow.warmup.evaluations <= 50 < a1.warmup.evaluations
 end
 
 @testset "exact finite Gibbs transition preserves the joint law" begin
@@ -216,6 +219,25 @@ end
     end
     @test maximum(sizes) < 2minimum(sizes)
     println("GIBBS_SUPPORT_SOURCE_NODES ", sizes)
+end
+
+# One statement that binds two names.
+gibbs_pair(s) = (2s, exp(s))
+
+@testset "an integer block computes names bound by one statement" begin
+    model = @rkppl begin
+        k ~ Categorical(w)
+        s ~ Normal(0, 1)
+        (m, sd) = gibbs_pair(s)
+        (shift, unused) = gibbs_pair(s + k)
+        y .~ Normal.(m .+ shift, sd)
+    end
+    w, y, s = [0.2, 0.3, 0.5], [2.3, 3.1], 0.2
+    plan = model(; w) | (; y)
+    problem = prepare_gibbs(build_kernel(plan), plan, [s]; discrete = (; k = 1), backend = BACKEND)
+    conditional = only(problem.integers).kernel([s], (; k = 1))
+    weights = [w[k] * prod(pdf.(Normal(2s + 2(s + k), exp(s)), y)) for k in 1:3]
+    @test PPL._gibbs_weights(conditional.logweights) ≈ weights ./ sum(weights)
 end
 
 @testset "integer-dependent transforms retain their Jacobian" begin

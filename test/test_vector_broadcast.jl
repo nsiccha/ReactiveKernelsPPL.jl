@@ -1,5 +1,6 @@
 module VectorBroadcastChecks
 using Test, ReactiveKernels, ReactiveKernelsPPL, LinearAlgebra
+using ReactiveKernelsJAX
 import Distributions as D
 
 function vector_broadcast_value(ast, inputs, observations)

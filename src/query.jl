@@ -137,8 +137,8 @@ function _boundary_names(base)
     names
 end
 
-# Shared port classification for exporters (`_cpp_boundary` in `cpp.jl` and
-# `_jax_data_definitions` in `jax.jl`): classifies each port in `names` once
+# Shared port classification for exporters (`_cpp_boundary` in `entries.jl` and
+# `_jax_data_definitions` in `ext/jax_models.jl`): classifies each port in `names` once
 # into parameters (`:unconstrained`, `:_ppl_discrete`), frozen values (both
 # graph-held and column-bound, which stay inputs by their own names),
 # caller-aliased inputs (`_rkppl_value_s => :s`, `_rkppl_conditioned_y => :y`),

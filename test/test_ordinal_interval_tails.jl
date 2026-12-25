@@ -1,4 +1,5 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
+using ReactiveKernelsJAX
 import SpecialFunctions
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 @isdefined(jax_raw_data) || include("jax_ppl_data.jl")

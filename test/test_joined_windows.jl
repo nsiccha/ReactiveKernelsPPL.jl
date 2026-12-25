@@ -120,6 +120,22 @@ const STOCK = quote
     y .~ Normal.(log.(states), tau)
 end
 
+# The same recurrence from a start below an upper bound, whose coordinate
+# falls as the start grows.
+const CAPPED_STOCK = quote
+    rate ~ Exponential(1)
+    tau ~ Exponential(1)
+    s_in ~ truncated(Normal(2, 1), -Inf, 20)
+    @scan begin
+        s[1] = s_in
+        for t in 2:T
+            s[t] = s[t - 1] * exp(-rate) + inflow[t - 1]
+        end
+    end
+    s_out = s[T]
+    y .~ Normal.(s[2:T], tau)
+end
+
 const INFLOW = round.(abs.(randn(Xoshiro(5), 8)); digits = 3)
 const YS = round.(randn(Xoshiro(6), 8) .* 0.3; digits = 3)
 stock_rows(rows) = (; y = YS[rows], inflow = INFLOW[rows], T = length(rows) + 1)
@@ -146,6 +162,25 @@ stock_rows(rows) = (; y = YS[rows], inflow = INFLOW[rows], T = length(rows) + 1)
         s_out = prepare_query(built, plans[1], (:s_out,))(window_points(joined, x)[1])
         @test window_points(joined, x)[2][findfirst(==(:s_in),
             coordinate_names(assign_layout(plans[2])))] ≈ log(s_out)
+    end
+end
+
+@testset "a boundary state below an upper bound is fed with its falling transform" begin
+    whole = bind(CAPPED_STOCK, stock_rows(1:8))
+    built = build_kernel(whole)
+    plans = [bind(CAPPED_STOCK, stock_rows(1:3)), bind(CAPPED_STOCK, stock_rows(4:8))]
+    us = [zeros(assign_layout(p).total) for p in plans]
+    joined = prepare_joined_windows(built, plans, us; boundary = :s_out => :s_in,
+        backend = BACKEND)
+    @test [coordinate_names(assign_layout(plans[1]))[c.position]
+        for c in joined_coordinates(joined)] == coordinate_names(built.layout)
+    for x in ([0.2, -0.3, 2.9], [-0.5, 0.1, 2.5])
+        sampler = prepare_sampler(built, whole, x; backend = BACKEND)
+        g_whole, g = zeros(3), zeros(3)
+        v_whole, _ = sampler_value_and_gradient!(sampler, g_whole, x)
+        value, _ = joined_value_and_gradient!(joined, g, x)
+        @test value ≈ v_whole
+        @test g ≈ g_whole
     end
 end
 

@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test, Libdl
+using ReactiveKernelsCpp
 using ReactiveKernels: cpp_source, cpp_header
 
 # A cut of a built program (snag `cut-without-unco-546cd716`, co-report

@@ -1,4 +1,5 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 using CategoricalArrays: categorical, compress, levels!, ordered!
 
 @testset "a density selection reads categorical data across pools" begin

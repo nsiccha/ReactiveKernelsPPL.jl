@@ -2,6 +2,7 @@
 module CenteringMetadataTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
+using ReactiveKernelsJAX
 
 const MODEL = @rkppl begin
     log_s ~ Normal(0, 1)

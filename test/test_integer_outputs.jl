@@ -1,5 +1,6 @@
 module IntegerOutputChecks
 using ReactiveKernels, ReactiveKernelsPPL, Distributions, Enzyme, Test
+using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 using Random: Xoshiro
 

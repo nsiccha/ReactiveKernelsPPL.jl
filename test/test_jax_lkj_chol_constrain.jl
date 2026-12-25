@@ -1,5 +1,6 @@
 module JAXCompactLKJTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using ReactiveKernelsJAX
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 @kernel function compact_factor(segment, channels)

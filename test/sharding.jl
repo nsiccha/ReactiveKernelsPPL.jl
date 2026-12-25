@@ -12,9 +12,13 @@
 # A failing top-level testset, or a file that throws, is recorded and the run
 # continues, so one failure does not hide the results of every later file.
 # `_throw_ppl_test_failures` then fails the run and lists every recorded failure.
+# A file that was not selected and cannot be loaded fails the run only together
+# with a selected one (`_ppl_run_failures`).
 
-using TOML
-isdefined(@__MODULE__, :PPLConstructionChecks) || include("constructor_checks.jl")
+# `_run_ppl_test_files` also uses `PPLConstructionChecks` (`constructor_checks.jl`),
+# which loads ReactiveKernels; the plan of a run needs no package.
+
+using TOML, Test
 
 function _ppl_test_shard(spec::AbstractString)
     isempty(spec) && return nothing
@@ -81,15 +85,18 @@ _macro_name(_) = Symbol()
 _is_test_macrocall(ex) =
     Meta.isexpr(ex, :macrocall) && startswith(String(_macro_name(ex.args[1])), "@test")
 
-# Applies `f` to every top-level `@test…` call, inside module bodies and
-# nested includes too (which `include` through `mapexpr`), and keeps every
-# other top-level expression.
+# Applies `f` to every top-level `@test…` call, inside module bodies, the
+# branches of a top-level `if` and nested includes too (which `include` through
+# `mapexpr`), and keeps every other top-level expression, an `if`'s condition
+# among them.
 function _map_tests(mapexpr, f, ex)
     _is_test_macrocall(ex) && return f(ex)
     if Meta.isexpr(ex, :module)
         return Expr(:module, ex.args[1], ex.args[2], _map_tests(mapexpr, f, ex.args[3]))
     elseif Meta.isexpr(ex, (:block, :toplevel, :||, :&&))
         return Expr(ex.head, (_map_tests(mapexpr, f, a) for a in ex.args)...)
+    elseif Meta.isexpr(ex, (:if, :elseif))
+        return Expr(ex.head, ex.args[1], (_map_tests(mapexpr, f, a) for a in ex.args[2:end])...)
     elseif Meta.isexpr(ex, :call) && ex.args[1] === :include && length(ex.args) == 2
         return Expr(:call, :include, mapexpr, ex.args[2])
     end
@@ -99,11 +106,21 @@ end
 # `include` map: drops top-level `@test…` calls.
 _without_tests(ex) = _map_tests(_without_tests, _ -> nothing, ex)
 
+# A top-level `@testset … for` loop ends at its first failing iteration: that
+# iteration's test set has no parent to record its failures, so it throws.
+# Inside one enclosing test set every iteration runs.
+function _enclosed_loop(label, test)
+    _macro_name(test.args[1]) === Symbol("@testset") && Meta.isexpr(test.args[end], :for) ||
+        return test
+    return Expr(:macrocall, GlobalRef(Test, Symbol("@testset")), test.args[2],
+        :(verbose = true), label, Expr(:block, test))
+end
+
 # `include` map: runs each top-level `@test…` call, recording a thrown failure
 # as `label => exception` in `failures` instead of stopping the include.
 function _continuing_tests(failures, label)
     record(test) = :(try
-        $test
+        $(_enclosed_loop(label, test))
     catch err
         $push!($failures, $Pair($label, err))
         nothing
@@ -112,19 +129,51 @@ function _continuing_tests(failures, label)
     return mapexpr
 end
 
+# The failures of a run: those of its selected files, and with them those of
+# the files evaluated only for their definitions (`setup`), which may be why a
+# selected file failed. Alone, the latter are printed: every selected test ran.
+function _ppl_run_failures(failures, setup)
+    isempty(setup) && return failures
+    isempty(failures) || return append!(failures, setup)
+    println("RKPPL: every selected file passed; $(length(setup)) other file(s) did not load:")
+    for (label, err) in setup
+        println("RKPPL   ", label, ": ", sprint(showerror, err))
+    end
+    return failures
+end
+
+# One line of a run's progress, for a program that reads the log: what became of
+# a selected file, with its seconds. Several processes may share the log, so the
+# line is written in one piece.
+function _print_file_status(status, file, seconds = nothing)
+    took = seconds === nothing ? "" : string(" ", round(seconds; digits = 1), " s")
+    print(stdout, string("TEST_FILE ", status, " test/", file, took, "\n"))
+    flush(stdout)
+end
+
+# The selected files in the order they run, with the seconds each has taken.
+function _print_queued_files(all_files, env; minutes = _ppl_file_minutes())
+    files, selected = _ppl_test_plan(all_files, env; minutes)
+    for file in files[selected]
+        _print_file_status("queued", file, haskey(minutes, file) ? 60 * minutes[file] : nothing)
+    end
+end
+
 # Returns the recorded `label => exception` failures.
-function _run_ppl_test_files(all_files, env)
+function _run_ppl_test_files(all_files, env; dir = @__DIR__)
     files, selected = _ppl_test_plan(all_files, env)
     length(selected) < length(files) &&
         println("RKPPL: running $(length(selected)) of $(length(files)) test files")
-    failures = Pair{String,Any}[]
+    failures, setup = Pair{String,Any}[], Pair{String,Any}[]
     for i in 1:(isempty(selected) ? 0 : last(selected))
-        path = joinpath(@__DIR__, files[i])
+        path = joinpath(dir, files[i])
         label = "test file $i/$(length(files)): $(files[i])"
         before = PPLConstructionChecks.count_generated()
+        started, recorded = time(), length(failures)
         try
             if i in selected
                 println("RKPPL ", label)
+                _print_file_status("start", files[i])
                 started = time()
                 include(_continuing_tests(failures, label), path)
                 println("RKPPL ", label, " took ", round(time() - started; digits = 1), " s")
@@ -134,14 +183,16 @@ function _run_ppl_test_files(all_files, env)
         catch err
             # The rest of this file did not run; later files may miss its definitions.
             println("RKPPL $label stopped: ", sprint(showerror, err))
-            push!(failures, label => err)
+            push!(i in selected ? failures : setup, label => err)
         finally
             # Include setup-only files too. A fixture can build a model at
             # top level. Keep this failure even when the file also threw.
             PPLConstructionChecks.check_file!(failures, label, before)
         end
+        i in selected && _print_file_status(length(failures) == recorded ? "passed" : "failed",
+            files[i], time() - started)
     end
-    return failures
+    return _ppl_run_failures(failures, setup)
 end
 
 function _throw_ppl_test_failures(failures)

@@ -1537,6 +1537,22 @@ function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned)
     return plan, values, world
 end
 
+# A value given with `|` for a name the program never mentions would be data
+# that nothing reads: the response it was meant for stays unobserved. A plan
+# refuses it (`_condition`). `ast` is the program with its submodels written
+# out, whose bodies may read the caller's data; their own names are renamed
+# there. Scoped paths (`z.y`) are checked where their statement is resolved
+# (`_prepare_model_source`).
+function _check_conditioned_names(m::RKPPLModel, ast)
+    for name in keys(m.conditioned)
+        _untyped(occursin)('.', String(name)) || _mentions_symbol(m.ast, name) ||
+            any(edit -> _mentions_symbol(edit, name), m.rewrites) ||
+            _mentions_symbol(ast, name) ||
+            _sfail("condition `$name` matches no sampling statement")
+    end
+    return nothing
+end
+
 function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
         frozen::Union{FrozenValues,Nothing} = nothing,
         cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
@@ -1551,6 +1567,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     used = Set{Symbol}()
     ast, draw_source, scopes, ctx, data, observing = _prepare_model_source(
         m, values, observing, scoped_values, documentation, used, cache)
+    _check_conditioned_names(m, ast)
     captures = draw_source.bindings
     ast = _named_scan_bounds(ast, union(data, observing))
     expanded = RKPPLModel(ast, m.mod)
@@ -3137,7 +3154,6 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         # (`_whole_value_terms`), and those with terms a composed predictor
         # cannot represent (`_lower_composed_predictor`). Replan both as values.
         whole_values = Set{Symbol}(),
-        negated = Dict{Symbol,Symbol}(),
         leaf_exprs = Dict{Any,Symbol}(),
         # Definitions a reader folded into itself (`_inlined_computed_defs`).
         inlined = Set{Symbol}(),
@@ -3257,16 +3273,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # Affine uses reference ordinary declarations without taking their priors.
     owned_coefs = Dict(k => v for (k, v) in coefuse if k ∉ ordinary_parameters)
     _check_coefficient_uses(coefuse, ctx)
-    # Hyperparameter names the broadcast peelers admit at the surface:
-    # sampled scalar names (derived responses excluded — they are
-    # vectors) and scalar definitions. Anything else (data,
-    # coefficients, vectors, unknown names) fails here with the legacy
-    # spelling error — the contract refines roles (location vs scale
-    # support) for the admitted names.
-    hyper_names = union(prior_names,
-        Set{Symbol}(nm for (nm, _) in det if detshape[nm::Symbol] === :scalar))
-    priors, levelmaps = _lower_coefficient_priors(sample, coefuse, predictors,
-        ctx.matrices, hyper_names, ctx)
+    levelmaps = _coefficient_levelmaps(sample, coefuse, predictors)
     params, paramsyms, dirichlets, arrays =
         _lower_parameters([s for s in sample if s.lhs ∉ declared_names],
             owned_coefs, ctx)
@@ -3325,11 +3332,6 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # Declaration order is independent of which values the optimizer used.
     declaration_order = Dict(s.lhs => i for (i, s) in enumerate(sample))
     sort!(arrays; by = p -> declaration_order[p.name])
-    # Coefficient-prior hyperparameters read their names too (an inlined
-    # scalar definition that is also a prior scale must still emit).
-    for pr in priors, v in (pr.location, pr.scale)
-        v isa Symbol && push!(paramsyms, v)
-    end
     plate_parameters = PlateParameter[
         _lower_plate_parameter(nm, rhs, rng, coefuse, ctx.matrices, ctx)
         for (nm, rhs, rng, _) in plate_specs]
@@ -3532,7 +3534,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     end
     append!(assigns, ctx.synth_assigns)
     _order_gathered_assignments!(assigns, derived, gathered_owners)
-    _check_coefficient_readers(coefuse, ctx, predictors, priors, params,
+    _check_coefficient_readers(coefuse, ctx, predictors, params,
         plate_parameters, assigns, derived, responses)
     _check_plate_bares(plate_ctx, data, Set{Symbol}(p.name for p in predictors),
         Set{Symbol}(d.name for d in derived), _factor_coefs(coefuse, predictors),
@@ -3558,7 +3560,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         _with(r; range=Expr(:ref, r.response,
             Expr(:call, :(:), first(r.range), last(r.range)))) : r for r in responses]
     named_values = _absorbed_named_values(det, canonmap, skip, predictors)
-    plan = StructuralPlan(responses, predictors, priors, params, assigns,
+    # Coefficients are declared parameters: a lowered plan has no population priors.
+    plan = StructuralPlan(responses, predictors, PopulationPrior[], params, assigns,
         Dict{Symbol,AbstractVector}(), 0; derived = derived,
         levelmaps = levelmaps, plate_parameters = plate_parameters, scans = scans,
         vector_parameters = dirichlets,
@@ -7197,7 +7200,7 @@ end
 
 # Whether a matrix term carries the broadcast coefficient prior `rhs`: a
 # coefficient family over literals, scalar names, or literal vectors of
-# those (the `_matrix_prior_arg` grammar). A non-family head
+# those. A non-family head
 # (`truncated.(...)`, `Exponential.(...)`) or an array-valued argument
 # (`lambda .* tau`, `sd` over an array) is an array prior. A RHS that is
 # not a dotted call stays with the term, whose error names the fix.
@@ -17112,7 +17115,7 @@ end
 
 # Other readers do not alter ordinary parameter semantics. Reject readers
 # of legacy construct-owned coefficient packs that cannot represent them.
-function _check_coefficient_readers(coefuse, ctx, predictors, priors,
+function _check_coefficient_readers(coefuse, ctx, predictors,
         params, plate_parameters, assigns, derived, responses)
     isempty(coefuse) && return nothing
     function read!(who, s)
@@ -17125,11 +17128,6 @@ function _check_coefficient_readers(coefuse, ctx, predictors, priors,
         for v in t.options.scalars
             read!("composed predictor $(p.name)", v)
         end
-    end
-    for pr in priors
-        who = "the prior of ($(pr.predictor), $(pr.addressee))"
-        read!(who, pr.location)
-        read!(who, pr.scale)
     end
     for p in params, v in values(p.args)
         read!("parameter $(p.name)", v)
@@ -18697,216 +18695,63 @@ function _undeclared_vector(name::Symbol, X::Symbol, where::Symbol)
            "fix the name")
 end
 
-# Coefficient priors: recovered by name from `coef ~ Fam(...)` statements
-# (one family per addressee — see `_COEF_FAMILIES`); an undeclared scalar
-# coefficient fails (`_undeclared_coefficient`). Factor coefficients instead
-# take broadcast priors (`c[levels(g)] .~ Fam.(...)`), which also size the
-# block — required, never defaulted — and each one emits its LevelMap.
-# Plan order follows predictors, addressees in term order.
-function _lower_coefficient_priors(sample, coefuse, predictors,
-        matrices::Dict{Symbol,DesignMatrix}, hyper_names::Set{Symbol}, ctx)
+# The level maps of the predictors' factor terms, in plan order. A declared
+# coefficient is an ordinary parameter with its own prior, which its term reads
+# by name (`_ordinary_sampling`, `_parameter_term`). A coefficient a term does
+# not read that way is undeclared, or declared with a law that gives no number
+# or vector the term could read; both are refused.
+function _coefficient_levelmaps(sample, coefuse, predictors)
     stated = Dict{Symbol,Any}()
     for s in sample
         haskey(coefuse, s.lhs) && (stated[s.lhs] = s)
     end
     # Multiple reads were validated by `_check_coefficient_uses`.
-    priors = PopulationPrior[]
     levelmaps = LevelMap[]
-    for pred in predictors
-        for t in pred.terms
-            if _parameter_term(t)
-                if t.kind === FactorTerm
-                    name = t.options.parameter::Symbol
-                    s = stated[name]
-                    s.levels === nothing && _sfail("parameter $name is " *
-                        "read as a factor but needs a sized levels declaration")
-                    gcol, subset = s.levels
-                    col = only(t.columns)
-                    gcol === col || _sfail("parameter $name: levels " *
-                        "column $gcol differs from use column $col")
-                    any(m -> m.predictor === pred.name && m.column === col,
-                        levelmaps) || push!(levelmaps,
-                        LevelMap(pred.name, col, [], :levels, subset))
-                end
-                continue
-            end
+    for pred in predictors, t in pred.terms
+        if !_parameter_term(t)
             # Offsets and latent/scan terms have their own priors;
             # composed terms read their affine sub-predictors' coefficients.
-            (t.kind === OffsetTerm || t.kind === LatentTerm ||
-                t.kind === ScanSummandTerm ||
-                t.kind === ComposedTerm) && continue
-            if t.kind === MatrixTerm
-                append!(priors, _lower_matrix_priors(pred, t, coefuse,
-                    stated, matrices, hyper_names, ctx))
-                continue
-            end
-            addr = t.kind === InterceptTerm ? :Intercept : only(t.columns)
-            use = _find_use(coefuse, pred.name, addr)
-            use === nothing && _sfail("internal: no coefficient use for " *
-                                      "($(pred.name), $addr)")
-            name = use[1]
-            sign = use[3]
-            if t.kind === FactorTerm
-                push!(priors, _lower_factor_prior(pred, t, name, sign,
-                    stated, levelmaps, hyper_names, ctx))
-                continue
-            end
-            haskey(stated, name) || _undeclared_coefficient(name, pred.name)
-            s = stated[name]
-            s.levels !== nothing && _sfail("coefficient $name takes a " *
-                                           "scalar prior, not a levels prior — it is used " *
-                                           "as $(t.kind), not a factor")
-            fam, loc, scale, nu =
-                _coefficient_prior(name, s.rhs, pred.name, addr)
-            loc, scale = _signed_prior(fam, loc, scale, sign, ctx)
-            push!(priors, PopulationPrior(pred.name, addr, fam, loc, scale,
-                nu))
-        end
-    end
-    return priors, levelmaps
-end
-
-# A matrix coefficient vector: K per-element PopulationPriors over the
-# use-matrix columns (`:Intercept` at intercept positions). An unstated
-# vector fails (`_undeclared_vector` — strict declarations). Stated vectors take
-# `b[axes(S, 2)] .~ Fam.(args...)` — one shared family with scalar
-# (shared) or length-K literal-vector (per-element) args — real
-# broadcast semantics.
-function _lower_matrix_priors(pred, t, coefuse, stated, matrices,
-        hyper_names::Set{Symbol}, ctx)
-    X = t.options.matrix
-    m = _symbol_get(matrices, X, nothing)
-    m === nothing && _sfail("internal: matrix term over unknown matrix $X")
-    use = _find_use(coefuse, pred.name, X)
-    use === nothing && _sfail("internal: no coefficient use for " *
-                              "($(pred.name), $X)")
-    name, _, sign = use
-    elems = _matrix_element_addressees(m)
-    K = length(elems)
-    haskey(stated, name) || _undeclared_vector(name, X, pred.name)
-    s = stated[name]
-    # Reachable only with a matrix marker sized for this use:
-    # classification accepts a use only for declared vectors (width
-    # checked against the use matrix) or free names (unstated, which
-    # fail above).
-    s.matrix === nothing && _sfail("internal: matrix prior for $name " *
-                                   "lost its sizing matrix")
-    fam, locs, scales, nus =
-        _coefficient_matrix_prior(name, s.rhs, pred.name, K, hyper_names)
-    out = PopulationPrior[]
-    for (e, l, sc, n) in zip(elems, locs, scales, nus)
-        l, sc = _signed_prior(fam, l, sc, sign, ctx)
-        push!(out, PopulationPrior(pred.name, e, fam, l, sc, n))
-    end
-    return out
-end
-
-# Dotted matrix priors peel to one shared family plus K (location,
-# scale, nu) triples: each arg is a Real (shared over elements), a
-# shared-hyperparameter name, or a literal K-vector (per-element) —
-# Julia broadcast semantics over `Fam.(args...)`, arg positions from
-# `_COEF_SHAPES`.
-function _coefficient_matrix_prior(name, rhs, pname, K,
-        hyper_names::Set{Symbol})
-    head, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = true)
-    fam === :flat && return :flat, fill(0.0, K), fill(1.0, K), fill(NaN, K)
-    _, lipos, spos, npos = _COEF_SHAPES[fam]
-    vecs = [_matrix_prior_arg(name, a, pname, K, "arg$i", hyper_names)
-        for (i, a) in enumerate(args)]
-    npos == 0 || all(v -> v isa Real, vecs[npos]) || _sfail(
-        "coefficient $name of predictor $pname: the `$head` nu " *
-        "hyperparameter must be a literal")
-    nus = npos == 0 ? fill(NaN, K) : _untyped(broadcast)(Float64, vecs[npos])
-    return fam, vecs[lipos], vecs[spos], nus
-end
-
-# One matrix-prior argument → K per-element values: a literal or a name
-# (a sampled scalar or scalar assignment — hoisted expressions included)
-# shared over the elements, or a K-vector `[...]` of literals and names
-# (per-element). Vector-valued arguments (`lambda .* tau`) need vector
-# parameter values, which this path does not read.
-function _matrix_prior_arg(name, a, pname, K, role, hyper_names::Set{Symbol})
-    function elt(x)
-        x isa Real && return Float64(x)
-        x === :Inf && return Inf
-        x isa Symbol && x in hyper_names && return x
-        return _sfail("coefficient $name prior $role must be a literal, a " *
-            "scalar parameter or assignment name, or a $K-vector of those, " *
-            "got $(repr(a))")
-    end
-    if a isa Expr && a.head === :vect
-        length(a.args) == K || _sfail(
-            "coefficient $name prior $role has $(length(a.args)) " *
-            "elements for $K columns — one per column")
-        return Any[elt(x) for x in a.args]
-    end
-    return _untyped(fill)(elt(a), K)
-end
-
-function _lower_factor_prior(pred, t, name, sign, stated, levelmaps,
-        hyper_names::Set{Symbol}, ctx)
-    col = only(t.columns)
-    haskey(stated, name) || _sfail("factor coefficient $name over $col " *
-                                   "needs an explicit broadcast prior " *
-                                   "(`$name[levels($col)] .~ Normal.(0, 1)`) " *
-                                   "— the prior sizes the coefficient vector")
-    s = stated[name]
-    s.levels === nothing && _sfail("coefficient $name is vector-valued " *
-                                   "(factor over $col) — scalar priors " *
-                                   "cannot size it; write " *
-                                   "`$name[levels($col)] .~ Normal.(0, 1)`")
-    gcol, subset = s.levels
-    gcol === col || _sfail("coefficient $name: levels column $gcol " *
-                           "differs from use column $col")
-    fam, loc, scale, nu =
-        _coefficient_broadcast_prior(name, s.rhs, pred.name, col, hyper_names)
-    push!(levelmaps, LevelMap(pred.name, col, [], :levels, subset))
-    loc, scale = _signed_prior(fam, loc, scale, sign, ctx)
-    return PopulationPrior(pred.name, col, fam, loc, scale, nu)
-end
-
-# Dotted coefficient priors peel to one shared (family, location, scale,
-# nu): broadcast args are literals or shared-hyperparameter names
-# (per-level priors are not in slice 1), positions from `_COEF_SHAPES`.
-function _coefficient_broadcast_prior(name, rhs, pname, col,
-        hyper_names::Set{Symbol})
-    head, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = true)
-    fam === :flat && return :flat, 0.0, 1.0, NaN
-    _, lipos, spos, npos = _COEF_SHAPES[fam]
-    # Location/scale take literals or shared-hyperparameter names (the
-    # centered shape: `c[levels(g)] .~ Normal.(mu_alpha, sigma_alpha)`);
-    # nu stays a literal, and per-level vectors stay out of slice 1.
-    # Uniform bounds stay literals (no hyperparameter bounds in
-    # slice 1). The surface admits known names (sampled + scalar
-    # definitions); role resolution (scalar location, positive-support
-    # scale) is the contract's `_validate_priors`, which sees the
-    # whole plan.
-    if fam === :uniform
-        all(a -> a isa Real, args) ||
-            _sfail("coefficient $name of predictor $pname: `Uniform` " *
-                   "bounds must be finite literals " *
-                   "(`Uniform.(lo, hi)` with lo < hi), got " *
-                   "($(join(map(repr, args), ", ")))")
-    end
-    for (i, a) in enumerate(args)
-        a isa Real && continue
-        if a isa Symbol
-            npos != 0 && i == npos &&
-                _sfail("coefficient $name of predictor $pname: the " *
-                       "`$head` nu hyperparameter must be a literal, " *
-                       "got $(repr(a))")
-            a in hyper_names || _sfail("coefficient $name prior " *
-                "parameter must be a literal or shared-hyperparameter " *
-                "name (per-level priors are not in slice 1), got " *
-                "$(repr(a))")
+            t.kind in (OffsetTerm, LatentTerm, ScanSummandTerm, ComposedTerm) ||
+                _refuse_coefficient(pred.name, t, coefuse, stated)
             continue
         end
-        _sfail("coefficient $name prior parameter must be a literal " *
-               "or shared-hyperparameter name (per-level priors are " *
-               "not in slice 1), got $(repr(a))")
+        t.kind === FactorTerm || continue
+        name = t.options.parameter::Symbol
+        s = stated[name]
+        s.levels === nothing && _sfail("parameter $name is " *
+            "read as a factor but needs a sized levels declaration")
+        gcol, subset = s.levels
+        col = only(t.columns)
+        gcol === col || _sfail("parameter $name: levels " *
+            "column $gcol differs from use column $col")
+        any(m -> m.predictor === pred.name && m.column === col, levelmaps) ||
+            push!(levelmaps, LevelMap(pred.name, col, [], :levels, subset))
     end
-    vals = Any[a isa Real ? Float64(a) : a for a in args]
-    return fam, vals[lipos], vals[spos], npos == 0 ? NaN : vals[npos]
+    return levelmaps
+end
+
+function _refuse_coefficient(pname, t, coefuse, stated)
+    addr = t.kind === InterceptTerm ? :Intercept :
+        t.kind === MatrixTerm ? t.options.matrix : only(t.columns)
+    use = _find_use(coefuse, pname, addr)
+    use === nothing && _sfail("internal: no coefficient use for ($pname, $addr)")
+    name = first(use)
+    declared = haskey(stated, name)
+    if t.kind === FactorTerm
+        declared || _sfail("factor coefficient $name over $addr " *
+            "needs an explicit broadcast prior " *
+            "(`$name[levels($addr)] .~ Normal.(0, 1)`) " *
+            "— the prior sizes the coefficient vector")
+        _sfail("coefficient $name is vector-valued (factor over $addr) — scalar " *
+            "priors cannot size it; write `$name[levels($addr)] .~ Normal.(0, 1)`")
+    elseif t.kind === MatrixTerm
+        declared || _undeclared_vector(name, addr, pname)
+        _sfail("coefficient vector $name of design matrix $addr needs a sized " *
+            "prior (`$name[axes($addr, 2)] .~ Normal.(0, 1)`), got $(repr(stated[name].rhs))")
+    end
+    declared || _undeclared_coefficient(name, pname)
+    _sfail("coefficient $name of predictor $pname needs a scalar prior (one of " *
+        "$_COEF_FAMILY_MSG), got $(repr(stated[name].rhs))")
 end
 
 function _find_use(coefuse, pname, addr)
@@ -18929,102 +18774,12 @@ const _COEF_FAMILIES = Dict{Symbol,Symbol}(
 const _COEF_FAMILY_MSG = join(sort!(collect(keys(_COEF_FAMILIES))), ", ")
 
 # Coefficient-prior arg shapes → (arity, location index, scale index, nu
-# index or 0). One row per family, shared by the scalar, broadcast, and
-# matrix peelers — a future family adds a row, never a branch.
+# index or 0), one row per family (`_parameter_prior_statements!`).
 const _COEF_SHAPES = Dict{Symbol,NTuple{4,Int}}(
     :normal => (2, 1, 2, 0), :cauchy => (2, 1, 2, 0),
     :laplace => (2, 1, 2, 0), :logistic => (2, 1, 2, 0),
     :student_t => (3, 2, 3, 1), :uniform => (2, 1, 2, 0),
 )
-
-# The head, family and arguments of a coefficient prior, `Normal(0, 1)` or,
-# `dotted`, `Normal.(0, 1)`, with the number of arguments its family takes.
-function _coefficient_prior_call(name, rhs, pname; dotted::Bool)
-    where_ = "coefficient $name of predictor $pname"
-    head = rhs isa Expr && rhs.head === (dotted ? :. : :call) && !isempty(rhs.args) ?
-        rhs.args[1] : nothing
-    head isa Symbol && _symbol_haskey(_COEF_FAMILIES, head) &&
-        (!dotted || length(rhs.args) == 2 && Meta.isexpr(rhs.args[2], :tuple)) ||
-        _sfail("$where_ needs a $(dotted ? "broadcast" : "scalar") prior (one of " *
-            "$_COEF_FAMILY_MSG$(dotted ? ", dotted" : "")), got $(repr(rhs))")
-    # Typed: looking up a key of unknown type compares it with a Symbol
-    # untyped, which a package's `==` with a Symbol invalidates.
-    fam = _COEF_FAMILIES[head::Symbol]
-    args = dotted ? rhs.args[2].args : _plain_args(rhs, "coefficient prior")
-    want = fam === :flat ? 0 : first(_COEF_SHAPES[fam])
-    length(args) == want || _sfail(fam === :flat ?
-        "$where_: `$head$(dotted ? "." : "")()` takes no arguments" :
-        "$where_ needs `$head` with $want arguments")
-    return head, fam, args
-end
-
-# Scalar coefficient prior → (family, location, scale, nu): location and
-# scale are literals or names (parameters, assignments, hoisted argument
-# expressions — the contract resolves their roles); `nu` and `Uniform`
-# bounds are literals (`_coef_prior_expressible` routes anything else to
-# an ordinary parameter). `nu` is `NaN` unless StudentT; `:flat` carries
-# conventional `(0.0, 1.0, NaN)`, ignored downstream.
-function _coefficient_prior(name, rhs, pname, addr)
-    _, fam, args = _coefficient_prior_call(name, rhs, pname; dotted = false)
-    fam === :flat && return :flat, 0.0, 1.0, NaN
-    _, lipos, spos, npos = _COEF_SHAPES[fam]
-    vals = Any[_coefficient_arg(name, a, pname) for a in args]
-    return fam, vals[lipos], vals[spos], npos == 0 ? NaN : vals[npos]
-end
-
-function _coefficient_arg(name, a, pname)
-    a isa Real && return Float64(a)
-    a === :Inf && return Inf
-    _is_signed_inf(a) && return a.args[1] === :- ? -Inf : Inf
-    a isa Symbol && return a
-    _sfail("coefficient $name of predictor $pname: prior argument " *
-           "$(repr(a)) must be a literal or a name")
-end
-
-# The signed coefficient's prior (a use `.- b .* x` stores `-b`):
-# symmetric families negate the location — a literal directly, a name
-# through one synthetic negating assignment — and `Uniform(lo, hi)`
-# becomes `Uniform(-hi, -lo)`.
-function _signed_prior(fam, loc, scale, sign::Int, ctx)
-    sign == 1 && return loc, scale
-    fam === :uniform && return -scale, -loc
-    fam === :flat && return loc, scale
-    loc isa Real && return -loc, scale
-    nm = get!(ctx.negated, loc::Symbol) do
-        n = Symbol(:_rkppl_neg_, loc)
-        k = 1
-        while n in ctx.taken
-            k += 1
-            n = Symbol(:_rkppl_neg_, loc, :_, k)
-        end
-        push!(ctx.taken, n)
-        push!(ctx.synth_assigns, AssignmentSpec(n, Expr(:call, :-, loc), n))
-        n
-    end
-    return nm, scale
-end
-
-# A scalar coefficient prior the affine block can carry: a coefficient
-# family over positional literal/name arguments (expression arguments are
-# names by now — `_hoist_prior_args!`), literal `Uniform` bounds and
-# literal StudentT `nu`. Anything else (half or truncated distributions,
-# parameter bounds) is an ordinary parameter
-# prior. Arity mistakes stay with the coefficient path's message.
-function _coef_prior_expressible(rhs)
-    args = rhs.args[2:end]
-    any(a -> a isa Expr && (a.head === :parameters || a.head === :kw),
-        args) && return false
-    fam = _COEF_FAMILIES[rhs.args[1]]
-    fam === :flat && return true
-    want, _, _, npos = _COEF_SHAPES[fam]
-    length(args) == want || return true
-    lit(a) = a isa Real || a === :Inf || _is_signed_inf(a)
-    all(a -> lit(a) || a isa Symbol, args) || return false
-    # Uniform bounds stay literal (`Inf` included, so the contract's
-    # finite-bounds check reports it on the coefficient path).
-    fam === :uniform && return all(lit, args)
-    return npos == 0 || lit(args[npos])
-end
 
 _is_signed_inf(a) = a isa Expr && a.head === :call && length(a.args) == 2 &&
     a.args[2] === :Inf && (a.args[1] === :- || a.args[1] === :+)
