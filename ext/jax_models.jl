@@ -217,13 +217,16 @@ function _jax_module_of(built, plan; values, doc, float_type, plate_layout = not
         # The definitions' callees resolve as `bind_data` resolves them
         # (`_eval_callee`): in the generated scope, whatever the caller imported.
         # The density functions answer -inf where a numerical method fails,
-        # as the native sampler targets answer -Inf; `constrain` raises.
+        # as the native sampler targets answer -Inf; `constrain` raises. A
+        # `:debug_check` module looks for no failure unless its caller asks, so
+        # none of its functions can answer for one.
         jax_source(spec; have, functions, types, constants, module_docstring = module_doc, data,
                    definitions, definitions_module = PPLGeneratedModels,
                    keep = readout === nothing ? Tuple(sizes) : (sizes..., readout.tables...),
                    function_docs, float_type, plate_layout, runtime_checks,
                    source_regions = _jax_submodel_regions(built, plan),
-                   rejecting = entries === nothing && !partition_only ?
+                   rejecting = entries === nothing && !partition_only &&
+                               runtime_checks !== :debug_check ?
                        (:log_density, :log_prior, :log_likelihood, :log_jacobian) : ())
     end
     src = _jax_with_layout(src, built.layout, aliases)
