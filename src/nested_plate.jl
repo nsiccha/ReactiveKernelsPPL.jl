@@ -18,7 +18,13 @@ end
 # Preserve the inner iterator when a plate cell builds an indexed column.
 # Each such column holds the results of a native RK plate for that outer
 # index. A dotted observation consumes the resulting columns at both levels.
-function _expand_nested_plates(ast, data)
+# A definition that an inner cell reads through its inverse link is split
+# first (`_split_linked_definitions`), and the program is expanded again.
+function _expand_nested_plates(ast, data, mod::Module; array_entries = Set{Symbol}())
+    definitions = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
+    model = (; definitions, linked_defs = Set{Symbol}(),
+        arrays = _array_entry_values!(copy(array_entries), definitions))
     nested = Set{Symbol}()
     observation_names = Dict{Symbol,Symbol}()
     taken = nothing
@@ -49,11 +55,16 @@ function _expand_nested_plates(ast, data)
             if inner === nothing
                 push!(cells, cell)
             else
-                _expand_nested_cells!(cells, nested, observation_names, inner, outer, data, taken)
+                _expand_nested_cells!(cells, nested, observation_names, inner, outer, data, taken,
+                    mod, model)
             end
         end
         push!(statements, Expr(:macrocall, st.args[1:2]...,
             Expr(:for, loop.args[1], Expr(:block, cells...))))
+    end
+    if !isempty(model.linked_defs)
+        split = _split_linked_definitions(ast, model.linked_defs, mod, data)
+        split == ast || return _expand_nested_plates(split, data, mod; array_entries)
     end
     return Expr(:block, statements...), nested, observation_names
 end
@@ -159,9 +170,12 @@ _entry_bounds(ex, group) =
     ex isa Expr && !Meta.isexpr(ex, :ref) ?
         Expr(ex.head, (_entry_bounds(a, group) for a in ex.args)...) : ex
 
-function _expand_nested_cells!(cells, nested, observation_names, loop, outer, data, taken)
+function _expand_nested_cells!(cells, nested, observation_names, loop, outer, data, taken,
+        mod::Module, model)
     index, domain = loop.args[1].args
     locals = Pair{Symbol,Any}[]
+    outer_locals = Set{Symbol}(c.args[1] for c in cells
+        if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol)
     outputs = Set{Symbol}()
     function column(rhs)
         needed = _needed_cell_locals(locals, rhs)
@@ -215,16 +229,35 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
                 push!(cells, Expr(:(=), ref, column(value)))
                 return ref
             end
+            # A location read through an inverse link by a name or an index
+            # (`p[g[i][j]]`, `p[i]`) is the link over the column of its
+            # argument, as the link written in the law is.
+            function location(value, head, position, _)
+                if position isa Int && position == _symbol_get(_LINK_SLOTS, head, 0)
+                    linked = _cell_preserve_link(value, _link_names(head),
+                        _is_broadcast_sample(st), locals,
+                        union(outer_locals, first.(locals)), index, Set{Symbol}(), mod, arg;
+                        force_dotted = true, column = true, model)
+                    linked === nothing || return linked
+                end
+                return arg(value)
+            end
             lifted = if _external_rhs(law) && (_is_dotted_call(law) || Meta.isexpr(law, :call))
                 args = _is_dotted_call(law) ? law.args[2].args : law.args[2:end]
                 Expr(:., first(law.args), Expr(:tuple, map(arg, args)...))
             else
-                _map_rhs_values(arg, law)
+                _map_rhs_arguments(location, law)
             end
             if _is_broadcast_sample(st)
                 push!(nested, response)
             elseif Meta.isexpr(lifted, :call)
-                lifted = Expr(:., lifted.args[1], Expr(:tuple, lifted.args[2:end]...))
+                # One law per inner index: the constructor is broadcast over
+                # the columns, and so is a link written in it
+                # (`Bernoulli(logistic(eta[g[i][j]]))`).
+                lifted = Expr(:., lifted.args[1], Expr(:tuple,
+                    (Meta.isexpr(a, :call, 2) && _symbol_haskey(_BERNOULLI_LINKS, a.args[1]) ?
+                        Expr(:., a.args[1], Expr(:tuple, a.args[2])) : a
+                    for a in lifted.args[2:end])...))
             end
             push!(cells, Expr(:call, :.~, group, lifted))
         else

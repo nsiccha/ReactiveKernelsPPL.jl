@@ -2808,7 +2808,8 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
     ast = _normalize_scalar_sampling(ast, data, mod;
         observing = get(kwargs, :observing, Set{Symbol}()), unbound_scalars = true)
     ast = _fold_literal_positions(ast)
-    ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data)
+    ast, nested_broadcasts, observation_names = _expand_nested_plates(ast, data, mod;
+        array_entries = get(kwargs, :array_entries, Set{Symbol}()))
     # A `@scan` carried array that is observed data observes its entries
     # (`observed_scan.jl`); the rewrite is an ordinary program. A cell's
     # array observed per margin is a nested dotted observation.
@@ -2839,9 +2840,19 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     # vector path, which a package adding `lastindex` invalidates).
     data::Set{Symbol} = input_data
     plate_data_locals = _PlateDataLocals()
+    linked_defs = Set{Symbol}()
     sample, factors, det, plate_ctx, plate_specs, scans, joints, cell_broadcasts,
         cell_priors, cell_latents, cell_geometries =
-        _partition_statements(ast, data; array_entries, mod, plate_data_locals, observation_names)
+        _partition_statements(ast, data; array_entries, linked_defs, mod, plate_data_locals,
+            observation_names)
+    # A cell reads a definition through its inverse link: the definition is
+    # split before the plates are expanded.
+    if !isempty(linked_defs)
+        split = _split_linked_definitions(ast, linked_defs, mod, data)
+        split == ast || return _plan_rkppl(split, nested_broadcasts, input_data, mod;
+            observation_names, gathered_owners, submodel_scopes, conditioned, value_defs,
+            shared_defs, array_entries, observing, value_slots)
+    end
     sample, factors = _vector_density_factors(sample, factors, det, data,
         plate_specs, scans, intersect(observing, data))
     # A vector factor conditioned by name enters `likelihood`, as a
@@ -3369,12 +3380,12 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         end
     end
     # A definition a law consumed through its inverse link is split into its
-    # argument and the link over it; lowering starts again on that program.
+    # argument and the link over it, and the program is planned again.
     if !isempty(ctx.linked_defs)
         split = _split_linked_definitions(ast, ctx.linked_defs, mod, data)
-        split == ast || return _lower_rkppl_once(split, input_data, mod;
-            submodel_scopes, conditioned, value_defs, shared_defs, array_entries,
-            observing, value_slots)
+        split == ast || return _plan_rkppl(split, nested_broadcasts, input_data, mod;
+            observation_names, gathered_owners, submodel_scopes, conditioned, value_defs,
+            shared_defs, array_entries, observing, value_slots)
     end
     # Kernel LP definitions absorb exactly like response locations.
     skip = _absorbed_skip(det, canonmap, responses, paramsyms, ctx.absorbed,
@@ -6516,7 +6527,8 @@ end
 
 function _partition_statements(ast::Expr, data::Set{Symbol};
         plate_data_locals = _PlateDataLocals(), observation_names = Dict{Symbol,Symbol}(),
-        array_entries::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
+        array_entries::Set{Symbol} = Set{Symbol}(), linked_defs::Set{Symbol} = Set{Symbol}(),
+        mod::Module = Main)
     sample = SampleStmt[]
     factors = SampleStmt[]
     det = Pair{Symbol,Any}[]
@@ -6539,7 +6551,7 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
     cell_geometries = Dict{Symbol,CellGeometry}()
     args, plate_ctx, plate_params = _expand_plates(ast.args, data;
         broadcasts = cell_broadcasts, array_entries, cell_priors, cell_latents,
-        cell_geometries, mod, plate_data_locals, observation_names)
+        cell_geometries, linked_defs, mod, plate_data_locals, observation_names)
     joint_declarations = _joint_factor_declarations(args, data)
     # Defined names, collected before lowering so the checks below admit
     # forward references. The scan never throws — the main loop below owns
@@ -7927,7 +7939,7 @@ function _expand_plates(args, data::Set{Symbol};
         cell_priors::Vector{Symbol} = Symbol[],
         cell_latents::Dict{Symbol,Tuple{Symbol,Symbol}} = Dict{Symbol,Tuple{Symbol,Symbol}}(),
         cell_geometries::Dict{Symbol,CellGeometry} = Dict{Symbol,CellGeometry}(),
-        mod::Module = Main)
+        linked_defs::Set{Symbol} = Set{Symbol}(), mod::Module = Main)
     args = _split_plate_list(args, data, union(data, _expr_names(Expr(:block, args...))))
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
@@ -8016,7 +8028,7 @@ function _expand_plates(args, data::Set{Symbol};
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
                 names = value_names, scalars = scalar_names,
                 range = isempty(outputs) ? nothing : range, extents, ranges, prior_defs,
-                data_locals, observation_names)
+                data_locals, observation_names, definitions, linked_defs)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
@@ -8512,7 +8524,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
         extents::_RangeOutputs = _RangeOutputs(),
         ranges::_RangeOutputs = _RangeOutputs(),
-        prior_defs::Set{Symbol} = Set{Symbol}())
+        prior_defs::Set{Symbol} = Set{Symbol}(), definitions = Dict{Symbol,Any}(),
+        linked_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
         _sfail("`@plate` takes `@plate for i in R ... end` exactly")
@@ -8573,13 +8586,15 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         !isempty(_data_only_cell_observations(cells, ivar, data)))
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
+            definitions, linked_defs)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs, data_locals)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names)
+            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
+            definitions, linked_defs)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -8851,19 +8866,39 @@ function _cell_alias_link(ex, locals, mod::Module)
     return _inverse_link_call(definition, mod), definition, aliased
 end
 
+# A cell reads a model value defined outside its plate by index (`p[i]`,
+# `q[rows[i]]`). Where that value's entries come from an inverse link, the
+# read is the link over the same read of its argument, as if the cell had
+# written it. `model` holds the program's definitions, the values with one
+# array per index, and the definitions to split before the cell can lower so.
+function _cell_entry_link(ex, link_names, broadcast::Bool, lnames::Set{Symbol}, mod::Module, model)
+    Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
+        !(ex.args[1] in lnames) || return nothing
+    entries = _entry_link(ex.args[1], model.definitions, mod)
+    entries !== nothing && haskey(link_names, entries.head) || return nothing
+    _split_entry_link!(model.linked_defs, entries) && return nothing
+    # `exp` of an entry that is a matrix is the matrix exponential.
+    broadcast && entries.head === :exp && entries.arg in model.arrays && return nothing
+    return (; entries.head, arg = Expr(:ref, entries.arg, ex.args[2:end]...), dotted = true)
+end
+
 # Preserve a recognized inverse link in a plate cell's distribution slot so
 # response lowering binds the law's link-space port (e.g. `logit_mu`, `log_rate`,
 # `log_scale`) instead of materializing the link in an opaque plate column.
+# `column` says that `arg` makes a column of the operand whatever it reads.
 function _cell_preserve_link(ex, link_names, broadcast::Bool, locals, lnames::Set{Symbol},
-        ivar::Symbol, scalars::Set{Symbol}, mod::Module, arg; force_dotted::Bool = false)
+        ivar::Symbol, scalars::Set{Symbol}, mod::Module, arg; force_dotted::Bool = false,
+        column::Bool = false, model = nothing)
     checked = _checked_distribution_argument(ex)
     raw = checked === nothing ? ex : checked
     link, definition, aliased = _cell_alias_link(raw, locals, mod)
+    link === nothing && model !== nothing &&
+        (link = _cell_entry_link(definition, link_names, broadcast, lnames, mod, model))
     link !== nothing && haskey(link_names, link.head) &&
         (!aliased || allunique(first.(locals))) || return nothing
     known_scalar = _cell_known_scalar(link.arg, scalars, lnames)
     if !broadcast
-        (_expr_has_sym(link.arg, ivar) ||
+        (column || _expr_has_sym(link.arg, ivar) ||
          !isdisjoint(_value_symbols(link.arg), lnames) ||
          checked !== nothing) || return nothing
         operand = checked === nothing || known_scalar ? link.arg :
@@ -8952,8 +8987,10 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         prior_defs::Set{Symbol} = Set{Symbol}(),
-        scalars::Set{Symbol} = Set{Symbol}())
+        scalars::Set{Symbol} = Set{Symbol}(), definitions = Dict{Symbol,Any}(),
+        linked_defs::Set{Symbol} = Set{Symbol}())
     indices = _plate_index_values(rkind)
+    model = (; definitions, arrays, linked_defs)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
     ctx = Tuple{Symbol,Int,Set{Symbol}}[]
@@ -9103,7 +9140,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         lnames = Set(first.(locals))
         external = _external_rhs(c.args[3])
         broadcast = _is_broadcast_sample(c)
-        function arg(ex; object=false, link_names=nothing, mixture_component=false)
+        function arg(ex; object=false, link_names=nothing, mixture_component=false,
+                location=false)
             # Preserve sharing within a dotted cell while lowering the
             # indexed vector through the ordinary selected-plate path.
             if _is_ref_call(ex) && _expr_has_sym(ex, ivar)
@@ -9120,7 +9158,7 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
             # precisely this row and keeps its missing-data guard.
             if link_names !== nothing && !external && !latent
                 preserved = _cell_preserve_link(ex, link_names, broadcast, locals,
-                    lnames, ivar, scalars, mod, arg)
+                    lnames, ivar, scalars, mod, arg; model = location ? model : nothing)
                 preserved === nothing || return preserved
             end
             if ex isa Expr && (ex.head === :call || _is_dotted_call(ex)) &&
@@ -9158,7 +9196,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                         component = (ex.args[1] === :MixtureModel && pos == 1) ||
                             (mixture_component && ex.args[1] === :vcat)
                         push!(arguments, arg(v; object=component, mixture_component=component,
-                            link_names = _cell_link_names(ex.args[1], pos, mod)))
+                            link_names = _cell_link_names(ex.args[1], pos, mod),
+                            location = pos == _symbol_get(_LINK_SLOTS, ex.args[1], 0)))
                     end
                 end
                 return ex.head === :call ? Expr(:call, ex.args[1], arguments...) :
@@ -15686,6 +15725,7 @@ function _inverse_link_head(ref::_SourceRef)
     fn === exp && return :exp
     fn === LogExpFunctions.logistic && return :logistic
     fn === LogExpFunctions.cexpexp && return :cexpexp
+    fn === PPLGeneratedModels._ppl_normcdf && return :normcdf
     Base.root_module_exists(_STATSFUNS_ID) &&
         fn === getglobal(Base.root_module(_STATSFUNS_ID), :normcdf) && return :normcdf
     return nothing
@@ -15709,6 +15749,40 @@ function _inverse_link_call(ex, mod)
     return (; head, arg = only(args), dotted)
 end
 
+# The elementwise inverse link that the entries of the model value `name` come
+# from: its own definition (`p = logistic.(eta)`), or that of the value it
+# gathers from, at any depth (`q = p[rows]`, `r = q[again]`), also through
+# aliases. `owner` names the definition that holds the link and `gathers` those
+# between it and `name`, the one nearest to the link first.
+function _entry_link(name::Symbol, definitions, mod::Module)
+    gathers, seen = Symbol[], Set{Symbol}()
+    while !(name in seen)
+        push!(seen, name)
+        definition = get(definitions, name, nothing)
+        if definition isa Symbol
+            name = definition
+        elseif Meta.isexpr(definition, :ref) && length(definition.args) >= 2 &&
+                definition.args[1] isa Symbol
+            pushfirst!(gathers, name)
+            name = definition.args[1]
+        else
+            link = _inverse_link_call(definition, mod)
+            link !== nothing && link.dotted || return nothing
+            return (; link.head, link.arg, owner = name, gathers)
+        end
+    end
+    return nothing
+end
+
+# Ask for the definitions of `entries` to be split (`_split_linked_definitions`),
+# so that the value they lead to is an inverse link over a named argument.
+# Returns whether any still has to be.
+function _split_entry_link!(linked_defs::Set{Symbol}, entries)
+    entries.arg isa Symbol || push!(linked_defs, entries.owner)
+    union!(linked_defs, entries.gathers)
+    return !(entries.arg isa Symbol && isempty(entries.gathers))
+end
+
 # Only peel the outer call: its argument is still the original value, and
 # other readers keep the definition itself.
 function _definition_link(value, family, ctx)
@@ -15717,7 +15791,13 @@ function _definition_link(value, family, ctx)
     name isa Symbol || return value
     target = _alias_target(name, ctx)
     link = _inverse_link_call(get(ctx.detmap, target, nothing), ctx.mod)
-    link === nothing && return value
+    if link === nothing
+        # A name for a gather of the link (`q = p[rows]`).
+        entries = _entry_link(target, ctx.detmap, ctx.mod)
+        entries !== nothing && haskey(_link_names(family), entries.head) &&
+            _split_entry_link!(ctx.linked_defs, entries)
+        return value
+    end
     haskey(_link_names(family), link.head) || return value
     if indexed
         # A gather commutes with an elementwise link, never a whole-array
@@ -16234,17 +16314,21 @@ end
 # Distribution arguments are values. Named affine predictors retain their
 # design representation; other expressions share the ordinary assignment
 # graph, including scalar calls and per-observation broadcasts.
-# Link maps are ordinary functions in a value argument. The generator's
-# value-math rewrite resolves logistic to its stable mathematical binding.
+# Link maps are ordinary functions in a value argument.
 const _AUXILIARY_LINKS = Dict(:exp => LogLink, :logistic => LogitLink,
     :normcdf => ProbitLink, :cexpexp => CloglogLink)
+
+# The function an inverse link's name calls in a value. Generated code runs in
+# a module of its own, where `logistic` is a distribution and `normcdf` and
+# `cexpexp` are not defined.
+_link_function(head) = head === :logistic ? GlobalRef(PPLGeneratedModels, :_ppl_logistic) :
+    head === :normcdf ? GlobalRef(PPLGeneratedModels, :_ppl_normcdf) :
+    head === :cexpexp ? GlobalRef(LogExpFunctions, :cexpexp) : head
 
 function _argument_value_calls(ex, resolve = identity)
     ex isa Expr || return resolve(ex)
     args = Any[_argument_value_calls(a, resolve) for a in ex.args]
-    if ex.head in (:call, :.) && !isempty(args) && args[1] === :logistic
-        args[1] = GlobalRef(PPLGeneratedModels, :_ppl_logistic)
-    end
+    ex.head in (:call, :.) && !isempty(args) && (args[1] = _link_function(args[1]))
     return Expr(ex.head, args...)
 end
 
@@ -16407,21 +16491,37 @@ end
 # inverse link (`sd = exp.(log_sd)`). The argument is then one value that the
 # law's predictor and the definition both read, computed once whoever else
 # reads either, and the observation record reads the definition by its name.
+# A name for a gather of such a link (`q = p[rows]`) is split alike: the
+# argument is gathered (`logit_q = logit_p[rows]`), and `q = logistic.(logit_q)`.
 const _LINK_ARGUMENT_PREFIXES = Dict(:exp => :log, :logistic => :logit,
     :normcdf => :probit, :cexpexp => :cloglog)
 
 function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
         data::Set{Symbol})
     taken = union(data, _expr_names(ast))
+    definitions = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
+        if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
     out = Any[]
     for st in ast.args
-        call = Meta.isexpr(st, :(=), 2) && _symbol_in(st.args[1], names) ?
-            _inverse_link_call(st.args[2], mod) : nothing
+        if !(Meta.isexpr(st, :(=), 2) && _symbol_in(st.args[1], names))
+            push!(out, st)
+            continue
+        end
+        name, rhs = st.args
+        call = _inverse_link_call(rhs, mod)
+        if call === nothing && Meta.isexpr(rhs, :ref) && rhs.args[1] isa Symbol
+            # The gathered value is split first, in this pass or an earlier one.
+            entries = _entry_link(rhs.args[1], definitions, mod)
+            if entries !== nothing && entries.arg isa Symbol && isempty(entries.gathers)
+                rhs = Expr(:., definitions[entries.owner].args[1],
+                    Expr(:tuple, Expr(:ref, entries.arg, rhs.args[2:end]...)))
+                call = _inverse_link_call(rhs, mod)
+            end
+        end
         if call === nothing || call.arg isa Symbol
             push!(out, st)
             continue
         end
-        name = st.args[1]
         base = Symbol(_LINK_ARGUMENT_PREFIXES[call.head], :_, name)
         argument, k = base, 1
         while argument in taken
@@ -16429,11 +16529,10 @@ function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
             argument = Symbol(base, :_, k)
         end
         push!(taken, argument)
-        rhs = st.args[2]
-        push!(out, Expr(:(=), argument, call.arg),
-            Expr(:(=), name, _is_dotted_call(rhs) ?
-                Expr(:., rhs.args[1], Expr(:tuple, argument)) :
-                Expr(:call, rhs.args[1], argument)))
+        value = _is_dotted_call(rhs) ? Expr(:., rhs.args[1], Expr(:tuple, argument)) :
+            Expr(:call, rhs.args[1], argument)
+        definitions[argument], definitions[name] = call.arg, value
+        push!(out, Expr(:(=), argument, call.arg), Expr(:(=), name, value))
     end
     return Expr(:block, out...)
 end

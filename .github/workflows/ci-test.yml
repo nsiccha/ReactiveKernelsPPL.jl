@@ -32,6 +32,8 @@ jobs:
             files: test_cell_query.jl,test_flatppl.jl
           - group: exports
             files: test_backends.jl,test_cpp_source.jl,test_jax_partition.jl,test_jax_source.jl
+          - group: probit
+            files: test_bernoulli_links.jl,test_link_coordinates.jl,test_gathered_link_folding.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

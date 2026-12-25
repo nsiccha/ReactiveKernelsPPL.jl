@@ -93,4 +93,34 @@ end
     end
 end
 
+# The scale of `w` is a definition through its link, so it is split into the
+# link and its argument, and the program is planned again.
+@testset "Nested observation axes survive the split of a linked definition" begin
+    data = (; ids=[1, 2], x=[[Float64[], [1.1]], [[0.2, -1.1, 0.5]]], u=[0.3, 0.7])
+    y, w = [[Float64[], [0.7]], [[0.1, 0.2, 0.3]]], [0.4, -0.2]
+    model = quote
+        a ~ Normal(0, 1)
+        @plate for k in eachindex(ids)
+            reading[k] ~ meter(y[k], x[k])
+        end
+        sd = exp.(0.1 .* a .* u)
+        w .~ Normal.(0.0, sd)
+    end
+    full = merge(data, (; y, w))
+    plan = bind_data(lower_rkppl(model, full; mod=@__MODULE__, conditioned=(:y, :w)), full)
+    @test plan.nested_broadcasts == Set([:y])
+    built = build_kernel(plan)
+    names = coordinate_names(built.layout)
+    @test sort(names) == sort([:a, Symbol("reading.offset.1"), Symbol("reading.offset.2")])
+    values = Dict(:a => 0.6, Symbol("reading.offset.1") => -0.4, Symbol("reading.offset.2") => 0.5)
+    offsets = [values[Symbol("reading.offset.", k)] for k in data.ids]
+    normal(r, sd=1.0) = -(abs2(r / sd) + log(2π)) / 2 - log(sd)
+    expected = sum(normal, Base.values(values)) +
+        sum(normal(y[k][s][j] - offsets[k] - data.x[k][s][j])
+            for k in data.ids for s in eachindex(y[k]) for j in eachindex(y[k][s])) +
+        sum(normal(w[i], exp(0.1 * values[:a] * data.u[i])) for i in eachindex(w))
+    primal = prepare_query(built, plan, :sampler)
+    @test Base.invokelatest(primal, [values[n] for n in names]) ≈ expected
+end
+
 end
