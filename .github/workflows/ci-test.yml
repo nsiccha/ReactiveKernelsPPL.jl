@@ -57,7 +57,7 @@ jobs:
           python-version: '3.13'
       - name: Install JAX
         run: |
-          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" \
+          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" "equinox==0.13.8" \
             "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
           python -c "from jax.experimental import checkify; checkify.Error.has_error"
           python -c "import jax, scipy; print('jax', jax.__version__, 'scipy', scipy.__version__)"
