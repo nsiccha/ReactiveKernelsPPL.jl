@@ -18,9 +18,12 @@ are recorded in the git history only.
 
 ## 0.2.151
 
-- Needs ReactiveKernels 0.2.313 and ReactiveKernelsDistributionKernels 0.1.48.
-  **Breaking** in ReactiveKernels 0.2.305: `@kernel` refuses a statement that writes into an
-  array it did not make. Make the array and write into it in one statement.
+- Needs ReactiveKernels 0.2.322 and ReactiveKernelsDistributionKernels 0.1.49.
+  **Breaking** there: since 0.2.305 `@kernel` refuses a statement that writes into an array it
+  did not make. Make the array and write into it in one statement. Since 0.2.316 `jax_source`
+  refuses the reading of an array after a store that it cannot give to that name.
+- Generate JAX modules and portable C++ sources again: ReactiveKernels 0.2.315 to 0.2.321
+  repair wrong results of both. Its changelog lists the programs that were affected.
 - `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
   that reads data alone. Preparation computes it once for all cells, so it does more work.
 - `flatppl_model` writes a model with a `Gumbel` response. It was refused.
