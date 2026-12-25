@@ -1,6 +1,7 @@
 module JAXRuntimeChecks
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
+import Distributions as D
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 
 # The arithmetic stays finite even on a failed check.
@@ -13,6 +14,14 @@ const MODEL = @rkppl begin
     a ~ Normal(0, 1)
     mu = checked_location(a)
     y .~ Normal.(mu, 1)
+end
+
+# The shapes are values of the trial point, so a failed check of one rejects the
+# point: a numerical failure, which needs the JAX fork in every other mode.
+const SHAPES = @rkppl begin
+    a ~ Exponential(1)
+    b ~ Exponential(1)
+    k .~ D.BetaBinomial.(n, a, b)
 end
 
 @testset "JAX checks apply per chain and only to densities" begin
@@ -72,6 +81,65 @@ end
                         assert 'location must be below two' in str(exc), exc
                     else:
                         raise AssertionError('missing location failure')
+                """)
+            @test success(pipeline(`$RK_JAX_PYTHON $path`; stdout, stderr))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
+@testset "JAX checks only on request run on a released JAX" begin
+    n, k = fill(6, 4), [0, 1, 3, 2]
+    plan = SHAPES(; n) | (; k)
+    built = build_kernel(plan)
+    good = [0.3, -0.2]
+    native = prepare_query(built, plan, :sampler)(good)
+    default = jax_source(built, plan)
+    request = jax_source(built, plan; runtime_checks = :debug_check)
+    @test occursin("has_error", default.text)
+    @test !occursin("has_error", request.text)
+    @test occursin("checkify.debug_check(", request.text)
+
+    if rk_jax_available()
+        mktempdir() do dir
+            write(joinpath(dir, "default.py"), default)
+            write(joinpath(dir, "request.py"), request)
+            path = joinpath(dir, "check.py")
+            write(path, """
+                import importlib
+                import jax, numpy as np
+                from jax.experimental import checkify
+
+                import default
+                data = dict(n=np.array($(_rk_py(n))), k=np.array($(_rk_py(k))))
+                good, bad = np.array($(_rk_py(good))), np.array([-800.0, 0.0])
+                p = default.prepare_data(**data)
+                value, grad = jax.value_and_grad(default.log_density)(good, **p)
+                assert default.log_density(bad, **p) == -np.inf
+
+                # What a released JAX lacks: the default module refuses it.
+                del checkify.Error.has_error
+                try:
+                    importlib.reload(default)
+                except ImportError:
+                    pass
+                else:
+                    raise AssertionError('the default module needs no JAX fork')
+
+                import request
+                p = request.prepare_data(**data)
+                density = lambda u: request.log_density(u, **p)
+                v, g = jax.jit(jax.value_and_grad(density))(good)
+                np.testing.assert_allclose(v, $native, rtol=1e-12)
+                np.testing.assert_allclose(v, value, rtol=1e-12)
+                np.testing.assert_allclose(g, grad, rtol=1e-12)
+                # A failed check goes unnoticed, and is there on request.
+                jax.block_until_ready(jax.jit(density)(bad))
+                jax.effects_barrier()
+                checked = jax.jit(checkify.checkify(density))
+                assert checked(good)[0].get() is None
+                assert 'distribution parameter must be' in checked(bad)[0].get()
                 """)
             @test success(pipeline(`$RK_JAX_PYTHON $path`; stdout, stderr))
         end

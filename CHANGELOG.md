@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.152
+
+- `jax_source(built, plan; runtime_checks = :debug_check)` writes a module that runs on a
+  released JAX. The call stopped with an `ArgumentError` for every model. In the other modes a
+  model that can fail numerically needs our JAX fork, for example one with an ODE solve or with
+  `k .~ BetaBinomial.(n, a, b)` and sampled `a` and `b`. The cost of this mode: a failed check
+  goes unnoticed unless the caller runs the function through JAX's `checkify`. The value of a
+  density is then what the arithmetic gives: NaN, infinite or a finite wrong number.
+
 ## 0.2.151
 
 - A likelihood reads the predictor also where the model names or indexes the probability or
