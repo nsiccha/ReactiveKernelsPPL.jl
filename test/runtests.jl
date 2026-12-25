@@ -112,6 +112,7 @@ const _PPL_TEST_FILES = (
     "test_cpp_source.jl",
     "test_flatppl.jl",
     "test_cpp_level_axes.jl",
+    "test_cpp_plate_numbers.jl",
     "test_cpp_cell_latents.jl",
     "test_cut_given_values.jl",
     "test_cpp_capture.jl",
