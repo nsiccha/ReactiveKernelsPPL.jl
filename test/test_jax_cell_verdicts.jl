@@ -193,9 +193,10 @@ end
     end
 end
 
-@testset "floating arithmetic retains its runtime domain check" begin
+@testset "a root of floating arithmetic on data: right value, and an error below zero" begin
     # Separate multiply/subtract rounds to zero; fusion can make it negative.
-    # A host verdict cannot prove the device predicate from that host result.
+    # `prepare_data` computes the root and checks its operand (ReactiveKernels
+    # 0.2.317), so no device operation can disagree with the check.
     ast = quote
         a ~ Normal(0, 1)
         @plate for i in eachindex(x)
@@ -204,19 +205,21 @@ end
     end
     data = (; x = [1.0 + 2.0^-27], z = [1.0 - 2.0^-27], c = [1.0], y = [0.0])
     plan = bound(ast, data)
-    src = jax_source(build_kernel(plan), plan; plate_layout = :padded)
+    built = build_kernel(plan)
+    src = jax_source(built, plan; plate_layout = :padded)
     if rk_jax_available()
+        native = prepare_query(built, plan, :sampler)([0.1])
         script = CHECK_SETUP * raw"""
+def run(raw):
+    prepared = module.prepare_data(**raw)
+    return jax.block_until_ready(jax.jit(vg)(u, **prepared))
 raw = raw_data(ARGS[1:])
-prepared = module.prepare_data(**raw)
-assert callbacks(jax.make_jaxpr(vg)(u, **prepared)) > 0
-# Check execution on an unambiguously negative operand. The cancellation
-# case itself also exposes an independent JAX fusion/check inconsistency;
-# benchmark/jax_sqrt_fusion_check.py reproduces it without ReactiveKernels.
+value, grad = run(raw)
+assert abs(float(value) - float(sys.argv[5])) < 1e-12, (value, sys.argv[5])
+assert abs(float(np.asarray(grad)[0]) + 0.2) < 1e-12, grad
 raw["c"] = np.asarray([2.0])
-bad = module.prepare_data(**raw)
 try:
-    jax.block_until_ready(jax.jit(vg)(u, **bad))
+    run(raw)
 except Exception as err:
     assert message in str(err), str(err)
 else:
@@ -226,7 +229,7 @@ else:
             write(joinpath(dir, "module.py"), src.text)
             write(joinpath(dir, "args.py"), _rk_jax_args(Any[[0.1], jax_raw_data(plan, src)...], src))
             write(joinpath(dir, "check.py"), script)
-            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $(joinpath(dir, "module.py")) $(joinpath(dir, "args.py")) unused $("DomainError: sqrt of a negative real value")`;
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $(joinpath(dir, "module.py")) $(joinpath(dir, "args.py")) unused $("DomainError: sqrt of a negative real value") $native`;
                                    stderr = stderr))
         end
     else

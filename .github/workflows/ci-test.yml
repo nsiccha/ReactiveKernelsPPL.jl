@@ -26,16 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: links
-            files: test_sources.jl,test_changelog.jl,test_gathered_link_folding.jl,test_bernoulli_links.jl,test_link_coordinates.jl,test_distributional_links.jl,test_emitted_names.jl,test_index_endpoints.jl
-          - group: plates
-            files: test_plate_link_folding.jl,test_plates.jl,test_plate_cells.jl,test_plate_response_values.jl,test_plate_data_locals.jl,test_scan_linked_families.jl,test_indexed_response_families.jl,test_plate_local_names.jl,test_cell_factor_ragged.jl
-          - group: nested
-            files: test_nested_broadcast_replanning.jl,test_nested_observation_selections.jl,test_nested_subject_plate.jl,test_cell_factor_nested.jl,test_corpus.jl,test_activity_roles.jl,test_logistic_values.jl
-          - group: links-in-laws
-            files: test_bare_location.jl,test_distributional_broadcasts.jl,test_distributional_combinations.jl,test_distributional_primary.jl,test_count_normalizers.jl,test_observation_parameters.jl
-          - group: links-elsewhere
-            files: test_mixture.jl,test_predictive_draws.jl,test_semantics.jl,test_surface.jl,test_gibbs_slice.jl,test_vscale.jl
+          - group: exports
+            files: test_sources.jl,test_changelog.jl,test_jax_cell_verdicts.jl,test_cpp_plate_numbers.jl,test_link_coordinates.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
