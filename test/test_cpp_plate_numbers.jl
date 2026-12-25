@@ -57,18 +57,33 @@ const MODELS = (
 )
 const WANTS = (:sampler, :likelihood)
 
+# Status and value of the compiled `entry` at `u`. An entry also takes what
+# binding computed, such as the rows a plate reads, so its own list of inputs
+# gives the arguments: a vector is a pointer and a length.
+function call_entry(f, entry, u, data)
+    types, arguments = Any[], Any[]
+    for input in entry.inputs
+        x = convert(input.T, input.port === :unconstrained ? u : data[input.port])
+        x isa Vector ? push!(types, Ptr{eltype(x)}, Int64) : push!(types, input.T)
+        x isa Vector ? push!(arguments, x, length(x)) : push!(arguments, x)
+    end
+    value = Ref(NaN)
+    status = @eval ccall($f, Cint, ($(types...), Ref{Cdouble}), $(arguments...), $value)
+    status, value[]
+end
+
 @testset "C++ entries of a plate that reads a number" begin
     cases = map(MODELS) do (label, column, model)
         bindings = [model() | (; y = column[1:n]) for n in (3, 5)]
-        (; label, bindings, builts = map(build_kernel, bindings))
-    end
-    sources = String[]
-    for (; label, bindings, builts) in cases, want in WANTS
-        written = [cpp_source(k, b; want, name = Symbol(label, :_, want))
-                   for (k, b) in zip(builts, bindings)]
-        # One source serves every number of observations.
-        @test allequal(written)
-        push!(sources, first(written))
+        builts = map(build_kernel, bindings)
+        entries = map(WANTS) do want
+            written = [cpp_entry(k, b; want, name = Symbol(label, :_, want))
+                       for (k, b) in zip(builts, bindings)]
+            # One source serves every number of observations.
+            @test allequal(entry.source for entry in written)
+            first(written)
+        end
+        (; bindings, builts, entries)
     end
 
     compiler = Sys.which("c++")
@@ -77,19 +92,15 @@ const WANTS = (:sampler, :likelihood)
     else
         mktempdir() do dir
             file, library = joinpath(dir, "numbers.cpp"), joinpath(dir, "numbers." * Libdl.dlext)
-            write(file, join(sources, "\n"))
+            write(file, join((entry.source for case in cases for entry in case.entries), "\n"))
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
             Libdl.dlopen(library) do handle
-                for (; label, bindings, builts) in cases, want in WANTS,
-                        (k, b) in zip(builts, bindings)
-                    entry = Libdl.dlsym(handle, Symbol(label, :_, want))
-                    native = prepare_query(k, b, want)
-                    y = collect(b.columns[:y])
-                    for u in ([0.3 - 0.2i for i in 1:k.layout.total], zeros(k.layout.total))
-                        value = Ref(NaN)
-                        @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{eltype(y)}, Int64,
-                            Ref{Cdouble}), u, length(u), y, length(y), value) == 0
-                        @test value[] ≈ native(u) rtol = 1e-13
+                for (; bindings, builts, entries) in cases, (k, b) in zip(builts, bindings)
+                    data, n = entry_data(k, b), k.layout.total
+                    for (want, entry) in zip(WANTS, entries), u in ([0.3 - 0.2i for i in 1:n], zeros(n))
+                        status, value = call_entry(Libdl.dlsym(handle, entry.name), entry, u, data)
+                        @test status == 0
+                        @test value ≈ prepare_query(k, b, want)(u) rtol = 1e-13
                     end
                 end
             end
