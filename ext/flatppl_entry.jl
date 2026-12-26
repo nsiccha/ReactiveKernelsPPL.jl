@@ -474,6 +474,24 @@ function ReactiveKernelsFlatPPL.translate_call(ctx,
     return F.Operand("$id($ld, $eta, $normalizer, indicesof(zeros($K - 1)) .+ 1)", Float64)
 end
 
+# With a data shape the native caller guards this sum and adds its
+# normalizer separately. RK passes ones for all operands in the inactive
+# arm, including K. Iterate over the diagonal's fixed axis and select 2:K
+# by value, so K = 1 gives a finite zero with zero derivatives.
+ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(_ppl_lkj_logdiagonal_logprior)) = true
+function ReactiveKernelsFlatPPL.translate_call(ctx,
+        ::typeof(_ppl_lkj_logdiagonal_logprior), args)
+    F = ReactiveKernelsFlatPPL
+    ld, K, eta = args
+    ld isa F.Operand && ld.n !== nothing && _flatppl_real_vector(ld, ld.n) || return nothing
+    K isa F.Operand && K.element === Int && K.n === nothing &&
+        K.bounds !== nothing && last(K.bounds) <= ld.n || return nothing
+    eta isa F.Operand && eta.element in (Float64, Int) && eta.n === nothing || return nothing
+    id = _flatppl_definition!(ctx, :lkj_logprior, ("ld", "k", "eta", "i"),
+        "sum(ifelse.((1 .< i) .&& (i .<= k), ((k .- i) .+ (2.0 * eta - 2.0)) .* ld, 0.0))")
+    return F.Operand("$id($ld, $K, $eta, indicesof($ld))", Float64)
+end
+
 # An undotted constructor's argument, or the value an undotted univariate
 # factor scores, is a number (`_one_distribution_argument`): the term passes
 # unchanged, and an array is refused by the message lowering wrote.

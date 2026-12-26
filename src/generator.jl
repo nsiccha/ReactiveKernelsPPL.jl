@@ -5962,9 +5962,13 @@ function _ordinal_read_levels(plan::StructuralPlan, r::LikelihoodSpec)
     i = findfirst(p -> p.name === r.thresholds, plan.vector_parameters)
     i === nothing && return r.n_levels
     p = plan.vector_parameters[i]
-    extent = p.extent_expr
-    return extent !== nothing && p.size == r.n_levels - 1 &&
-        _read_tests(plan).reads_data(extent) ? :(length($(r.thresholds)) + 1) : r.n_levels
+    p.extent_expr !== nothing && p.size == r.n_levels - 1 || return r.n_levels
+    # Stage membership depends on the count, never the sampled cutpoints.
+    # Read the same extent as the packed layout so data preparation can
+    # build the observation and stage indices before evaluating the sampler.
+    tests = _read_tests(plan)
+    _ordinal_stage_lanes(plan, r) && return _read_add(_vector_length_read(tests, p), 1)
+    return tests.reads_data(p.extent_expr) ? :(length($(r.thresholds)) + 1) : r.n_levels
 end
 
 function _ordinal_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol, pw::Symbol)
