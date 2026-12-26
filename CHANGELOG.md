@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.157
+
+- **Fixed:** a model that supplies `helper!` through `bindings` now rejects
+  `map(helper!, eachcol(X))` before the function can change the caller's
+  matrix. To change only a copy, use `map(helper!, eachcol(copy(X)))`.
+
 ## 0.2.156
 
 - `flatppl_source` writes the packed density of a mixture whose weights are one
