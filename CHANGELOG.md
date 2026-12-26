@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.160
+
+- **Fixed:** `ReactiveKernels.flatppl_source` now writes the packed sampler
+  density for stopping-ratio ordinal observations with shared cutpoints
+  and for `LKJCholesky` factors whose shape is supplied as data.
+
 ## 0.2.159
 
 - **Fixed:** changing the number of ordinal cutpoints, the dimension of an

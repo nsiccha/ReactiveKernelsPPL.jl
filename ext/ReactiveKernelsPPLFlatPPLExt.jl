@@ -22,7 +22,7 @@ using ReactiveKernelsPPL:
     _one_distribution_argument,
     _population_endpoint_args, _ppl_categorical_logit_logdensity, _ppl_cell_blocks,
     _ppl_cell_latent_block, _ppl_cell_latent_shapes, _ppl_cell_latent_size,
-    _ppl_lkj_logdiagonal,
+    _ppl_lkj_logdiagonal, _ppl_lkj_logdiagonal_logprior,
     _ppl_lkj_logdiagonal_density, _ppl_lkj_logjac, _ppl_lkj_lower, _ppl_lkj_upper,
     _ppl_lkj_weights, _ppl_range_values, _ppl_rows, _prior_endpoint, _resolve_scan,
     _scan_innovation_name, _scan_latent_size, _scan_length, _vector_constrained_size, _with,
