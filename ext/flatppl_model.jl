@@ -41,14 +41,13 @@ _FlatPPLSite(name, kernel, args, response, window) =
 
 # An ordered categorical law the lowering states by its category masses
 # (`Ordinal`, `OrderedLogistic`): `structure` is `:cumulative` or `:stopping`,
-# `link` maps a scaled cutpoint distance to a probability, and the law has
-# `cutpoints + 1` categories. A literal `discrimination` scales each
+# `link` maps a scaled cutpoint distance to a probability. The cutpoint
+# vector determines the category count. A literal `discrimination` scales each
 # distance (1 when the response states none). FlatPPL states it exactly as a
 # categorical law whose probabilities are those masses.
 struct _FlatPPLOrdinal
     structure::Symbol
     link::LinkFunction
-    cutpoints::Int
     discrimination::Float64
 end
 
@@ -85,9 +84,7 @@ struct _FlatPPLZeroTrials
     port::Symbol
 end
 
-# A site with no FlatPPL set, stated by its packed block (step 3): an LKJ
-# Cholesky factor, `LKJCholesky(K, eta)`. FlatPPL has the law but no set of
-# Cholesky correlation factors and no free chart for it, so its field holds
+# A packed site (step 3): an LKJ Cholesky factor. Its field holds
 # the factor's packed coordinates in RKPPL's own chart, a value of
 # `cartpow(reals, P)` weighted by FlatPPL's density of the factor they give
 # plus that map's log-Jacobian. The factor itself, computed from them, is
@@ -188,6 +185,7 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         record[field] = value
     end
     definitions = String[]
+    helpers = (; name = "model", definitions, emitted = Dict{Symbol,String}())
     reads = Dict{Symbol,Set{Symbol}}(s.name => Set{Symbol}() for s in sites)
     laws = Dict{Symbol,String}()
     elementwise = Dict{Symbol,Bool}()
@@ -252,8 +250,8 @@ function _flatppl_model(built, plan::StructuralPlan, sites, undrawn, name::Symbo
         # A packed block (step 3) is weighted by its law's density at the value
         # its coordinates give, plus that map's log-Jacobian.
         if s.kernel isa _FlatPPLPackedLKJ
-            terms[s.name] = _flatppl_lkj_term!(definitions, layout, s, i, var[s.name],
-                data, bound!)
+            terms[s.name] = _flatppl_lkj_term!(helpers, layout, s, i, var[s.name],
+                data, bound!, sizes)
             elementwise[s.name] = false
             continue
         end
@@ -463,16 +461,12 @@ _flatppl_site_law(kernel, args, window, broadcast, ::Nothing = nothing) =
 # A law at a link coordinate: its kernel's table applies the inverse link once.
 _flatppl_site_law(kernel, args, ::Nothing, broadcast, ports::Tuple) =
     flatppl_law(kernel, args; broadcast, ports)
-# An ordered categorical law over rows: one categorical law per row, its
-# location and cutpoints passed to the row's function (a function FlatPPL
-# reifies captures no draw).
+# Pass the whole cut vector to each row. A reified function cannot close
+# over a draw, so broadcast it as one value alongside the row locations.
 function _flatppl_site_law(k::_FlatPPLOrdinal, args, ::Nothing, broadcast, ::Nothing)
     eta, cut = args
-    cuts = ["$cut[$j]" for j in 1:k.cutpoints]
-    broadcast || return _flatppl_ordinal_law(k, "($eta)", cuts)
-    params = ["c$j" for j in 1:k.cutpoints]
-    return "broadcast((e, $(join(params, ", "))) -> $(_flatppl_ordinal_law(k, "e", params)), " *
-        "$eta, $(join(cuts, ", ")))"
+    broadcast || return _flatppl_ordinal_law(k, "($eta)", cut)
+    return "broadcast((e, c) -> $(_flatppl_ordinal_law(k, "e", "c")), $eta, [$cut])"
 end
 
 # The categorical law of the category masses at location `e` and cutpoints
@@ -490,16 +484,22 @@ function _flatppl_ordinal_law(k::_FlatPPLOrdinal, e, c)
     logF, logCC, interior = _flatppl_ordinal_logmasses(k.link)
     d = k.discrimination
     scaled(x) = d == 1 ? "($x)" : "($(_flatppl_number(d)) * ($x))"
-    z = [scaled("$(c[j]) - $e") for j in eachindex(c)]
+    z = scaled("t - v")
     logmasses = if k.structure === :cumulative
-        [logF(z[1]); [interior(z[j - 1], z[j], scaled("$(c[j - 1]) - $(c[j])")) for j in 2:length(c)];
-            logCC(z[end])]
+        # The first interval starts at -inf, including in the one-cut case.
+        # Subtract adjacent cuts before scaling to retain small gaps.
+        mass = interior(scaled("prev - v"), z, scaled("prev - t"))
+        prev = "cat([-inf], $c)[indicesof($c)]"
+        tail = logCC(scaled("$c[lengthof($c)] - $e"))
+        "cat(broadcast((prev, t, v) -> $mass, $prev, $c, $e), [$tail])"
     else
-        survived(j) = join((logCC(z[i]) for i in 1:j - 1), " + ")
-        [[j == 1 ? logF(z[1]) : "$(survived(j)) + $(logF(z[j]))" for j in eachindex(z)];
-            survived(length(z) + 1)]
+        # The first stage has no predecessors and the last category never
+        # stops. Align the two vectors with log(1) at those ends.
+        stop = "broadcast((t, v) -> $(logF(z)), $c, $e)"
+        pass = "broadcast((t, v) -> $(logCC(z)), $c, $e)"
+        "cat($stop, [0.0]) .+ cat([0.0], cumsum($pass))"
     end
-    return "Categorical(softmax([$(join(logmasses, ", "))]))"
+    return "Categorical(softmax($logmasses))"
 end
 
 # A link's log distribution function, its log complement and the log mass
@@ -737,14 +737,19 @@ end
 # the value. With `sizes`, the site's lengths are named too, after `owner`.
 function _flatppl_site_domain(layout, name, window = nothing, sizes = nothing, owner = name)
     e = _flatppl_layout_entry(layout, name)
-    # A recurrence whose blocks have their own transforms (a positive seed)
-    # is a vector whose elements are in their blocks' sets, in packed order:
-    # a positional product of scalar sets (FlatPPL spec §03). The product of
-    # the blocks' vector sets, which the spec also allows, has no membership
-    # test in the pinned compiler.
-    e.kind === :scan && !isempty(e.scan_blocks) && return "cartprod(" * join(
-        (_flatppl_element_set(name, b, b.lo, b.hi) for b in e.scan_blocks
-            for _ in 1:b.size), ", ") * ")"
+    # Positional products concatenate the blocks into one vector in packed
+    # order (FlatPPL spec §03). Keep even a singleton block a vector so the
+    # product has the same form as the number of steps changes.
+    if e.kind === :scan && !isempty(e.scan_blocks)
+        blocks = map(enumerate(e.scan_blocks)) do (i, b)
+            id = "$owner.block$i"
+            bound(x, j) = b.bound_reads[j] === nothing || !(x isa Real) ? x :
+                _flatppl_size!(sizes, "$id.bound$j", Float64(x))
+            base = _flatppl_element_set(name, b, bound(b.lo, 1), bound(b.hi, 2))
+            _flatppl_cartpow(sizes, id, base, [b.size])
+        end
+        return length(blocks) == 1 ? only(blocks) : "cartprod($(join(blocks, ", ")))"
+    end
     # An LKJ factor's site is its packed block (`_FlatPPLPackedLKJ`).
     e.kind === :cholesky_corr && e.transform in (:lkj, :lkj_upper) &&
         return _flatppl_cartpow(sizes, owner, "reals", [e.size])
@@ -761,36 +766,51 @@ function _flatppl_site_domain(layout, name, window = nothing, sizes = nothing, o
     return _flatppl_cartpow(sizes, owner, base, dims)
 end
 
-# An LKJ Cholesky factor of size `k` in FlatPPL, from its packed coordinates
-# `u` as RKPPL's chart maps them (`_ppl_lkj_lower`, `_ppl_lkj_upper`,
-# `_ppl_lkj_logdiagonal`, `_ppl_lkj_logjac`): entry `i` of column block `j`
-# reads coordinate `(j - 1)(j - 2)/2 + i`, its value `tanh(u) exp(logw)` with
-# `logw` minus the `logcosh` of the block's earlier coordinates, and the
-# block's diagonal entry `exp(ld(j))`, `ld(j)` minus the sum of all of them.
-# `logcosh` is stated stably, `|x| + softplus(-2|x|) - log(2)`.
+# The packed coordinates of block j are (j-1)(j-2)/2 + i for 1 <= i < j.
+# Carry the next position and the running negative sum of logcosh. The
+# off-diagonal uses the sum *before* this coordinate, the log diagonal the
+# sum after the last one. Both programs use this same chart.
 _flatppl_logcosh(x) = "(abs($x) + softplus(-2.0 * abs($x)) - $(log(2.0)))"
-_flatppl_lkj_base(j) = (j - 1) * (j - 2) ÷ 2
-_flatppl_lkj_logdiagonal(k, u) = j -> j == 1 ? "0.0" :
-    "(-(" * join((_flatppl_logcosh("$u[$(_flatppl_lkj_base(j) + m)]") for m in 1:j - 1), " + ") * "))"
-# The factor's entries in column-major order, lower or upper triangular.
-function _flatppl_lkj_entries(k, lower::Bool, u, ld)
-    function entry(j, i)
-        w = i == 1 ? "" : " * exp(-(" * join((_flatppl_logcosh(
-            "$u[$(_flatppl_lkj_base(j) + m)]") for m in 1:i - 1), " + ") * "))"
-        return "(tanh($u[$(_flatppl_lkj_base(j) + i)])$w)"
+
+function _flatppl_lkj_chart!(ctx)
+    entry = ReactiveKernelsFlatPPL.helper!(ctx, :lkj_entry) do id
+        "$id(i, j, w, t) = record(i = ifelse(i + 1 == j, 1, i + 1), " *
+            "j = ifelse(i + 1 == j, j + 1, j), ld = w - $(_flatppl_logcosh("t")), " *
+            "v = tanh(t) * exp(w), weight = 0.5 * (j - i + 1))"
     end
-    return [r == c ? (r == 1 ? "1.0" : "exp($(ld(r)))") :
-        lower ? (r > c ? entry(r, c) : "0.0") : (r < c ? entry(c, r) : "0.0")
-        for c in 1:k for r in 1:k]
+    step = ReactiveKernelsFlatPPL.helper!(ctx, :lkj_step) do id
+        "$id(s, t) = $entry(s.i, s.j, ifelse(s.i == 1, 0.0, s.ld), t)"
+    end
+    return ReactiveKernelsFlatPPL.helper!(ctx, :lkj_chart) do id
+        "$id(u) = scan($step, record(i = 1, j = 2, ld = 0.0, v = 0.0, weight = 0.0), u)"
+    end
 end
-# The factor as a FlatPPL matrix, its columns stacked as ReactiveKernels
-# states a matrix value.
-_flatppl_lkj_matrix(k, lower::Bool, u, ld) =
-    "colstack(splitblocks([$(join(_flatppl_lkj_entries(k, lower, u, ld), ", "))], $k))"
-# The chart's log-Jacobian at `u`, `-2 w_p logcosh(u_p)` summed with weights
-# `w_p = (j - i + 1) / 2` (`_ppl_lkj_weights`).
-_flatppl_lkj_logjac(k, u) = "(-2.0 * (" * join(("$(_flatppl_number((j - i + 1) / 2)) * " *
-    _flatppl_logcosh("$u[$(_flatppl_lkj_base(j) + i)]") for j in 2:k for i in 1:j - 1), " + ") * "))"
+
+function _flatppl_lkj_diagonal!(ctx)
+    return ReactiveKernelsFlatPPL.helper!(ctx, :lkj_logdiagonal) do id
+        # The empty first block has log diagonal zero.
+        "$id(ld, j) = cat([0.0], ld)[div.(j .* (j .- 1), 2) .+ 1]"
+    end
+end
+
+function _flatppl_lkj_factor!(ctx)
+    column = ReactiveKernelsFlatPPL.helper!(ctx, :lkj_column) do id
+        # A column of the upper factor is a row of the lower one. Put the
+        # diagonal first so even the first column has a valid entry. Gather
+        # the column up to its diagonal and zero the remaining rows.
+        "$id(a, i, j) = ifelse.(i .<= j, a[ifelse.(i .< j, " *
+            "(lengthof(i) + div((j - 1) * (j - 2), 2)) .+ i, j)], 0.0)"
+    end
+    return ReactiveKernelsFlatPPL.helper!(ctx, :lkj_factor) do id
+        "$id(v, ld) = colstack($column.([cat(exp.(ld), v)], [indicesof(ld)], indicesof(ld)))"
+    end
+end
+
+function _flatppl_lkj_logjac!(ctx)
+    return ReactiveKernelsFlatPPL.helper!(ctx, :lkj_logjac) do id
+        "$id(u, w) = -2.0 * sum(w .* broadcast(t -> $(_flatppl_logcosh("t")), u))"
+    end
+end
 
 _flatppl_lkj_factor_name(field) = "lkj_$field"
 
@@ -798,7 +818,7 @@ _flatppl_lkj_factor_name(field) = "lkj_$field"
 # the lower factor its coordinates give, plus the chart's log-Jacobian. Its
 # shape is a number or bound data; its size is the layout's. Returns the
 # term's function and the other sites it reads (none).
-function _flatppl_lkj_term!(definitions, layout, s, i, field, data, bound!)
+function _flatppl_lkj_term!(ctx, layout, s, i, field, data, bound!, sizes)
     e = _flatppl_layout_entry(layout, s.name)
     k = first(e.dims)
     k >= 2 && e.size == k * (k - 1) ÷ 2 ||
@@ -807,16 +827,22 @@ function _flatppl_lkj_term!(definitions, layout, s, i, field, data, bound!)
     shape = eta isa Real ? _flatppl_number(eta) :
         eta isa Symbol && get(data, eta, nothing) isa Real ? bound!(eta, data[eta]) :
         _no_draw(s.name, "an LKJ shape that is neither a number nor bound data")
-    ld = _flatppl_lkj_logdiagonal(k, "u")
-    lower = !_is_upper_lkj(e.transform)
+    dim = _flatppl_size!(sizes, "$field.dim", k)
     factor = _flatppl_lkj_factor_name(field)
-    push!(definitions, "$factor(u) = $(_flatppl_lkj_matrix(k, lower, "u", ld))")
-    # The law's density reads the lower factor, the transpose of an upper one.
-    density_factor = lower ? factor : "lkjlower_$field"
-    lower || push!(definitions, "$density_factor(u) = $(_flatppl_lkj_matrix(k, true, "u", ld))")
+    definitions = ctx.definitions
+    chart = _flatppl_lkj_chart!(ctx)
+    diagonal = _flatppl_lkj_diagonal!(ctx)
+    upper = _flatppl_lkj_factor!(ctx)
+    jac = _flatppl_lkj_logjac!(ctx)
+    push!(definitions, "$(factor)_upper(g) = $upper(g.v, $diagonal(g.ld, indicesof(zeros($dim))))")
+    matrix = "$(factor)_upper($chart(u))"
+    value = _is_upper_lkj(e.transform) ? matrix : "transpose($matrix)"
+    push!(definitions, "$factor(u) = $value")
+    # The law always scores the lower factor, regardless of which one is
+    # passed to the observation. The point remains the packed vector.
     fn = "term$(i)_" * _flatppl_identifier(s.name)
-    push!(definitions, "$fn($field) = logdensityof(LKJCholesky($k, $shape), " *
-        "$density_factor($field)) + $(_flatppl_lkj_logjac(k, field))")
+    push!(definitions, "$fn(u) = logdensityof(LKJCholesky($dim, $shape), " *
+        "transpose($matrix)) + $jac(u, $chart(u).weight)")
     return (fn, Symbol[])
 end
 
@@ -1273,7 +1299,7 @@ function _flatppl_ordinal_site(r::LikelihoodSpec, plan::StructuralPlan)
         _no_draw(r.response, "a structured ordinal observation")
     r.n_levels isa Int && r.n_levels >= 2 ||
         _no_draw(r.response, "an ordinal observation of $(r.n_levels) levels")
-    return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, r.n_levels - 1, d),
+    return _FlatPPLSite(r.response, _FlatPPLOrdinal(structure, link, d),
         Any[_flatppl_location(r, plan), r.thresholds], r.response, nothing)
 end
 

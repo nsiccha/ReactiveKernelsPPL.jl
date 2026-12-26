@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.159
+
+- **Fixed:** changing the number of ordinal cutpoints, the dimension of an
+  `LKJCholesky` factor or the length of a mixed-support recurrence no longer
+  repeats their formulas or sets in the generative FlatPPL model. The sampler
+  density also uses the packed factor scan. Mixed supports require a compiler
+  that checks membership in positional products of vector sets.
+
 ## 0.2.158
 
 - **Fixed:** with `bindings = (; scale = sort!)`, lowering now rejects
