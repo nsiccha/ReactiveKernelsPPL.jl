@@ -16,6 +16,12 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.158
+
+- **Fixed:** with `bindings = (; scale = sort!)`, lowering now rejects
+  `scale(x)` before binding or drawing can change the caller's array.
+  Use `scale(copy(x))` to sort a private copy.
+
 ## 0.2.157
 
 - **Fixed:** a model that supplies `helper!` through `bindings` now rejects

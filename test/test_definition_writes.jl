@@ -137,6 +137,30 @@ end
     @test occursin("writes into `X`", message(() -> scaled(; values.x, values.X) | (; values.y)))
     @test values == data()
 
+    # A binding without ! can name a writer even when no other writer
+    # appears in the statement. Binding must leave the caller's data intact.
+    for (writer, total) in ((double!, 2sum(values.x)), (sort!, sum(values.x)))
+        alias = mapped(:(s = sum(scale(x))), (; scale = writer))
+        @test occursin("writes into `x`", message(() -> alias(; values.x) | (; values.y)))
+        @test values == data()
+
+        copied = mapped(:(s = sum(scale(copy(x)))), (; scale = writer))
+        @test (copied(; values.x) | (; values.y)).columns[:s] == total
+        @test values == data()
+    end
+
+    through_view = mapped(:(s = sum(scale(2.0, view(x, 1:2)))), (; scale = lmul!))
+    @test occursin("writes into `x`", message(() -> through_view(; values.x) | (; values.y)))
+    @test values == data()
+
+    callback = mapped(:(s = sum(map(sum, map(scale, eachcol(X))))), (; scale = double!))
+    @test occursin("writes into `X`", message(() -> callback(; values.X) | (; values.y)))
+    @test values == data()
+
+    pure = mapped(:(s = sum(scale(x))), (; scale = reverse))
+    @test (pure(; values.x) | (; values.y)).columns[:s] == sum(values.x)
+    @test values == data()
+
     # Resolving helper! must leave the other function's own name visible.
     mixed = mapped(:(s = sum(helper!(copy(x))) + sum(scale(x))), (; bindings..., scale = double!))
     @test occursin("writes into `x`", message(() -> mixed(; values.x) | (; values.y)))
@@ -160,6 +184,17 @@ end
     end
     z = [1.0, 2.0, 3.0]
     drawn = call(prepare_generated(copies(), (:z, :w)), (; z), Xoshiro(1))
+    @test drawn.w == [2.0, 4.0, 6.0]
+    @test z == [1.0, 2.0, 3.0]
+
+    generated(definition) = RKPPLModel(quote
+        z[1:3] .~ Normal.(0, 1)
+        $definition
+    end; mod = @__MODULE__, bindings = (; scale = double!))
+    alias = generated(:(w = scale(z)))
+    @test occursin("writes into `z`", message(() -> prepare_generated(alias(), (:z, :w))))
+    copied = generated(:(w = scale(copy(z))))
+    drawn = call(prepare_generated(copied(), (:z, :w)), (; z), Xoshiro(1))
     @test drawn.w == [2.0, 4.0, 6.0]
     @test z == [1.0, 2.0, 3.0]
 end

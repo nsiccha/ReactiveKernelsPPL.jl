@@ -4,7 +4,7 @@
 # outside `@kernel`. So the rule of `@kernel` is applied here to the program as
 # lowering expanded it, before any statement runs. ReactiveKernels decides what a
 # write is, and which arrays it reaches (its `src/statement_writes.jl`).
-using ReactiveKernels: _written_values
+using ReactiveKernels: _is_writing_name, _written_values
 
 function _check_program_writes(ast::Expr, mod::Module, data)
     values = Set{Symbol}(data)
@@ -55,10 +55,13 @@ end
 # Whether an expression holds a form that can write into an array: the name of
 # a function `f!`, called or passed on, or an assignment to an entry or a field.
 function _may_write(ex)
-    ex isa Symbol && return !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
-    ex isa _SourceRef && return _may_write(ex.name)
+    # Match both forms that _writer_names can pass to ReactiveKernels:
+    # a binding named helper! or a function like sort! bound as scale.
+    if ex isa _CapturedRef
+        return _is_writing_name(ex.name) || _is_writing_name(ex.value)
+    end
     ex isa QuoteNode && return _may_write(ex.value)
-    ex isa Expr || return false
+    ex isa Expr || return _is_writing_name(ex)
     writes = ex.head === :(=) ? Meta.isexpr(ex.args[1], (:ref, :.)) :
         endswith(String(ex.head), '=')
     return writes || any(_may_write, ex.args)
@@ -78,6 +81,6 @@ end
 # Preserve a captured function's own name when its binding has no `!`.
 _writer_names(ex, inputs) = ex
 _writer_names(ref::_CapturedRef, inputs) =
-    _may_write(ref.name) ? _capture_reads(ref; inputs) : ref.value
+    _is_writing_name(ref.name) ? _capture_reads(ref; inputs) : ref.value
 _writer_names(ex::Expr, inputs) =
     ex.head === :quote ? ex : _map_expr_args(a -> _writer_names(a, inputs), ex)
