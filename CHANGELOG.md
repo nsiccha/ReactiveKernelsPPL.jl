@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.159
+
+- **Added** `program_matches(built, plan)` compares a binding with the
+  program recorded by `build_kernel` before you choose a query. It returns
+  `false` for a different program and propagates errors that prevent comparison.
+  A prediction design can match even when it omits the response.
+
 ## 0.2.158
 
 - **Fixed:** with `bindings = (; scale = sort!)`, lowering now rejects

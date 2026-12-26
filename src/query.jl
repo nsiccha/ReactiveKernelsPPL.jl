@@ -363,11 +363,10 @@ optional `exemplars` tuple is forwarded to RK's native type-evidence path.
 The returned kernel maps an unconstrained float vector to the preset node's
 value. `plan` may be any binding that generates the same program as `built`
 (other row counts, including zero, parameter extents and data values, or the
-same source lowered in another gensym-created isolation module); one that
-generates another program (other levels, data element types, missing entries,
-another broadcast shape) is refused with a
-`ContractValidationError` naming the first difference, since the graph would
-evaluate the wrong program for it.
+same source lowered in another gensym-created isolation module). If the
+binding generates a different program, preparation throws a
+`ContractValidationError` naming the first difference. Use `program_matches`
+to check before choosing a query.
 
 Build, prepare and call the kernel directly in one function. Preparation
 and execution use the caller's Julia world, including for data-only work
@@ -613,30 +612,52 @@ _same_layout(a::LayoutTable, b::LayoutTable) = a.total == b.total &&
 _same_labels(x::_IndexedLabels, y::_IndexedLabels) = x.name === y.name && x.dims == y.dims
 _same_labels(x, y) = isequal(_entry_labels(x), _entry_labels(y))
 
-# A built graph evaluates the program its build generated. A binding that
-# generates the same program (other row counts, parameter extents, level labels
-# and data values, or another gensym-created lowering namespace) evaluates on it
-# exactly as on its own build. A binding that generates another program
-# (data element types, missing entries, another broadcast shape) needs its own
-# build;
-# evaluating the old graph on it can be silently wrong, so it is refused.
-# Values made outside `build_kernel` carry no `program` and are not checked.
-# A value the binding leaves absent has the type its input has in the built
-# program: the binding supplies no value to say otherwise.
+"""
+    program_matches(built, plan) -> Bool
+
+Does the bound `plan` generate the program recorded by [`build_kernel`](@ref)
+in `built`? Use the same comparison as [`prepare_query`](@ref) without
+preparing a query. A model or binding with nothing left to observe is also
+accepted, as for `build_kernel`.
+
+Row counts and data values can change while the program stays the same.
+The comparison includes argument types and uses the recorded types for
+omitted inputs. A prediction design can therefore match even when it lacks
+the response needed to evaluate a likelihood. A match does not check graph
+edits, input compatibility beyond the program, or coordinate layout.
+
+Only a different program returns `false`. An unbound plan or a build without
+a recorded program raises `ContractValidationError`. Errors generating the
+program propagate to the caller.
+"""
+function program_matches(built, plan::StructuralPlan)
+    isbound(plan) || throw(ContractValidationError(
+        "[query] program_matches requires a bound plan (bind_data first)"))
+    :program in propertynames(built) && built.program isa Expr || throw(ContractValidationError(
+        "[query] program_matches requires a program recorded by `build_kernel`"))
+    return _mismatched_program(plan, built.program) === nothing
+end
+
+# Queries also accept external graphs without a recorded program.
 function _check_built_program(built, plan::StructuralPlan)
     # Base's `hasproperty` spelled out, so a package adding a `hasproperty`
     # method does not invalidate this untyped call (snag downstream-workl-75f8cba4).
     :program in propertynames(built) || return nothing
-    _checked_program(plan, built.program) && return nothing
-    # Program generation resolves the model's bindings in `_kernel_expr`,
-    # just as it does for the original build.
-    program = _binding_program(plan, built.program)::Expr
-    _same_program(program, built.program) || throw(ContractValidationError(
+    program = _mismatched_program(plan, built.program)
+    program === nothing || throw(ContractValidationError(
         "[query] this binding generates a " *
         "different program than the one this graph was built from, so it " *
         "needs its own `build_kernel(plan)`. First difference, " *
         _program_difference(built.program, program)))
-    _record_checked_program!(plan, built.program)
+    return nothing
+end
+
+# Return the differing program so only a query needs to format the diagnostic.
+function _mismatched_program(plan::StructuralPlan, recorded::Expr)
+    _checked_program(plan, recorded) && return nothing
+    program = _binding_program(plan, recorded)::Expr
+    _same_program(program, recorded) || return program
+    _record_checked_program!(plan, recorded)
     return nothing
 end
 
