@@ -69,8 +69,15 @@ end
 # names in the same scope as a kernel with bindings, without installing globals.
 function _statement_writes(ex, mod, values, counters)
     inputs = Dict{Symbol,Any}()
-    body = _capture_reads(ex; inputs)
+    body = _writer_names(ex, inputs)
     check() = _untyped(_written_values)(body, mod, values, counters)::Vector{Symbol}
     isempty(inputs) && return check()
     return ReactiveKernels._with_kernel_names(check, body, mod, (; inputs...))
 end
+
+# Preserve a captured function's own name when its binding has no `!`.
+_writer_names(ex, inputs) = ex
+_writer_names(ref::_CapturedRef, inputs) =
+    _may_write(ref.name) ? _capture_reads(ref; inputs) : ref.value
+_writer_names(ex::Expr, inputs) =
+    ex.head === :quote ? ex : _map_expr_args(a -> _writer_names(a, inputs), ex)

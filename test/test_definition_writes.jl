@@ -137,6 +137,11 @@ end
     @test occursin("writes into `X`", message(() -> scaled(; values.x, values.X) | (; values.y)))
     @test values == data()
 
+    # Resolving helper! must leave the other function's own name visible.
+    mixed = mapped(:(s = sum(helper!(copy(x))) + sum(scale(x))), (; bindings..., scale = double!))
+    @test occursin("writes into `x`", message(() -> mixed(; values.x) | (; values.y)))
+    @test values == data()
+
     copies = mapped(:(s = sum(map(sum, map(helper!, eachcol(copy(X)))))), bindings)
     bound = copies(; values.X) | (; values.y)
     @test bound.columns[:s] == 2sum(values.X)
