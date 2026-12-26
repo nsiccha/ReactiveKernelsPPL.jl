@@ -116,12 +116,22 @@ function _enclosed_loop(label, test)
         :(verbose = true), label, Expr(:block, test))
 end
 
+# Whether the result of a top-level `@test…` call has a skipped test. A failed
+# test set tells only how many of its tests were broken or skipped.
+_skipped_tests(result::Test.Broken) = result.test_type === :skipped
+_skipped_tests(result::Test.DefaultTestSet) = any(_skipped_tests, result.results)
+_skipped_tests(result::Test.TestSetException) = result.broken > 0
+_skipped_tests(_) = false
+
 # `include` map: runs each top-level `@test…` call, recording a thrown failure
-# as `label => exception` in `failures` instead of stopping the include.
-function _continuing_tests(failures, label)
+# as `label => exception` in `failures` instead of stopping the include, and in
+# `skipped` whether a test was skipped.
+function _continuing_tests(failures, label, skipped = Ref(false))
+    note(result) = (skipped[] |= _skipped_tests(result); nothing)
     record(test) = :(try
-        $(_enclosed_loop(label, test))
+        $note($(_enclosed_loop(label, test)))
     catch err
+        $note(err)
         $push!($failures, $Pair($label, err))
         nothing
     end)
@@ -143,11 +153,13 @@ function _ppl_run_failures(failures, setup)
 end
 
 # One line of a run's progress, for a program that reads the log: what became of
-# a selected file, with its seconds. Several processes may share the log, so the
-# line is written in one piece.
-function _print_file_status(status, file, seconds = nothing)
+# a selected file, with its seconds. `whole` says before them that they are the
+# time of all its tests. Several processes may share the log, so this is written
+# in one piece.
+function _print_file_status(status, file, seconds = nothing; whole = false)
+    scope = whole ? string("TEST_FILE scope test/", file, " full\n") : ""
     took = seconds === nothing ? "" : string(" ", round(seconds; digits = 1), " s")
-    print(stdout, string("TEST_FILE ", status, " test/", file, took, "\n"))
+    print(stdout, string(scope, "TEST_FILE ", status, " test/", file, took, "\n"))
     flush(stdout)
 end
 
@@ -165,17 +177,20 @@ function _run_ppl_test_files(all_files, env; dir = @__DIR__)
     length(selected) < length(files) &&
         println("RKPPL: running $(length(selected)) of $(length(files)) test files")
     failures, setup = Pair{String,Any}[], Pair{String,Any}[]
+    # Without JAX some files leave tests out and record no skip, so no time of
+    # such a run is said to be of a whole file.
+    jax = isfile(get(env, "RK_JAX_PYTHON", ""))
     for i in 1:(isempty(selected) ? 0 : last(selected))
         path = joinpath(dir, files[i])
         label = "test file $i/$(length(files)): $(files[i])"
         before = PPLConstructionChecks.count_generated()
-        started, recorded = time(), length(failures)
+        started, recorded, skipped = time(), length(failures), Ref(false)
         try
             if i in selected
                 println("RKPPL ", label)
                 _print_file_status("start", files[i])
                 started = time()
-                include(_continuing_tests(failures, label), path)
+                include(_continuing_tests(failures, label, skipped), path)
                 println("RKPPL ", label, " took ", round(time() - started; digits = 1), " s")
             else
                 include(_without_tests, path)
@@ -190,7 +205,7 @@ function _run_ppl_test_files(all_files, env; dir = @__DIR__)
             PPLConstructionChecks.check_file!(failures, label, before)
         end
         i in selected && _print_file_status(length(failures) == recorded ? "passed" : "failed",
-            files[i], time() - started)
+            files[i], time() - started; whole = jax && !skipped[])
     end
     return _ppl_run_failures(failures, setup)
 end
