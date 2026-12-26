@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.158
+
+- **Fixed:** with `P = exp.(A)` over a vector `A` of square matrices, a likelihood that reads the
+  entries of one matrix by a name, `q = P[2]` and `y .~ Poisson.(q[pick])`, had a wrong density
+  since 0.2.151. It used the exponentials of the entries of `A[2]`, not the entries of the
+  matrix exponential.
+- A likelihood reads the predictor in three more ways of writing a probability or rate, where it
+  read the rounded value, so that an observation against a predictor of 40 had log density `-Inf`:
+  a value that a `@plate` fills and another statement reads (`p[i] = logistic(eta[i])`, then
+  `y[i] ~ Bernoulli(p[rows[i]])` or `y .~ Bernoulli.(p[rows])`), a name of the outer cell of nested
+  plates (`q = p[groups[i]]`, then `y[i][j] ~ Bernoulli(q[j])`), and an index of an index
+  (`p[rows][again]`). The link's argument becomes a value of the model, `logit_p` for `p`.
+- Binding refuses an index outside `1:n` also where the model reads the link of a value that a
+  `@plate` over `1:n` fills, such as `rate = exp.(eta .+ 1)`. It stopped at the first evaluation.
+- A dotted law in a cell that observes one 0 or 1 as an integer, `y[i] .~ Bernoulli.(p[i])`, is
+  the law without the dots. It stopped with "no method matching (Array{Bool})(::Bool)".
+
 ## 0.2.157
 
 - **Fixed:** a model that supplies `helper!` through `bindings` now rejects

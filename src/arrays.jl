@@ -1870,8 +1870,29 @@ function _plate_output_ranges(plan::StructuralPlan)
                 range === nothing || (ranges[st.args[1]] = range)
             end
         end
+        _linked_argument_ranges!(ranges, plan, src.model)
         ranges.ranges
     end
+end
+
+# Lowering may give the argument of a value's inverse link a name of its own
+# (`logit_p` for `p`, `_split_linked_definitions`), and a law then reads
+# `logit_p[g]` where the model reads `p[g]`. The same cells compute both, so
+# the argument is read within the range of `p`.
+function _linked_argument_ranges!(ranges, plan::StructuralPlan, program::Expr)
+    isempty(ranges) && return ranges
+    authored = _expr_names(program)
+    defined = Dict{Symbol,Any}(d.name => d.expr for d in _definitions(plan))
+    for (name, range) in collect(ranges.ranges)
+        for argument in _value_symbols(get(defined, name, nothing))
+            haskey(defined, argument) && !(argument in authored) || continue
+            any(values(_LINK_ARGUMENT_PREFIXES)) do prefix
+                stem, spelled = string(prefix, :_, name), string(argument)
+                startswith(spelled, stem) && occursin(r"^(_\d+)?$", spelled[(ncodeunits(stem) + 1):end])
+            end && (ranges[argument] = range)
+        end
+    end
+    return ranges
 end
 
 # Bound concrete range `1:n` of a one-based colon-range `@plate` output, or `nothing`.

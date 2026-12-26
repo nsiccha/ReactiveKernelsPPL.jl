@@ -3152,6 +3152,10 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     pred_idx = Dict{Symbol,Int}()
     ctx = (; data, mod, conditioned, value_defs, shared_defs,
         detmap = canonmap, data_alone = Dict{Symbol,Bool}(),
+        # What a law's location is followed through to its inverse link, and
+        # the definitions with one array per index (`_definition_link`).
+        link_definitions = _LinkDefinitions(canonmap, _plate_link_definitions(ast.args, mod)),
+        array_values = _array_entry_values!(copy(array_entries), canonmap),
         prior_names, coef_priors,
         ordinary_parameters,
         detshape, shape_env, declaration_data,
@@ -7929,6 +7933,16 @@ function _split_one_plate(st, data::Set{Symbol}, taken::Set{Symbol})
     return plates
 end
 
+# The definitions that a value's inverse link is found through: `named` holds
+# the model's own (`p = logistic.(eta)`), and `filled` the values that plates
+# fill with the link of a number, `p[i] = logistic(eta[i])`, as the elementwise
+# definitions they amount to (`_plate_link_definitions`).
+struct _LinkDefinitions
+    named::Dict{Symbol,Any}
+    filled::Dict{Symbol,Any}
+end
+_LinkDefinitions() = _LinkDefinitions(Dict{Symbol,Any}(), Dict{Symbol,Any}())
+
 # Pre-pass: expand top-level `@plate for i in R ... end` blocks into
 # spliced top-level statements (desugar slice: observations +
 # deterministic cells; per-cell sampled arrays deferred). Spliced
@@ -7947,6 +7961,7 @@ function _expand_plates(args, data::Set{Symbol};
     definitions = Dict{Symbol,Any}(arg.args[1] => arg.args[2] for arg in args
         if arg isa Expr && arg.head === :(=) && length(arg.args) == 2 &&
             arg.args[1] isa Symbol)
+    links = _LinkDefinitions(definitions, _plate_link_definitions(args, mod))
     reads_data_alone = _data_only_over(data, definitions)
     plate_data = union(data, Set{Symbol}(name for (name, rhs) in definitions
         if reads_data_alone(rhs)))
@@ -8031,7 +8046,7 @@ function _expand_plates(args, data::Set{Symbol};
             stmts, stx, prm = _desugar_plate(arg, pl, plate_data; broadcasts, arrays, mod,
                 names = value_names, scalars = scalar_names,
                 range = isempty(outputs) ? nothing : range, extents, ranges, prior_defs,
-                data_locals, observation_names, definitions, linked_defs)
+                data_locals, observation_names, links, linked_defs)
             if !isempty(data_locals)
                 push!(plate_data_locals, source_loop => Dict(
                     get(locals, n, n) => col for (n, col) in data_locals))
@@ -8527,7 +8542,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         scalars::Set{Symbol} = Set{Symbol}(), range = nothing,
         extents::_RangeOutputs = _RangeOutputs(),
         ranges::_RangeOutputs = _RangeOutputs(),
-        prior_defs::Set{Symbol} = Set{Symbol}(), definitions = Dict{Symbol,Any}(),
+        prior_defs::Set{Symbol} = Set{Symbol}(),
+        links::_LinkDefinitions = _LinkDefinitions(),
         linked_defs::Set{Symbol} = Set{Symbol}())
     (length(st.args) == 3 && st.args[3] isa Expr &&
         st.args[3].head === :for) ||
@@ -8590,14 +8606,14 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     (selected || scanned) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
             broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
-            definitions, linked_defs)
+            links, linked_defs)
     (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
         return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs, data_locals)
     (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
             broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
-            definitions, linked_defs)
+            links, linked_defs)
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -8870,19 +8886,18 @@ function _cell_alias_link(ex, locals, mod::Module)
 end
 
 # A cell reads a model value defined outside its plate by index (`p[i]`,
-# `q[rows[i]]`). Where that value's entries come from an inverse link, the
-# read is the link over the same read of its argument, as if the cell had
-# written it. `model` holds the program's definitions, the values with one
+# `q[rows[i]]`, `p[rows][i]`). Where that value's entries come from an inverse
+# link, the read is the link over the same read of its argument, as if the cell
+# had written it. `model` holds the program's `links`, the values with one
 # array per index, and the definitions to split before the cell can lower so.
 function _cell_entry_link(ex, link_names, broadcast::Bool, lnames::Set{Symbol}, mod::Module, model)
-    Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
-        !(ex.args[1] in lnames) || return nothing
-    entries = _entry_link(ex.args[1], model.definitions, mod)
-    entries !== nothing && haskey(link_names, entries.head) || return nothing
+    base = _indexed_base(ex)
+    base isa Symbol && base !== ex && !(base in lnames) || return nothing
+    entries = _entry_link(base, model.links, mod)
+    entries !== nothing && haskey(link_names, entries.head) &&
+        _entrywise_link(entries, ex, broadcast, model.arrays) || return nothing
     _split_entry_link!(model.linked_defs, entries) && return nothing
-    # `exp` of an entry that is a matrix is the matrix exponential.
-    broadcast && entries.head === :exp && entries.arg in model.arrays && return nothing
-    return (; entries.head, arg = Expr(:ref, entries.arg, ex.args[2:end]...), dotted = true)
+    return (; entries.head, arg = _reindexed(ex, entries.arg), dotted = true)
 end
 
 # Preserve a recognized inverse link in a plate cell's distribution slot so
@@ -8990,10 +9005,11 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
         broadcasts::Dict{Symbol,Vector{Symbol}} = Dict{Symbol,Vector{Symbol}}(),
         arrays::Set{Symbol} = Set{Symbol}(), names::Set{Symbol} = data,
         prior_defs::Set{Symbol} = Set{Symbol}(),
-        scalars::Set{Symbol} = Set{Symbol}(), definitions = Dict{Symbol,Any}(),
+        scalars::Set{Symbol} = Set{Symbol}(),
+        links::_LinkDefinitions = _LinkDefinitions(),
         linked_defs::Set{Symbol} = Set{Symbol}())
     indices = _plate_index_values(rkind)
-    model = (; definitions, arrays, linked_defs)
+    model = (; links, arrays, linked_defs)
     locals = Pair{Symbol,Any}[]
     out = Expr[]
     ctx = Tuple{Symbol,Int,Set{Symbol}}[]
@@ -15752,29 +15768,67 @@ function _inverse_link_call(ex, mod)
     return (; head, arg = only(args), dotted)
 end
 
+# The value an index reads, also through an index of an index: `p` of
+# `p[rows][again]`, and `ex` itself where it is no index.
+function _indexed_base(ex)
+    while Meta.isexpr(ex, :ref) && length(ex.args) >= 2
+        ex = ex.args[1]
+    end
+    return ex
+end
+
+# The same read of another value: `eta[rows][again]` for `p[rows][again]`.
+_reindexed(ex, base) = Meta.isexpr(ex, :ref) && length(ex.args) >= 2 ?
+    Expr(:ref, _reindexed(ex.args[1], base), ex.args[2:end]...) : base
+
 # The elementwise inverse link that the entries of the model value `name` come
 # from: its own definition (`p = logistic.(eta)`), or that of the value it
-# gathers from, at any depth (`q = p[rows]`, `r = q[again]`), also through
-# aliases. `owner` names the definition that holds the link and `gathers` those
-# between it and `name`, the one nearest to the link first.
-function _entry_link(name::Symbol, definitions, mod::Module)
-    gathers, seen = Symbol[], Set{Symbol}()
+# gathers from, at any depth (`q = p[rows]`, `r = q[again]`, `p[rows][again]`),
+# also through aliases. `owner` names the definition that holds the link and
+# `gathers` those between it and `name`, the one nearest to the link first.
+# `filled` says that a plate fills the owner, and `element` that a gather reads
+# a single element by position (`q = p[2]`).
+function _entry_link(name::Symbol, links::_LinkDefinitions, mod::Module)
+    gathers, seen, element = Symbol[], Set{Symbol}(), false
     while !(name in seen)
         push!(seen, name)
-        definition = get(definitions, name, nothing)
-        if definition isa Symbol
-            name = definition
-        elseif Meta.isexpr(definition, :ref) && length(definition.args) >= 2 &&
-                definition.args[1] isa Symbol
-            pushfirst!(gathers, name)
-            name = definition.args[1]
+        filled = haskey(links.filled, name)
+        definition = filled ? links.filled[name] : get(links.named, name, nothing)
+        base = _indexed_base(definition)
+        if base isa Symbol
+            definition === base || pushfirst!(gathers, name)
+            element |= _reads_one_element(definition)
+            name = base
         else
             link = _inverse_link_call(definition, mod)
             link !== nothing && link.dotted || return nothing
-            return (; link.head, link.arg, owner = name, gathers)
+            return (; link.head, link.arg, owner = name, gathers, filled, element)
         end
     end
     return nothing
+end
+
+# Whether `ex` reads one element by position on the way: `P[2]`, `P[2][k]`.
+_reads_one_element(ex) = Meta.isexpr(ex, :ref) && length(ex.args) >= 2 &&
+    (all(_is_scalar_position, ex.args[2:end]) || _reads_one_element(ex.args[1]))
+
+# Whether the numbers a law reads as `read`, from a value whose entries come
+# from `entries`, are the link of the same read of the link's argument.
+# `logistic`, `normcdf` and `cexpexp` take numbers, so theirs always are. `exp`
+# also takes a square matrix, and is then the matrix exponential: with
+# `P = exp.(A)` over a vector of matrices, `P[2][k]` is an entry of `exp(A[2])`
+# and not `exp(A[2][k])`. The law's own numbers are entries of `P` if it reads
+# `P` whole, or if a law of one value (`broadcast = false`) reads `P[i]`. Any
+# other read may take the entries of an element, so it follows `exp` only where
+# no element is read by position, no plate computes the elements, and the value
+# is not known to hold arrays (`arrays`).
+function _entrywise_link(entries, read, broadcast::Bool, arrays)
+    entries.head === :exp || return true
+    chained = Meta.isexpr(read, :ref) && Meta.isexpr(read.args[1], :ref)
+    isempty(entries.gathers) && !chained && (read isa Symbol || !broadcast) && return true
+    return !entries.element && !(chained && _reads_one_element(read.args[1])) &&
+        !entries.filled && !(entries.owner in arrays) &&
+        isdisjoint(_value_symbols(entries.arg), arrays)
 end
 
 # Ask for the definitions of `entries` to be split (`_split_linked_definitions`),
@@ -15786,32 +15840,97 @@ function _split_entry_link!(linked_defs::Set{Symbol}, entries)
     return !(entries.arg isa Symbol && isempty(entries.gathers))
 end
 
+# The name of the value that `ex` reads or fills at exactly the indices of its
+# plates: `p` of `p[i]`, or of `p[i][j]` in nested plates over `i` and `j`.
+function _plate_entry_name(ex, indices)
+    for index in Iterators.reverse(indices)
+        Meta.isexpr(ex, :ref, 2) && ex.args[2] === index || return nothing
+        ex = ex.args[1]
+    end
+    return ex isa Symbol ? ex : nothing
+end
+
+# The inverse link of a number that the statement `c` of a plate cell fills an
+# output with, `p[i] = logistic(e * x[i])`, also through a name of the cell.
+# `argument` names the link's argument if it is an output of the same plate,
+# and `call` is the link's function as the model writes it.
+function _plate_output_link(c, indices, locals, outputs, mod::Module)
+    Meta.isexpr(c, :(=), 2) || return nothing
+    name = _plate_entry_name(c.args[1], indices)
+    name === nothing && return nothing
+    link, definition, aliased = _cell_alias_link(c.args[2], locals, mod)
+    link !== nothing && !link.dotted && (!aliased || allunique(first.(locals))) ||
+        return nothing
+    argument = _plate_entry_name(link.arg, indices)
+    return (; name, link.head, call = definition.args[1], link.arg,
+        argument = argument in outputs ? argument : nothing)
+end
+
+# The values that plates fill with an inverse link, as the elementwise
+# definitions they amount to: `p = logistic.(eta)` for `p[i] = logistic(eta[i])`.
+# The argument is a name only where the same plate fills that one too, so that
+# both have the same entries; any other is still to be split.
+function _plate_link_definitions(args, mod::Module)
+    definitions = Dict{Symbol,Any}()
+    for st in args
+        loop = _plate_loop(st)
+        loop === nothing || _plate_link_definitions!(definitions, loop, (), mod)
+    end
+    return definitions
+end
+function _plate_link_definitions!(definitions, loop, outer, mod::Module)
+    indices = (outer..., loop.args[1].args[1])
+    cells = loop.args[2].args
+    outputs = _plate_outputs(cells, indices)
+    locals = Pair{Symbol,Any}[]
+    for c in cells
+        inner = _plate_loop(c)
+        inner === nothing || _plate_link_definitions!(definitions, inner, indices, mod)
+        link = _plate_output_link(c, indices, locals, outputs, mod)
+        link === nothing || (definitions[link.name] = Expr(:., link.call,
+            Expr(:tuple, something(link.argument, link.arg))))
+        Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol && push!(locals, c.args[1] => c.args[2])
+    end
+    return definitions
+end
+_plate_outputs(cells, indices) = Set{Symbol}(_plate_entry_name(c.args[1], indices)
+    for c in cells if Meta.isexpr(c, :(=), 2) &&
+        _plate_entry_name(c.args[1], indices) !== nothing)
+
 # Only peel the outer call: its argument is still the original value, and
 # other readers keep the definition itself.
 function _definition_link(value, family, ctx)
-    indexed = Meta.isexpr(value, :ref) && length(value.args) >= 2
-    name = indexed ? value.args[1] : value
+    name = _indexed_base(value)
     name isa Symbol || return value
     target = _alias_target(name, ctx)
     link = _inverse_link_call(get(ctx.detmap, target, nothing), ctx.mod)
-    if link === nothing
-        # A name for a gather of the link (`q = p[rows]`).
-        entries = _entry_link(target, ctx.detmap, ctx.mod)
+    if link === nothing || Meta.isexpr(value, :ref) && Meta.isexpr(value.args[1], :ref)
+        # A name for a gather of the link (`q = p[rows]`), an index of an
+        # index (`p[rows][again]`), or a value whose plate keeps its cells.
+        entries = _entry_link(target, ctx.link_definitions, ctx.mod)
         entries !== nothing && haskey(_link_names(family), entries.head) &&
-            _split_entry_link!(ctx.linked_defs, entries)
-        return value
+            _entrywise_link(entries, value, true, ctx.array_values) || return value
+        _split_entry_link!(ctx.linked_defs, entries) && return value
+        return Expr(:call, entries.head, _reindexed(value, entries.arg))
     end
     haskey(_link_names(family), link.head) || return value
-    if indexed
+    if name !== value
         # A gather commutes with an elementwise link, never a whole-array
         # call such as exp(matrix). Split a computed operand once, so the
         # gather and any other readers can share its original definition.
-        link.dotted || return value
+        link.dotted && _entrywise_link((; link.head, link.arg, owner = target,
+            gathers = (), filled = false, element = false), value, true,
+            ctx.array_values) || return value
         if !(link.arg isa Symbol)
-            push!(ctx.linked_defs, target)
+            # A plate that fills the value through a name of its cell splits
+            # the value: `own = logistic(e * x[i])`, `p[i] = own`.
+            while name !== target && !haskey(ctx.link_definitions.filled, name)
+                name = ctx.detmap[name]
+            end
+            push!(ctx.linked_defs, name)
             return value
         end
-        return Expr(:call, link.head, Expr(:ref, link.arg, value.args[2:end]...))
+        return Expr(:call, link.head, _reindexed(value, link.arg))
     end
     if !link.dotted
         # A module call can return a whole array even when shape analysis
@@ -16504,20 +16623,36 @@ function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
     taken = union(data, _expr_names(ast))
     definitions = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
+    links = _LinkDefinitions(definitions, _plate_link_definitions(ast.args, mod))
+    function argument!(name, head)
+        base = Symbol(_LINK_ARGUMENT_PREFIXES[head], :_, name)
+        argument, k = base, 1
+        while argument in taken
+            k += 1
+            argument = Symbol(base, :_, k)
+        end
+        push!(taken, argument)
+        return argument
+    end
     out = Any[]
     for st in ast.args
+        if _plate_loop(st) !== nothing
+            push!(out, _split_plate_links(st, (), names, mod, argument!, links.filled))
+            continue
+        end
         if !(Meta.isexpr(st, :(=), 2) && _symbol_in(st.args[1], names))
             push!(out, st)
             continue
         end
         name, rhs = st.args
         call = _inverse_link_call(rhs, mod)
-        if call === nothing && Meta.isexpr(rhs, :ref) && rhs.args[1] isa Symbol
+        if call === nothing && Meta.isexpr(rhs, :ref) && _indexed_base(rhs) isa Symbol
             # The gathered value is split first, in this pass or an earlier one.
-            entries = _entry_link(rhs.args[1], definitions, mod)
+            entries = _entry_link(_indexed_base(rhs), links, mod)
             if entries !== nothing && entries.arg isa Symbol && isempty(entries.gathers)
-                rhs = Expr(:., definitions[entries.owner].args[1],
-                    Expr(:tuple, Expr(:ref, entries.arg, rhs.args[2:end]...)))
+                owner = (entries.filled ? links.filled : definitions)[entries.owner]
+                rhs = Expr(:., owner.args[1],
+                    Expr(:tuple, _reindexed(rhs, entries.arg)))
                 call = _inverse_link_call(rhs, mod)
             end
         end
@@ -16525,19 +16660,42 @@ function _split_linked_definitions(ast::Expr, names::Set{Symbol}, mod::Module,
             push!(out, st)
             continue
         end
-        base = Symbol(_LINK_ARGUMENT_PREFIXES[call.head], :_, name)
-        argument, k = base, 1
-        while argument in taken
-            k += 1
-            argument = Symbol(base, :_, k)
-        end
-        push!(taken, argument)
+        argument = argument!(name, call.head)
         value = _is_dotted_call(rhs) ? Expr(:., rhs.args[1], Expr(:tuple, argument)) :
             Expr(:call, rhs.args[1], argument)
         definitions[argument], definitions[name] = call.arg, value
         push!(out, Expr(:(=), argument, call.arg), Expr(:(=), name, value))
     end
     return Expr(:block, out...)
+end
+
+# The same split of the values a plate fills: `p[i] = logistic(e * x[i])` is
+# `logit_p[i] = e * x[i]` and `p[i] = logistic(logit_p[i])`.
+function _split_plate_links(st, outer, names, mod::Module, argument!, filled)
+    loop = _plate_loop(st)
+    indices = (outer..., loop.args[1].args[1])
+    outputs = _plate_outputs(loop.args[2].args, indices)
+    locals = Pair{Symbol,Any}[]
+    cells = Any[]
+    for c in loop.args[2].args
+        if _plate_loop(c) !== nothing
+            push!(cells, _split_plate_links(c, indices, names, mod, argument!, filled))
+            continue
+        end
+        link = _plate_output_link(c, indices, locals, outputs, mod)
+        if link !== nothing && link.argument === nothing && link.name in names
+            argument = argument!(link.name, link.head)
+            entry = _reindexed(c.args[1], argument)
+            push!(cells, Expr(:(=), entry, link.arg),
+                Expr(:(=), c.args[1], Expr(:call, link.call, entry)))
+            filled[link.name] = Expr(:., link.call, Expr(:tuple, argument))
+            continue
+        end
+        Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol && push!(locals, c.args[1] => c.args[2])
+        push!(cells, c)
+    end
+    return Expr(:macrocall, st.args[1:2]...,
+        Expr(:for, loop.args[1], Expr(:block, cells...)))
 end
 
 function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
