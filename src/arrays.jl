@@ -2958,8 +2958,7 @@ function _lkj_array_transform_statements(e::LayoutEntry)
 end
 
 # The sum over a sampled factor's log diagonal at a literal shape, from `start`.
-# A call of the helper the stacked factors use, whose loop FlatPPL, which has
-# none, writes out (`flatppl.jl`).
+# FlatPPL translates the same helper to a reduction over entries 2:K.
 _lkj_logdiagonal_density(diagonal::Symbol, K, eta::Float64, start::Float64) =
     :($(GlobalRef(@__MODULE__, :_ppl_lkj_logdiagonal_density))($diagonal, $K, $eta, $start))
 

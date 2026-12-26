@@ -44,9 +44,14 @@ longer = model(; x = collect(0.0:0.5:4.0)) | (; y = zeros(9))
 flatppl_model(built, bound).code == flatppl_model(build_kernel(longer), longer).code
 ```
 
-An `LKJCholesky` factor still fixes its dimension in the text. In a generative
-program, a recurrence whose elements have different supports also fixes its
-length. Adding an empty group can change how a response is represented. If the
+In a generative program, each ordinal response reads the cutpoints as one
+vector. An `LKJCholesky` factor reads its packed coordinates in order, and a
+recurrence with a positive seed and real innovations has one support set per
+block. Their lengths can change without rewriting these parts of the model.
+For mixed supports the compiler must check membership in `cartprod` of
+vector sets, with the blocks concatenated into a single vector.
+
+Adding an empty group can change how a response is represented. If the
 writer cannot express the draw, it writes the response's log density as a term
 instead. Look for an `o_` field in `meta.observations`.
 

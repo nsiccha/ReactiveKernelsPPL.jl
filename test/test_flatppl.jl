@@ -1021,34 +1021,42 @@ end
 
 # FlatPPL has no ordinal law: an ordered response is one categorical law per
 # row, given by its category log masses at the row's location and the
-# cutpoints, each passed to the row's function.
+# cutpoints. Each row receives the same vector, whatever its length.
 @testset "flatppl_model: an ordinal response is a categorical law per row" begin
     x = [0.5, -1.0, 1.5, 0.0, -0.5, 1.0]
     yo = [1, 2, 4, 3, 1, 4]
     cumulative = @rkppl begin
         b ~ Normal(0.0, 2.0)
-        c ~ Ordered(Normal(0.5, 2.0), 3)
+        c ~ Ordered(Normal(0.5, 2.0), n_cuts)
         yo .~ Ordinal.(Cumulative(), LogitLink(), b .* x, Ref(c))
     end
-    bound = cumulative(; x) | (; yo)
+    bound = cumulative(; x, n_cuts = 3) | (; yo)
     out = flatppl_model(build_kernel(bound), bound)
     c = Dict(v => k for (k, v) in out.meta.sites)["c"]
-    law = match(Regex("$(only(out.meta.observations)) ~ broadcast\\(\\(e, c1, c2, c3\\) -> " *
-        "Categorical\\(softmax\\(\\[(.*)\\]\\)\\), \\w+\\(.*\\), $c\\[1\\], $c\\[2\\], $c\\[3\\]\\)"),
-        out.code)
-    @test law !== nothing
-    @test occursin("log(-expm1((c1 - c2)))", law[1])
+    @test occursin("$(only(out.meta.observations)) ~ broadcast((e, c) -> Categorical(softmax(", out.code)
+    @test occursin(", [$c])", out.code)
+    @test occursin("log(-expm1((prev - t)))", out.code)
     @test !occursin("Dirac(0)", out.code)
+    for n_cuts in (1, 7)
+        other = cumulative(; x, n_cuts) | (; yo = min.(yo, n_cuts + 1))
+        @test out.code == flatppl_model(build_kernel(other), other).code
+    end
     stopping = @rkppl begin
         b ~ Normal(0.0, 1.0)
-        t[1:3] .~ Normal.(0.0, 1.0)
+        t[1:n_cuts] .~ Normal.(0.0, 1.0)
         yo .~ Ordinal.(StoppingRatio(), ProbitLink(), b .* x, Ref(t))
     end
-    bound = stopping(; x) | (; yo)
+    bound = stopping(; x, n_cuts = 3) | (; yo)
     out = flatppl_model(build_kernel(bound), bound)
     t = Dict(v => k for (k, v) in out.meta.sites)["t"]
     @test occursin("$t ~ iid(Normal(0.0, 1.0), 3)", sized(out))
-    @test occursin("totalmass(truncate(Normal(0.0, 1.0), interval(-inf, (c1 - e))))", out.code)
+    @test occursin("totalmass(truncate(Normal(0.0, 1.0), interval(-inf, (t - v))))", out.code)
+    @test count("totalmass(", out.code) == 2 && occursin("cumsum(", out.code)
+    @test occursin(", [$t])", out.code)
+    for n_cuts in (1, 7)
+        other = stopping(; x, n_cuts) | (; yo = min.(yo, n_cuts + 1))
+        @test out.code == flatppl_model(build_kernel(other), other).code
+    end
     # A literal discrimination scales every cutpoint distance (BRM states an
     # omitted one as 1.0); one read from data varies by row: no draw yet.
     plan = P._bound_plan(bound)
@@ -1057,19 +1065,18 @@ end
         r.evidence, r.label, r.trials, r.range; r.n_levels, r.thresholds,
         r.ordinal_structure, discrimination = d)
     lawof(d) = EXT._flatppl_ordinal_law(EXT._flatppl_ordinal_site(with(d), plan).kernel,
-        "e", ["c1", "c2", "c3"])
+        "e", "c")
     @test lawof(1.0) == lawof(nothing)
-    @test occursin("interval(-inf, (1.5 * (c1 - e)))", lawof(1.5))
-    @test !occursin("(c1 - e)))", replace(lawof(1.5), "(1.5 * (c1 - e))" => ""))
+    @test count("(1.5 * (t - v))", lawof(1.5)) == 2
     @test_throws "discrimination `w`" EXT._flatppl_ordinal_site(with(:w), plan)
     @test_throws "discrimination `0.0`" EXT._flatppl_ordinal_site(with(0.0), plan)
-    cumulative_plan = P._bound_plan(cumulative(; x) | (; yo))
+    cumulative_plan = P._bound_plan(cumulative(; x, n_cuts = 3) | (; yo))
     rc = only(cumulative_plan.responses)
     scaled = P.LikelihoodSpec(rc.family, rc.link, rc.response, rc.predictor, rc.scale,
         rc.weights, rc.evidence, rc.label, rc.trials, rc.range; rc.n_levels, rc.thresholds,
         rc.ordinal_structure, discrimination = 1.5)
-    @test occursin("log(-expm1((1.5 * (c1 - c2))))", EXT._flatppl_ordinal_law(
-        EXT._flatppl_ordinal_site(scaled, cumulative_plan).kernel, "e", ["c1", "c2", "c3"]))
+    @test occursin("log(-expm1((1.5 * (prev - t))))", EXT._flatppl_ordinal_law(
+        EXT._flatppl_ordinal_site(scaled, cumulative_plan).kernel, "e", "c"))
 end
 
 # A law from a caller's constructor has no FlatPPL law: each of its
@@ -1323,7 +1330,7 @@ end
     h = Dict(v => k for (k, v) in out.meta.sites)["h"]
     @test occursin("$h = elementof(cartpow(reals, 3))", sized(out))
     # A recurrence whose seed packs on its own scale is a vector of its
-    # blocks' sets, one per element.
+    # blocks' sets, one vector per block.
     positive = @rkppl begin
         phi ~ Normal(0, 0.5)
         @scan begin
@@ -1338,9 +1345,15 @@ end
     bound = positive(; T = 3) | (; y = [0.1, 0.2, -0.1])
     out = flatppl_model(build_kernel(bound), bound)
     z = Dict(v => k for (k, v) in out.meta.sites)["_ppl_scan_z_h"]
-    domain = "cartprod(interval(0.0, inf), reals, reals)"
+    domain = "cartprod(cartpow(interval(0.0, inf), 1), cartpow(reals, 2))"
     @test out.meta.point[z] == domain
     @test occursin("$z = elementof($domain)", sized(out))
+    for T in (2, 8)
+        other = positive(; T) | (; y = zeros(T))
+        model = flatppl_model(build_kernel(other), other)
+        @test model.code == out.code
+        @test model.meta.point[z] == "cartprod(cartpow(interval(0.0, inf), 1), cartpow(reals, $(T - 1)))"
+    end
     # The function its term calls keeps the seed density's support check:
     # -inf where the first element is below zero.
     fn = only(match(r"^term\d+__ppl_scan_z_h\(.*\) = (t\d+)\("m, sized(out)).captures)
@@ -1441,26 +1454,33 @@ end
 end
 
 @testset "flatppl_model: an LKJ factor is its packed block" begin
-    # FlatPPL has the law but no set of Cholesky correlation factors, nor a
-    # free chart for one: the site is a value of `cartpow(reals, P)` in
-    # RKPPL's chart, weighted by FlatPPL's density at the factor it gives plus
-    # the chart's log-Jacobian. Before, the site was refused ("the support of
-    # a `lkj` coordinate block").
+    # Keep RKPPL's packed chart, weighted by FlatPPL's density at the
+    # factor it gives plus the chart's log-Jacobian.
     m = @rkppl begin
-        L ~ LKJCholesky(3, 2.0)
+        L ~ LKJCholesky(K, 2.0)
         s ~ Exponential(1.0)
         y .~ Normal.(L[2, 1] .+ L[3, 2] .* x, s)
     end
-    bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
+    x, y = [-0.5, 0.5, 1.0], [0.1, 1.3, -0.4]
+    bound = m(; x, K = 3) | (; y)
     built = build_kernel(bound)
     out = flatppl_model(built, bound)
     f = only(keys(out.meta.packed))
     @test out.meta.packed[f] == (; site = "L", coordinates = ["L.1", "L.2", "L.3"])
     @test !haskey(out.meta.sites, f) && out.meta.point[f] == "cartpow(reals, 3)"
     @test occursin("$f = elementof(cartpow(reals, 3))", sized(out))
-    @test occursin("lkj_$f(u) = colstack(splitblocks([1.0, (tanh(u[1])), (tanh(u[2])), 0.0,", out.code)
-    @test occursin(Regex("term\\d+_L\\($f\\) = logdensityof\\(LKJCholesky\\(3, 2.0\\), " *
-        "lkj_$f\\($f\\)\\) \\+ \\(-2.0 \\* \\(1.0 \\* "), out.code)
+    @test occursin("lkj_$f(u) = transpose(", out.code)
+    @test occursin("scan(", out.code) && occursin("weight = 0.5 * (j - i + 1)", out.code)
+    @test occursin(Regex("term\\d+_L\\(u\\) = logdensityof\\(LKJCholesky\\(3, 2.0\\), " *
+        "transpose\\(.*\\)\\) \\+ .*lkj_logjac\\("), sized(out))
+    larger = m(; x, K = 5) | (; y)
+    larger_kernel = build_kernel(larger)
+    other = flatppl_model(larger_kernel, larger)
+    @test other.code == out.code && other.main != out.main
+    @test other.meta.point[f] == "cartpow(reals, 10)"
+    density = RK.flatppl_source(built, bound)
+    @test occursin("scan(", density.code)
+    @test density.code == RK.flatppl_source(larger_kernel, larger).code
     # The observations read the factor, not its coordinates.
     @test occursin(Regex("~ broadcast\\(.*lkj_$f\\($f\\)"), out.code)
     @test occursin(Regex("$f = logweighted\\(term\\d+_L, Lebesgue\\(cartpow\\(reals, 3\\)\\)\\)"),
@@ -1468,24 +1488,17 @@ end
     # An upper factor is read as such; the law's density reads its transpose,
     # the lower factor of the same coordinates. A shape given as data is bound.
     upper = @rkppl begin
-        U ~ LKJCholesky(3, eta, 'U')
+        U ~ LKJCholesky(K, eta, 'U')
         y .~ Normal.(U[1, 2] .+ U[2, 3] .* x, 0.8)
     end
-    bound = upper(; x = [-0.5, 0.5, 1.0], eta = 1.5) | (; y = [0.1, 1.3, -0.4])
+    bound = upper(; x, K = 3, eta = 1.5) | (; y)
     out = flatppl_model(build_kernel(bound), bound)
     f = only(keys(out.meta.packed))
-    @test occursin("lkj_$f(u) = colstack(splitblocks([1.0, 0.0, 0.0, (tanh(u[1])),", out.code)
-    @test occursin("lkjlower_$f(u) = colstack(splitblocks([1.0, (tanh(u[1])),", out.code)
-    @test occursin(Regex("logdensityof\\(LKJCholesky\\(3, bound\\.\\w+\\), lkjlower_$f\\($f\\)\\)"),
-        out.code)
-    # The entries in column-major order, a lower factor's above its diagonal
-    # zero; the log-Jacobian's weights are `(j - i + 1) / 2`.
-    @test EXT._flatppl_lkj_entries(2, true, "u", j -> "ld[$j]") ==
-        ["1.0", "(tanh(u[1]))", "0.0", "exp(ld[2])"]
-    @test EXT._flatppl_lkj_entries(2, false, "u", j -> "ld[$j]") ==
-        ["1.0", "0.0", "(tanh(u[1]))", "exp(ld[2])"]
-    @test occursin("1.0 * (abs(u[1])", EXT._flatppl_lkj_logjac(3, "u")) &&
-        occursin("1.5 * (abs(u[2])", EXT._flatppl_lkj_logjac(3, "u"))
+    @test occursin("lkj_$f(u) = lkj_$(f)_upper(", out.code)
+    @test occursin(Regex("logdensityof\\(LKJCholesky\\(3, bound\\.\\w+\\), transpose\\(lkj_$(f)_upper\\("),
+        sized(out))
+    larger = upper(; x, K = 5, eta = 1.5) | (; y)
+    @test out.code == flatppl_model(build_kernel(larger), larger).code
 end
 
 @testset "flatppl_source: RKPPL's LKJ chart translates at a known size" begin
@@ -1493,28 +1506,31 @@ end
     # ReactiveKernels does not translate: before, the density stopped at
     # `_ppl_lkj_logdiagonal`.
     F = ReactiveKernelsFlatPPL
-    ctx = (; name = "m", definitions = String[])
+    ctx = (; name = "m", definitions = String[], emitted = Dict{Symbol,String}())
     known(k) = F.Operand(string(k), Int, nothing, (k, k))
     u = F.Operand("u", Float64, 3, nothing, false)
     ld = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal, (u, known(3), known(3)))
     @test ld.n == 3 && ld.element === Float64
-    @test startswith(last(ctx.definitions), "m_lkj_logdiagonal1(u) = [0.0, (-((abs(u[1])")
+    @test occursin("m_lkj_logdiagonal(m_lkj_chart(u).ld", ld.code)
     L = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_lower, (u, ld, known(3), known(3)))
     @test L isa F.MatrixOperand && (L.rows, L.cols) == (3, 3)
     w = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_weights, (known(3), known(3)))
-    @test w.code == "[1.0, 1.5, 1.0]"
+    @test w.code == "m_lkj_chart(zeros(3)).weight"
+    @test count(contains("scan("), ctx.definitions) == 1
     @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logjac, (u, w)).element === Float64
     d = ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), 2.0, -0.5))
-    @test endswith(last(ctx.definitions), "(-0.5 + 3.0 * ld[2] + 2.0 * ld[3])")
+    @test occursin("sum(", last(ctx.definitions)) && occursin("ld[i]", last(ctx.definitions))
+    @test occursin("indicesof(zeros(3 - 1)) .+ 1", d.code)
     # The shape of a program is a named constant, not a number.
     named = (; ctx..., constants = ["m_c1" => 2.0])
-    ReactiveKernelsFlatPPL.translate_call(named, P._ppl_lkj_logdiagonal_density,
+    dn = ReactiveKernelsFlatPPL.translate_call(named, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), F.Operand("bound.m_c1", Float64), F.Operand("bound.m_c2", Float64)))
-    @test endswith(last(ctx.definitions), "(c + 3.0 * ld[2] + 2.0 * ld[3])")
+    @test occursin("bound.m_c1, bound.m_c2", dn.code)
     # A size not known at binding keeps the call's own translation.
     unknown = F.Operand("k", Int, nothing, nothing)
     @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal, (u, unknown, known(3))) === nothing
+    @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_lower, (u, ld, unknown, known(3))) === nothing
     @test ReactiveKernelsFlatPPL.translate_call(ctx, P._ppl_lkj_logdiagonal_density,
         (ld, known(3), F.Operand("eta", Float64), -0.5)) === nothing
     @test ReactiveKernelsFlatPPL.translate_call(named, P._ppl_lkj_logdiagonal_density,
