@@ -19,23 +19,13 @@ jobs:
   # groups, as in `test.yml`, would save about 15 minutes in each, but the groups
   # would wait for a runner twice: 93 to 108 more minutes on 24 December 2026.
   test:
-    name: ${{ matrix.group }}
+    name: suite (${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: flatppl
-            files: test_sources.jl,test_changelog.jl,test_parse_hygiene.jl,test_backends.jl,test_flatppl.jl
-          - group: mixture
-            files: test_mixture.jl,test_mixture_complement.jl,test_mixture_components.jl,test_mixture_logsumexp.jl,test_mixture_shared_scales.jl,test_mixture_value_components.jl,test_mixture_weight_rows.jl
-          - group: observed-scan
-            files: test_observed_scan.jl,test_observed_scan_factors.jl,test_observed_scan_margins.jl,test_scan_bound_expressions.jl,test_cell_entry_observations.jl
-          - group: cpp-cells
-            files: test_cpp_cell_latents.jl
-          - group: jax
-            files: test_jax_source.jl
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -68,5 +58,30 @@ jobs:
         run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test the group
         env:
-          RKPPL_TEST_FILES: ${{ matrix.files }}
+          RKPPL_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
+  # Test only: builds the site without a token, so nothing can be deployed.
+  site:
+    name: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      JULIA_LOAD_PATH: '@:@stdlib'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Install documentation dependencies
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+      - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: julia --project=docs docs/make.jl
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: site
+          path: docs/build
+          retention-days: 5
