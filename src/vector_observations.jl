@@ -35,12 +35,14 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
     dotted = _is_dotted_call(rhs)
     (dotted || Meta.isexpr(rhs, :call)) && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky, :Multinomial)) ||
-        return nothing
+    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky, :Multinomial,
+        :ChineseRestaurantProcess)) || return nothing
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     law = GlobalRef(@__MODULE__, :LogDensity)
     head === :Multinomial && return _multinomial_observation_rhs(law, args;
         dotted, broadcast, simplex_parameters, count_columns)
+    head === :ChineseRestaurantProcess && return _crp_observation_rhs(law, args;
+        dotted, broadcast)
     if _symbol_in(head, (:MvNormal, :MvNormalCholesky)) && !dotted
         constructor = head === :MvNormal ? :_ppl_mvnormal_observation :
             :_ppl_mvnormal_cholesky_observation
@@ -112,6 +114,23 @@ function _multinomial_observation_rhs(law, args; dotted::Bool, broadcast::Bool,
     broadcast && return Expr(:., law, Expr(:tuple, _MULTINOMIAL_LOGDENSITY,
         (Expr(:call, :Ref, a) for a in args)...))
     return Expr(:call, law, _MULTINOMIAL_LOGDENSITY, args...)
+end
+
+# Observed ChineseRestaurantProcess partitions take RK's owned
+# `chinese_restaurant_process` law, whose graph composes directly so native
+# Enzyme, JAX, C++ and JS evaluate it without a `sampling_logdensity` callback.
+const _CRP_LOGDENSITY =
+    GlobalRef(DistributionKernelSources, :chinese_restaurant_process_logdensity)
+
+function _crp_observation_rhs(law, args; dotted::Bool, broadcast::Bool)
+    length(args) == 2 && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args) ||
+        _sfail("`ChineseRestaurantProcess` takes the concentration and the " *
+            "number of observations: `z ~ ChineseRestaurantProcess(alpha, n)`; " *
+            "got $(length(args)) argument(s)")
+    dotted && return Expr(:., law, Expr(:tuple, _CRP_LOGDENSITY, args...))
+    broadcast && return Expr(:., law, Expr(:tuple, _CRP_LOGDENSITY,
+        (Expr(:call, :Ref, a) for a in args)...))
+    return Expr(:call, law, _CRP_LOGDENSITY, args...)
 end
 
 _ppl_categorical_probabilities(n::Integer) =

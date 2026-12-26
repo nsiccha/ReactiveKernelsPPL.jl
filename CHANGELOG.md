@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.164
+
+- **Added:** Dirichlet process mixtures with no maximum number of clusters.
+  `z ~ ChineseRestaurantProcess(alpha, n)` is a random partition of `1:n` with concentration
+  `alpha`, and `nclusters(z)` the number of its clusters: `mu[1:nclusters(z)] .~ Normal(0, s0)`
+  and `y .~ Normal.(mu[z], s)`.
+- With the partition observed, `model(; inputs...) | (; y, z)` is an ordinary model of `alpha`
+  and the cluster parameters. The number of clusters is a runtime size, so another partition
+  reuses the build. Lowering refuses an unobserved partition, because the arrays it sizes have
+  no fixed length.
+- `partition_smc(rng, model(; inputs...), (; y))` and `partition_gibbs` sample the partition
+  too. The first is sequential Monte Carlo over the observations and also estimates the log
+  evidence, the second is Particle Gibbs. Both need SequentialMonteCarlo, WarmupHMC,
+  LogDensityProblems, Random and Distributions loaded.
+- They integrate these cluster parameters out exactly: Normal means at a known scale,
+  Normal and inverse-gamma means and variances, Beta with Bernoulli or Binomial, Gamma with
+  Poisson, and Dirichlet with Categorical. The particles carry any other cluster parameter, and
+  NUTS moves it together with the shared parameters.
+- The new example page "Dirichlet process mixture without truncation" compares the two
+  samplers on the data of the stick-breaking example.
+
 ## 0.2.163
 
 - Needs ReactiveKernels 0.2.386, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
