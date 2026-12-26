@@ -85,11 +85,15 @@ end
         "ends = cartpow(integers, 2), cells = cartpow(integers, 3))"
     @test value == Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends,
         "cells" => s.cells)
-    @test_throws "empty index cell" EXT._flatppl_data(:pos, [[1, 2], Int[]])
+    # Counts can have an empty cell. It holds a padding zero, marked in `starts`.
+    s = RK.flatppl_segments([[1, 2], Int[]])
+    @test s.starts == [1, 0, 2]
+    @test EXT._flatppl_data(:y, [[1, 2], Int[]])[2] == Dict("values" => s.values,
+        "starts" => s.starts, "ends" => s.ends, "cells" => s.cells)
     @test EXT._flatppl_data(:dims, [(2,), (3,)]) == ("cartpow(integers, 2)", [2, 3])
     @test EXT._flatppl_data(:dims, [(), (), ()]) == ("cartpow(nonnegintegers, 3)", [0, 0, 0])
     @test EXT._flatppl_data(:y, [true, false]) == ("cartpow(booleans, 2)", [true, false])
-    @test EXT._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4___plate_argument_12"
+    @test EXT._flatppl_field(Symbol("##plate_argument#12"), 4) == "d4_plate_argument"
 end
 
 # A range is data by its values, as in native execution.
@@ -173,6 +177,143 @@ end
     end
     bound = m(; x = [-0.5, 0.5, 1.0]) | (; y = [0.1, 1.3, -0.4])
     @test occursin("bound.", RK.flatppl_source(build_kernel(bound), bound).code)
+end
+
+# The check of a probability vector is written entry by entry, which FlatPPL can
+# express; `all(isfinite, w)` is not.
+@testset "flatppl_source: the packed density of a mixture with shared weights" begin
+    data = (; x = [0.1, 0.2, 0.3]); y = (; y = [0.3, -0.5, 0.2])
+    two = @rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        w = logistic(c)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, 1.0), Normal.(a .+ x .+ 1.0, 2.0)), Ref([1 - w, w]))
+    end
+    three = @rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        w = logistic(c)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, 1.0), Normal.(a .+ x, 2.0), Normal.(a .+ x, 3.0)),
+            Ref([1 - w, 0.25 * w, 0.75 * w]))
+    end
+    for model in (two, three)
+        bound = model(; data...) | y
+        out = RK.flatppl_source(build_kernel(bound), bound)
+        @test occursin("model_logdensity(u) = model(u", out.code)
+    end
+end
+
+# An AR(1) series per group: FlatPPL takes the end of the recurrence from the
+# group's own array, and the generated names in the model's text do not differ
+# between two bindings.
+@testset "FlatPPL: an observed recurrence in each group" begin
+    series = @rkppl begin
+        phi ~ Normal(0.0, 0.5)
+        sigma ~ Exponential(1.0)
+        a ~ Normal(0.0, 1.0)
+        @plate for g in eachindex(y)
+            m = a .+ x[g]
+            s = fill(sigma, length(time[g]))
+            r = fill(tanh(phi), length(time[g]))
+            @scan begin
+                y[g][1] ~ Normal(m[1], s[1] / sqrt(1 - r[1]^2))
+                for t in 2:length(time[g])
+                    k = time[g][t] - time[g][t - 1]
+                    y[g][t] ~ Normal(m[t] + r[t]^k * (y[g][t - 1] - m[t - 1]),
+                        s[t] * sqrt((1 - r[t]^(2 * k)) / (1 - r[t]^2)))
+                end
+            end
+        end
+    end
+    set(groups, n) = series(; time = [collect(1.0:n) for _ in 1:groups],
+        x = [[0.1 * (i + j) for j in 1:n] for i in 1:groups]) |
+        (; y = [[sin(i + j) for j in 1:n] for i in 1:groups])
+    for write in (RK.flatppl_source, flatppl_model)
+        small, large = (write(build_kernel(m), m) for m in (set(2, 3), set(3, 4)))
+        @test small.code == large.code
+        @test small.main != large.main
+        @test !occursin(r"\d{12}", small.code)
+    end
+end
+
+# Their translation needs ReactiveKernels' forms for a checked law and
+# `logaddexp` inside a condition, one small vector per row, copies of arrays
+# and integer cells of different lengths.
+@testset "flatppl_source: the packed density of $name" for (name, model, data, y) in (
+    ("a mixture with weights by row", (@rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        w = logistic.(c .+ z)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, 1.0), Normal.(a .+ x, 2.0)), vcat.(1 .- w, w))
+    end), (; x = [0.1, 0.2, 0.3], z = [0.4, -1.0, 0.7]), [0.3, -0.5, 0.2]),
+    ("a mixture of three components", (@rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        w = logistic.(c .+ z)
+        y .~ MixtureModel.(vcat.(Normal.(a .+ x, 1.0), Normal.(a .+ x, 2.0), Normal.(a .+ x, 3.0)),
+            vcat.(1 .- w, 0.25 .* w, 0.75 .* w))
+    end), (; x = [0.1, 0.2, 0.3], z = [0.4, -1.0, 0.7]), [0.3, -0.5, 0.2]),
+    ("zero-inflated counts", (@rkppl begin
+        a ~ Normal(0, 1); c ~ Normal(0, 1)
+        p = logistic(c)
+        y .~ ZeroInflatedPoisson.(exp.(a .+ x), p)
+    end), (; x = [0.1, 0.2, 0.3]), [0, 3, 1]),
+    ("counts in series of different lengths", (@rkppl begin
+        @plate for c in eachindex(y)
+            z[c] .~ Normal.(zloc[c], 1.0)
+            zc = z[c]
+            y[c] .~ Poisson.(exp.(zc[g[c]] .+ t[c]))
+        end
+    end), (; zloc = [zeros(3), zeros(3)], g = [[1, 2, 3, 1, 2, 3], [2, 1]],
+        t = [[0.1, 0.5, 0.9, 1.3, 0.2, 0.8], [0.4, 1.1]]), [[1, 0, 2, 3, 0, 1], [2, 4]]),
+    ("counts with an empty series", (@rkppl begin
+        a ~ Normal(0, 1)
+        @plate for c in eachindex(y)
+            y[c] .~ Poisson.(exp.(a .+ t[c]))
+        end
+    end), (; t = [[0.1, 0.5], Float64[], [0.4]]), [[1, 0], Int[], [2]]),
+    ("a recurrence with a positive first element", (@rkppl begin
+        phi ~ Normal(0, 0.5)
+        @scan begin
+            h[1] ~ Exponential(1.0)
+            for t in 2:T
+                innovation ~ Normal(0, 1)
+                h[t] = phi * h[t - 1] + innovation
+            end
+        end
+        y .~ Normal.(h, 0.3)
+    end), (; T = 3), [0.3, -0.5, 0.2]))
+    bound = model(; data...) | (; y)
+    out = RK.flatppl_source(build_kernel(bound), bound)
+    @test occursin("model_logdensity(u) = model(u", out.code)
+end
+
+# A caller's law whose coordinate functions are kernels, one value per cell. The
+# cells share its parameter, and its log-Jacobian is the same number in each.
+RK.@kernel shifted_density(value, location) = begin
+    return -(value - location)^2 / 2
+end
+RK.@kernel doubled(u, shape, location) = begin
+    return 2.0 * u[1]
+end
+RK.@kernel halved(value, shape, location) = begin
+    return [value / 2.0]
+end
+RK.@kernel doubled_logjac(u, shape, location) = begin
+    return log(2.0)
+end
+struct DoubledLaw end
+P.sampling_geometry(::Type{DoubledLaw}, args, shape) = P.ParameterGeometry(shape, 1;
+    support = :real, constrain = doubled, unconstrain = halved, logjac = doubled_logjac)
+P.sampling_distribution_graph(::Type{DoubledLaw}, args::Tuple) = shifted_density
+
+@testset "flatppl_source: the packed density of a caller's law in a plate" begin
+    model = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        @plate for i in eachindex(y)
+            w[i] ~ DoubledLaw(a)
+            y[i] ~ Normal(w[i], 1.0)
+        end
+    end
+    bound = model() | (; y = [0.3, -0.5, 0.2])
+    out = RK.flatppl_source(build_kernel(bound), bound)
+    @test occursin("model_logdensity(u) = model(u", out.code)
 end
 
 @testset "write_flatppl: a complete bundle or none" begin
@@ -426,9 +567,72 @@ end
         "\\w+\\(bound\\.\\w+, $(var["mu"]), $(var["sigma"])\\), 0\\.05\\)"), out.code)
     # One entry fills every row in Julia's broadcast, which a FlatPPL
     # broadcast over the location does not do: it is refused, not drawn once.
+    # ReactiveKernels does not translate its density either.
     bound = VALUE_LOCATION(; k = [1.0]) | (; y = [0.15, 0.2, 0.3, 0.35])
-    @test_throws r"`y`: a law argument of \(1,\) entries over \(4,\) observations" flatppl_model(
+    @test_throws r"`y`: an observation density .*stated because the response has no draw: a law argument of \(1,\) entries over \(4,\) observations" flatppl_model(
         build_kernel(bound), bound)
+end
+
+# ReactiveKernels writes a value per entry of a dotted cell only if every cell
+# has an entry. With an empty cell the response is its own density, which reads
+# the cells as they are; the other binding keeps the draw.
+@testset "flatppl_model: a dotted response with an empty cell" begin
+    decay = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        sigma ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            conc = dose[i] .* exp.(-exp(a + 0.1 * dose[i]) .* t[i])
+            y[i] .~ Normal.(conc, sigma)
+        end
+    end
+    observed(t) = let bound = decay(; dose = [2.0, 4.0, 1.0], t) | (; y = map(x -> cos.(x), t))
+        only(flatppl_model(build_kernel(bound), bound).meta.observations)
+    end
+    @test !startswith(observed([[0.1, 0.2], [0.3], [0.4, 0.5]]), "o_")
+    @test startswith(observed([[0.1, 0.2], Float64[], [0.4, 0.5]]), "o_")
+    # Even a law with no per-entry argument must not observe a padding zero.
+    shared = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        sigma ~ Exponential(1.0)
+        @plate for c in eachindex(y)
+            y[c] .~ Normal.(a, sigma)
+        end
+    end
+    for middle in ([0.0], Float64[])
+        bound = shared() | (; y = [[0.1, 0.2], middle, [0.4, 0.5]])
+        out = flatppl_model(build_kernel(bound), bound)
+        @test startswith(only(out.meta.observations), "o_") == isempty(middle)
+    end
+    # Counts alike, with one model text for data of any size.
+    counts = @rkppl begin
+        a ~ Normal(0.0, 1.0)
+        @plate for c in eachindex(y)
+            y[c] .~ Poisson.(exp.(a .+ t[c]))
+        end
+    end
+    small, large = map((([[0.1, 0.5], Float64[], [0.4]], [[1, 0], Int[], [2]]),
+            ([Float64[], [0.3, -0.2, 0.9], [0.4], Float64[]], [Int[], [2, 0, 3], [1], Int[]]))) do (t, y)
+        bound = counts(; t) | (; y)
+        flatppl_model(build_kernel(bound), bound)
+    end
+    @test startswith(only(small.meta.observations), "o_")
+    @test small.code == large.code
+end
+
+# A position has no neutral value, so an empty cell of positions is refused.
+@testset "an empty cell of positions is refused" begin
+    m = @rkppl begin
+        @plate for c in eachindex(y)
+            z[c] .~ Normal.(zloc[c], 1.0)
+            zc = z[c]
+            y[c] .~ Poisson.(exp.(zc[g[c]] .+ t[c]))
+        end
+    end
+    bound = m(; zloc = [zeros(2), zeros(2)], g = [[1, 2], Int[]], t = [[0.1, 0.5], Float64[]]) |
+        (; y = [[1, 0], Int[]])
+    built = build_kernel(bound)
+    @test_throws "empty index cell" RK.flatppl_source(built, bound)
+    @test_throws "empty index cell" flatppl_model(built, bound)
 end
 
 # A count or binary response is drawn at the coordinate RKPPL's lowering
@@ -730,9 +934,8 @@ end
     out = flatppl_model(build_kernel(bound), bound)
     var = Dict(v => k for (k, v) in out.meta.sites)
     @test occursin(Regex("$(only(out.meta.observations)) ~ broadcast\\(.*, $(var["sigma"])\\)\$", "m"), out.code)
-    # Counts in cells are drawn too, from an integer segment record. Such a
-    # record has no empty cell, so counts with an empty cell stay the
-    # response's own density term.
+    # Counts in cells are drawn too, from an integer segment record. Counts with
+    # an empty cell are the response's own density term.
     counts = @rkppl begin
         @plate for c in eachindex(y)
             z[c] .~ Normal.(zloc[c], 1.0)
@@ -1144,6 +1347,30 @@ end
     @test occursin(Regex("^$fn\\(.*\\) = \\(ifelse\\(.*port\\d+\\[1\\].* <= 0.*, \\(-inf\\), ", "m"), out.code)
 end
 
+# A recurrence that draws nothing has no packed block: it is a value of the
+# innovations the model draws beside it.
+@testset "flatppl_model: a recurrence without draws is no site" begin
+    path = @rkppl begin
+        rate ~ Exponential(1.0)
+        z[1:n] .~ Normal.(0.0, 1.0)
+        @scan begin
+            state[1] = z[1]
+            for j in 2:n
+                state[j] = exp(-rate * dt[j]) * state[j - 1] + z[j]
+            end
+        end
+        y .~ Normal.(state, 0.3)
+    end
+    write(n) = let b = path(; n, dt = fill(0.5, n)) | (; y = sin.(1:n))
+        flatppl_model(build_kernel(b), b)
+    end
+    small, large = write(3), write(5)
+    @test sort(collect(values(small.meta.sites))) == ["rate", "z"]
+    @test !startswith(only(small.meta.observations), "o_")
+    @test occursin("scan(", small.code)
+    @test small.code == large.code
+end
+
 @testset "flatppl_model: a plate scan weights the joint prior once" begin
     centered = @rkppl begin
         rho ~ Beta(2.0, 2.0)
@@ -1360,9 +1587,8 @@ end
     ragged(widths) = cells() | (; y = [[sin(i + j) for j in 1:n] for (i, n) in enumerate(widths)])
     packed(b, m) = RK.flatppl_source(b, m)
     grown = (set(5, 2, 3, 2, 3), set(8, 3, 4, 5, 6))
-    # ReactiveKernels translates no ragged plate for the packed density.
-    for (write, bounds) in ((packed, grown), (flatppl_model, grown),
-            (flatppl_model, (ragged([2, 3]), ragged([1, 4, 2]))))
+    series = (ragged([2, 3]), ragged([1, 4, 2]))
+    for (write, bounds) in Iterators.product((packed, flatppl_model), (grown, series))
         a, b = (write(build_kernel(m), m) for m in bounds)
         @test a.code == b.code
         @test a.main != b.main
@@ -1371,6 +1597,29 @@ end
         for out in (a, b)
             declared = [m[1] for m in eachmatch(r"^(\w+) = external"m, out.code)]
             @test all(name -> occursin(", $name = ", out.main), declared)
+        end
+    end
+end
+
+# `z[i] .~ Normal.(loc[i], 1)` with a number `loc[i]` is one number per index.
+# The column of its empty shapes is data, as the widths of a vector latent are.
+@testset "a dotted latent can be one number per index" begin
+    model = @rkppl begin
+        s ~ Exponential(1.0)
+        @plate for i in eachindex(y)
+            z[i] .~ Normal.(loc[i], 1)
+            y[i] .~ Normal.(z[i], s)
+        end
+    end
+    bounds = (model(; loc = [0.1, -0.2, 0.3]) | (; y = [[0.1, 0.4], [0.3, -0.2], [0.5, 0.6]]),
+        model(; loc = [0.5, 0.0, -0.4, 0.2]) | (; y = [[0.2], [0.6, -0.1, 0.4], [0.3, 0.8], [-0.5]]))
+    for write in ((b, m) -> RK.flatppl_source(b, m), flatppl_model)
+        a, b = (write(build_kernel(m), m) for m in bounds)
+        @test a.code == b.code
+        @test keys(a.data) == keys(b.data)
+        for (out, n) in ((a, 3), (b, 4))
+            field = only(k for (k, v) in out.meta.inputs if v == "_rkppl_latent_z_dims")
+            @test out.data[field] == zeros(Int, n)
         end
     end
 end

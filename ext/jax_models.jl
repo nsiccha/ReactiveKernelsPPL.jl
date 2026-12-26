@@ -1552,6 +1552,9 @@ function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
     ReactiveKernelsJAX.call(ctx, ReactiveKernels._runtime_check, [same, message])
     hi
 end
+# Where that scan ends: at the checked bound.
+ReactiveKernelsJAX.translate_call(::ReactiveKernelsJAX.Context,
+    ::typeof(_observed_scan_cell_end), args::Vector{ReactiveKernelsJAX.Operand}) = last(args)
 
 # A dotted seed or step of a cell's observed `@scan` (`_observed_scan_margins`).
 # An entry that is a number, under a law whose arguments are numbers, has one

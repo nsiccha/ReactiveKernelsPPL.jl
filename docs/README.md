@@ -25,6 +25,7 @@ draws the figures are DocsFits', at the commit pinned in `Project.toml`.
 - `coordinate-updates.md`: the conditional density of one packed coordinate.
 - `cpp-rkppl.md`: emit portable C++ for a model.
 - `jax-submodels.md`, `jax-centering.md`, `jax-structure.md`: a model's JAX module, its submodel functions, partial centering and structure read-out.
+- `flatppl-programs.md`: write a model as a FlatPPL program and evaluate it from Python.
 
 ### Examples
 

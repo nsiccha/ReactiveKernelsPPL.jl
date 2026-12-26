@@ -116,7 +116,22 @@ function ReactiveKernels.Emission.emission(::ReactiveKernelsFlatPPL.FlatPPLTarge
     # (`_check_built_program`).
     unviewed = Tuple(e.name for e in (built.layout::LayoutTable).entries)
     return _with_unviewed_coordinates(unviewed) do
-        _flatppl_model(build_kernel(plan), plan, sites, undrawn, name)
+        built = build_kernel(plan)
+        while true
+            try
+                return _flatppl_model(built, plan, sites, undrawn, name)
+            catch e
+                e isa _FlatPPLNoDraw || rethrow()
+                # A response whose law cannot be stated with these arguments
+                # is its own density term, like one that has no law.
+                i = findfirst(s -> s.name === e.site && s.response !== nothing &&
+                    s.kernel !== :observation_term, sites)
+                r = findfirst(r -> r.response === e.site, plan.responses)
+                (i === nothing || r === nothing) && rethrow()
+                undrawn[e.site] = e
+                sites[i] = _flatppl_density_site(plan.responses[r])
+            end
+        end
     end
 end
 
@@ -463,8 +478,10 @@ end
 # The categorical law of the category masses at location `e` and cutpoints
 # `c`, as the lowering states them (`_ordinal_cumulative_cell`,
 # `_ordinal_stopping_stmts`). It is given by its log masses (`softmax` of
-# masses summing to one is those masses), which stay exact in both tails
-# where the masses themselves underflow: a logit interior mass is
+# masses summing to one is those masses). They stay finite where the masses
+# themselves underflow. The released FlatPPL compiler still normalizes them
+# through the masses, so there a category far in a tail reads `-inf`
+# (flatppl/flatppl-rust#879). A logit interior mass is
 # `F(hi) (1 - F(lo)) (1 - exp(lo - hi))`, a cloglog one
 # `CC(lo) (1 - exp(exp(hi) expm1(lo - hi)))` and a probit one the standard
 # normal's mass between the two distances. A stopping-ratio category stops
@@ -525,7 +542,6 @@ _flatppl_windowed(sites, data) = map(sites) do s
     return _FlatPPLSite(s.name, :term, Any[], nothing, nothing)
 end
 
-_flatppl_identifier(name::Symbol) = replace(String(name), r"[^A-Za-z0-9_]" => "_")
 _flatppl_number(x::Integer) = string(x)
 _flatppl_number(x::Real) = (isfinite(x) || throw(ContractValidationError(
     "[flatppl] a law argument is not finite: $x")); repr(Float64(x)))
@@ -884,9 +900,12 @@ function _flatppl_sites(plan::StructuralPlan)
     # A recurrence is its packed block (a non-centered scan's seeds and
     # steps, or a centered scan's states), a value weighted by the density
     # the lowering records for it; its trajectory is a value the observations
-    # read, which ReactiveKernels translates as a FlatPPL `scan`.
+    # read, which ReactiveKernels translates as a FlatPPL `scan`. A recurrence
+    # that draws nothing has no packed block, as in the layout, and is only
+    # that value.
     for raw in plan.scans
         sc = _resolve_scan(plan, raw)
+        _is_noncentered_scan(sc) && _scan_latent_size(sc, _scan_length(plan, sc)) == 0 && continue
         name = _is_noncentered_scan(sc) ? _scan_innovation_name(sc) : only(sc.states)
         push!(sites, _FlatPPLSite(name, :term, Any[], nothing, nothing))
     end
@@ -906,8 +925,7 @@ function _flatppl_sites(plan::StructuralPlan)
         site = _flatppl_observed(r, plan)
         if site isa _FlatPPLNoDraw
             undrawn[r.response] = site
-            site = _FlatPPLSite(r.response, :observation_term, Any[_lik_name(r.label)],
-                r.response, nothing)
+            site = _flatppl_density_site(r)
         end
         push!(responses, site)
     end
@@ -922,6 +940,10 @@ function _flatppl_sites(plan::StructuralPlan)
     end
     return append!(sites, responses), undrawn
 end
+
+# A response as its own density term, which the lowering names.
+_flatppl_density_site(r) =
+    _FlatPPLSite(r.response, :observation_term, Any[_lik_name(r.label)], r.response, nothing)
 
 # An observed response drawn from its law, or why it has no draw (a law with
 # no FlatPPL form, structured or weighted evidence, per-index data in a
@@ -1391,11 +1413,11 @@ _flatppl_cell_response(r, plan) = haskey(plan.cell_broadcasts, r.response) &&
 # trials, whose entries it is drawn over.
 _flatppl_unranged(r, plan) = r.range === nothing ||
     r.trials === nothing && _flatppl_cell_response(r, plan)
-# Observations in cells FlatPPL data hold as a segment record: real values,
-# or counts in nonempty cells (an integer segment record has no empty cell).
+# The draw observes the segment record's entire `values` column. An empty
+# cell adds a padding zero there, so use the response's own density instead.
 _flatppl_cell_observations(y) = false
-_flatppl_cell_observations(y::AbstractVector{<:AbstractVector{Float64}}) = true
-_flatppl_cell_observations(y::AbstractVector{<:AbstractVector{Int}}) = !any(isempty, y)
+_flatppl_cell_observations(y::AbstractVector{<:AbstractVector{T}}) where {T<:Union{Float64,Int}} =
+    !any(isempty, y)
 
 # The value a per-index plate column repeats when its body is one name the
 # index does not bind (`plate(collect(eachindex(y))) do c; sigma end`, a shared
