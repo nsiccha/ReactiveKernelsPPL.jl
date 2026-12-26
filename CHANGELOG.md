@@ -24,7 +24,9 @@ are recorded in the git history only.
 - Needs ReactiveKernels 0.2.340 and ReactiveKernelsDistributionKernels 0.1.51.
   **Breaking** there: since 0.2.305 `@kernel` refuses a statement that writes into an array it
   did not make. Make the array and write into it in one statement. Since 0.2.316 `jax_source`
-  refuses the reading of an array after a store that it cannot give to that name.
+  refuses the reading of an array after a store that it cannot give to that name. Since 0.2.330
+  `g(p = 2a) = …` in a kernel has an optional positional argument, as in Julia: call `g(b)`, not
+  `g(p = b)`, or declare a keyword, `g(; p = 2a) = …`.
 - Generate JAX modules and portable C++ sources again: ReactiveKernels 0.2.315 to 0.2.339
   repair wrong results of both. Its changelog lists the programs that were affected.
 - `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
