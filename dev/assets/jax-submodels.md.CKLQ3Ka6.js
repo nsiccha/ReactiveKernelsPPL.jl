@@ -52,6 +52,67 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">UNTRANSLATED = {}</span></span>
 <span class="line"></span>
 <span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_integers(value, path, type_name, dtype):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # Raw data declared as an array of the integer type or Bool \`type_name\`, at its dtype.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # Another width and whole floats are cast. A number the type does not hold raises:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # NumPy&#39;s cast alone makes 1.5 a 1, and 300 a 44 in a UInt8.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    raw = np.asarray(value)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if raw.dtype.kind not in &quot;biu&quot; and not hasattr(value, &quot;dtype&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # A list with floats among its integers would round them all to float64.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raw = np.asarray(value, dtype=object)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.can_cast(raw.dtype, dtype, &quot;safe&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return np.asarray(raw, dtype=dtype)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    low, high = _rk_integer_range(dtype)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if raw.dtype.kind in &quot;iuf&quot;:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        # A float holds the power of two \`high + 1\` exactly; \`high\` would round up to it.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        with np.errstate(all=&quot;ignore&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            held = (raw &gt;= low) &amp; (raw &lt; high + 1)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            if raw.dtype.kind == &quot;f&quot;:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">                held = held &amp; (raw == np.trunc(raw))</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    else:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        held = np.array([_rk_integer_holds(x, low, high) for x in raw.flat], dtype=bool).reshape(raw.shape)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not np.all(held):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        at = tuple(np.argwhere(~held)[0])</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        _rk_integer_refused(raw[at], (*path, *at), type_name)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    return np.asarray(raw, dtype=dtype)</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_integer(value, path, type_name, dtype):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # One raw number, checked as \`_rk_integers\` checks an array. An integer stays the value</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # it was given as. \`dtype\` is None for a type without one (BigInt): any whole number.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    raw = value if hasattr(value, &quot;dtype&quot;) else np.asarray(value)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    kinds = &quot;b&quot; if dtype is np.bool_ else &quot;iu&quot;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if raw.ndim or raw.dtype.kind in kinds and (dtype is None or np.can_cast(raw.dtype, dtype, &quot;safe&quot;)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return value</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    x = raw.item()</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not _rk_integer_holds(x, *_rk_integer_range(dtype)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        _rk_integer_refused(x, path, type_name)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    return value if raw.dtype.kind in kinds else bool(x) if dtype is np.bool_ else int(x)</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_integer_range(dtype):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if dtype is None:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return -np.inf, np.inf</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    return (0, 1) if dtype is np.bool_ else (int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_integer_holds(x, low, high):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # Text is left to the cast, which reads an integer from it or raises. As a Bool, any</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # text is true, also &quot;0&quot;.</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if isinstance(x, (str, bytes)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return high != 1</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    try:</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return bool(int(x) == x and low &lt;= x &lt;= high)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    except (OverflowError, TypeError, ValueError):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return False</span></span>
+<span class="line"></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_integer_refused(x, path, type_name):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    name = &quot;&quot;.join(p if isinstance(p, str) else &quot;[%d]&quot; % p for p in path)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    raise ValueError(&quot;\`%s\` is %r, which %s does not hold&quot; % (</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        name, x.item() if isinstance(x, np.generic) else x, type_name))</span></span>
+<span class="line"></span>
+<span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">import sys as _rk_sys</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">import types as _rk_types</span></span>
 <span class="line"></span>
@@ -360,6 +421,13 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    Pass the data by the names the model reads them; a list of arrays is a ragged</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    column. Call the other functions with the result: \`f(u, **prepared)\`.</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    &quot;&quot;&quot;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(a_loc) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(a_rate) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(a_scale) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(b_loc) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(b_rate) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if np.ndim(b_scale) != 0: raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    n = _rk_integer(n, &quot;n&quot;, &quot;Int64&quot;, np.int64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    y = np.asarray(y, dtype=np.float64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    rkppl_value_a_loc = a_loc</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    rkppl_value_a_rate = a_rate</span></span>
