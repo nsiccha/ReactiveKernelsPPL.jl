@@ -76,6 +76,18 @@ function ReactiveKernelsCpp.translate_call(ctx, f::_CppSliceHelper, args)
     return ReactiveKernelsCpp.lowered_call(ctx, f, args, types, source)
 end
 
+# The factor of an observed multivariate normal's covariance and whether it has
+# one: ReactiveKernels' factorization that answers without an exception. The
+# helpers around it (`_ppl_factored_covariance` and kin) are translated from
+# their recorded source; the element type they compute in is known here.
+ReactiveKernelsCpp.translate_call(ctx, ::typeof(_try_covariance_factor), args) =
+    ReactiveKernelsCpp.call(ctx, ReactiveKernels.rk_try_cholesky_lower, args)
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_mv_acc_type), args)
+    all(a -> a isa Type, args) ||
+        ReactiveKernelsCpp.refuse(ctx, "`_mv_acc_type` takes element types")
+    return _mv_acc_type(args...)
+end
+
 # A plain numeric C++ input has neither missing values nor a level pool.
 # DataAPI.levels therefore sorts the distinct labels. The recorded body of
 # _ppl_unique already gives first-occurrence order through RK's unique.

@@ -133,6 +133,12 @@ prepare from the data, emit just the sampler. For a covariance matrix use
 `MvTDistCholesky(nu, mu, L)`. An unusable factor or a covariance that
 cannot be factored returns status 11 and leaves the result unchanged.
 
+From ReactiveKernelsPPL 0.2.162, a model can also observe one vector,
+`y ~ MvNormal(mu, C)`, or the rows of a matrix, `eachrow(Y) .~ MvNormal(mu, C)`.
+A mean per row is `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(C))`. The same forms
+take `MvNormalCholesky` and a factor. An asymmetric covariance or a factor with
+an entry above its diagonal then returns status 1.
+
 ## An observation inside its plate
 
 From ReactiveKernelsPPL 0.2.80, `y[i] ~ …` can be observed inside a plate over its own

@@ -132,6 +132,17 @@ end
 
 @inline _ppl_preconstructed_logdensity(value, law) = sampling_logdensity(law, value)
 
+# One multivariate normal law for every observation: its mean and the factor of
+# its matrix, both checked where the law is made. So its density cannot fail, and
+# it calls the function without those checks: `_ppl_preconstructed_logdensity`
+# stays outside `_fallible_entries`.
+struct _PreparedMvNormalLaw{M<:AbstractVector,P<:_PreparedMvNormalFactor}
+    mean::M
+    factor::P
+end
+@traceable @inline _ppl_preconstructed_logdensity(value, law::_PreparedMvNormalLaw) =
+    _ppl_mvnormal_prepared_logdensity("MvNormalCholesky", "factor", value, law.mean, law.factor)
+
 # The matrix of one shared law beside its factor. Factoring reads the matrix
 # alone, so partial evaluation does it once per binding for a data matrix. A
 # value that is no matrix is returned as it is, for the constructor to refuse.
@@ -139,22 +150,23 @@ struct _FactoredMvNormalMatrix{S<:AbstractMatrix,P<:_PreparedMvNormalFactor}
     matrix::S
     factor::P
 end
-_factored_mvnormal_matrix(S, cholesky::Val) = _FactoredMvNormalMatrix(S,
+@traceable _factored_mvnormal_matrix(S, cholesky::Val) = _FactoredMvNormalMatrix(S,
     _try_prepare_mvnormal_factor(S, size(S, 1), cholesky))
-_ppl_factored_covariance(S::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(S, Val(false))
+@traceable _ppl_factored_covariance(S::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(S, Val(false))
 _ppl_factored_covariance(S) = S
-_ppl_factored_cholesky(F::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(F, Val(true))
+@traceable _ppl_factored_cholesky(F::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(F, Val(true))
 _ppl_factored_cholesky(F) = F
 
-@inline function _factored_mvnormal_observation(mu, S::_FactoredMvNormalMatrix, cholesky::Val)
+@traceable @inline function _factored_mvnormal_observation(mu, S::_FactoredMvNormalMatrix, cholesky::Val)
     k = length(mu)
-    S.factor.ready && size(S.factor.G, 1) == k ||
+    if !(S.factor.ready && size(S.factor.G, 1) == k)
         _throw_unprepared_mvnormal(S.matrix, k, cholesky)
-    return LogDensity(_ppl_mvnormal_cholesky_logdensity, mu, S.factor)
+    end
+    return _PreparedMvNormalLaw(mu, S.factor)
 end
-_ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::_FactoredMvNormalMatrix) =
+@traceable _ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::_FactoredMvNormalMatrix) =
     _factored_mvnormal_observation(mu, S, Val(false))
-_ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::_FactoredMvNormalMatrix) =
+@traceable _ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::_FactoredMvNormalMatrix) =
     _factored_mvnormal_observation(mu, F, Val(true))
 # A constructor call whose arguments are not two plain ones (a splat) passes the
 # matrix itself.

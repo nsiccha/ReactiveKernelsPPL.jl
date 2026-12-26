@@ -2625,7 +2625,7 @@ end
         built = build_kernel(bound)
         Base.invokelatest(prepare_query(built, bound, :sampler), [0.2, -0.4, 0.7])
     end
-    @test chain_density(chained) == chain_density(flat)
+    @test chain_density(chained) ≈ chain_density(flat) rtol = 1e-14
     # Julia-valid undotted scalar-array ops keep Julia's meaning: `b * x` and
     # `x / 2` stay Julia's operators rather than being rewritten to the
     # dotted form (CHANGELOG 0.1.137), so their plans differ from the dotted

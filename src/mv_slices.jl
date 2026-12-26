@@ -96,7 +96,7 @@ end
 # zeroed `K × K` matrix so Enzyme reverse reads no uninitialized storage
 # (snag `rkppl-mvnormal-s-1df3d9b3`). Computing `G` once per evaluation turns
 # per-row Mahalanobis norms into `O(K²)` zero-allocation dot products.
-function _lower_triangular_inverse(F::AbstractMatrix)
+@traceable function _lower_triangular_inverse(F::AbstractMatrix)
     k = size(F, 1)
     T = _mv_acc_type(eltype(F))
     G = zeros(T, k, k)
@@ -292,7 +292,7 @@ _ppl_mvn_matrix_pointwise(Y, M, G, logdet_val) = throw(ArgumentError(
 
 # `‖G (x - mu)‖₂²` for a lower-triangular `K × K` matrix `G = F⁻¹`, with no
 # heap allocations in either primal or Enzyme reverse execution.
-@inline function _lower_inv_vector_quad(x::AbstractVector, mu::AbstractVector,
+@traceable @inline function _lower_inv_vector_quad(x::AbstractVector, mu::AbstractVector,
         G::AbstractMatrix)
     k = size(G, 1)
     T = _mv_acc_type(eltype(x), eltype(mu), eltype(G))
@@ -342,7 +342,7 @@ struct _PreparedMvNormalFactor{M<:AbstractMatrix,T<:Real}
     ready::Bool
 end
 
-function _prepare_mvnormal_factor(Sigma, k::Int)
+@traceable function _prepare_mvnormal_factor(Sigma, k::Int)
     F = _covariance_cholesky(Sigma, k)
     T = _mv_acc_type(eltype(F))
     logdet = convert(T, _factor_diagonal_logdet(F, k))
@@ -350,7 +350,7 @@ function _prepare_mvnormal_factor(Sigma, k::Int)
     return _PreparedMvNormalFactor(G, logdet, true)
 end
 
-function _prepare_mvnormal_cholesky_factor(F, k::Int)
+@traceable function _prepare_mvnormal_cholesky_factor(F, k::Int)
     logdet_raw = _cholesky_factor_logdet(F, k)
     T = _mv_acc_type(eltype(F))
     logdet = convert(T, logdet_raw)
@@ -358,7 +358,7 @@ function _prepare_mvnormal_cholesky_factor(F, k::Int)
     return _PreparedMvNormalFactor(G, logdet, true)
 end
 
-function _empty_prepared_mvnormal_factor(::Type{E}) where {E}
+@traceable function _empty_prepared_mvnormal_factor(::Type{E}) where {E}
     T = _mv_acc_type(E)
     return _PreparedMvNormalFactor(zeros(T, 0, 0), zero(T), false)
 end
@@ -370,49 +370,66 @@ end
 # length is still reported before a matrix that has no factor and a sampler
 # still rejects the point. The caller that reads the mean raises the error
 # (`_throw_unprepared_mvnormal`).
-function _try_prepare_mvnormal_factor(S, k::Int, ::Val{false})
+@traceable function _try_prepare_mvnormal_factor(S, k::Int, ::Val{false})
     _is_covariance(S, k) || return _empty_prepared_mvnormal_factor(eltype(S))
-    F = zeros(eltype(S), k, k)
-    factored = LinearAlgebra.issuccess(ReactiveKernels._copy_cholesky!(F, S))
-    factored && all(i -> F[i, i] > 0, 1:k) ||
-        return _empty_prepared_mvnormal_factor(eltype(S))
+    F, factored = _try_covariance_factor(S)
+    factored || return _empty_prepared_mvnormal_factor(eltype(S))
     T = _mv_acc_type(eltype(F))
     logdet = convert(T, _factor_diagonal_logdet(F, k))
     return _PreparedMvNormalFactor(_lower_triangular_inverse(F), logdet, true)
 end
-function _try_prepare_mvnormal_factor(F, k::Int, ::Val{true})
+@traceable function _try_prepare_mvnormal_factor(F, k::Int, ::Val{true})
     _is_cholesky_factor(F, k) || return _empty_prepared_mvnormal_factor(eltype(F))
     T = _mv_acc_type(eltype(F))
     logdet = convert(T, _factor_diagonal_logdet(F, k))
     return _PreparedMvNormalFactor(_lower_triangular_inverse(F), logdet, true)
 end
 
+# The lower Cholesky factor of the checked covariance `S`, and whether it has
+# one, in the element type of `S`. `rk_try_cholesky_lower` answers the same for
+# `Float64`; the exports call that.
+function _try_covariance_factor(S)
+    F = zeros(eltype(S), size(S))
+    factored = LinearAlgebra.issuccess(ReactiveKernels._copy_cholesky!(F, S))
+    return F, factored && all(i -> F[i, i] > 0, axes(F, 1))
+end
+
 # What `_check_covariance` and `_cholesky_factor_logdet` check, as an answer.
-function _is_covariance(Sigma, k::Int)
+@traceable function _is_covariance(Sigma, k::Int)
     size(Sigma) == (k, k) || return false
+    ok = true
     for i in 1:k
-        isfinite(Sigma[i, i]) || return false
+        ok = ok & isfinite(Sigma[i, i])
         for j in 1:(i - 1)
-            lower, upper = Sigma[i, j], Sigma[j, i]
-            isfinite(lower) && isfinite(upper) && abs(lower - upper) <= 1e-8 || return false
+            lower = Sigma[i, j]
+            upper = Sigma[j, i]
+            ok = ok & isfinite(lower) & isfinite(upper) & (abs(lower - upper) <= 1e-8)
         end
     end
-    return true
+    return ok
 end
-function _is_cholesky_factor(F, k::Int)
+@traceable function _is_cholesky_factor(F, k::Int)
     size(F) == (k, k) || return false
-    for i in 1:k, j in 1:k
-        f = F[i, j]
-        isfinite(f) && (j == i ? f > 0 : j < i || iszero(f)) || return false
+    ok = true
+    for i in 1:k
+        for j in 1:k
+            f = F[i, j]
+            ok = ok & isfinite(f) & (j == i ? f > 0 : (j < i) | iszero(f))
+        end
     end
-    return true
+    return ok
 end
 
 # The error of a shared matrix that is not `ready`.
-@noinline function _throw_unprepared_mvnormal(S, k::Int, ::Val{cholesky}) where {cholesky}
-    cholesky ? _prepare_mvnormal_cholesky_factor(S, k) : _prepare_mvnormal_factor(S, k)
-    error("internal: the shared ", cholesky ? "Cholesky factor" : "covariance",
-        " of a multivariate normal observation is valid but was not prepared")
+@traceable @noinline function _throw_unprepared_mvnormal(S, k::Int, ::Val{false})
+    _prepare_mvnormal_factor(S, k)
+    throw(ErrorException("internal: the shared covariance of a multivariate normal " *
+        "observation is valid but was not prepared"))
+end
+@traceable @noinline function _throw_unprepared_mvnormal(S, k::Int, ::Val{true})
+    _prepare_mvnormal_cholesky_factor(S, k)
+    throw(ErrorException("internal: the shared Cholesky factor of a multivariate normal " *
+        "observation is valid but was not prepared"))
 end
 
 @inline _slice_arg_shared(a) = true
@@ -1159,7 +1176,7 @@ Cholesky factor (the `MvNormal` slices' factorization and checks).
 # When the covariance or Cholesky factor is shared across rows, it arrives as
 # a `_PreparedMvNormalFactor` (or `_PreparedMvNormalArg` with `shared == true`),
 # avoiding per-row Cholesky factorization and heap allocations.
-@inline function _ppl_mvnormal_prepared_logdensity(family::String, matrix::String,
+@traceable @inline function _ppl_mvnormal_prepared_logdensity(family::String, matrix::String,
         x::AbstractVector, mu::AbstractVector, prep::_PreparedMvNormalFactor)
     k = length(x)
     length(mu) == k || throw(DimensionMismatch("$family observes a vector of " *
@@ -1171,7 +1188,7 @@ Cholesky factor (the `MvNormal` slices' factorization and checks).
     return -0.5 * sq - (0.5 * k * log(2pi) + prep.logdet)
 end
 
-@inline function _ppl_mvnormal_logdensity(x::AbstractVector, mu::AbstractVector,
+@traceable @inline function _ppl_mvnormal_logdensity(x::AbstractVector, mu::AbstractVector,
         prep::_PreparedMvNormalFactor)
     return _ppl_mvnormal_prepared_logdensity("MvNormal", "covariance", x, mu, prep)
 end
@@ -1200,7 +1217,7 @@ _ppl_mvnormal_logdensity(x, mu, Sigma) =
 
 # `y[i] ~ MvNormalCholesky(mu, L)`: `L` the lower Cholesky factor of the
 # covariance (Stan's `multi_normal_cholesky`).
-@inline function _ppl_mvnormal_cholesky_logdensity(x::AbstractVector, mu::AbstractVector,
+@traceable @inline function _ppl_mvnormal_cholesky_logdensity(x::AbstractVector, mu::AbstractVector,
         prep::_PreparedMvNormalFactor)
     return _ppl_mvnormal_prepared_logdensity("MvNormalCholesky", "factor", x, mu, prep)
 end

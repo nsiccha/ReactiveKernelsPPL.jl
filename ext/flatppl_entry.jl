@@ -384,6 +384,83 @@ function ReactiveKernelsFlatPPL.translate_call(ctx,
     return F.Operand("$id($y, $x)", Float64)
 end
 
+# An observed `MvNormal` or `MvNormalCholesky` is FlatPPL's own `MvNormal`, which
+# factors the covariance itself. So the matrix stays as it is where Julia factors
+# it, and the shapes that Julia compares before a plate are compared where the
+# density is written, because a program is written for one size of each array.
+const _FlatPPLFactored = Union{typeof(_ppl_factored_covariance),typeof(_ppl_factored_cholesky)}
+ReactiveKernelsFlatPPL.translate_call(ctx, ::_FlatPPLFactored, args) = only(args)
+ReactiveKernelsFlatPPL.translate_call(ctx,
+        ::Union{typeof(_ppl_broadcast_shape_and_width),typeof(_ppl_shared_shape_and_width),
+            typeof(_ppl_factor_mvnormal_shared),typeof(_ppl_factor_mvnormal_cholesky_shared)},
+        args) = ()
+ReactiveKernelsFlatPPL.translate_call(ctx,
+        ::Union{typeof(_ppl_prepare_mvnormal_shared),typeof(_ppl_prepare_mvnormal_cholesky_shared)},
+        args) = args[3]
+# Whether a matrix is what the law takes. FlatPPL's `MvNormal` averages the two
+# triangles of its covariance, and a product `L * transpose(L)` is a covariance
+# for other factors too. Julia refuses those (`_is_covariance`,
+# `_is_cholesky_factor`), so the program checks the same.
+function _flatppl_mvnormal_matrix!(ctx, cholesky::Bool)
+    helper! = ReactiveKernelsFlatPPL.helper!
+    if !cholesky
+        row = helper!(ctx, :mvnormal_symmetric_row) do id
+            "$id(m, i) = lall(abs.(m[i, :] - m[:, i]) .<= 1.0e-8)"
+        end
+        return helper!(ctx, :mvnormal_covariance) do id
+            "$id(m) = lall($row.([m], indicesof(m[:, 1]))) && " *
+                "lall(0.0 .< diag(lower_cholesky(m), 0))"
+        end
+    end
+    row = helper!(ctx, :mvnormal_lower_row) do id
+        "$id(m, i) = lall(iszero.(m[i, :]) .|| (indicesof(m[i, :]) .<= i)) && (0.0 < m[i, i])"
+    end
+    return helper!(ctx, :mvnormal_factor) do id
+        "$id(m) = lall($row.([m], indicesof(m[:, 1]))) && isfinite(sum(0.0 .* m))"
+    end
+end
+# The density is `-inf` where Julia refuses the matrix. The law then gets an
+# identity: FlatPPL evaluates both arms and stops at an invalid covariance.
+function _flatppl_mvnormal(ctx, y, mu, S, cholesky::Bool)
+    F = ReactiveKernelsFlatPPL
+    family, matrix = cholesky ? ("MvNormalCholesky", "factor") : ("MvNormal", "covariance")
+    S isa F.MatrixOperand && all(x -> x isa F.Operand && x.n !== nothing &&
+        _flatppl_real_vector(x, x.n), (y, mu)) || F.refuse("`$family` of these operands")
+    mu.n == y.n && S.rows == S.cols == y.n || throw(DimensionMismatch("$family observes a " *
+        "vector of length $(y.n), but its mean has length $(mu.n) and its $matrix has size " *
+        "$((S.rows, S.cols))"))
+    valid = _flatppl_mvnormal_matrix!(ctx, cholesky)
+    columns = F.helper!(id -> "$id(m) = rowstack([indicesof(m[1, :])])", ctx, :mvnormal_columns)
+    checked = F.helper!(ctx, :mvnormal_checked) do id
+        "$id(y, mean, cov, ok) = ifelse(ok, logdensityof(MvNormal(mean, ifelse.(ok, cov, " *
+            "ifelse.(transpose($columns(cov)) .== $columns(cov), 1.0, 0.0))), y), -inf)"
+    end
+    law = F.helper!(ctx, cholesky ? :mvnormal_cholesky : :mvnormal) do id
+        "$id(y, mean, m) = $checked(y, mean, $(cholesky ? "m * transpose(m)" : "m"), $valid(m))"
+    end
+    return F.Operand("$law($y, $mu, $S)", Float64)
+end
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_mvnormal_logdensity), args) =
+    _flatppl_mvnormal(ctx, args..., false)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_mvnormal_cholesky_logdensity), args) =
+    _flatppl_mvnormal(ctx, args..., true)
+# One law for every observation is a record of its mean and its matrix, which a
+# plate passes to each of its cells.
+_flatppl_mvnormal_law(args, matrix) = ReactiveKernelsFlatPPL._FlatPPL.Record(
+    NamedTuple{(:mean, matrix)}((args[1], args[2])), _PreparedMvNormalLaw)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_mvnormal_observation), args) =
+    _flatppl_mvnormal_law(args, :covariance)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_mvnormal_cholesky_observation), args) =
+    _flatppl_mvnormal_law(args, :factor)
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_preconstructed_logdensity), args)
+    y, law = args
+    law isa ReactiveKernelsFlatPPL._FlatPPL.Record && law.julia_type === _PreparedMvNormalLaw ||
+        return nothing
+    cholesky = haskey(law.fields, :factor)
+    matrix = cholesky ? law.fields.factor : law.fields.covariance
+    return _flatppl_mvnormal(ctx, y, law.fields.mean, matrix, cholesky)
+end
+
 # A conditioned scalar's value (`_conditioned_scalar_value`) is the number bound
 # to it.
 ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_conditioned_scalar_value), args) =

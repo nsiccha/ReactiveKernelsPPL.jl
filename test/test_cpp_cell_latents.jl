@@ -443,6 +443,47 @@ const STUDENT = @rkppl begin
     eachrow(v[1:n, 1:K]) .~ MvTDistCholesky(nu, mu, L)
     near ~ Normal(sum(v), 1.0)
 end
+# The sampler entry of one model under several bindings: one source, whose value
+# is the native one for the first `length(bindings) - length(refused)` bindings.
+# Julia refuses the matrix of each other one. The entry then returns the status
+# in `refused` and leaves its output as it was: 11 where the matrix has no factor
+# and 1 where it is no covariance or no lower factor at all.
+function check_sampler(label, bindings, refused)
+    accepted = length(bindings) - length(refused)
+    builts = map(build_kernel, bindings)
+    name = Symbol(label, :_lp)
+    sources = [cpp_source(built, bound; name) for (built, bound) in zip(builts, bindings)]
+    @test allequal(sources)
+    mktempdir() do dir
+        COMPILER !== nothing && has_boost(dir) ||
+            (@test_skip "a C++17 compiler and Boost.Math are needed"; return)
+        handle = compile(dir, "$label", [first(sources)];
+            flags = [boost_flags(); "-isystem"; EIGEN])
+        try
+            entry = Libdl.dlsym(handle, name)
+            for (k, (built, bound)) in enumerate(zip(builts, bindings))
+                u = point(built.layout.total)
+                inputs, keep = record((u, values(entry_data(bound; derived = false))...))
+                value = [reinterpret(UInt64, 7.0)]
+                status = GC.@preserve keep call(entry, inputs, value)
+                native = prepare_query(built, bound, :sampler)
+                if k <= accepted
+                    @test status == 0
+                    @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
+                else
+                    expected = refused[k - accepted]
+                    @test_throws (expected == 11 ? ReactiveKernels.FactorizationFailure :
+                        ArgumentError) native(u)
+                    @test status == expected
+                    @test reinterpret(Float64, only(value)) == 7.0
+                end
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
 @testset "C++ sampler of multivariate slices" begin
     mu, L = [0.1, -0.2], [1.0 0.0; 0.3 0.8]
     singular = [1.0 0.0; 0.3 0.0]
@@ -457,39 +498,89 @@ end
     for (label, model, datasets, rejected) in cases
         @testset "$label" begin
             bindings = [model(; K = length(d.mu), d...) | (; near = 0.1) for d in (datasets..., rejected)]
-            builts = map(build_kernel, bindings)
-            name = Symbol(label, :_lp)
-            sources = [cpp_source(built, bound; name) for (built, bound) in zip(builts, bindings)]
-            @test allequal(sources)
             # cpp_source documents that an empty data cut has no entry.
             @test_throws r"computes nothing from its data" cpp_source(
-                first(builts), first(bindings); want = :data)
-            mktempdir() do dir
-                COMPILER !== nothing && has_boost(dir) ||
-                    (@test_skip "a C++17 compiler and Boost.Math are needed"; return)
-                handle = compile(dir, "$label", [first(sources)];
-                    flags = [boost_flags(); "-isystem"; EIGEN])
-                try
-                    entry = Libdl.dlsym(handle, name)
-                    for (k, (built, bound)) in enumerate(zip(builts, bindings))
-                        u = point(built.layout.total)
-                        inputs, keep = record((u, values(entry_data(bound; derived = false))...))
-                        value = [reinterpret(UInt64, 7.0)]
-                        status = GC.@preserve keep call(entry, inputs, value)
-                        native = prepare_query(built, bound, :sampler)
-                        if k <= length(datasets)
-                            @test status == 0
-                            @test reinterpret(Float64, only(value)) ≈ native(u) rtol = 1e-12
-                        else
-                            @test_throws ReactiveKernels.FactorizationFailure native(u)
-                            @test status == 11
-                            @test reinterpret(Float64, only(value)) == 7.0
-                        end
-                    end
-                finally
-                    Libdl.dlclose(handle)
-                end
-            end
+                build_kernel(first(bindings)), first(bindings); want = :data)
+            check_sampler(label, bindings, (11,))
+        end
+    end
+end
+
+# One observed vector under a multivariate normal law. Its factor and the checks
+# of its matrix are computed in C++ too, for a matrix that is data or a
+# parameter's, and one source serves every length.
+const OBSERVED = @rkppl begin
+    mu[1:K] .~ Normal.(0, 1)
+    y ~ MvNormal(mu, S)
+end
+const OBSERVED_FACTOR = @rkppl begin
+    mu[1:K] .~ Normal.(0, 1)
+    y ~ MvNormalCholesky(mu, S)
+end
+const OBSERVED_SCALED = @rkppl begin
+    mu[1:K] .~ Normal.(0, 1)
+    tau ~ Exponential(1)
+    y ~ MvNormal(mu, tau .* S)
+end
+@testset "C++ sampler of an observed multivariate normal" begin
+    y = [0.2, 0.1, -0.7]
+    S = ([1.0 0.3; 0.3 0.8], [1.0 0.3 0.1; 0.3 0.8 -0.2; 0.1 -0.2 1.5])
+    L = ([1.0 0.0; 0.3 0.9], [1.0 0.0 0.0; 0.3 0.8 0.0; 0.1 -0.2 1.5])
+    indefinite, asymmetric = [1.0 2.0; 2.0 1.0], [1.0 0.2; 0.3 1.0]
+    nan = [NaN 0.0; 0.0 1.0]
+    cases = ((:covariance, OBSERVED, S, (indefinite => 11, asymmetric => 1, nan => 11)),
+        (:factor, OBSERVED_FACTOR, L, ([1.0 0.0; 0.3 0.0] => 11, asymmetric => 1, nan => 11)),
+        (:scaled, OBSERVED_SCALED, S, (indefinite => 11,)))
+    for (label, model, accepted, refused) in cases
+        @testset "$label" begin
+            bindings = [model(; S = M, K = size(M, 1)) | (; y = y[1:size(M, 1)])
+                for M in (accepted..., first.(refused)...)]
+            check_sampler(label, bindings, last.(refused))
+        end
+    end
+end
+
+# The rows of a matrix under these laws, with one mean for all rows or a mean per
+# row computed from parameters. One source serves every number of rows and columns.
+const OBSERVED_ROWS = @rkppl begin
+    mu[1:K] .~ Normal.(0, 1)
+    eachrow(Y) .~ MvNormal(mu, S)
+end
+const OBSERVED_ROWS_FACTOR = @rkppl begin
+    mu[1:K] .~ Normal.(0, 1)
+    eachrow(Y) .~ MvNormalCholesky(mu, S)
+end
+const OBSERVED_MEANS = @rkppl begin
+    a[1:K] .~ Normal.(0, 1)
+    b[1:K] .~ Normal.(0, 1)
+    M = a' .+ x .* b'
+    eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))
+end
+const OBSERVED_MEANS_FACTOR = @rkppl begin
+    a[1:K] .~ Normal.(0, 1)
+    b[1:K] .~ Normal.(0, 1)
+    M = a' .+ x .* b'
+    eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(S))
+end
+@testset "C++ sampler of observed multivariate normal rows" begin
+    S = ([1.0 0.3; 0.3 0.8], [1.0 0.3 0.1; 0.3 0.8 -0.2; 0.1 -0.2 1.5])
+    L = ([1.0 0.0; 0.3 0.9], [1.0 0.0 0.0; 0.3 0.8 0.0; 0.1 -0.2 1.5])
+    asymmetric = [1.0 0.2; 0.3 1.0]
+    covariances = ([1.0 2.0; 2.0 1.0] => 11, asymmetric => 1)
+    factors = ([1.0 0.0; 0.3 0.0] => 11, asymmetric => 1)
+    Y(n, K) = [sin(i + 2j) for i in 1:n, j in 1:K]
+    rows(model, n, M) = model(; K = size(M, 1), S = M) | (; Y = Y(n, size(M, 1)))
+    means(model, n, M) =
+        model(; K = size(M, 1), S = M, x = [0.3i - 0.5 for i in 1:n]) | (; Y = Y(n, size(M, 1)))
+    cases = ((:rows, OBSERVED_ROWS, rows, S, covariances),
+        (:rows_factor, OBSERVED_ROWS_FACTOR, rows, L, factors),
+        (:means, OBSERVED_MEANS, means, S, covariances),
+        (:means_factor, OBSERVED_MEANS_FACTOR, means, L, factors))
+    for (label, model, bind, accepted, refused) in cases
+        @testset "$label" begin
+            bindings = [[bind(model, n, M) for M in accepted for n in (3, 1)];
+                [bind(model, 3, first(r)) for r in refused]]
+            check_sampler(label, bindings, last.(refused))
         end
     end
 end

@@ -16,6 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.162
+
+- Needs ReactiveKernels 0.2.377, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
+  ReactiveKernelsCpp 0.1.7. **Export JAX modules again:** since ReactiveKernels 0.2.299 a module
+  of several functions could skip a runtime check and return a number for an input that the check
+  refuses. Versions 0.2.349 to 0.2.370 repair further wrong results of `jax_source` and of its
+  `prepare_data`; the changelog of ReactiveKernels lists the programs that were affected.
+- **Fixed, wrong results in Julia too:** a sum over a plate moved whole numbers out of their
+  cells, where they can wrap around or round (ReactiveKernels 0.2.374). The sum of
+  `1e-3 * (t - t0)` over times in nanoseconds since 1970 was 0.
+- An exported JAX module refuses a parameter point that is too short with the message about its
+  length. It stopped with "BoundsError: range exceeds array bounds".
+- A model that observes one vector or the rows of a matrix under a multivariate normal law exports
+  to C++, with its gradient: `y ~ MvNormal(mu, S)`, `eachrow(Y) .~ MvNormal(mu, S)`,
+  `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))`, and the same with `MvNormalCholesky`.
+  `cpp_source` stopped at the factorization of the matrix or at `eachrow`. A matrix without a
+  factor returns status 11, and an asymmetric covariance or a factor with an entry above its
+  diagonal status 1.
+- `flatppl_source` and `flatppl_model` write these laws too, with FlatPPL's `MvNormal`. The
+  program checks the matrix as Julia does, because FlatPPL accepts an asymmetric covariance and a
+  factor with a negative diagonal or an entry above it. Where Julia refuses the matrix, the density
+  is `-inf`.
+
 ## 0.2.161
 
 - **Fixed:** with `P = exp.(A)` over a vector `A` of square matrices, a likelihood that reads the
