@@ -535,7 +535,7 @@ end
 # extension implements (`prepare_smc`, `adaptive_centering_problem`,
 # `prepare_filter`). `test_bound_model_entry_points.jl` fails on a new one
 # missing here.
-for prepare in (:prepare_query, :prepare_sampler, :prepare_cell_query,
+for prepare in (:program_matches, :prepare_query, :prepare_sampler, :prepare_cell_query,
                 :prepare_cell_sampler, :prepare_compact_cell_sampler, :prepare_cell_factors, :prepare_predictive,
                 :predictive_targets, :density_factors, :authored_values, :prepare_discrete_latents,
                 :prepare_marginalized_latents, :prepare_partition, :prepare_partition_sampler,

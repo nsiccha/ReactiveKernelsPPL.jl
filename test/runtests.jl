@@ -173,6 +173,7 @@ const _PPL_TEST_FILES = (
     "test_enzyme_cached_construction.jl",
     "test_construction_invalidation.jl",
     "test_program_identity.jl",
+    "test_program_matches.jl",
     "test_preparation_identity.jl",
     "test_bound_statistics_runtime.jl",
     "test_latest_native_source.jl",
