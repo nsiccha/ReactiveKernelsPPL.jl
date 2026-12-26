@@ -86,6 +86,15 @@ function batch_mcse(x; batches=40)
     return sqrt(sum(abs2, means .- sum(means) / batches) / (batches - 1)) / sqrt(batches)
 end
 
+@testset "a state refers to its problem" begin
+    plan = RAG(; n=12, h=8, a=2.0, b=3.0) | (;)
+    problem = prepare_gibbs(build_kernel(plan), plan, [0.2]; discrete=(; c=4), backend=BACKEND)
+    state = initialize_gibbs(Xoshiro(42), problem, [0.2]; discrete=(; c=4), stepsize=0.3)
+    @test state.problem === problem
+    @test ismutable(problem)
+    @test_throws ErrorException problem.integers = problem.integers
+end
+
 @testset "adaptive warm-up tunes the continuous kernel" begin
     n, h, a, b = 12, 8, 2.0, 3.0
     plan = RAG(; n, h, a, b) | (;)

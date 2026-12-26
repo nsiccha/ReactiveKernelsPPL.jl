@@ -371,6 +371,21 @@ end
     end
 end
 
+# A conditional's fields are prepared kernels, as large as the program's tables.
+# Copied into a state, they cost minutes of compilation for a small regression.
+@testset "a state refers to its conditional" begin
+    rng = Xoshiro(31)
+    plan = HIERARCHICAL(; X=randn(rng, 12, 2)) | (; y=Int.(rand(rng, 12) .< 0.5))
+    problem = PPL.prepare_coordinate_conditional(build_kernel(plan), plan, zeros(3))
+    @test !isempty(problem.blocks) && !isempty(problem.scalars)
+    state = @inferred PPL.coordinate_state(problem, zeros(3))
+    @test state.problem === problem
+    @test sizeof(state) < 100 < sizeof(problem)
+    @test isfinite(PPL.coordinate_logdensity(state, 1, 0.2))
+    # The fields are constant: a conditional is shared by its states.
+    @test_throws ErrorException problem.products = Symbol[]
+end
+
 @testset "free integer parameters are not combined yet" begin
     # The observation `seen` reads `c`, so `c` is a free integer parameter.
     model = @rkppl begin

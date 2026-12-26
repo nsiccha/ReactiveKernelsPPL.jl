@@ -1,11 +1,13 @@
 # PPL conditional construction. WarmupHMC owns the continuous transition;
 # this layer only derives model blocks and updates their named integer state.
+# `mutable` with constant fields, held by reference like `CoordinateConditional`:
+# its fields are the continuous sampler and the prepared kernels of the integers.
 "Prepared model conditionals returned by [`prepare_gibbs`](@ref)."
-struct GibbsProblem{L,C,I,F}
-    layout::L
-    continuous::C
-    integers::I
-    joint::F
+mutable struct GibbsProblem{L,C,I,F}
+    const layout::L
+    const continuous::C
+    const integers::I
+    const joint::F
 end
 
 """
