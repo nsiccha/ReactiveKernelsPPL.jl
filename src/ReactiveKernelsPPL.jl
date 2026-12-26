@@ -110,7 +110,7 @@ export FrozenValues, frozen_values, LoweringCache
 export admitted_families, admitted_terms, admitted_functions, admitted_elementwise
 export supports_term
 export block_name
-export build_kernel, kernel_expr, KernelBuildCache
+export build_kernel, program_matches, kernel_expr, KernelBuildCache
 export jax_source
 export flatppl_model, write_flatppl
 export entry_data, entry_kernel, entry_signature, export_spec, partition_kernels

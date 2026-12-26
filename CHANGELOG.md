@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.162
+## 0.2.163
 
 - Needs ReactiveKernels 0.2.377, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
   ReactiveKernelsCpp 0.1.7. **Export JAX modules again:** since ReactiveKernels 0.2.299 a module
@@ -33,11 +33,19 @@ are recorded in the git history only.
   `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))`, and the same with `MvNormalCholesky`.
   `cpp_source` stopped at the factorization of the matrix or at `eachrow`. A matrix without a
   factor returns status 11, and an asymmetric covariance or a factor with an entry above its
-  diagonal status 1.
+  diagonal status 1. With a mean per row, the data entry factors a matrix that is data, once per
+  data set. A matrix per row has no translation yet.
 - `flatppl_source` and `flatppl_model` write these laws too, with FlatPPL's `MvNormal`. The
   program checks the matrix as Julia does, because FlatPPL accepts an asymmetric covariance and a
   factor with a negative diagonal or an entry above it. Where Julia refuses the matrix, the density
   is `-inf`.
+
+## 0.2.162
+
+- **Added** `program_matches(built, plan)` compares a binding with the
+  program recorded by `build_kernel` before you choose a query. It returns
+  `false` for a different program and propagates errors that prevent comparison.
+  A prediction design can match even when it omits the response.
 
 ## 0.2.161
 
