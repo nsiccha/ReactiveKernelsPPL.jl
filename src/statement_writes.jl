@@ -42,7 +42,7 @@ end
 
 function _refuse_writes(ex, st, mod::Module, values::Set{Symbol}, counters::Set{Symbol})
     _may_write(ex) || return nothing
-    written = _untyped(_written_values)(_writer_names(ex), mod, values, counters)::Vector{Symbol}
+    written = _statement_writes(ex, mod, values, counters)
     isempty(written) && return nothing
     name = first(written)
     _sfail("`$(_authored_names(st))` writes into `$name`, an array it did not make. A " *
@@ -64,7 +64,13 @@ function _may_write(ex)
     return writes || any(_may_write, ex.args)
 end
 
-# A captured function `f!` is known by the name it was bound to.
-_writer_names(ex) = ex
-_writer_names(ref::_CapturedRef) = _may_write(ref.name) ? ref.name : ref.value
-_writer_names(ex::Expr) = ex.head === :quote ? ex : _map_expr_args(_writer_names, ex)
+# In `map(f!, eachcol(X))` the name marks a writer, but ReactiveKernels also
+# needs the function to tell which argument it writes into. Resolve the private
+# names in the same scope as a kernel with bindings, without installing globals.
+function _statement_writes(ex, mod, values, counters)
+    inputs = Dict{Symbol,Any}()
+    body = _capture_reads(ex; inputs)
+    check() = _untyped(_written_values)(body, mod, values, counters)::Vector{Symbol}
+    isempty(inputs) && return check()
+    return ReactiveKernels._with_kernel_names(check, body, mod, (; inputs...))
+end

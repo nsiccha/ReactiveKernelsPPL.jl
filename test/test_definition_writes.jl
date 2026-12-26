@@ -4,6 +4,7 @@
 module DefinitionWriteTests
 
 using Test, Random, ReactiveKernels, ReactiveKernelsPPL
+using LinearAlgebra: lmul!
 using ReactiveKernelsPPL: SurfaceLoweringError
 
 call(f, args...) = Base.invokelatest(f, args...)
@@ -116,10 +117,29 @@ end
 end
 
 @testset "a function bound at run time" begin
-    source = around([:(dx = helper!(x))], :(a .+ dx))
-    model = RKPPLModel(source; mod = @__MODULE__, bindings = (; helper! = v -> double!(v)))
+    # No global helper! and no ! in the closure's own name. Both the direct
+    # call and the callback must be checked before binding evaluates them.
+    @test !isdefined(@__MODULE__, :helper!)
+    bindings = (; helper! = v -> double!(v))
+    direct = RKPPLModel(around([:(dx = helper!(x))], :(a .+ dx)); mod = @__MODULE__, bindings)
     values = data()
-    @test occursin("writes into `x`", message(() -> bind_data(model(; values.x) | (; values.y))))
+    @test occursin("writes into `x`", message(() -> direct(; values.x) | (; values.y)))
+    @test values == data()
+
+    mapped(definition, bindings) = RKPPLModel(around([definition], :(a + s));
+        mod = @__MODULE__, bindings)
+    passed = mapped(:(s = sum(map(sum, map(helper!, eachcol(X))))), bindings)
+    @test occursin("writes into `X`", message(() -> passed(; values.X) | (; values.y)))
+    @test values == data()
+
+    # lmul! writes into its second argument. The name alone cannot tell us that.
+    scaled = mapped(:(s = sum(map(sum, map(helper!, x, eachcol(X))))), (; helper! = lmul!))
+    @test occursin("writes into `X`", message(() -> scaled(; values.x, values.X) | (; values.y)))
+    @test values == data()
+
+    copies = mapped(:(s = sum(map(sum, map(helper!, eachcol(copy(X)))))), bindings)
+    bound = copies(; values.X) | (; values.y)
+    @test bound.columns[:s] == 2sum(values.X)
     @test values == data()
 end
 
