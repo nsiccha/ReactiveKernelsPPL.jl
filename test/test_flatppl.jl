@@ -281,16 +281,15 @@ end
     @test count(startswith("o_"), out.meta.observations) == 1
     @test length(out.meta.observations) == 2
     @test occursin(r"o_\w+_y = logweighted\(", out.code)
-    # The density of a Gumbel response declares a local's type in a branch, which
-    # ReactiveKernels does not translate yet (snag
-    # `ReactiveKernels:flatppl-typed-lo-22d7fb5a`).
+    # The density of a Gumbel response declares a local's type in a branch
+    # (translated since ReactiveKernels 0.2.310).
     gumbel = @rkppl begin
         mu ~ Normal(0, 1)
         y .~ Gumbel.(mu, 1.0)
     end
     plan = gumbel() | (; y = [0.3, -0.2, 0.9])
     built = build_kernel(plan)
-    @test_broken occursin("logweighted(", flatppl_model(built, plan).code)
+    @test occursin("logweighted(", flatppl_model(built, plan).code)
 end
 
 # Positive latent vectors whose laws read per-element data. With the FlatPPL

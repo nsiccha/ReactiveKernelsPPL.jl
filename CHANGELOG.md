@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.154
+
+- **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log
+  density and gradient at extreme predictors. An observed 0 at a predictor of 9 had log density
+  `-Inf`, and it is -43.63. Export JAX modules and C++ sources again to get this.
+- Needs ReactiveKernels 0.2.340 and ReactiveKernelsDistributionKernels 0.1.51.
+  **Breaking** there: since 0.2.305 `@kernel` refuses a statement that writes into an array it
+  did not make. Make the array and write into it in one statement. Since 0.2.316 `jax_source`
+  refuses the reading of an array after a store that it cannot give to that name. Since 0.2.330
+  `g(p = 2a) = …` in a kernel has an optional positional argument, as in Julia: call `g(b)`, not
+  `g(p = b)`, or declare a keyword, `g(; p = 2a) = …`.
+- Generate JAX modules and portable C++ sources again: ReactiveKernels 0.2.315 to 0.2.339
+  repair wrong results of both. Its changelog lists the programs that were affected.
+- `prepare_cell_query` with bound data no longer repeats, at every evaluation, a cell's work
+  that reads data alone. Preparation computes it once for all cells, so it does more work.
+- `flatppl_model` writes a model with a `Gumbel` response. It was refused.
+
 ## 0.2.153
 
 - `cpp_source` and `cpp_entry` write the C++ of a model whose observations are written as a

@@ -954,6 +954,41 @@ end
     @test abs(slope - expected) <= nextfloat(0.0)
 end
 
+# `normcdf(eta)` rounds to one above 8.3 and to zero below -38.5, so a law that
+# scores the probability loses the outcome the predictor speaks against. With
+# `a = 0` both rows have the log density of the same tail, `logcdf(Normal(), -b)`.
+@testset "probit likelihoods keep both tails: $kind" for (kind, trials, data, response) in (
+        ("Bernoulli", 1, (; x = [-1.0, 1.0], y = [true, false]), :(Bernoulli.(normcdf.(eta)))),
+        ("Binomial", 3, (; x = [-1.0, 1.0], n = [3, 3], y = [3, 0]), :(Binomial.(n, normcdf.(eta)))))
+    source = quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        eta = a .+ b .* x
+        y .~ $response
+    end
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+    built = build_kernel(bound)
+    @test coordinate_names(built.layout) == [:a, :b]
+    sampler = prepare_sampler(built, bound, [0.0, 9.0]; backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    module_source = rk_jax_available() ? jax_source(built, bound) : nothing
+    module_source === nothing && @test_skip rk_jax_available()
+    normal = D.Normal()
+    for b in (-40.0, -9.0, -3.7, 0.0, 3.7, 9.0, 40.0)
+        u = [0.0, b]
+        value = 2 * trials * D.logcdf(normal, -b) + D.logpdf(normal, 0.0) + D.logpdf(normal, b)
+        slope = exp(D.logpdf(normal, -b) - D.logcdf(normal, -b))
+        gradient = [0.0, -2 * trials * slope - b]
+        v, g = sampler_value_and_gradient!(sampler, similar(u), u)
+        @test v ≈ value rtol = 1e-12
+        @test g ≈ gradient rtol = 1e-11
+        (module_source === nothing || b <= 0) && continue
+        compiled = rk_jax_evaluate(module_source, "log_density",
+            (u, jax_raw_data(bound, module_source)...); grad = true, prepare = true)
+        @test compiled.value ≈ value rtol = 1e-12
+        @test compiled.grad ≈ gradient rtol = 1e-11
+    end
+end
+
 @testset "the observation derivative at zero uses the supplied scale" begin
     for (graph, have, extra) in ((DK.exponential, (:x, :log_scale), ()),
             (DK.gamma, (:x, :log_mu, :shape), (1.0,)))

@@ -58,6 +58,9 @@ end
 @testset "a dependency's pin of a directly named test dependency is the test pin" begin
     project = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))
     pins = project["sources"]
+    # test/environment.jl adds both Enzyme packages at the commit of enzyme.toml.
+    pins["Enzyme"] = TOML.parsefile(joinpath(@__DIR__, "enzyme.toml"))
+    pins["EnzymeCore"] = merge(pins["Enzyme"], Dict("subdir" => "lib/EnzymeCore"))
     direct = Set(keys(project["deps"]))
     manifest_file = Base.project_file_manifest_path(Base.active_project())
     @test manifest_file !== nothing

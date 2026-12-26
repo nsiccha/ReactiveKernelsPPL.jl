@@ -4,3 +4,7 @@
 /docs/build/
 __pycache__/
 /docs/Manifest.toml
+# Written by docs/make.jl
+/docs/src/.vitepress/theme/docsfits-figure.ts
+/docs/src/.vitepress/vega-head.mts
+/docs/src/public/aov/

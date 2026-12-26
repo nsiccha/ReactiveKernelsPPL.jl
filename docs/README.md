@@ -3,10 +3,11 @@
 The reader knows Julia and may know Stan or brms. The site teaches
 probabilistic model authoring, binding and density queries; graph authoring is
 ReactiveKernels' site, and statistical model construction owned by other
-packages is linked from the relevant example. The pages, `Tutorials.jl`,
-`lint.jl` and the VitePress theme came from ReactiveKernels.jl's `docs/` when
-ReactiveKernelsPPL moved out of that repository; links to its remaining pages
-point at <https://nsiccha.github.io/ReactiveKernels.jl/dev/>.
+packages is linked from the relevant example. The pages, `Tutorials.jl` and the
+VitePress theme came from ReactiveKernels.jl's `docs/` when ReactiveKernelsPPL
+moved out of that repository; links to its remaining pages point at
+<https://nsiccha.github.io/ReactiveKernels.jl/dev/>. The lint and the script that
+draws the figures are DocsFits', at the commit pinned in `Project.toml`.
 
 ## Pages
 
