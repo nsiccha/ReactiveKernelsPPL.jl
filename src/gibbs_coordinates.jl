@@ -11,16 +11,21 @@
 # runs over the vector's cells, and the rows holding the element's index when
 # the plate reads the vector through a gather by a bound index vector.
 
+# `mutable` with constant fields, so that a state and a call hold a reference.
+# The fields are prepared kernels, and their types hold the program's tables: 28 KB
+# for the small regression in `precompile.jl`. As a plain struct, a conditional is
+# copied field by field wherever it is built or stored, in code compiled for each
+# program: its constructor alone took minutes to compile for that regression.
 "Prepared coordinate conditionals returned by [`prepare_coordinate_conditional`](@ref)."
-struct CoordinateConditional{L,J,C,U,R,B<:Tuple,S<:Tuple}
-    layout::L
-    joint::J
-    conditional::C
-    update::U
-    refresh::R
-    products::Vector{Symbol}
-    blocks::B
-    scalars::S
+mutable struct CoordinateConditional{L,J,C,U,R,B<:Tuple,S<:Tuple}
+    const layout::L
+    const joint::J
+    const conditional::C
+    const update::U
+    const refresh::R
+    const products::Vector{Symbol}
+    const blocks::B
+    const scalars::S
 end
 
 # The conditional of the coordinates in `range`: the terms that read them,
