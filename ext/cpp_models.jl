@@ -296,6 +296,10 @@ function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_ppl_cell_blocks), args
     ReactiveKernelsCpp.Operand(out, Vector{UnitRange{Int}}, true)
 end
 
+# Where a cell's observed `@scan` ends: at its checked bound.
+ReactiveKernelsCpp.translate_call(ctx, ::typeof(_observed_scan_cell_end), args) =
+    ReactiveKernelsCpp.value(ctx, last(args))
+
 # An index's position in its plate's domain (`_ppl_cell_scan_position`), which
 # picks its row of the tables: in a unit range, its offset from the first
 # entry, plus one, as `jax_source` computes it. Another domain is refused.

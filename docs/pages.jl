@@ -19,6 +19,7 @@ const SITE_PAGES = [
         "JAX submodels" => "jax-submodels.md",
         "JAX partial centering" => "jax-centering.md",
         "JAX structure read-out" => "jax-structure.md",
+        "FlatPPL programs" => "flatppl-programs.md",
     ],
     "Examples" => [
         "Eight schools" => "eight-schools.md",

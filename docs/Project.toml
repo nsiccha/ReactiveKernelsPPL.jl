@@ -10,6 +10,7 @@ DocumenterInterLinks = "d12716ef-a0f6-4df4-a9f1-a5a34e75c656"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 MCMCDiagnosticTools = "be115224-59cd-429b-ad48-344e309966f0"
@@ -19,6 +20,7 @@ Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
@@ -36,12 +38,14 @@ DocsFits = "0.1.12"
 Documenter = "1"
 DocumenterInterLinks = "1.1"
 DocumenterVitepress = "0.3.14"
+JSON = "0.21, 1"
 NodeJS = "2.0.2"
 Optim = "2"
 LogDensityProblems = "2"
 MCMCDiagnosticTools = "0.3"
 ReactiveKernels = "0.2.340"
 ReactiveKernelsCpp = "0.1"
+ReactiveKernelsFlatPPL = "0.1.4"
 ReactiveKernelsJAX = "0.1"
 ReactiveKernelsDistributionKernels = "0.1.51"
 WarmupHMC = "0.2.21, 0.3"
@@ -64,6 +68,7 @@ ReactiveKernelsPPL = {path = ".."}
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
 ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb"}
 ReactiveKernelsCpp = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb", subdir = "packages/ReactiveKernelsCpp"}
+ReactiveKernelsFlatPPL = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb", subdir = "packages/ReactiveKernelsFlatPPL"}
 ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb", subdir = "packages/ReactiveKernelsJAX"}
 ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b0c4584b9ba8e43fd4cf83d0ac0cf74fccf6c4eb", subdir = "packages/ReactiveKernelsDistributionKernels"}
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}

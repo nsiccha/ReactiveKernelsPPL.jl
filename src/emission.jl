@@ -422,9 +422,10 @@ Returns `(; code, main, data, meta)`:
   observed values) and `correlation_factors` (none: transforms are
   RKPPL's arithmetic).
 
-Inputs must be `Float64` or `Int` scalars, nonempty vectors or matrices of
-them, or nonempty vectors of `Float64` vectors (bound as
-`ReactiveKernels.flatppl_segments`). A definition computed from data alone may
+Inputs include `Float64` or `Int` scalars, nonempty vectors or matrices of
+them, and nonempty vectors of `Float64` or `Int` vectors (bound as
+`ReactiveKernels.flatppl_segments`). A group of counts may be empty. An
+empty group of indices is refused. A definition computed from data alone may
 also be a named tuple, an immutable struct, or a tuple or vector of structs: the
 program holds its value as a record of such parts, with `v1`, `v2`, ... for the
 entries of a tuple or vector, and does not repeat the call that makes it. A
@@ -479,9 +480,10 @@ For a stochastic `@scan` inside a plate, the packed sites hold the draws.
 The joint prior is weighted once by the scan's initial and transition
 densities summed over cells.
 An observed response is a draw from its law. A response with no draw
-(another law, a link, per-index data in a plate), and an observation under a
-caller's law, is its own term: the density the lowering states for it,
-weighting a point mass at zero that the likelihood observes
+(another law, a link, per-index data in a plate, an argument that does not
+translate), and an observation under a caller's law, is its own term: the
+density the lowering states for it, weighting a point mass at zero that the
+likelihood observes
 (`o_y = logweighted(…, Dirac(0))` beside the drawn responses, observed at 0).
 
 A law argument or density that is neither a literal, a site nor bound data
@@ -494,7 +496,8 @@ translating, so the program belongs to that data. The model's array sizes, and a
 truncation bound given as data, are inputs the main program passes. Two forms
 have text for one size: an `LKJCholesky` factor, stated entry by entry, and a
 recurrence whose elements have different supports, such as a positive first
-value, stated as one set per element. A site used as a distribution
+value, stated as one set per element. An empty group can also change the text
+when a response becomes a density term instead of a draw. A site used as a distribution
 parameter that must not be negative needs a prior whose support is nonnegative.
 
 Returns `(; code, main, data, meta)` like `ReactiveKernels.flatppl_source`, with
@@ -519,8 +522,8 @@ Write a FlatPPL program of `plan` as a bundle in the new directory
 `program = :generative` the generative one [`flatppl_model`](@ref)`(built,
 plan; name)`. The bundle holds
 
-- `model.flatppl`, the model. It declares its array sizes as inputs, so data of
-  another size with the same structure give the same file.
+- `model.flatppl`, the model. It declares its array sizes as inputs. See
+  [`flatppl_model`](@ref) for cases where the text depends on the data shape.
 - `main.flatppl`, the program to load: the model with this data set's sizes,
   its point and its log density.
 - `data.json`, `map.json` (the `meta` record) and `SHA256SUMS` over the four

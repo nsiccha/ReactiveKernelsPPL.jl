@@ -136,7 +136,30 @@ function _flatppl_program_data(built, plan)
         v = lookup(nm)
         input_parts(translate_input(v)) === nothing || push!(records, nm => v)
     end
+    append!(records, _flatppl_scalar_shapes(built, plan, data))
     return merge(data, (; records...)), Tuple(first.(records))
+end
+
+# The shapes of every cell latent that is one number per index, such as
+# `z[i] .~ Normal.(loc[i], 1)` with a number `loc[i]`. Each shape is the empty
+# tuple. It holds no number, so `ReactiveKernels.data_split` prepares no column
+# of them, and the program would compute them from the arguments' axes. They
+# are data here, like the widths of vector latents.
+function _flatppl_scalar_shapes(built, plan, data)
+    ports = getfield(built.spec, :ports)
+    names = Symbol[]
+    for r in getfield(built.spec, :graph).recipes
+        src = r.source
+        Meta.isexpr(src, :call) || continue
+        f = src.args[1]
+        f = f isa GlobalRef && isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : f
+        f === _ppl_cell_latent_shapes || continue
+        append!(names, (o.name for o in r.outputs
+            if haskey(ports, o.name) && !haskey(data, o.name)))
+    end
+    unique!(names)
+    return Pair{Symbol,Any}[nm => v for (nm, v) in zip(names, _folded_values(built, plan, names))
+        if v isa AbstractVector{Tuple{}} && !isempty(v)]
 end
 
 # The inputs of `entry` that are real data. ReactiveKernels settles the checks
@@ -146,10 +169,13 @@ _flatppl_fixed(entry, data) = Tuple(v.name for v in entry.have
     if haskey(data, v.name) && _flatppl_fixes(translate_input(data[v.name])))
 _flatppl_fixes(y) = y isa Union{Float64,Vector{Float64}} || input_parts(y) !== nothing
 
-# A FlatPPL identifier for an entry input: input names include generated
-# ones (`##plate_argument#…`), and two can sanitize alike.
-_flatppl_field(input::Symbol, i::Int) =
-    "d$(i)_" * replace(String(input), r"[^A-Za-z0-9_]" => "_")
+# A FlatPPL identifier for an entry input. Two names can give the same
+# identifier, so each starts with the input's number.
+_flatppl_field(input::Symbol, i::Int) = "d$(i)_" * _flatppl_identifier(input)
+# A generated name such as `##plate_argument#123` ends in a number that is new
+# in every session. It is left out, so that a model has the same text each time.
+_flatppl_identifier(name::Symbol) =
+    replace(replace(String(name), r"^##(.+)#\d+$" => s"\1"), r"[^A-Za-z0-9_]" => "_")
 
 _flatppl_base(::Type{Int}) = "integers"
 _flatppl_base(::Type{Float64}) = "reals"
@@ -186,11 +212,10 @@ function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Float64}}, owne
         "ends = cartpow(integers, $n))",
         Dict("values" => s.values, "starts" => s.starts, "ends" => s.ends))
 end
-# An index column of nonempty integer cells (a cell latent's positions in
-# its block) is ReactiveKernels' segment record, with each entry's cell.
+# Integer cells, such as counts per group or a cell latent's positions in its
+# block, are ReactiveKernels' segment record, with each entry's cell. Counts can
+# have empty cells. ReactiveKernels refuses an empty cell of positions.
 function _flatppl_data(input, x::AbstractVector{<:AbstractVector{Int}}, owner, sizes)
-    any(isempty, x) && throw(ContractValidationError(
-        "[flatppl] input $input has an empty index cell"))
     s = ReactiveKernels.flatppl_segments(Vector{Int}[collect(v) for v in x])
     m = _flatppl_size!(sizes, "$owner.values", length(s.values))
     n = _flatppl_size!(sizes, "$owner.ends", length(s.ends))
@@ -210,7 +235,7 @@ function _flatppl_data(input, x::AbstractVector{Tuple{}}, owner, sizes)
 end
 _flatppl_data(input, x, owner, sizes) = throw(ContractValidationError(
     "[flatppl] input $input is a `$(typeof(x))`; FlatPPL data are Float64, Int or " *
-    "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 vectors or of nonempty Int " *
+    "Bool scalars or vectors, Float64 or Int matrices, vectors of Float64 or Int " *
     "vectors, or cell shapes of rank zero or one"))
 
 # How the program binds one input: the `domain` and `value` of its data field
@@ -281,6 +306,8 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_cell_blocks), args) =
     ReactiveKernelsFlatPPL.block_ranges(ctx, only(args))
 ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_ppl_cell_latent_block), args) =
     ReactiveKernelsFlatPPL.cell_block(args...)
+# Where a cell's observed `@scan` ends: at the length of the array it observes.
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(_observed_scan_cell_end), args) = first(args)
 # A cell latent's packed total (`_ppl_cell_latent_size`) is its last offset:
 # the offsets read at their length, as ReactiveKernels translates `length` and
 # a checked index. Binding counts the offsets up from zero by the cells' sizes

@@ -494,6 +494,46 @@ end
     end
 end
 
+# An observed recurrence in each group, over groups of different lengths. It
+# ends at the group's checked bound (`_observed_scan_cell_end`), which
+# binding computes.
+const RECURRENCE = @rkppl begin
+    phi ~ Normal(0, 0.5)
+    sigma ~ Exponential(1.0)
+    @plate for g in eachindex(y)
+        @scan begin
+            y[g][1] ~ Normal(mu[g][1], sigma)
+            for t in 2:length(mu[g])
+                y[g][t] ~ Normal(mu[g][t] + phi * y[g][t - 1], sigma)
+            end
+        end
+    end
+end
+@testset "C++ sampler of an observed recurrence in each group" begin
+    series(lengths) = [[sin(g + t) for t in 1:n] for (g, n) in enumerate(lengths)]
+    bindings = [RECURRENCE(; mu = 0.1 .* series(n)) | (; y = series(n)) for n in ((3, 2), (4, 1, 3))]
+    builts = map(build_kernel, bindings)
+    sources = [cpp_source(built, bound; name = :recurrence_lp) for (built, bound) in zip(builts, bindings)]
+    @test allequal(sources)
+    mktempdir() do dir
+        COMPILER !== nothing && has_boost(dir) ||
+            (@test_skip "a C++17 compiler and Boost.Math are needed"; return)
+        handle = compile(dir, "recurrence", [first(sources)]; flags = [boost_flags(); "-isystem"; EIGEN])
+        try
+            entry = Libdl.dlsym(handle, :recurrence_lp)
+            for (built, bound) in zip(builts, bindings)
+                u = point(built.layout.total)
+                inputs, keep = record((u, values(entry_data(bound))...))
+                value = [reinterpret(UInt64, NaN)]
+                @test GC.@preserve keep call(entry, inputs, value) == 0
+                @test reinterpret(Float64, only(value)) ≈ prepare_query(built, bound, :sampler)(u) rtol = 1e-12
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
 # The portable entry reports an invalid shape as status 1. Call the same
 # compiled function on valid data first, keeping the input record in ABI order.
 function check_shape_error(good, invalid)

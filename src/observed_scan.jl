@@ -86,6 +86,13 @@ end
 # An absent observed array (a prediction design) has no entries to check.
 _observed_scan_cell_bound(::Symbol, index, ::_Absent, hi, margins::Bool = false) = hi
 
+# Where a cell's observed `@scan` ends: at its checked bound, which equals the
+# length `n` of the observed array. The check reads data alone, so binding turns
+# its result into one number per index. JAX and C++ read that number. FlatPPL
+# fixes array sizes when it compiles and takes no such number for the end of a
+# range, so a FlatPPL program reads the length of the index's own array.
+_observed_scan_cell_end(n, bound) = bound
+
 _observed_scan_length_error(name, n, len) = throw(DimensionMismatch(
     "observed `@scan` array `$name` has $n entries, but the scan writes $len; " *
     "an observed carried array holds one entry per scan index"))
@@ -584,10 +591,12 @@ function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
         permargin && push!(nested, y)
         bound = checked
     end
+    ending(series) = Expr(:call, GlobalRef(@__MODULE__, :_observed_scan_cell_end),
+        Expr(:call, GlobalRef(Base, :length), series), bound)
     # A fully observed scan states its entries' densities as plates: each cell
     # local it reads (the observed array `y[ivar]` included) is computed once
     # per cell, and the plates read it at their entries.
-    if isempty(latent)
+    if isempty(latent) && _observed_scan_plateable(spec, obs)
         hoisted = Dict{Any,Symbol}()
         hoist(ex) = get!(hoisted, ex) do
             name = fresh(:_rkppl_scan_value)
@@ -599,7 +608,8 @@ function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
         define(stem, p, ex) = (name = fresh(Symbol(stem, shown[p]));
             push!(out, Expr(:(=), name, ex)); name)
         plates = _observed_scan_plates(spelled, spec, obs, p -> hoist(cellvalues[p]),
-            bound, fresh, hoist, define, true, unspell)
+            ending(hoist(cellvalues[placeholders[last(observed)]])), fresh, hoist, define,
+            true, unspell)
         if plates !== nothing
             for y in observed
                 output = fresh(Symbol(:_rkppl_scan_density_, y))
@@ -614,7 +624,8 @@ function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
     sources = Dict(placeholders[y] => Expr(:ref, y, ivar) for y in observed)
     translate(ex) = _observed_scan_reads(ex, sources)
     rewritten = _observed_scan_rewrite(spelled, obs, lps,
-        (a, idx) -> Expr(:ref, sources[a], idx), translate, bound, true, unspell)
+        (a, idx) -> Expr(:ref, sources[a], idx), translate,
+        ending(Expr(:ref, last(observed), ivar)), true, unspell)
     push!(out, Expr(:macrocall, c.args[1:end-1]..., rewritten))
     for y in latent
         push!(out, Expr(:(=), Expr(:ref, y, ivar), placeholders[y]))

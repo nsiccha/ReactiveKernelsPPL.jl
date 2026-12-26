@@ -8,8 +8,8 @@ let source = TOML.parsefile(joinpath(@__DIR__, "Project.toml"))["sources"]["Docs
     run(`git -C $dir checkout -q --detach $(source["rev"])`)
     include(joinpath(dir, "src", "Lint.jl"))
 end
-# The `text` block is R code, which the documentation environment cannot run.
+# The Julia docs environment has neither R nor the FlatPPL Python compiler.
 Lint.lint_docs(@__DIR__, SITE_PAGES; figure="fit_figure(",
     example_contains=["Tutorials.receipt(", "<summary>Reproduce</summary>"],
-    static_fences=["cpp-rkppl.md" => "text"],
+    static_fences=["cpp-rkppl.md" => "text", "flatppl-programs.md" => "python"],
     sources=[joinpath(@__DIR__, "..", "src")], readme=joinpath(@__DIR__, "..", "README.md"))

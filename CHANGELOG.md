@@ -16,6 +16,35 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.155
+
+- `flatppl_source` writes the packed density of a mixture whose weights are one
+  computed vector for all rows, such as `Ref([1 - w, w])`. It stopped at the
+  check of the weights. The check accepts the same weights as before.
+- `flatppl_source` and `flatppl_model` write a model that observes a recurrence in
+  each cell of a `@plate`, such as an AR(1) series per group, if all groups have
+  the same number of observations. They stopped with "a range whose ends are
+  values of each cell".
+- `flatppl_model` writes a model with a recurrence that draws nothing itself, such
+  as a state computed from separate innovations `z`. It stopped with
+  `KeyError: kernel has no port :_ppl_scan_z_state`.
+- `flatppl_source` and `flatppl_model` write a dotted parameter that is one number
+  per index of a `@plate`, such as `z[i] .~ Normal.(loc[i], 1)` with a number
+  `loc[i]`. They stopped at `axes`.
+- `flatppl_model` writes a response whose law it cannot state with the given
+  arguments as the response's own density, as it does for a response without a
+  law. An empty group now uses the density term even with shared parameters,
+  so the padding zero in its data never enters the draw as an observation.
+- The text of a FlatPPL model no longer holds generated names with a random
+  number, such as `d4___plate_argument_488370082998000013`. They made it differ
+  between two sessions and between data sets of different size. The names in
+  `data.json` and the keys in the `inputs` of `map.json` change with them.
+- Both programs now accept counts in groups of different lengths, including
+  empty groups. An empty list of positions, such as `g[c]` in `z[c][g[c]]`,
+  is still refused.
+- The [FlatPPL guide](docs/src/flatppl-programs.md) shows how to export a model
+  and evaluate its log density and gradient from Python.
+
 ## 0.2.154
 
 - **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log

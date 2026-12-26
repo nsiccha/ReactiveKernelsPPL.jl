@@ -4166,6 +4166,10 @@ function _logsumexp_terms(terms)
         :($shift + log($(foldl((a, b) -> :($a + $b), shifted)))))
 end
 
+# The type of a probability vector in an emitted check. Named, since a
+# FlatPPL program has no form for a type expression written in the check.
+const _RealVector = AbstractVector{<:Real}
+
 # Finite-mixture likelihood (SB `MixtureModel` mirror): K same-family
 # components over dedicated slots lower to ONE plate; each row contributes
 # the log-sum-exp of `logw_k + lpdf_k` (`_logsumexp_terms`: max-shifted from
@@ -4228,9 +4232,13 @@ function _mixture_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         weights = _dovar(length(inputs))
         # Ref keeps a computed vector whole; an ordinary operand supplies
         # one vector per cell. Check support before taking any logarithm.
-        weight_guard = :($weights isa AbstractVector{<:Real} &&
-            length($weights) == $K && all(isfinite, $weights) &&
-            all(>=(0), $weights) && isapprox(sum($weights), 1.0; atol = 1e-8))
+        # The entries are named one by one, as the terms below are: a FlatPPL
+        # program has no form for `all(isfinite, w)`, and `all(isfinite.(w))`
+        # would allocate in every native row.
+        entries = foldl((a, b) -> :($a && $b),
+            Any[:(isfinite($weights[$k]) && $weights[$k] >= 0) for k in 1:K])
+        weight_guard = :($weights isa ReactiveKernelsPPL._RealVector &&
+            length($weights) == $K && $entries && abs(sum($weights) - 1.0) <= 1e-8)
         # A zero-probability component contributes exactly zero density.
         # Keep that arm constant instead of differentiating log(0), which
         # is singular even when a logistic probability has saturated.
