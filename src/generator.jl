@@ -3267,12 +3267,19 @@ function _cell_broadcast_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     arguments = _observation_argument_inputs(r, plan, stmts; named = false)
     # The flat tuple is rebuilt below from each parameter's group shape.
     stmts = filter(st -> _assigned_name(st) !== _observation_argument_node(r), stmts)
-    return _cell_broadcast_group(plan, r.response, _lik_name(r.label), _pw_name(r.label),
-        stmts, upstream, [p.name for p in plan.predictors],
+    # Where each index observes one number, the response's Bool copy is made
+    # from the whole column, as for a flat response, and the cells read it.
+    recipes = Expr[]
+    if !_array_cell_response(plan, r)
+        i = findfirst(st -> _assigned_name(st) === _ybool_name(r.label), stmts)
+        i === nothing || push!(recipes, popat!(stmts, i))
+    end
+    return Expr[recipes..., _cell_broadcast_group(plan, r.response, _lik_name(r.label),
+        _pw_name(r.label), stmts, [upstream; recipes], [p.name for p in plan.predictors],
         "response $(r.label) observes one array per index, and its $(r.family) statements";
         arguments,
         argument_node = _observation_argument_node(r), pointstmts, pointvalue,
-        law = _law_name(r.label), selection = r)
+        law = _law_name(r.label), selection = r)...]
 end
 
 # A caller-owned sampling RHS (`y[i] .~ LogDensity.(f, loc[i], s)`) in the

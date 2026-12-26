@@ -23,7 +23,8 @@ end
 function _expand_nested_plates(ast, data, mod::Module; array_entries = Set{Symbol}())
     definitions = _symbol_dict(Any, (st.args[1] => st.args[2] for st in ast.args
         if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol))
-    model = (; definitions, linked_defs = Set{Symbol}(),
+    model = (; links = _LinkDefinitions(definitions, _plate_link_definitions(ast.args, mod)),
+        linked_defs = Set{Symbol}(),
         arrays = _array_entry_values!(copy(array_entries), definitions))
     nested = Set{Symbol}()
     observation_names = Dict{Symbol,Symbol}()
@@ -239,6 +240,10 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
                         union(outer_locals, first.(locals)), index, Set{Symbol}(), mod, arg;
                         force_dotted = true, column = true, model)
                     linked === nothing || return linked
+                    linked = _enclosing_cell_link!(cells, value, _link_names(head),
+                        _is_broadcast_sample(st), locals, index, taken, mod, model)
+                    linked === nothing || return Expr(:., linked.head,
+                        Expr(:tuple, arg(linked.arg)))
                 end
                 return arg(value)
             end
@@ -264,4 +269,43 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
             _sfail("unsupported nested plate statement $(repr(st))")
         end
     end
+end
+
+# The inverse link of a location that an inner cell reads through a name of the
+# enclosing cell: `q = p[groups[i]]` read as `q[j]`, or `q = logistic(eta[i])`
+# read as `q`. The enclosing cell gives the link's argument a name as well
+# (`logit_q = eta[groups[i]]`), so it is gathered once for all inner cells, and
+# the inner cell reads that name as it read `q`. `cells` holds the enclosing
+# cell's statements so far.
+function _enclosing_cell_link!(cells, value, link_names, broadcast::Bool, locals, index,
+        taken, mod::Module, model)
+    _, read, aliased = _cell_alias_link(value, locals, mod)
+    name = _indexed_base(read)
+    outer = Pair{Symbol,Any}[c.args[1] => c.args[2] for c in cells
+        if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol]
+    # The inner loop's own names shadow the enclosing cell's.
+    name isa Symbol && any(l -> first(l) === name, outer) && allunique(first.(outer)) &&
+        name !== index && !any(l -> first(l) === name, locals) &&
+        (!aliased || allunique(first.(locals))) || return nothing
+    link, definition, _ = _cell_alias_link(name, outer, mod)
+    if link === nothing
+        # The entries this inner cell reads in the model value, `p[groups[i]][j]`.
+        entries = _cell_entry_link(_reindexed(read, definition), link_names, broadcast,
+            Set{Symbol}(first.(outer)), mod, model)
+        entries === nothing && return nothing
+        link = (; entries.head, arg = _reindexed(definition, _indexed_base(entries.arg)))
+    else
+        # An undotted link is one number, unless it is the `exp` of a matrix.
+        haskey(link_names, link.head) && (link.dotted || read === name &&
+            !(broadcast && link.head === :exp)) || return nothing
+    end
+    k = findfirst(c -> last(c) == link.arg, outer)
+    argument = if k === nothing
+        fresh = _cell_scan_fresh!(taken, Symbol(_LINK_ARGUMENT_PREFIXES[link.head], :_, name))
+        push!(cells, Expr(:(=), fresh, link.arg))
+        fresh
+    else
+        first(outer[k])
+    end
+    return (; link.head, arg = _reindexed(read, argument))
 end

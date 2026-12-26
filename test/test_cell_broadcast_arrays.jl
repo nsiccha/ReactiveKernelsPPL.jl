@@ -1,4 +1,5 @@
 using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+import StatsFuns
 
 # A dotted `@plate` cell broadcasts over its own iteration's values, as the
 # Julia loop it states does. A response holding one array per index (ragged,
@@ -283,6 +284,47 @@ _cba_strip_index(ex) = ex isa Expr ? (Meta.isexpr(ex, :ref, 2) && ex.args[2] ===
         expected, _ = sampler_value_and_gradient!(sampler(whole, flat, response, u), gflat, u)
         @test value ≈ expected rtol = 1e-12
         @test g ≈ gflat rtol = 1e-9 atol = 1e-12
+    end
+end
+
+# Where each index observes one number, `y[i] .~ D.(m[i])` is `y[i] ~ D(m[i])`.
+@testset "a dotted plate cell over one number is its undotted law: $dotted" for (y, dotted, law) in (
+        ([0, 1, 1, 0], :(Bernoulli.(logistic.(eta[rows[i]]))), :(Bernoulli(logistic(eta[rows[i]])))),
+        ([0, 1, 1, 0], :(Bernoulli.(StatsFuns.normcdf.(eta[rows[i]]))),
+            :(Bernoulli(StatsFuns.normcdf(eta[rows[i]])))),
+        ([0, 1, 1, 0], :(Bernoulli.(p)), :(Bernoulli(p))),
+        (Int8[0, 1, 1, 0], :(Bernoulli.(share[i])), :(Bernoulli(share[i]))),
+        ([false, true, true, false], :(Bernoulli.(p)), :(Bernoulli(p))),
+        (Int32[0, 3, 1, 2], :(Poisson.(exp.(eta[rows[i]]))), :(Poisson(exp(eta[rows[i]])))),
+        ([0, 3, 1, 2], :(Binomial.(4, logistic.(eta[rows[i]]))), :(Binomial(4, logistic(eta[rows[i]])))),
+        ([0.2, -1.0, 0.4, 0.1], :(Normal.(eta[rows[i]], 0.7)), :(Normal(eta[rows[i]], 0.7))))
+    u = [0.3, -0.4]
+    data = Dict{Symbol,Any}(:x => [0.4, -1.2, 0.9], :rows => [2, 1, 3, 3],
+        :share => [0.2, 0.7, 0.6, 0.1], :w => [0.5, -0.3, 1.1], :y => y)
+    for indices in (:(eachindex(y)), :(2:3))
+        function evaluate(statement)
+            ast = quote
+                b ~ Normal(0, 1)
+                p ~ Beta(2, 3)
+                eta = b .* x
+                # Reads both parameters, whichever of them the law of `y` reads.
+                w .~ Normal.(eta .+ p, 1)
+                @plate for i in $indices
+                    $statement
+                end
+            end
+            bound = bind_data(lower_rkppl(ast, data; conditioned = (:y, :w),
+                mod = @__MODULE__), data)
+            g = similar(u)
+            value, _ = sampler_value_and_gradient!(prepare_sampler(build_kernel(bound), bound, u;
+                backend = AutoEnzyme(; mode = Enzyme.Reverse)), g, u)
+            return value, g
+        end
+        (value, g), (expected, slope) =
+            evaluate(:(y[i] .~ $dotted)), evaluate(:(y[i] ~ $law))
+        @test isfinite(value)
+        @test value ≈ expected rtol = 1e-13
+        @test g ≈ slope rtol = 1e-12
     end
 end
 

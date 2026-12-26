@@ -3,6 +3,7 @@ module GatheredLinkTests
 using DifferentiationInterface: AutoEnzyme
 using Distributions: Exponential, Normal, Poisson, cdf, logpdf
 using Enzyme, ReactiveKernels, ReactiveKernelsPPL, Test
+import StatsFuns
 
 const computed = @rkppl begin
     offset ~ Normal(0, 2)
@@ -188,6 +189,51 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                         q = p[rows[i]]
                         y[i] ~ Bernoulli(q)
                     end
+                end),
+                "a plate fills it, another reads it" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        p[i] = logistic(effect * x[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows[i]])
+                    end
+                end),
+                "a plate fills it, the model gathers it" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        p[i] = logistic(effect * x[i])
+                    end
+                    y .~ Bernoulli.(p[rows])
+                end),
+                "a plate fills it by a name, the gather has one" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        own = logistic(effect * x[i])
+                        p[i] = own
+                    end
+                    q = p[rows]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(q[i])
+                    end
+                end),
+                "a plate fills it by a name, the model gathers it" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        own = logistic(effect * x[i])
+                        p[i] = own
+                    end
+                    y .~ Bernoulli.(p[rows])
+                end),
+                "a plate fills it and its predictor" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        eta[i] = effect * x[i]
+                        p[i] = logistic(eta[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows[i]])
+                    end
                 end)]),
             ("Bernoulli, gathered twice", LogitLink, (0.3, 40.0, -800.0),
                 (@rkppl begin
@@ -210,6 +256,24 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                     q = p[rows]
                     @plate for i in eachindex(y)
                         y[i] ~ Bernoulli(q[again[i]])
+                    end
+                end),
+                "in the law" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    y .~ Bernoulli.(p[rows][again])
+                end),
+                "in a name" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    q = p[rows][again]
+                    y .~ Bernoulli.(q)
+                end),
+                "in a cell" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    p = logistic.(effect .* x)
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows][again[i]])
                     end
                 end)]),
             ("Bernoulli, complementary log-log", CloglogLink, (0.3, 2.0, -9.0),
@@ -252,6 +316,15 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                     @plate for i in eachindex(y)
                         y[i] ~ Bernoulli(q[i])
                     end
+                end),
+                "a plate fills it" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        p[i] = StatsFuns.normcdf(effect * x[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[rows[i]])
+                    end
                 end)]),
             ("Binomial", LogitLink, (0.3, 40.0, -800.0),
                 (@rkppl begin
@@ -290,10 +363,25 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                     @plate for i in eachindex(y)
                         y[i] ~ Poisson(rate[rows[i]])
                     end
+                end),
+                "a plate fills it" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        rate[i] = exp(effect * x[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Poisson(rate[rows[i]])
+                    end
+                end),
+                "gathered twice" => (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    rate = exp.(effect .* x)
+                    y .~ Poisson.(rate[rows][keep])
                 end)]))
         # At 40 a probability rounds to 1, at -800 it is 0.
         y = [0, 0, 1, 1]
-        data = kind == "Bernoulli, gathered twice" ? (; x, rows, again=[4, 2, 1, 3]) : (; x, rows)
+        data = kind == "Bernoulli, gathered twice" ? (; x, rows, again=[4, 2, 1, 3]) :
+            kind == "Poisson" ? (; x, rows, keep=[1, 2, 3, 4]) : (; x, rows)
         direct = sampler(inline, y, link; data)
         @testset "$form" for (form, model) in forms
             named = sampler(model, y, link; data)
@@ -325,9 +413,104 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                     p = normcdf.(effect .* x)
                     q = p[rows]
                     y .~ Bernoulli.(q)
-                end) => cdf.(Normal(), eta))
+                end) => cdf.(Normal(), eta),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in eachindex(x)
+                        p[i] = logistic(effect * x[i])
+                    end
+                    q = p[rows]
+                    y .~ Bernoulli.(q)
+                end) => inv.(1 .+ exp.(.-eta)))
             plan = model(; x, rows) | (; y=[0, 0, 1, 1])
             @test prepare_query(build_kernel(plan), plan, (:q,))([0.3]) ≈ expected
+        end
+    end
+    @testset "The indices of the plate that fills a probability" begin
+        # A range that starts at 2, the labels of a grouping column, and a
+        # range shorter than the predictor, whose other entries stay unread.
+        y = [0, 1, 1]
+        flat = @rkppl begin
+            effect ~ Normal(0, 1)
+            y .~ Bernoulli.(logistic.(effect .* z))
+        end
+        for (model, data, z) in (
+                ((@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for i in 2:3
+                        p[i] = logistic(effect * x[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[read[i]])
+                    end
+                end), (; x, read=[2, 3, 2]), x[[2, 3, 2]]),
+                ((@rkppl begin
+                    effect ~ Normal(0, 1)
+                    @plate for g in levels(group)
+                        p[g] = logistic(effect * g)
+                    end
+                    y .~ Bernoulli.(p[group])
+                end), (; group=[4, 2, 4]), [4.0, 2.0, 4.0]),
+                ((@rkppl begin
+                    effect ~ Normal(0, 1)
+                    eta = effect .* x
+                    @plate for i in 1:2
+                        p[i] = logistic(eta[i])
+                    end
+                    @plate for i in eachindex(y)
+                        y[i] ~ Bernoulli(p[read[i]])
+                    end
+                end), (; x, read=[2, 1, 2]), x[[2, 1, 2]]))
+            filled, direct = sampler(model, y, LogitLink; data), sampler(flat, y, LogitLink; data=(; z))
+            for u in (0.3, 40.0, -800.0)
+                (value, gradient), (expected, slope) = filled([u]), direct([u])
+                @test isfinite(value)
+                @test value ≈ expected rtol=1e-13
+                @test gradient ≈ slope rtol=1e-12
+            end
+        end
+        # The predictor has a third entry, the probability does not.
+        @test_throws "outside `1:2`" (@rkppl begin
+            effect ~ Normal(0, 1)
+            eta = effect .* x
+            @plate for i in 1:2
+                p[i] = logistic(eta[i])
+            end
+            @plate for i in eachindex(y)
+                y[i] ~ Bernoulli(p[read[i]])
+            end
+        end)(; x, read=[2, 1, 3]) | (; y)
+    end
+    @testset "The entries of a matrix exponential" begin
+        # `exp` of a square matrix is not the `exp` of its entries, so a rate
+        # that is one of them is read as a value.
+        blocks, pick, y = [[0.0 0.1; 0.2 0.0], [0.3 0.4; 0.5 0.1]], [1, 4, 2], [0, 1, 1]
+        expected(u) = logpdf(Normal(), u) + sum(logpdf.(Poisson.(exp(exp(u) .* blocks[2])[pick]), y))
+        for model in (
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    P = exp.(exp(effect) .* blocks)
+                    q = P[k]
+                    y .~ Poisson.(q[pick])
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    P = exp.(exp(effect) .* blocks)
+                    y .~ Poisson.(P[2][pick])
+                end),
+                (@rkppl begin
+                    effect ~ Normal(0, 1)
+                    P = exp.(exp(effect) .* blocks)
+                    q = P[2]
+                    @plate for i in eachindex(y)
+                        y[i] ~ Poisson(q[pick[i]])
+                    end
+                end))
+            plan = model(; blocks, pick, k=2) | (; y)
+            value = prepare_query(build_kernel(plan), plan, :sampler)
+            for u in (0.3, -1.2)
+                @test value([u]) ≈ expected(u)
+            end
         end
     end
     @testset "Cells with several observations" begin
@@ -369,6 +552,49 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
                 end
             end
         end), y, LogitLink; data=(; x, groups))
+        # The outer cell names what its inner cells read.
+        outer = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            @plate for i in eachindex(y)
+                q = p[groups[i]]
+                @plate for j in eachindex(y[i])
+                    own = q[j]
+                    y[i][j] ~ Bernoulli(own)
+                end
+            end
+        end), y, LogitLink; data=(; x, groups))
+        chained = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            p = logistic.(effect .* x)
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(p[groups[i]][j])
+                end
+            end
+        end), y, LogitLink; data=(; x, groups))
+        filled = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            @plate for i in eachindex(groups)
+                @plate for j in eachindex(groups[i])
+                    p[i][j] = logistic(effect * x[groups[i][j]])
+                end
+            end
+            @plate for i in eachindex(y)
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(p[i][j])
+                end
+            end
+        end), y, LogitLink; data=(; x, groups))
+        outer_shared = sampler((@rkppl begin
+            effect ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                q = logistic(effect * x[i])
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(q)
+                end
+            end
+        end), y, LogitLink; data=(; x))
         # One probability for all observations of a group.
         shared = sampler((@rkppl begin
             effect ~ Normal(0, 1)
@@ -387,7 +613,8 @@ structure(program) = [(e.kind, e.depth) for e in recipe_inventory(program)
         gathered = sampler(flat, [0, 1, 1], LogitLink; data=(; x, rows=[2, 1, 3]))
         grouped = sampler(flat, [0, 1, 1], LogitLink; data=(; x, rows=[1, 1, 2]))
         for u in (0.3, 40.0, -800.0), (reference, forms) in (
-                gathered => (ragged, nested, named, direct), grouped => (shared,))
+                gathered => (ragged, nested, named, direct, outer, chained, filled),
+                grouped => (shared, outer_shared))
             value, gradient = reference([u])
             for cells in forms
                 @test first(cells([u])) ≈ value rtol=1e-13
