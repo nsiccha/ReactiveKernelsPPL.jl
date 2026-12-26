@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.155
+
+- **Breaking:** lowering refuses a statement of a model that writes into an array it did not
+  make, such as `dx = double!(x)`. Binding ran that call on the caller's own `x`, although
+  `bind_data` promises to leave the data as they are, and a generated quantity ran it on a
+  draw the caller supplied. Write into a copy: `dx = double!(copy(x))`. The rule is the one
+  `@kernel` has since ReactiveKernels 0.2.305. It finds a function by its name `f!`, so it
+  misses one that writes into an argument without the `!`.
+- The docstrings of `bind_data`, `prepare_query` and `prepare_generated` say which arrays are
+  shared, not copied: a bound array, which must stay unchanged while the binding is used; a
+  query's result, which can be a view of the point `u`; and a supplied draw, which
+  `prepare_generated` returns as it is.
+
 ## 0.2.154
 
 - **Fixed:** `Bernoulli.(normcdf.(eta))` and `Binomial.(n, normcdf.(eta))` keep a finite log

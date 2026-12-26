@@ -11096,6 +11096,13 @@ end
 `columns` accepts a symbol-keyed `AbstractDict` or a `NamedTuple` of data
 values, as does value-based `lower_rkppl`. Named tuples use the same binding
 and validation path as dictionaries; neither container nor its values is mutated.
+A statement of a model writes only into arrays it makes itself: lowering
+refuses `dx = double!(x)`, and `dx = double!(copy(x))` writes into a copy. It
+reads the statement without running it, so it misses some writes, such as one
+in a function whose name has no `!`. There the author is responsible.
+The bound plan holds the arrays themselves, not copies. Keep them unchanged
+while you use the plan or anything prepared from it: a result could mix the new
+entries with values computed from the old ones. Bind new data as new arrays.
 Attach `columns` to a structure-only plan (or rebind an already-bound one,
 replacing columns + roles): infer column roles, merge explicit `roles` over
 them, and run data validation. Returns a NEW bound plan; the input is

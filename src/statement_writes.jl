@@ -1,0 +1,70 @@
+# A model's statements are pure, as a kernel's are: a statement writes only into
+# arrays it makes itself. Binding evaluates data-only definitions on the caller's
+# own arrays, and a draw evaluates generated ones on the values it is given, both
+# outside `@kernel`. So the rule of `@kernel` is applied here to the program as
+# lowering expanded it, before any statement runs. ReactiveKernels decides what a
+# write is, and which arrays it reaches (its `src/statement_writes.jl`).
+using ReactiveKernels: _written_values
+
+function _check_program_writes(ast::Expr, mod::Module, data)
+    values = Set{Symbol}(data)
+    foreach(st -> _collect_binders!(values, st), ast.args)
+    _check_writes(ast, mod, values, Set{Symbol}())
+end
+
+# `counters` are the variables of the loops around `st`: `X[i]` is then an entry
+# of `X`, not a new array.
+function _check_writes(st, mod::Module, values::Set{Symbol}, counters::Set{Symbol})
+    st isa Expr || return nothing
+    if _is_block_macro(st)
+        _check_writes(last(st.args), mod, values, counters)
+    elseif st.head === :block
+        foreach(a -> _check_writes(a, mod, values, counters), st.args)
+    elseif Meta.isexpr(st, :for, 2)
+        header, body = st.args
+        inner = copy(counters)
+        for range in (Meta.isexpr(header, :block) ? header.args : Any[header])
+            Meta.isexpr(range, :(=), 2) || continue
+            _refuse_writes(range.args[2], range, mod, values, inner)
+            counter = range.args[1]
+            counter isa Symbol && push!(inner, counter)
+        end
+        _check_writes(body, mod, values, inner)
+    elseif _is_sample(st) || _is_broadcast_sample(st) || Meta.isexpr(st, :(=), 2)
+        # The left side names what the statement makes; its indices are read.
+        _refuse_writes(_stmt_lhs(st), st, mod, values, counters)
+        _refuse_writes(last(st.args), st, mod, values, counters)
+    else
+        _refuse_writes(st, st, mod, values, counters)
+    end
+    return nothing
+end
+
+function _refuse_writes(ex, st, mod::Module, values::Set{Symbol}, counters::Set{Symbol})
+    _may_write(ex) || return nothing
+    written = _untyped(_written_values)(_writer_names(ex), mod, values, counters)::Vector{Symbol}
+    isempty(written) && return nothing
+    name = first(written)
+    _sfail("`$(_authored_names(st))` writes into `$name`, an array it did not make. A " *
+        "statement of a model writes only into arrays it makes itself, so that data and " *
+        "other values keep the entries they were given. Write into a copy, as in " *
+        "`f!(copy($name))`. A call `f!(a, …)` counts as a write into `a`. If yours writes " *
+        "into a later argument only, call it in a function whose name has no `!`.")
+end
+
+# Whether an expression holds a form that can write into an array: the name of
+# a function `f!`, called or passed on, or an assignment to an entry or a field.
+function _may_write(ex)
+    ex isa Symbol && return !_symbol_in(ex, (:!, :.!)) && endswith(String(ex), '!')
+    ex isa _SourceRef && return _may_write(ex.name)
+    ex isa QuoteNode && return _may_write(ex.value)
+    ex isa Expr || return false
+    writes = ex.head === :(=) ? Meta.isexpr(ex.args[1], (:ref, :.)) :
+        endswith(String(ex.head), '=')
+    return writes || any(_may_write, ex.args)
+end
+
+# A captured function `f!` is known by the name it was bound to.
+_writer_names(ex) = ex
+_writer_names(ref::_CapturedRef) = _may_write(ref.name) ? ref.name : ref.value
+_writer_names(ex::Expr) = ex.head === :quote ? ex : _map_expr_args(_writer_names, ex)

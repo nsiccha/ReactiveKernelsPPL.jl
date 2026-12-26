@@ -378,6 +378,15 @@ on Julia 1.12 or later, enter once with
 and uses the query. Otherwise the new definition may
 be invisible, or a redefined method may still have its previous meaning.
 
+# Arrays a query shares
+
+A result can share memory with the point `u`, a bound array or another
+argument. A parameter without a transform, for example, is returned as a view
+of `u`. Copy a result (`copy(q(u))`) before you change `u` or reuse it for the
+next point. Keep the bound data unchanged while you use the query: preparation
+computes some values from them once, so a later call could mix new entries with
+values computed from the old ones.
+
 # Runtime inputs
 
 `inputs` names data values of `plan` that each call supplies instead of the
@@ -496,6 +505,8 @@ name is refused (query it with the `Symbol` method). The same tuple is a
 `inputs` leaves data values as call arguments, `q(u, xx)`, and `have` takes
 values of the program as given, `q(u, k)`, exactly as for a preset (see
 "Runtime inputs" and "Given values" there).
+A value can be a view of `u`: copy it before you change `u` (see "Arrays a
+query shares" there).
 
 Querying a name in `authored_roles(plan).generated` raises
 `ContractValidationError`. Use [`prepare_generated`](@ref) to draw it.

@@ -829,6 +829,7 @@ end
 function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(),
         response_args = (), scoped_edits = Union{Symbol,Expr}[],
         bindings = Dict{Symbol,Any}())
+    _check_program_writes(ast, mod, union(inputs, observed))
     roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
     isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
@@ -1853,7 +1854,8 @@ those definitions. A separate read of a training input still needs its value.
 
 A `draw` that also names generated sampled sites supplies their values: the
 query reads them, draws the other sites from them and recomputes every
-generated definition. A value drawn on one binding, such as a new group's
+generated definition. The result holds a supplied array itself, not a copy.
+A value drawn on one binding, such as a new group's
 effect, is reused on another this way. Use [`RetainedRows`](@ref) to supply
 selected columns of matching rows. [`authored_roles`](@ref) lists the
 generated quantities without drawing them.
