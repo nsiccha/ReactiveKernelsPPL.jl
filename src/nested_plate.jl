@@ -288,24 +288,28 @@ function _enclosing_cell_link!(cells, value, link_names, broadcast::Bool, locals
         name !== index && !any(l -> first(l) === name, locals) &&
         (!aliased || allunique(first.(locals))) || return nothing
     link, definition, _ = _cell_alias_link(name, outer, mod)
-    if link === nothing
+    # The link's name and argument as two values, not as one `(; head, arg)`:
+    # Julia forgets the field types where the branches join, and a lookup of a
+    # name of unknown type is invalidated by a package's `==` with a Symbol.
+    head, linked = if link === nothing
         # The entries this inner cell reads in the model value, `p[groups[i]][j]`.
         entries = _cell_entry_link(_reindexed(read, definition), link_names, broadcast,
             Set{Symbol}(first.(outer)), mod, model)
         entries === nothing && return nothing
-        link = (; entries.head, arg = _reindexed(definition, _indexed_base(entries.arg)))
+        entries.head, _reindexed(definition, _indexed_base(entries.arg))
     else
         # An undotted link is one number, unless it is the `exp` of a matrix.
         haskey(link_names, link.head) && (link.dotted || read === name &&
             !(broadcast && link.head === :exp)) || return nothing
+        link.head, link.arg
     end
-    k = findfirst(c -> last(c) == link.arg, outer)
+    k = findfirst(c -> last(c) == linked, outer)
     argument = if k === nothing
-        fresh = _cell_scan_fresh!(taken, Symbol(_LINK_ARGUMENT_PREFIXES[link.head], :_, name))
-        push!(cells, Expr(:(=), fresh, link.arg))
+        fresh = _cell_scan_fresh!(taken, Symbol(_LINK_ARGUMENT_PREFIXES[head], :_, name))
+        push!(cells, Expr(:(=), fresh, linked))
         fresh
     else
         first(outer[k])
     end
-    return (; link.head, arg = _reindexed(read, argument))
+    return (; head, arg = _reindexed(read, argument))
 end

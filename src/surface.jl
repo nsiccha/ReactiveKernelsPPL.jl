@@ -8866,7 +8866,7 @@ function _cell_known_scalar(ex, scalars::Set{Symbol}, lnames::Set{Symbol})
     ex isa Real && return true
     ex isa Symbol && return ex in scalars && !(ex in lnames)
     Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
-        ex.args[1] in (:+, :-, :*, :/) &&
+        _symbol_in(ex.args[1], (:+, :-, :*, :/)) &&
         all(a -> _cell_known_scalar(a, scalars, lnames), ex.args[2:end])
 end
 
@@ -15765,7 +15765,10 @@ function _inverse_link_call(ex, mod)
     end
     head isa _SourceRef && (head = _inverse_link_head(head))
     _symbol_haskey(_AUXILIARY_LINKS, head) || return nothing
-    return (; head, arg = only(args), dotted)
+    # `head::Symbol`: every reader looks the link up by this name, and a lookup
+    # of a key of unknown type compares it with a Symbol untyped, which a
+    # package's `==` with a Symbol invalidates (snag untyped-symbol-l-ccd041ca).
+    return (; head = head::Symbol, arg = only(args), dotted)
 end
 
 # The value an index reads, also through an index of an index: `p` of
@@ -15827,7 +15830,7 @@ function _entrywise_link(entries, read, broadcast::Bool, arrays)
     chained = Meta.isexpr(read, :ref) && Meta.isexpr(read.args[1], :ref)
     isempty(entries.gathers) && !chained && (read isa Symbol || !broadcast) && return true
     return !entries.element && !(chained && _reads_one_element(read.args[1])) &&
-        !entries.filled && !(entries.owner in arrays) &&
+        !entries.filled && !_symbol_in(entries.owner, arrays) &&
         isdisjoint(_value_symbols(entries.arg), arrays)
 end
 
@@ -15925,7 +15928,7 @@ function _definition_link(value, family, ctx)
             # A plate that fills the value through a name of its cell splits
             # the value: `own = logistic(e * x[i])`, `p[i] = own`.
             while name !== target && !haskey(ctx.link_definitions.filled, name)
-                name = ctx.detmap[name]
+                name = ctx.detmap[name]::Symbol
             end
             push!(ctx.linked_defs, name)
             return value
