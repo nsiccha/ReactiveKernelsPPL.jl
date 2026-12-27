@@ -2,7 +2,7 @@ using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Tes
 using ReactiveKernelsJAX
 import SpecialFunctions
 using Statistics: mean
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # Ordinal thresholds the model computes from sampled values (snag
 # rkppl-sampled-pe-bc377786): one vector shared by every observation

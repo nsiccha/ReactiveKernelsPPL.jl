@@ -1301,7 +1301,7 @@ end
 # scan's length check, is translated (`UNTRANSLATED = {}`). Its log density
 # and `jax.grad` match the native sampler and its finite differences.
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 @testset "a zero loading retains its derivative in the vector filter" begin
@@ -1985,7 +1985,7 @@ end
 
 @testset "jax_source emits named filter values" begin
     isdefined(@__MODULE__, :rk_jax_available) ||
-        include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+        include("jax_python.jl")
     isdefined(@__MODULE__, :jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
     d = ou_data(2, 4)
     gaps = Vector{Union{Missing,Float64}}(d.y)

@@ -146,7 +146,7 @@ end
     end
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 @testset "LKJ JAX tail density and ordinary reverse" begin
     bound = bound_plan(DATA_SIZED(; K = 2, eta = 2.0) | (; y = 0.3))

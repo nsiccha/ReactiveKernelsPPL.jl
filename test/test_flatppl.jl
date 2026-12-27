@@ -2043,7 +2043,7 @@ end
         y .~ censored.(Normal.(looped_double(a) .+ x, 1.0), lod, 100.0)
     end
     bound = looped(; x = [-0.5, 0.5], lod = [-1.0, -1.0]) | (; w = [0.1, 0.3], y = [1.2, -1.0])
-    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.*a for loop.*\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet" flatppl_model(build_kernel(bound), bound)
+    @test_throws r"`y`: an observation density ReactiveKernels does not translate yet \(.*a for loop.*\), stated because the response has no draw: censored or bounded evidence has no FlatPPL form yet"s flatppl_model(build_kernel(bound), bound)
     prior = @rkppl begin
         a ~ Normal(0, 1)
     end

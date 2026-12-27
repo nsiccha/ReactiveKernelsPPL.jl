@@ -3,7 +3,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsJAX
 import Distributions as D
 import Enzyme, DifferentiationInterface as DI
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 function mapped(constructor, args; plated=false, endpoint=:logpdf)
     object = sampling_distribution_graph(constructor, args)

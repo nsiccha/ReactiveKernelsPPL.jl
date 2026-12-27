@@ -2,7 +2,7 @@ module JAXRuntimeChecks
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 import Distributions as D
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # The arithmetic stays finite even on a failed check.
 @traceable function checked_location(a)

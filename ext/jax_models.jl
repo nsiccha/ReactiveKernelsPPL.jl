@@ -1431,13 +1431,12 @@ end
 
 function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         f::typeof(_ppl_lkj_weights), args::Vector{ReactiveKernelsJAX.Operand})
-    (ctx.host !== nothing || !all(a -> a.static, args)) &&
+    (ctx.host !== nothing || !all(a -> ReactiveKernelsJAX.is_known(ctx, a), args)) &&
         return ReactiveKernelsJAX.source_call(ctx, f, args)
     # A submodel can build the weights inside log_density. Both dimensions
     # are available to Python here, so run the authored recipe on the host
     # while tracing instead of recording its triangular loops on the device.
-    names, body, mod, inputs = ReactiveKernelsJAX.source_body(ctx, f, args)
-    weights = ReactiveKernelsJAX.host_call(ctx, f, names, body, mod, args, inputs)
+    weights = ReactiveKernelsJAX.host_call(ctx, f, args)
     ReactiveKernelsJAX.Operand("jnp.asarray(" * weights.code * ")", weights.T)
 end
 

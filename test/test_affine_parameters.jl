@@ -323,7 +323,7 @@ scale(t) = 2t
 end
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @testset "a module-path constant is a bare predictor summand" begin
     x, y = [0.5, 2.0, -1.0], [0.1, 0.4, -0.3]

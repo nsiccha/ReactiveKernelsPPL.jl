@@ -1,7 +1,7 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
 using ReactiveKernelsJAX
 import SpecialFunctions
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 @isdefined(jax_raw_data) || include("jax_ppl_data.jl")
 
 # Interval evidence on an ordinal law reads the link's log tails at the

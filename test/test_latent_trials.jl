@@ -322,7 +322,7 @@ end
     @test occursin("trials :N must be data", text)
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @testset "latent-count trials in emitted JAX" begin
     sites = @rkppl begin

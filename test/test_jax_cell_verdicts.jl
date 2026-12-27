@@ -12,7 +12,7 @@ using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 # A plate-body local beside a parameter gathered at a data row: the cell

@@ -1,7 +1,7 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # The module docstring of a built @rkppl program (snag
 # jax-source-modul-628c8468): `doc`, the author's description of the model,

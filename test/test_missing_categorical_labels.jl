@@ -15,7 +15,7 @@ using DifferentiationInterface, Distributions, Enzyme, ReactiveKernels, Reactive
 using ReactiveKernelsJAX
 using ReactiveKernelsPPL: ContractValidationError
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 _nodes(x) = 0
 _nodes(x::Expr) = 1 + sum(_nodes, x.args; init = 0)

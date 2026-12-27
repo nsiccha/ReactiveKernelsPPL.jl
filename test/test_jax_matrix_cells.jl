@@ -2,7 +2,7 @@ module JAXMatrixCellTests
 
 using DifferentiationInterface, Enzyme, ReactiveKernels, ReactiveKernelsPPL, Random, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 function check_matrix(plan, ncoords; built = build_kernel(plan), u = 0.2 .* randn(Xoshiro(7), ncoords))

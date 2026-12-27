@@ -1,6 +1,6 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A plain authored helper broadcast in a model is a named, documented Python
 # function with its method's argument names, vectorized itself; the stable
@@ -56,23 +56,18 @@ end
     end
 end
 
-# A consumer that adds ReactiveKernelsPPL by URL (`repo-subdir`) has it in a
-# package tree of its own, not under ReactiveKernels' root as a developed
-# checkout does. Its helpers (`_ppl_cell_latent_block`) are still
-# ReactiveKernels' own and translated in place, so one model emits one module
-# text in both layouts (snag jax-source-layou-340a531c). `f()` runs in that
-# installed layout: every package of the repository's `packages/` (and each
-# of their extensions) has its recorded source path outside ReactiveKernels'
-# root, as `pathof` and `pkgdir` report it for an installed package.
-function jax_installed_layout(f)
-    packages = joinpath(pkgdir(ReactiveKernels), "packages", "")
-    installed = joinpath(tempdir(), "rk-installed-layout", "")
+# The printer must recognize PPL's helpers by package identity even when PPL
+# lives outside the core (snag jax-source-layou-340a531c). Simulate both the
+# separate installation and the old nested checkout, regardless of where
+# Julia found the packages running this test.
+function jax_ppl_layout(f, dir)
+    original = pkgdir(ReactiveKernelsPPL, "")
     moved = Pair{Base.PkgOrigin,String}[]
     @lock Base.require_lock for origin in values(Base.pkgorigins)
         path = origin.path
-        path isa String && startswith(path, packages) || continue
+        path isa String && startswith(path, original) || continue
         push!(moved, origin => path)
-        origin.path = installed * path[ncodeunits(packages)+1:end]
+        origin.path = joinpath(dir, relpath(path, original))
     end
     try
         f()
@@ -102,11 +97,13 @@ end
                   ReactiveKernelsPPL._ppl_cell_latent_block),
               text = string(jax_source(build_kernel(plan), plan)))
     # The installed layout first, so nothing it emits was cached by the other.
-    installed = jax_installed_layout(emit)
-    developed = emit()
-    root = joinpath(pkgdir(ReactiveKernels), "")
+    original = pkgdir(ReactiveKernelsPPL)
+    root = pkgdir(ReactiveKernels, "")
+    installed = jax_ppl_layout(emit, joinpath(tempdir(), "rk-installed-layout", "ReactiveKernelsPPL"))
+    developed = jax_ppl_layout(emit, joinpath(root, "packages", "ReactiveKernelsPPL"))
     @test !startswith(installed.dir, root)
-    @test pkgdir(ReactiveKernelsPPL) == developed.dir
+    @test startswith(developed.dir, root)
+    @test pkgdir(ReactiveKernelsPPL) == original
     @test installed.internal && developed.internal
     @test installed.text == developed.text
     @test !occursin(r"(?m)^def _ppl_cell_latent_block", installed.text)

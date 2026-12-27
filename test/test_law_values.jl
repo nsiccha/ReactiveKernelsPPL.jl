@@ -4,7 +4,7 @@ using ReactiveKernels: cpp_source, cpp_header
 using Distributions: Distributions, Normal, LogNormal, Gamma, Weibull, logpdf, cdf
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A distribution passed to a function in a definition is RK's own law (snag
 # `rkppl-keyword-di-acd8dcb2`, decision `1h2jmlk`): BayesianRegressionModels'

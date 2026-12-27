@@ -43,11 +43,17 @@ pkg> add https://github.com/nsiccha/ReactiveKernelsPPL.jl
 ```
 
 Julia 1.10 to 1.12 do not follow a dependency's `[sources]`. Add the
-unregistered packages together in one call:
+unregistered packages and the SpecialFunctions fork together in one call.
 
 ```julia-repl
-pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/ReactiveKernels.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl
+pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/Treebars.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernels https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl https://github.com/nsiccha/SpecialFunctions.jl#dogfood
 ```
+
+The command follows the current ReactiveKernels branch. For a Git pin at
+0.2.404 or later, set `subdir = "packages/ReactiveKernels"` for the core in
+`[sources]`. Earlier revisions use the repository root. If you also use a
+code generator such as `ReactiveKernelsJAX`, install it from the same Git
+revision as the core. The JAX printer moved out of the core in 0.2.395.
 
 `Project.toml`'s `[sources]` names the package's runtime source requirements.
 `test/Project.toml` adds the test dependencies and their source pins, including

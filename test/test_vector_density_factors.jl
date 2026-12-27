@@ -5,7 +5,7 @@ using Distributions: Exponential, MvNormal, Normal, logpdf
 import DifferentiationInterface as DI
 import Enzyme
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # Density factors on vector definitions (snag rkppl-vector-val-c101b992):
 # `d .~ D.(…)` / `d ~ MvNormal(…)` over a definition reading a sampled value

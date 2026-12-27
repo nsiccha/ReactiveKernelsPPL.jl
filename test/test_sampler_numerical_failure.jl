@@ -3,7 +3,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme, LinearAlgebra
 using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import LogDensityProblems
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A point where a numerical method cannot evaluate the model, such as an ODE
 # its solver cannot integrate there (`ReactiveKernels.NumericalFailure`), is

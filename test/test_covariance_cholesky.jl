@@ -6,7 +6,7 @@ import Distributions as D
 import Enzyme
 import MutatingFunctions
 const P = ReactiveKernelsPPL
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @kernel covariance_factor(s::Float64, Sigma::Matrix{Float64}) = begin
     F = P._covariance_cholesky(exp(2s) .* Sigma, size(Sigma, 1))

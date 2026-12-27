@@ -12,7 +12,7 @@ module JAXStructureTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 # Two crossed groupings.

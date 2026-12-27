@@ -4,7 +4,7 @@ using Test, Distributions, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 @rkppl first_weight(n, a) = begin

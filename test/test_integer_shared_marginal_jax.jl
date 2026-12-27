@@ -1,7 +1,7 @@
 module IntegerSharedMarginalJAXTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @testset "shared-element integer-array marginals in JAX" begin
     cols = @rkppl begin

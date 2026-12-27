@@ -6,7 +6,7 @@ using Test
 import DifferentiationInterface
 import Enzyme
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A function written inside a definition's call (`(i,) -> w[i]`, a `do`
 # block, a generator) binds its own names, as in Julia: its parameters, the
