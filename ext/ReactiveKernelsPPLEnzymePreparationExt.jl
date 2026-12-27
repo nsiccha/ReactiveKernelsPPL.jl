@@ -21,14 +21,26 @@ function _prepare_workload()
     plan = mixture() | (; y)
     prepare_gibbs(build_kernel(plan), plan, [0.0]; discrete = (; z = zeros(Int, length(y))), backend)
 
-    # SMC and ordinary samplers share this preparation.
-    regression = @rkppl begin
+    # SMC and ordinary samplers share this preparation. The model has the parts
+    # most hierarchical models are made of, because each reaches preparation code
+    # of its own: group effects with an estimated scale, a random walk read
+    # through `cumsum`, an estimated noise scale, and a count response behind a
+    # link function.
+    hierarchical = @rkppl begin
         a ~ Normal(0, 2)
         b ~ Normal(0, 1)
-        y .~ Normal.(a .+ b .* x, 0.5)
+        group_scale ~ Exponential(1)
+        step_scale ~ Exponential(1)
+        noise ~ Exponential(1)
+        effect[levels(g)] .~ Normal.(0, group_scale)
+        step[levels(t)] .~ Normal.(0, step_scale)
+        y .~ Normal.(a .+ b .* x .+ effect[g] .+ cumsum(step)[t], noise)
+        n .~ Poisson.(exp.(a .+ effect[g]))
     end
-    plan = regression(; x = [-0.1, 0.2, 0.7]) | (; y)
-    prepare_sampler(build_kernel(plan), plan, zeros(2); backend)
+    plan = hierarchical(; x = [-0.1, 0.2, 0.7], g = [1, 2, 1], t = [1, 2, 2]) |
+        (; y, n = [1, 0, 2])
+    built = build_kernel(plan)
+    prepare_sampler(built, plan, zeros(built.layout.total); backend)
     # Retain Julia's compiled preparation methods. Advertising the example
     # programs to RK's runtime lookup could substitute one of their generated
     # functions for a downstream image's identical body with a different type.
