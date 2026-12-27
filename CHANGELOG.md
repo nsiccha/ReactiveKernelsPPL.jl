@@ -18,7 +18,7 @@ are recorded in the git history only.
 
 ## 0.2.163
 
-- Needs ReactiveKernels 0.2.377, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
+- Needs ReactiveKernels 0.2.384, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
   ReactiveKernelsCpp 0.1.7. **Export JAX modules again:** since ReactiveKernels 0.2.299 a module
   of several functions could skip a runtime check and return a number for an input that the check
   refuses. Versions 0.2.349 to 0.2.370 repair further wrong results of `jax_source` and of its
