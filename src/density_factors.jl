@@ -315,6 +315,8 @@ end
 struct DensityFactors{B,P,S,H,D}
     built::B
     plan::P
+    # Under structure_lock, the emitted definition until the first graph
+    # consumer replaces it with the bound KernelSpec.
     spec::S
     have::H
     binding::D
@@ -323,7 +325,7 @@ struct DensityFactors{B,P,S,H,D}
     sites::Vector{_DensitySite}
     coordinates::Vector{_DensityCoordinates}
     support_exemplar::Vector{Float64}
-    support_kernels::Dict{Tuple{Symbol,Symbol,Int},Any}
+    support_kernels::Dict{Tuple{Symbol,Symbol,Int},Tuple{Any,Bool}}
     support_lock::ReentrantLock
     # One query graph per selection structure (`_density_structure_spec`).
     structures::Dict{Any,Any}
@@ -346,13 +348,16 @@ function Base.iterate(c::DensityFactors, state = (1, 1))
     nothing
 end
 
-# Construct the catalogue's graph in the same world as `build_kernel`.
-# Its source may name a binding the inspecting caller just installed.
-_density_factor_spec(plan, layout, sites) =
-    Base.invokelatest(_density_factor_spec_latest, plan, layout, sites)
+# Both emitting the definition and constructing its graph can read a binding
+# the inspecting caller just installed. Exporters need both steps at once.
+function _density_factor_spec(plan, layout, sites)
+    Base.invokelatest() do
+        _density_factor_spec(_density_kernel_expr(plan, layout, sites), layout)
+    end
+end
 
-function _density_factor_spec_latest(plan, layout, sites)
-    spec = _eval_kernel_def(_density_kernel_expr(plan, layout, sites))
+function _density_factor_spec(def::Expr, layout)
+    spec = _eval_kernel_def(def)
     _register_packed_check!(spec, layout)
     spec
 end
@@ -368,8 +373,9 @@ Built-in identity transforms contribute no Jacobian events; a caller's
 geometry retains its authored Jacobian even when it returns zero. Conditioned declarations
 are observations and are excluded.
 
-The catalogue belongs to this program and binding. Select events with
-[`select_factors`](@ref), inspect their structural packed-coordinate support
+The catalogue belongs to this program and binding. Use [`select_factors`](@ref)
+and [`factor_coordinates`](@ref) to list owned coordinates without preparing
+the evaluation graph. Inspect structural packed-coordinate support
 with [`factor_support`](@ref), and evaluate them with [`prepare_query`](@ref)
 or [`prepare_query_ad`](@ref). Catalogue and query preparation may inspect the
 whole model; repeated selected evaluation uses precomputed row plans.
@@ -387,7 +393,9 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     _check_built_program(built, plan)
     sites = _DensitySite[]
-    spec = _density_factor_spec(plan, built.layout, sites)
+    # Recording the sites needs the emitter, but no graph or preparation.
+    # Retain this exact definition so evaluation never repeats the lowering.
+    def = Base.invokelatest(_density_kernel_expr, plan, built.layout, sites)::Expr
     coordinates = [_density_coordinates(s, plan, built.layout) for s in sites]
     counts = Dict{Tuple{Symbol,Symbol},Int}()
     for (i, s) in enumerate(sites)
@@ -407,14 +415,40 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
     # detects the same changes.
     binding = _query_bound(plan)
     fingerprint = _binding_fingerprint(binding)
+    DensityFactors(built, plan, Ref{Union{Expr,KernelSpec}}(def), _query_have(plan),
+        binding, fingerprint, sites, coordinates, zeros(built.layout.total),
+        Dict{Tuple{Symbol,Symbol,Int},Tuple{Any,Bool}}(), ReentrantLock(),
+        Dict{Any,Any}(), ReentrantLock(), Dict{Any,Any}())
+end
+
+@inline function Base.getproperty(c::DensityFactors, name::Symbol)
+    name === :spec && return _density_spec(c)
+    getfield(c, name)
+end
+
+function _density_spec(c::DensityFactors)
+    lock(c.structure_lock) do
+        slot = getfield(c, :spec)
+        source = slot[]
+        source isa KernelSpec && return source
+        # A direct event footprint has no caller-supplied plan to validate.
+        # Never fold data changed since the inventory into its first graph.
+        _binding_fingerprint(c.binding) == c.fingerprint || throw(ContractValidationError(
+            "[query] density catalogue's data changed before graph preparation"))
+        slot[] = _prepare_density_spec(c, source)
+    end
+end
+
+function _prepare_density_spec(c, def)
+    spec = Base.invokelatest(_density_factor_spec, def, c.built.layout)::KernelSpec
     # Bind the catalogue before cutting cells from it. This lets ordinary
     # partial evaluation hoist data-only cell indices once, even when a later
     # selection fuses a plate into a single cell and drops its other outputs.
-    wanted = unique(vcat([s.total for s in sites],
-        [s.plate for s in sites if s.plate !== nothing]))
+    wanted = unique(vcat([s.total for s in c.sites],
+        [s.plate for s in c.sites if s.plate !== nothing]))
     if !isempty(wanted)
-        prepared = _prepare_cached(plan, spec; have = _query_have(plan),
-            want = Tuple(wanted), bound = binding)
+        prepared = _prepare_cached(c.plan, spec; have = c.have,
+            want = Tuple(wanted), bound = c.binding)
         p = prepared.plan
         old = p.graph
         g = ReactiveKernels.Graph(copy(old.values), ReactiveKernels.Recipe[],
@@ -427,10 +461,7 @@ function density_factors(built, plan::StructuralPlan; discrete = nothing)
         spec = ReactiveKernels.KernelSpec(g, copy(spec.ports), copy(spec.port_order),
             copy(spec.have_names), copy(spec.want_names), nothing)
     end
-    DensityFactors(built, plan, spec, _query_have(plan), binding, fingerprint, sites, coordinates,
-        zeros(built.layout.total),
-        Dict{Tuple{Symbol,Symbol,Int},Any}(), ReentrantLock(),
-        Dict{Any,Any}(), ReentrantLock(), Dict{Any,Any}())
+    spec
 end
 
 "A set of authored atomic events from one density catalogue."
@@ -474,10 +505,16 @@ end
 function select_factors(c::DensityFactors, factors)
     result = unique(DensityFactor[f for f in factors])
     for f in result
-        any(s -> s.kind === f.kind && s.site === f.site && s.offset < f.entry <= s.offset + s.count,
-            c.sites) || throw(ArgumentError("factor $f does not belong to this catalogue"))
+        _density_site_index(c, f)
     end
     FactorSelection(c, result)
+end
+
+function _density_site_index(c, f)
+    index = findfirst(s -> s.kind === f.kind && s.site === f.site &&
+        s.offset < f.entry <= s.offset + s.count, c.sites)
+    index === nothing && throw(ArgumentError("factor $f does not belong to this catalogue"))
+    index
 end
 
 """
@@ -495,20 +532,26 @@ For a set of fresh coordinates, select an event by these owned coordinates and
 retain it whole. If only part of an atomic block is fresh, that event cannot be
 split. Use [`factor_support`](@ref) for an upper bound on the coordinates it may read.
 """
-function factor_coordinates(c::DensityFactors, event::DensityFactor)
-    select_factors(c, (event,))
-    index = only(i for (i, s) in enumerate(c.sites) if s.kind === event.kind &&
-        s.site === event.site && s.offset < event.entry <= s.offset + s.count)
+factor_coordinates(c::DensityFactors, event::DensityFactor) =
+    collect(_factor_coordinate_range(c, event))
+
+function _factor_coordinate_range(c, event)
+    index = _density_site_index(c, event)
     entry = event.entry - c.sites[index].offset
     owned = c.coordinates[index]
     if owned.offsets !== nothing
         lo, hi = owned.offsets[entry], owned.offsets[entry + 1]
-        return collect((owned.start + lo):(owned.start + hi - 1))
+        return (owned.start + lo):(owned.start + hi - 1)
     end
-    collect(range(owned.start + (entry - 1) * owned.step; step = owned.stride, length = owned.width))
+    range(owned.start + (entry - 1) * owned.step; step = owned.stride, length = owned.width)
 end
-factor_coordinates(s::FactorSelection) =
-    sort!(unique!(reduce(vcat, (factor_coordinates(s.catalogue, f) for f in s); init = Int[])))
+function factor_coordinates(s::FactorSelection)
+    owned = Int[]
+    for event in s
+        append!(owned, _factor_coordinate_range(s.catalogue, event))
+    end
+    sort!(unique!(owned))
+end
 
 function _check_factor_selection(built, plan, selection)
     c = selection.catalogue
@@ -537,10 +580,10 @@ _density_membership(j::Int) = Symbol(:_ppl_density_membership_, j)
 # Catalogue preparation can fold a whole data-only density plate. Its bound
 # cells still identify independent events, but no authored plate remains to
 # partition. Recognize the compiler's proof, not numerical zeros or a law name.
-function _density_bound_cells(c::DensityFactors, s::_DensitySite)
+function _density_bound_cells(spec::KernelSpec, s::_DensitySite)
     s.plate === nothing && return nothing
-    g = c.spec.graph
-    producers = ReactiveKernels.producers_of(g, c.spec[s.plate].id)
+    g = spec.graph
+    producers = ReactiveKernels.producers_of(g, spec[s.plate].id)
     length(producers) == 1 || return nothing
     op = g.recipes[only(producers)].op
     op isa ReactiveKernels._BoundConstant ? op.value : nothing
@@ -641,6 +684,7 @@ function _density_selection_spec(built, plan, selection; locality, on_error, u0,
         checked = false, compact = false, runtime = false, slots = false)
     checked || _check_factor_selection(built, plan, selection)
     c = selection.catalogue
+    catalogue_spec = c.spec
     totals, plates = Int[], Int[]
     constant, folded = 0.0, false
     bindings = Pair{Symbol,Any}[pairs(_query_bound(plan))...]
@@ -656,7 +700,7 @@ function _density_selection_spec(built, plan, selection; locality, on_error, u0,
             f.site === s.site && s.offset < f.entry <= s.offset + s.count]
         if s.plate === nothing
             isempty(entries) || push!(totals, j)
-        elseif (cells = _density_bound_cells(c, s)) !== nothing
+        elseif (cells = _density_bound_cells(catalogue_spec, s)) !== nothing
             constant += sum(i -> cells[i], entries; init = 0.0)
             folded = true
         else
@@ -780,22 +824,23 @@ end
 function factor_support(c::DensityFactors, factor::DensityFactor; u0 = nothing)
     # Reuse a dynamic-cell footprint across the entries of each graph segment.
     # Catalogue consumers can classify every event without compiling per entry.
-    select_factors(c, (factor,))
+    s = c.sites[_density_site_index(c, factor)]
     exemplar = _factor_exemplar(c, u0)
-    s = only(s for s in c.sites if s.kind === factor.kind && s.site === factor.site &&
-        s.offset < factor.entry <= s.offset + s.count)
-    retained_plate = s.plate !== nothing && _density_bound_cells(c, s) === nothing
-    kernel = lock(c.support_lock) do
+    kernel, retained_plate = lock(c.support_lock) do
         get!(c.support_kernels, (factor.kind, factor.site, s.offset)) do
-            spec, have, want = if !retained_plate
-                (c.spec, c.have, s.plate === nothing ? s.total : s.plate)
+            # Only the first entry needs the graph to decide whether this
+            # segment's footprint kernel takes a cell index.
+            catalogue_spec = c.spec
+            retained = s.plate !== nothing && _density_bound_cells(catalogue_spec, s) === nothing
+            spec, have, want = if !retained
+                (catalogue_spec, c.have, s.plate === nothing ? s.total : s.plate)
             else
                 index, name = :_ppl_density_entry, :_ppl_density_event
-                (plate_cell(c.spec, s.plate; index, name, locality = :error),
+                (plate_cell(catalogue_spec, s.plate; index, name, locality = :error),
                     (c.have..., index), name)
             end
             q = _prepare_cached(c.plan, spec; have, want, bound = c.binding)
-            ReactiveKernels.partition_footprint_kernel(q)
+            (ReactiveKernels.partition_footprint_kernel(q), retained)
         end
     end
     args = retained_plate ? (exemplar, factor.entry - s.offset) : (exemplar,)

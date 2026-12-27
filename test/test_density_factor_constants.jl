@@ -22,9 +22,41 @@ Base.getindex(v::ConstantFactorReads, i::Int) = (push!(v.reads, i); v.values[i])
         block = nb <= 1 ? Int[] : [nb]
         plan = model(; nb, block) | (; y = fill(1.4, length(block)))
         built = build_kernel(plan)
+        graphs = plan.data_values.graphs
+        before = Set(keys(graphs))
         c = density_factors(built, plan)
         u = fill(0.2, nb)
         @test length(c) == nb
+        prior = select_factors(c; kind = :prior, site = :z)
+        @test collect(prior) == collect(c)
+        @test factor_coordinates(prior) == collect(1:nb)
+        @test_throws ArgumentError select_factors(c; site = :unknown)
+        @test_throws ArgumentError factor_coordinates(c, DensityFactor(:prior, :z, nb + 1))
+        # Ownership alone must not prepare a graph, even for the full plate.
+        @test Set(keys(graphs)) == before
+        @test getfield(c, :spec)[] isa Expr
+        if nb == 301
+            event = last(prior.factors)
+            @test factor_coordinates(c, event) == [nb]
+            # Reject a stale binding before folding any of its data. A failed
+            # first read must not leave the catalogue partly initialized.
+            plan.columns[:block][1] = 1
+            @test_throws ContractValidationError factor_support(c, event)
+            @test_throws ContractValidationError prepare_query(built, plan, prior)
+            @test getfield(c, :spec)[] isa Expr
+            @test factor_coordinates(c, event) == [nb]
+            plan.columns[:block][1] = nb
+            local support_task, value_task
+            @sync begin
+                support_task = Threads.@spawn (factor_support(c, event), c.spec)
+                value_task = Threads.@spawn (prepare_query(built, plan, prior)(u), c.spec)
+            end
+            support, support_spec = fetch(support_task)
+            score, value_spec = fetch(value_task)
+            @test isempty(support)
+            @test score === 0.0
+            @test support_spec === value_spec === c.spec
+        end
         selections = nb == 0 ? (Int[],) : (Int[], [nb], collect(1:nb))
         for entries in selections
             selected = select_factors(c; site = :z, entries)
@@ -53,6 +85,7 @@ Base.getindex(v::ConstantFactorReads, i::Int) = (push!(v.reads, i); v.values[i])
             end
             entries == [nb] && push!(emitted, nodes(code_expr(q)))
         end
+        @test getfield(c, :spec)[] isa ReactiveKernels.KernelSpec
         if !isempty(block)
             fresh = select_factors(c; site = :z, entries = nb)
             likelihood = prepare_query_ad(prepare_ad, built, plan, :likelihood,
@@ -85,6 +118,10 @@ end
     @test length(selected) == 2
     @test factor_coordinates(selected) == sort([zi, wi])
     @test factor_support(selected; u0 = u) == [wi]
+    # Reusing the active plate's footprint must still pass each cell's index.
+    first_w = DensityFactor(:prior, :w, 1)
+    @test factor_coordinates(c, first_w) != [wi]
+    @test factor_support(c, first_w; u0 = u) == factor_coordinates(c, first_w)
     q = prepare_query(built, plan, selected; u0 = u)
     compact = prepare_query_ad(prepare_ad, built, plan, selected,
         _CONSTANT_FACTOR_REVERSE, u; coordinates = :support)

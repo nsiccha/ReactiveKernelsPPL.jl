@@ -552,6 +552,37 @@ const _PPL_LOOP_FIXTURE = let failures = Pair{String,Any}[], m = Module(:LoopFix
     (; failures, ran = Core.eval(m, :ran))
 end
 
+# The `TEST_FILE` lines of a run of `names`, without their first word and seconds.
+function _ppl_progress(names, env, dir; minutes = Dict{String,Float64}())
+    log = joinpath(dir, "log")
+    open(log; write = true) do io
+        redirect_stdout(io) do
+            _print_queued_files(names, env; minutes)
+            _run_ppl_test_files(names, env; dir)
+        end
+    end
+    return replace.(filter(startswith("TEST_FILE "), readlines(log)), "TEST_FILE " => "",
+        r"(passed|failed) (\S+) \d+\.\d s$" => s"\1 \2 in s")
+end
+
+# Whether the time of a file with these tests is reported as the whole file's,
+# evaluated outside every test set as above.
+const _PPL_SCOPE_FIXTURE = mktempdir() do dir
+    env = Dict("RK_JAX_PYTHON" => touch(joinpath(dir, "python")))
+    map(["whole" => "@testset \"a\" begin @test true end",
+            "failed" => "@testset \"a\" begin @test false end",
+            "broken" => "@testset \"a\" begin @test_broken false end",
+            "skipped" => "@test_skip false",
+            "nested" => "@testset \"a\" begin @testset \"b\" begin @test_skip false end end",
+            "loop" => "@testset \"case \$i\" for i in 1:2; @test_skip i end",
+            "earlier" => "@testset \"a\" begin @test_skip false end\n@test true",
+            "failed and skipped" => "@testset \"a\" begin @test false; @test_skip false end",
+            ]) do (name, tests)
+        write(joinpath(dir, "tests.jl"), tests)
+        name => ("scope test/tests.jl full" in _ppl_progress(("tests.jl",), env, dir))
+    end
+end
+
 # The `@test…` calls `ex` runs when it is evaluated: those outside the
 # definitions of functions and macros and outside quoted code.
 _evaluated_tests(_) = Expr[]
@@ -663,19 +694,20 @@ end
         @test failed(["RKPPL_TEST_FILES" => "passes.jl,fails.jl"]) == ["fails.jl", "absent.jl"]
         @test failed([]) == ["absent.jl", "fails.jl"]
         # The progress of a run: its selected files alone, each when it ends.
-        env = Dict("RKPPL_TEST_FILES" => "passes.jl,fails.jl")
-        log = joinpath(dir, "log")
-        open(log; write = true) do io
-            redirect_stdout(io) do
-                _print_queued_files(names, env; minutes = Dict("fails.jl" => 0.25))
-                _run_ppl_test_files(names, env; dir)
-            end
-        end
-        progress = replace.(filter(startswith("TEST_FILE "), readlines(log)),
-            r"(passed|failed) (\S+) \d+\.\d s$" => s"\1 \2 in s")
-        @test progress == ["TEST_FILE queued test/passes.jl", "TEST_FILE queued test/fails.jl 15.0 s",
-            "TEST_FILE start test/passes.jl", "TEST_FILE passed test/passes.jl in s",
-            "TEST_FILE start test/fails.jl", "TEST_FILE failed test/fails.jl in s"]
+        jax = joinpath(dir, "python")
+        touch(jax)
+        env = Dict("RKPPL_TEST_FILES" => "passes.jl,fails.jl", "RK_JAX_PYTHON" => jax)
+        @test _ppl_progress(names, env, dir; minutes = Dict("fails.jl" => 0.25)) == [
+            "queued test/passes.jl", "queued test/fails.jl 15.0 s",
+            "start test/passes.jl", "scope test/passes.jl full", "passed test/passes.jl in s",
+            "start test/fails.jl", "scope test/fails.jl full", "failed test/fails.jl in s"]
+        # The time of a file that left tests out is not the time of the whole file.
+        without_jax = Dict("RKPPL_TEST_FILES" => "passes.jl")
+        @test _ppl_progress(names, without_jax, dir) == ["queued test/passes.jl",
+            "start test/passes.jl", "passed test/passes.jl in s"]
+        @test _PPL_SCOPE_FIXTURE == ["whole" => true, "failed" => true, "broken" => true,
+            "skipped" => false, "nested" => false, "loop" => false, "earlier" => false,
+            "failed and skipped" => false]
     end
     @test _throw_ppl_test_failures(Pair{String,Any}[]) === nothing
     @test_throws ErrorException redirect_stdout(() -> _throw_ppl_test_failures(failures), devnull)
