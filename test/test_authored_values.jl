@@ -276,6 +276,32 @@ end
     @test single == [(; name = :a, shape = (), reads = [A], positive = false)]
 end
 
+@testset "record assembly scales with the number of named outputs" begin
+    R = ReactiveKernelsPPL
+    plan = bound_model()
+    function assembly_bytes(n)
+        names = [Symbol(:term, i) for i in 1:n]
+        examples = (1.0, zeros(3), (1, 2), zeros(2, 3))
+        outputs = Tuple(Any[examples[mod1(i, 4)] for i in 1:n])
+        footprints = [(; unconstrained = i % 4 == 0 ? :whole : [i]) for i in 1:n]
+        proof = R._PositiveProof(Dict{Symbol,Any}(), Set(names[1:4:end]), plan,
+            @__MODULE__, Dict{Symbol,Bool}(), Set{Symbol}())
+        records = R._authored_records(names, outputs, footprints, proof)
+        # Skipping the tuple must keep the next value with its own footprint.
+        @test records == [(; name = names[i],
+            shape = ((), (3,), nothing, (2, 3))[mod1(i, 4)],
+            reads = i % 4 == 0 ? :whole : [i], positive = i % 4 == 1)
+            for i in 1:n if i % 4 != 3]
+        bytes = @allocated again = R._authored_records(names, outputs, footprints, proof)
+        @test again == records
+        return bytes
+    end
+    # Four times as many fixed-size outputs. Copying the whole tuple per
+    # record would allocate about sixteen times as many bytes.
+    small = assembly_bytes(128)
+    @test assembly_bytes(512) < 8 * small
+end
+
 @testset "authored_values needs a bound plan" begin
     plan = lower_rkppl(AST, DATA; conditioned = (:y, :seen), mod = @__MODULE__)
     built = build_kernel(bind_data(plan, DATA))

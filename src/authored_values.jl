@@ -6,6 +6,9 @@
 # 2026-12-11T20-33-58-099-09cvrd1`, decision `BatchedNUTS:initialization:
 # package:snag.automatic-centre-a02a8e04/decisions/2026-12-11T20-20-15-390-0cmrdw8`).
 
+const _AuthoredValue = NamedTuple{(:name, :shape, :reads, :positive),
+    Tuple{Symbol,Tuple{Vararg{Int}},Union{Vector{Int},Symbol},Bool}}
+
 """
     authored_values(built, source; u0 = nothing, args = ())
         -> Vector{NamedTuple{(:name, :shape, :reads, :positive)}}
@@ -67,12 +70,10 @@ function authored_values(built, plan::StructuralPlan;
     filter!(n -> !(n in skip) && !_internal_name(n), names)
     proof = _PositiveProof(definitions, _positive_sites(layout), plan, src.mod,
         Dict{Symbol,Bool}(), Set{Symbol}())
-    records = NamedTuple{(:name, :shape, :reads, :positive),
-        Tuple{Symbol,Tuple{Vararg{Int}},Union{Vector{Int},Symbol},Bool}}[]
     # A local or eliminated value may have no port. A failure to prepare a
     # port that is present must reach the caller.
     filter!(n -> haskey(built.spec.ports, n) && !haskey(WORKFLOW_WANTS, n), names)
-    isempty(names) && return records
+    isempty(names) && return _AuthoredValue[]
     # Every value and every read set at `u` from one query: one preparation and
     # one footprint compilation however many values are listed, instead of one
     # compiled query per value (snag `authored-values-0303ca11`, todo `02s20o3`).
@@ -80,10 +81,20 @@ function authored_values(built, plan::StructuralPlan;
     all_values = query(u, args...)
     length(names) == 1 && (all_values = (all_values,))
     footprints = ReactiveKernels.partition_footprints(query, u, args...)
-    for (name, value, footprint) in zip(names, all_values, footprints)
-        shape = _authored_shape(value)
+    return _authored_records(names, all_values, footprints, proof)
+end
+
+# The result tuple's type depends on every output. Iterating a dynamically
+# typed zip specializes on that tuple and copies it on each step. Index it
+# directly so only the individual value's type matters for its shape.
+Base.@nospecializeinfer function _authored_records(names, @nospecialize(values::Tuple),
+        footprints, proof)
+    records = sizehint!(_AuthoredValue[], length(names))
+    for i in eachindex(names, footprints)
+        shape = _authored_shape(getfield(values, i))
         shape === nothing && continue
-        reads = footprint.unconstrained
+        name = names[i]
+        reads = footprints[i].unconstrained
         push!(records, (; name, shape,
             reads = reads isa Symbol ? reads : collect(Int, reads),
             positive = _proven_positive(proof, name)))
