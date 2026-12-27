@@ -8603,17 +8603,17 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
         (_is_sample(c) || _is_broadcast_sample(c)) &&
         Meta.isexpr(c.args[2], :ref) && _symbol_in(c.args[2].args[1], data), cells) ||
         !isempty(_data_only_cell_observations(cells, ivar, data)))
-    (selected || scanned) &&
-        return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
-            broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
-            links, linked_defs)
-    (rkind[1] === :levels || _plate_has_array_cells(cells)) &&
-        return _desugar_array_plate(cells, ivar, rkind, line, data,
+    arraycells = !(selected || scanned) &&
+        (rkind[1] === :levels || _plate_has_array_cells(cells))
+    if selected || scanned || arraycells || reads_arrays ||
+            _plate_needs_retained_cells(cells, ivar)
+        cells = _name_measured_arrays!(cells, ivar, data, plate_defs)
+        arraycells && return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs, data_locals)
-    (reads_arrays || _plate_needs_retained_cells(cells, ivar)) &&
         return _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs;
             broadcasts, arrays, mod, names, prior_defs, scalars, data_locals, observation_names,
             links, linked_defs)
+    end
     # Cell locals bound from a per-index value (they vary with the loop
     # variable, so arithmetic over them vectorizes in the desugar).
     pidx = Set{Symbol}()
@@ -9799,7 +9799,16 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs, data_locals)
             return Expr(:_ppl_cell_read, ex.args[1])
         return ex isa Expr ? Expr(ex.head, map(readcolumn, ex.args)...) : ex
     end
-    aliases(locals) = Pair{Symbol,Any}[first(binding) => Expr(:_ppl_cell_read, columns[k])
+    # A local that says how many entries something has (`n = length(days)`,
+    # read in `2:n`) is computed in each reader, as if the reader spelled it
+    # out. A column of its own would hold one integer per cell, and a compiler
+    # that fixes array sizes (FlatPPL) can take the length of a cell's vector
+    # there, but no value of the cell. A public value keeps its column, which
+    # a query can cut.
+    extents = _cell_extent_locals(statements, Any[e.rhs for e in entries], data)
+    foreach(k -> extents[k] = false, keys(holding))
+    aliases(locals) = Pair{Symbol,Any}[first(binding) => extents[k] ?
+        readcolumn(last(binding)) : Expr(:_ppl_cell_read, columns[k])
         for (k, binding) in enumerate(locals)]
     # A private local that one column reads and that reads more than data is
     # computed in that column, as a cell local. A column of its own shares no
@@ -9829,6 +9838,7 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs, data_locals)
     observations = [Set{Any}() for _ in statements]
     count_reads!(locals, rhs, observation, observes) =
         foreach(_needed_cell_local_indices(aliases(locals), readcolumn(rhs))) do k
+            extents[k] && return
             readers[k] += 1
             observed[k] &= observation
             union!(observations[k], observes)
@@ -9846,7 +9856,7 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs, data_locals)
     end
     dataonly = [issubset(first(_cell_value_reads(last(statements[k]), statements[1:k-1], ivar)), data)
         for k in eachindex(statements)]
-    inline = [!haskey(holding, k) && !dataonly[k] &&
+    inline = [extents[k] || !haskey(holding, k) && !dataonly[k] &&
               (readers[k] == 1 || observed[k] && length(observations[k]) == 1)
         for k in eachindex(statements)]
     for k in eachindex(statements)
@@ -9887,6 +9897,92 @@ function _emit_cell_values!(out, values::_CellValues, plate_defs, data_locals)
     end
     prepend!(result, reverse!(private))
     copyto!(resize!(out, length(result)), result)
+    return out
+end
+
+# Which cell locals say how many entries something has: a count (the length or
+# size of an array, with integer arithmetic) that a statement reads as the end
+# of a range or as an array constructor's size, and a range between counts.
+# `readers` are the expressions that read the locals beside their own
+# statements. A count read only as a number is not one of them.
+function _cell_extent_locals(statements, readers, data::Set{Symbol})
+    known = Dict{Symbol,Symbol}()
+    kinds = map(statements) do (name, ex)
+        kind = _cell_extent_kind(ex, known, data)
+        kind === nothing ? delete!(known, name) : (known[name] = kind)
+        kind
+    end
+    read = Set{Symbol}()
+    foreach(ex -> _cell_extent_reads!(read, ex), readers)
+    extents = falses(length(statements))
+    for k in reverse(eachindex(statements))
+        name, ex = statements[k]
+        extents[k] = kinds[k] === :range || kinds[k] === :count && _symbol_in(name, read)
+        extents[k] ? _cell_free_syms!(read, ex) : _cell_extent_reads!(read, ex)
+    end
+    return extents
+end
+
+# `:count` or `:range` when `ex` is one, given the kinds of the earlier locals
+# it may read; `nothing` for any other value, a per-index count that is data
+# (`counts[i]`) among them.
+function _cell_extent_kind(ex, known::Dict{Symbol,Symbol}, data::Set{Symbol})
+    ex isa Integer && !(ex isa Bool) && return :count
+    ex isa Symbol && return haskey(known, ex) ? known[ex] :
+        _symbol_in(ex, data) ? :count : nothing
+    Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
+    f = _base_callee(ex.args[1])
+    _cell_measure(f, length(ex.args) - 1) &&
+        return _symbol_in(f, (:eachindex, :axes)) ? :range : :count
+    counts = all(a -> _cell_extent_kind(a, known, data) === :count, ex.args[2:end])
+    counts && (f === :(:) || f === :OneTo) && return :range
+    return counts && _symbol_in(f, _SCAN_BOUND_ARITHMETIC) ? :count : nothing
+end
+
+# A call of `n` arguments that reads its first argument's axes, not its values.
+_cell_measure(f, n::Int) =
+    n == 1 && _symbol_in(f, (:length, :firstindex, :lastindex, :eachindex)) ||
+    n == 2 && _symbol_in(f, (:size, :axes, :firstindex, :lastindex))
+
+# The names `ex` reads as the ends of a range or an array constructor's sizes.
+_cell_extent_reads!(out::Set{Symbol}, ex) = out
+function _cell_extent_reads!(out::Set{Symbol}, ex::Expr)
+    if ex.head === :call && !isempty(ex.args)
+        f = _base_callee(ex.args[1])
+        from = f === :(:) || _symbol_in(f, (:OneTo, :zeros, :ones, :trues, :falses)) ? 2 :
+            _symbol_in(f, (:fill, :reshape)) ? 3 : length(ex.args) + 1
+        foreach(a -> _cell_free_syms!(out, a), ex.args[from:end])
+    end
+    foreach(a -> _cell_extent_reads!(out, a), ex.args)
+    return out
+end
+
+# An array that such a local measures and computes, `n = length(t[rows[i]])`,
+# becomes a cell local of its own. Each reader of `n` then reads that array's
+# column, and does not compute the array again.
+function _name_measured_arrays!(cells, ivar::Symbol, data::Set{Symbol}, plate_defs::Set{Symbol})
+    locals = findall(c -> Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol, cells)
+    isempty(locals) && return cells
+    extents = _cell_extent_locals(
+        Pair{Symbol,Any}[cells[k].args[1] => cells[k].args[2] for k in locals],
+        cells[setdiff(eachindex(cells), locals)], data)
+    out = Any[]
+    function name_arrays(ex)
+        Meta.isexpr(ex, :call) || return ex
+        _cell_measure(_base_callee(ex.args[1]), length(ex.args) - 1) ||
+            return _map_expr_args(name_arrays, ex)
+        array = ex.args[2]
+        (array isa Symbol || Meta.isexpr(array, :ref, 2) && array.args[1] isa Symbol &&
+            array.args[2] === ivar) && return ex
+        name = ReactiveKernels._kernel_gensym(:_rkppl_measured)
+        push!(plate_defs, name)
+        push!(out, Expr(:(=), name, array))
+        return Expr(:call, ex.args[1], name, ex.args[3:end]...)
+    end
+    measured = Set{Int}(locals[extents])
+    for (k, c) in enumerate(cells)
+        push!(out, k in measured ? Expr(:(=), c.args[1], name_arrays(c.args[2])) : c)
+    end
     return out
 end
 

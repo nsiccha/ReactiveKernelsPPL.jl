@@ -198,4 +198,70 @@ end
     @test isempty(visits)
 end
 
+# A count that a range reads is computed where it is read, but the array it
+# measures is not: a data-only array is computed once per row while binding,
+# and one that reads a parameter once per cell of an evaluation.
+scaled(a, v) = (push!(visits, Int[]); a .* v)
+
+@testset "a named length computes the array it measures once" begin
+    src = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(flags)
+            n = length(positions(flags[i]))
+            first_part[i] = a * sum(x[i][1:n])
+            second_part[i] = a * sum(x[i][n:end])
+        end
+        y .~ Normal.(first_part .+ second_part, 1.0)
+    end
+    d = (; flags = [[1, 2, 1], [1, 2, 2]], x = [[0.5, 1.0, 1.5], [2.0, 2.5, 3.0]],
+        y = [0.1, -0.2])
+    plan = lower_rkppl(src, d; conditioned = (:y,), mod = @__MODULE__)
+    empty!(visits)
+    bound = bind_data(plan, d)
+    @test sort(visits) == sort(d.flags)
+    q = prepare_query(build_kernel(bound), bound, :sampler)
+    empty!(visits)
+    for a in (-0.5, 0.25)
+        loc = a .* [1.5 + 2.5, 2.0 + 7.5]
+        @test Base.invokelatest(q, [a]) ≈
+            logpdf(Normal(), a) + sum(logpdf.(Normal.(loc, 1), d.y))
+    end
+    @test isempty(visits)
+
+    src = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            n = length(scaled(a, x[i]))
+            first_part[i] = a * sum(x[i][1:n])
+            second_part[i] = a * sum(x[i][n:end])
+        end
+        y .~ Normal.(first_part .+ second_part, 1.0)
+    end
+    d = (; x = [[0.5, 1.0], [2.0, 2.5, 3.0]], y = [0.1, -0.2])
+    bound = bind_data(lower_rkppl(src, d; conditioned = (:y,), mod = @__MODULE__), d)
+    q = prepare_query(build_kernel(bound), bound, :sampler)
+    Base.invokelatest(q, [0.25])
+    empty!(visits)
+    @test Base.invokelatest(q, [0.25]) ≈ logpdf(Normal(), 0.25) +
+        sum(logpdf.(Normal.(0.25 .* [1.5 + 1.0, 7.5 + 3.0], 1), d.y))
+    @test length(visits) == length(d.x)
+end
+
+@testset "a named length leaves a missing row's data unread" begin
+    src = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            days = t[rows[i]]
+            n = length(days)
+            y[i] ~ Normal(a * sum(days[2:n]), 1.0 + n)
+        end
+    end
+    d = (; t = [0.5, 1.5, 2.0], rows = [[1, 2], [9, 10], [1, 2, 3]],
+        y = Union{Missing,Float64}[0.3, missing, 0.7])
+    bound = bind_data(lower_rkppl(src, d; conditioned = (:y,), mod = @__MODULE__), d)
+    q = prepare_query(build_kernel(bound), bound, :sampler)
+    @test Base.invokelatest(q, [0.4]) ≈ logpdf(Normal(), 0.4) +
+        logpdf(Normal(0.4 * 1.5, 3.0), 0.3) + logpdf(Normal(0.4 * 3.5, 4.0), 0.7)
+end
+
 end

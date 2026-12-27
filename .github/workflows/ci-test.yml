@@ -28,8 +28,10 @@ jobs:
         include:
           - group: flatppl
             files: test_sources.jl,test_changelog.jl,test_parse_hygiene.jl,test_backends.jl,test_flatppl.jl
-          - group: mixture
-            files: test_mixture.jl,test_mixture_complement.jl,test_mixture_components.jl,test_mixture_logsumexp.jl,test_mixture_shared_scales.jl,test_mixture_value_components.jl,test_mixture_weight_rows.jl
+          - group: plate-cells
+            files: test_plate_data_locals.jl,test_plate_cell_once.jl,test_stochastic_cell_scan.jl,test_cell_julia_broadcast.jl,test_missing_observations.jl,test_merged_observations.jl
+          - group: corpus
+            files: test_corpus.jl,test_merge.jl,test_structural_cache.jl
           - group: observed-scan
             files: test_observed_scan.jl,test_observed_scan_factors.jl,test_observed_scan_margins.jl,test_scan_bound_expressions.jl,test_cell_entry_observations.jl
           - group: cpp-cells

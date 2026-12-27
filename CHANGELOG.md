@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.163
+
+- **Fixed:** the FlatPPL writers accept a `@plate` cell that names the length of
+  one of its arrays, `n = length(days)`, and reads the name as the end of a
+  range: `for k in 2:n` in a `@scan`, or `days[1:n - 1]`. They stopped with "a
+  range whose ends are values of each cell", although `2:length(days)` was
+  written. The same holds for integer arithmetic on a length, for a named range
+  such as `later = 2:length(days)`, and for a length that `fill` or `zeros`
+  takes. A form that the writers refuse when it is spelled out, such as
+  `ones(length(days))`, is still refused.
+
 ## 0.2.162
 
 - **Added** `program_matches(built, plan)` compares a binding with the
