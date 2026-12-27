@@ -1093,5 +1093,6 @@ end
 include("smc_filter.jl")
 include("smc_gaussian.jl")
 include("smc_selective.jl")
+include("smc_partitions.jl")
 
 end

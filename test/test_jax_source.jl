@@ -1547,11 +1547,9 @@ end
                 sprint(showerror, err)
             end
             @test occursin("ValueError", message)
-            @test occursin(r"BoundsError|packed length", message)
-            # The module runs the length check after it reads the point, so a
-            # read past the end refuses the shorter one first (snag
-            # `ReactiveKernels:jax-input-check-feb452e9`).
-            @test occursin("packed length", message) broken = n == 5
+            # The length is checked before the point is read
+            # (ReactiveKernels 0.2.351).
+            @test occursin("packed length", message)
         end
     end
 end

@@ -74,7 +74,12 @@ function _exercise_direct_queries()
         @test _query_gradient(q, g, u) == _direct_gradient(q.ad, g, u)
 
         qa = prepare_query_ad(prepare_ad, built, plan, :sampler, _BARRIER_BACKEND, u)
-        @test ad_value_and_gradient!(qa, zeros(n), u) == expected
+        query = ad_value_and_gradient!(qa, zeros(n), u)
+        @test query == ad_value_and_gradient!(qa.prepared, zeros(n), u)
+        # The sampler can reverse a plate in vector order. Its sum of the
+        # group contributions to the mean can round differently from the query.
+        @test first(query) == first(expected)
+        @test all(isapprox.(last(query), last(expected); rtol = 1e-14))
         @test _query_ad_gradient(qa, g, u) <=
               _direct_gradient(qa.prepared, g, u) + 32
 

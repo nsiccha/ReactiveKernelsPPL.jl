@@ -16,6 +16,53 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.164
+
+- **Added:** Dirichlet process mixtures with no maximum number of clusters.
+  `z ~ ChineseRestaurantProcess(alpha, n)` is a random partition of `1:n` with concentration
+  `alpha`, and `nclusters(z)` the number of its clusters: `mu[1:nclusters(z)] .~ Normal(0, s0)`
+  and `y .~ Normal.(mu[z], s)`.
+- With the partition observed, `model(; inputs...) | (; y, z)` is an ordinary model of `alpha`
+  and the cluster parameters. The number of clusters is a runtime size, so another partition
+  reuses the build. Lowering refuses an unobserved partition, because the arrays it sizes have
+  no fixed length.
+- `partition_smc(rng, model(; inputs...), (; y))` and `partition_gibbs` sample the partition
+  too. The first is sequential Monte Carlo over the observations and also estimates the log
+  evidence, the second is Particle Gibbs. Both need SequentialMonteCarlo, WarmupHMC,
+  LogDensityProblems, Random and Distributions loaded.
+- They integrate these cluster parameters out exactly: Normal means at a known scale,
+  Normal and inverse-gamma means and variances, Beta with Bernoulli or Binomial, Gamma with
+  Poisson, and Dirichlet with Categorical. The particles carry any other cluster parameter, and
+  NUTS moves it together with the shared parameters.
+- The new example page "Dirichlet process mixture without truncation" compares the two
+  samplers on the data of the stick-breaking example.
+
+- Needs ReactiveKernels 0.2.386, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
+  ReactiveKernelsCpp 0.1.7. **Export JAX modules again:** since ReactiveKernels 0.2.299 a module
+  of several functions could skip a runtime check and return a number for an input that the check
+  refuses. Versions 0.2.349 to 0.2.370 repair further wrong results of `jax_source` and of its
+  `prepare_data`; the changelog of ReactiveKernels lists the programs that were affected.
+- **Fixed, wrong results in Julia too:** a sum over a plate moved whole numbers out of their
+  cells, where they can wrap around or round (ReactiveKernels 0.2.374). The sum of
+  `1e-3 * (t - t0)` over times in nanoseconds since 1970 was 0.
+- An exported JAX module refuses a parameter point that is too short with the message about its
+  length. It stopped with "BoundsError: range exceeds array bounds".
+- A model that observes one vector or the rows of a matrix under a multivariate normal law exports
+  to C++, with its gradient: `y ~ MvNormal(mu, S)`, `eachrow(Y) .~ MvNormal(mu, S)`,
+  `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))`, and the same with `MvNormalCholesky`.
+  `cpp_source` stopped at the factorization of the matrix or at `eachrow`. A matrix without a
+  factor returns status 11, and an asymmetric covariance or a factor with an entry above its
+  diagonal status 1. With a mean per row, the data entry factors a matrix that is data, once per
+  data set. A matrix per row has no translation yet.
+- `flatppl_source` and `flatppl_model` write these laws too, with FlatPPL's `MvNormal`. The
+  program checks the matrix as Julia does, because FlatPPL accepts an asymmetric covariance and a
+  factor with a negative diagonal or an entry above it. Where Julia refuses the matrix, the density
+  is `-inf`.
+- On Julia 1.13, differentiating a model that gathers rows of a reshaped view can fail
+  with `IllegalTypeAnalysisException`. The test environment uses Enzyme and EnzymeCore
+  from the same revision with the `partial_argument_copies` repair. This pin applies
+  only to the tests.
+
 ## 0.2.163
 
 - **Fixed:** the FlatPPL writers accept a `@plate` cell that names the length of

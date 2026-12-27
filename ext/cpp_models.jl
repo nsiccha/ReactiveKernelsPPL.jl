@@ -76,6 +76,18 @@ function ReactiveKernelsCpp.translate_call(ctx, f::_CppSliceHelper, args)
     return ReactiveKernelsCpp.lowered_call(ctx, f, args, types, source)
 end
 
+# The factor of an observed multivariate normal's covariance and whether it has
+# one: ReactiveKernels' factorization that answers without an exception. The
+# helpers around it (`_ppl_factored_covariance` and kin) are translated from
+# their recorded source; the element type they compute in is known here.
+ReactiveKernelsCpp.translate_call(ctx, ::typeof(_try_covariance_factor), args) =
+    ReactiveKernelsCpp.call(ctx, ReactiveKernels.rk_try_cholesky_lower, args)
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_mv_acc_type), args)
+    all(a -> a isa Type, args) ||
+        ReactiveKernelsCpp.refuse(ctx, "`_mv_acc_type` takes element types")
+    return _mv_acc_type(args...)
+end
+
 # A plain numeric C++ input has neither missing values nor a level pool.
 # DataAPI.levels therefore sorts the distinct labels. The recorded body of
 # _ppl_unique already gives first-occurrence order through RK's unique.
@@ -622,6 +634,53 @@ function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_ppl_cell_latent_flatte
     line("}")
     ReactiveKernelsCpp.Operand(out, Vector{E}, true)
 end
+
+# `eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))`: how many vectors the observations
+# and the means have, and how long they are, beside the matrix that all of them
+# share. Native evaluation compares the axes of any broadcast (`_ppl_prepare_*`);
+# an entry reads vectors that count from one.
+@traceable _vector_count_and_length(x) = (length(x), isempty(x) ? 0 : length(x[1]))
+@traceable _one_vector_and_length(mu) = (1, length(mu))
+@traceable function _factor_shared_matrix(observed, S, cholesky::Val)
+    observed[1] == 0 && return _empty_prepared_mvnormal_factor(eltype(S))
+    return _try_prepare_mvnormal_factor(S, observed[2], cholesky)
+end
+@traceable function _check_shared_matrix(observed, mean, S, factor, cholesky::Val)
+    (observed[1] == mean[1] || observed[1] == 1 || mean[1] == 1) || throw(DimensionMismatch(
+        "a multivariate normal law has another number of means than observed vectors"))
+    if observed[1] > 0 && mean[1] > 0
+        observed[2] == mean[2] || throw(DimensionMismatch(
+            "a multivariate normal law has a mean of another length than its observed vector"))
+        size(S) == (observed[2], observed[2]) || throw(DimensionMismatch(
+            "a multivariate normal law has a matrix of another size than its observed vector"))
+        factor.ready || _throw_unprepared_mvnormal(S, observed[2], cholesky)
+    end
+    return factor
+end
+_refuse_missing_vectors(ctx) = ReactiveKernelsCpp.refuse(ctx, "`MvNormal` and ",
+    "`MvNormalCholesky` over rows with missing entries are not translated yet")
+function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_ppl_broadcast_shape_and_width), args)
+    length(args) == 1 || _refuse_missing_vectors(ctx)
+    ReactiveKernelsCpp.call(ctx, _vector_count_and_length, args)
+end
+ReactiveKernelsCpp.translate_call(ctx, ::typeof(_ppl_shared_shape_and_width), args) =
+    ReactiveKernelsCpp.call(ctx, _one_vector_and_length, args)
+for (cholesky, factor, prepare) in (
+        (false, :_ppl_factor_mvnormal_shared, :_ppl_prepare_mvnormal_shared),
+        (true, :_ppl_factor_mvnormal_cholesky_shared, :_ppl_prepare_mvnormal_cholesky_shared))
+    @eval ReactiveKernelsCpp.translate_call(ctx, ::typeof($factor), args) =
+        length(args) == 2 ? ReactiveKernelsCpp.call(ctx, _factor_shared_matrix,
+            Any[args..., $(Val(cholesky))]) : _refuse_missing_vectors(ctx)
+    @eval ReactiveKernelsCpp.translate_call(ctx, ::typeof($prepare), args) =
+        length(args) == 4 ? ReactiveKernelsCpp.call(ctx, _check_shared_matrix,
+            Any[args..., $(Val(cholesky))]) : _refuse_missing_vectors(ctx)
+end
+ReactiveKernelsCpp.translate_call(ctx, ::Union{typeof(_ppl_factor_mvnormal_broadcast_cov),
+        typeof(_ppl_factor_mvnormal_cholesky_broadcast_cov),
+        typeof(_ppl_prepare_mvnormal_broadcast_cov),
+        typeof(_ppl_prepare_mvnormal_cholesky_broadcast_cov)}, args) =
+    ReactiveKernelsCpp.refuse(ctx, "`MvNormal` and `MvNormalCholesky` with a matrix per observed ",
+        "vector are not translated yet; one matrix for all of them, `Ref(S)`, is")
 
 # A dotted latent's value at an index, from its block (`_ppl_cell_latent_block`):
 # its one entry, the block itself, or the block reshaped to its dimensions.

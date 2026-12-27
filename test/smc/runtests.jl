@@ -1,5 +1,6 @@
 # Optional integration suite: run in an environment containing RKPPL, Enzyme,
-# DifferentiationInterface, SequentialMonteCarlo, WarmupHMC and LogDensityProblems.
+# DifferentiationInterface, SequentialMonteCarlo, WarmupHMC and LogDensityProblems
+# (and Distributions, for the partition samplers of partitions.jl).
 # Kept separate so ordinary PPL users do not need inference dependencies.
 using ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface, Enzyme
 using SequentialMonteCarlo, WarmupHMC, LogDensityProblems, Random
@@ -280,6 +281,7 @@ include("tuning_parallel.jl")
 include("worker_resume_replay.jl")
 include("generated_tuning_replay.jl")
 include("target_types.jl")
+include("partitions.jl")
 
 @testset "Fresh-process checkpoint continuation" begin
     mktempdir() do directory

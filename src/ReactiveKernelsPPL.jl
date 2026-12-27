@@ -178,6 +178,7 @@ export prepare_filter, initialize_filter, filter_step, filter_stream,
     filter_checkpoint, resume_filter, filter_parameter_names, filter_parameters
 export prepare_filter_smc, tune_filter_smc, initialize_filter_smc
 export sampling_logdensity, sampling_geometry, sampling_fragment, LogDensity, ParameterGeometry
+export ChineseRestaurantProcess, nclusters, partition_smc, partition_gibbs
 export sampling_distribution_graph
 export observation_logdensity_split
 export RKPPLModel, RKPPLBoundModel, RKPPLSubmodel, lower_rkppl, condition, @rkppl, SurfaceLoweringError
@@ -201,6 +202,7 @@ include(_setup_code, "contract.jl")
 include("structural_cache.jl")
 include("frozen.jl")
 include("sampling.jl")
+include("partitions.jl")
 # The general numerical callables and rule graphs are owned by RK proper;
 # existing PPL-qualified names import those same bindings for compatibility.
 include("design.jl")
@@ -246,6 +248,7 @@ include("fit.jl")
 include("vector_observations.jl")
 include("generation.jl")
 include("keyed_generation.jl")
+include("partition_structure.jl")
 include("julia_shapes.jl")
 include("scan.jl")
 include("cell_scan.jl")

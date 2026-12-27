@@ -35,12 +35,14 @@ function _vector_observation_rhs(rhs; broadcast::Bool, simplex_parameters=Set{Sy
     dotted = _is_dotted_call(rhs)
     (dotted || Meta.isexpr(rhs, :call)) && !isempty(rhs.args) || return nothing
     head = rhs.args[1]
-    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky, :Multinomial)) ||
-        return nothing
+    _symbol_in(head, (:Categorical, :MvNormal, :MvNormalCholesky, :Multinomial,
+        :ChineseRestaurantProcess)) || return nothing
     args = dotted ? rhs.args[2].args : rhs.args[2:end]
     law = GlobalRef(@__MODULE__, :LogDensity)
     head === :Multinomial && return _multinomial_observation_rhs(law, args;
         dotted, broadcast, simplex_parameters, count_columns)
+    head === :ChineseRestaurantProcess && return _crp_observation_rhs(law, args;
+        dotted, broadcast)
     if _symbol_in(head, (:MvNormal, :MvNormalCholesky)) && !dotted
         constructor = head === :MvNormal ? :_ppl_mvnormal_observation :
             :_ppl_mvnormal_cholesky_observation
@@ -114,6 +116,23 @@ function _multinomial_observation_rhs(law, args; dotted::Bool, broadcast::Bool,
     return Expr(:call, law, _MULTINOMIAL_LOGDENSITY, args...)
 end
 
+# Observed ChineseRestaurantProcess partitions take RK's owned
+# `chinese_restaurant_process` law, whose graph composes directly so native
+# Enzyme, JAX, C++ and JS evaluate it without a `sampling_logdensity` callback.
+const _CRP_LOGDENSITY =
+    GlobalRef(DistributionKernelSources, :chinese_restaurant_process_logdensity)
+
+function _crp_observation_rhs(law, args; dotted::Bool, broadcast::Bool)
+    length(args) == 2 && !any(a -> Meta.isexpr(a, (:parameters, :kw)), args) ||
+        _sfail("`ChineseRestaurantProcess` takes the concentration and the " *
+            "number of observations: `z ~ ChineseRestaurantProcess(alpha, n)`; " *
+            "got $(length(args)) argument(s)")
+    dotted && return Expr(:., law, Expr(:tuple, _CRP_LOGDENSITY, args...))
+    broadcast && return Expr(:., law, Expr(:tuple, _CRP_LOGDENSITY,
+        (Expr(:call, :Ref, a) for a in args)...))
+    return Expr(:call, law, _CRP_LOGDENSITY, args...)
+end
+
 _ppl_categorical_probabilities(n::Integer) =
     DistributionKernelSources._checked_categorical_probabilities(n)
 _ppl_categorical_probabilities(p::Real) =
@@ -132,6 +151,17 @@ end
 
 @inline _ppl_preconstructed_logdensity(value, law) = sampling_logdensity(law, value)
 
+# One multivariate normal law for every observation: its mean and the factor of
+# its matrix, both checked where the law is made. So its density cannot fail, and
+# it calls the function without those checks: `_ppl_preconstructed_logdensity`
+# stays outside `_fallible_entries`.
+struct _PreparedMvNormalLaw{M<:AbstractVector,P<:_PreparedMvNormalFactor}
+    mean::M
+    factor::P
+end
+@traceable @inline _ppl_preconstructed_logdensity(value, law::_PreparedMvNormalLaw) =
+    _ppl_mvnormal_prepared_logdensity("MvNormalCholesky", "factor", value, law.mean, law.factor)
+
 # The matrix of one shared law beside its factor. Factoring reads the matrix
 # alone, so partial evaluation does it once per binding for a data matrix. A
 # value that is no matrix is returned as it is, for the constructor to refuse.
@@ -139,22 +169,23 @@ struct _FactoredMvNormalMatrix{S<:AbstractMatrix,P<:_PreparedMvNormalFactor}
     matrix::S
     factor::P
 end
-_factored_mvnormal_matrix(S, cholesky::Val) = _FactoredMvNormalMatrix(S,
+@traceable _factored_mvnormal_matrix(S, cholesky::Val) = _FactoredMvNormalMatrix(S,
     _try_prepare_mvnormal_factor(S, size(S, 1), cholesky))
-_ppl_factored_covariance(S::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(S, Val(false))
+@traceable _ppl_factored_covariance(S::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(S, Val(false))
 _ppl_factored_covariance(S) = S
-_ppl_factored_cholesky(F::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(F, Val(true))
+@traceable _ppl_factored_cholesky(F::AbstractMatrix{<:Real}) = _factored_mvnormal_matrix(F, Val(true))
 _ppl_factored_cholesky(F) = F
 
-@inline function _factored_mvnormal_observation(mu, S::_FactoredMvNormalMatrix, cholesky::Val)
+@traceable @inline function _factored_mvnormal_observation(mu, S::_FactoredMvNormalMatrix, cholesky::Val)
     k = length(mu)
-    S.factor.ready && size(S.factor.G, 1) == k ||
+    if !(S.factor.ready && size(S.factor.G, 1) == k)
         _throw_unprepared_mvnormal(S.matrix, k, cholesky)
-    return LogDensity(_ppl_mvnormal_cholesky_logdensity, mu, S.factor)
+    end
+    return _PreparedMvNormalLaw(mu, S.factor)
 end
-_ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::_FactoredMvNormalMatrix) =
+@traceable _ppl_mvnormal_observation(mu::AbstractVector{<:Real}, S::_FactoredMvNormalMatrix) =
     _factored_mvnormal_observation(mu, S, Val(false))
-_ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::_FactoredMvNormalMatrix) =
+@traceable _ppl_mvnormal_cholesky_observation(mu::AbstractVector{<:Real}, F::_FactoredMvNormalMatrix) =
     _factored_mvnormal_observation(mu, F, Val(true))
 # A constructor call whose arguments are not two plain ones (a splat) passes the
 # matrix itself.

@@ -154,7 +154,7 @@ Tutorials.receipt("dirichlet-process-mixture"; checks=(
 
 ## Without a cap on the clusters
 
-The truncation is a modeling approximation, chosen here so that the whole model is a fixed-dimension smooth density that NUTS, tempered SMC (`prepare_smc`) and the Gibbs sampler (`prepare_gibbs` on the model without `marginalize`) all accept. The Dirichlet process itself has no bound: a sampler whose state grows with the number of occupied clusters, such as sequential Monte Carlo over the observations with one partition per particle, samples it without `K`. The [integer parameter guide](integer-parameters.md) documents finite integer parameters and their summation; the [PPL reference](ppl-api.md) documents `marginalize`, `prepare_discrete_latents` and `discrete_latent_draws`.
+The truncation is a modeling approximation, chosen here so that the whole model is a fixed-dimension smooth density that NUTS, tempered SMC (`prepare_smc`) and the Gibbs sampler (`prepare_gibbs` on the model without `marginalize`) all accept. The Dirichlet process itself has no bound: the [example without truncation](dirichlet-process-partition.md) samples it with `partition_smc` and `partition_gibbs`, whose particles hold partitions with as many clusters as they occupy. The [integer parameter guide](integer-parameters.md) documents finite integer parameters and their summation; the [PPL reference](ppl-api.md) documents `marginalize`, `prepare_discrete_latents` and `discrete_latent_draws`.
 
 ```@raw html
 <details><summary>Reproduce</summary>
