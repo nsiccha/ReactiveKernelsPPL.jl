@@ -46,7 +46,7 @@ Julia 1.10 to 1.12 do not follow a dependency's `[sources]`. Add the
 unregistered packages and the SpecialFunctions fork together in one call.
 
 ```julia-repl
-pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/Treebars.jl https://github.com/nsiccha/SpecialFunctions.jl#dogfood https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernels https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl
+pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsiccha/MutatingFunctions.jl https://github.com/nsiccha/Treebars.jl https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernels https://github.com/nsiccha/ReactiveKernels.jl:packages/ReactiveKernelsDistributionKernels https://github.com/nsiccha/ReactiveKernelsPPL.jl https://github.com/nsiccha/SpecialFunctions.jl#dogfood
 ```
 
 The command follows the current ReactiveKernels branch. For a Git pin at
