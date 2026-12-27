@@ -37,8 +37,6 @@ are recorded in the git history only.
 - The new example page "Dirichlet process mixture without truncation" compares the two
   samplers on the data of the stick-breaking example.
 
-## 0.2.163
-
 - Needs ReactiveKernels 0.2.386, ReactiveKernelsDistributionKernels 0.1.54 and, for C++,
   ReactiveKernelsCpp 0.1.7. **Export JAX modules again:** since ReactiveKernels 0.2.299 a module
   of several functions could skip a runtime check and return a number for an input that the check
@@ -60,6 +58,10 @@ are recorded in the git history only.
   program checks the matrix as Julia does, because FlatPPL accepts an asymmetric covariance and a
   factor with a negative diagonal or an entry above it. Where Julia refuses the matrix, the density
   is `-inf`.
+- On Julia 1.13, differentiating a model that gathers rows of a reshaped view can fail
+  with `IllegalTypeAnalysisException`. The test environment uses Enzyme and EnzymeCore
+  from the same revision with the `partial_argument_copies` repair. This pin applies
+  only to the tests.
 
 ## 0.2.162
 
