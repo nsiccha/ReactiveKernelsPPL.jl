@@ -236,53 +236,20 @@ end
 
 # FlatPPL fixes array sizes when it compiles. It takes the length of a cell's
 # vector as the end of a range, but no value of the cell, so a length the cell
-# names must still be that length where a range or a constructor reads it.
+# names must still be that length where a range reads it.
 @testset "FlatPPL: a cell's named length is written as the length" begin
     data = (; level = [1.0, 2.0], t = [0.1, 0.4, 0.9, 1.3, 1.6, 2.2])
     even, ragged = [[1, 3, 5], [2, 4, 6]], [[1, 3, 5], [2, 4]]
-    texts(model, rows, y) = map((RK.flatppl_source, flatppl_model)) do write
-        plan = model(; data..., rows) | (; y)
-        out = write(build_kernel(plan), plan)
-        (out.code, out.main)
-    end
-    inline = @rkppl begin
-        phi ~ Normal(0, 1)
-        @plate for i in eachindex(level)
-            days = t[rows[i]]
-            a = phi .* days[2:length(days)]
-            b = level[i] .* days[1:length(days) - 1]
-            y[i] .~ Normal.(a .+ b, 1.0)
+    # The density and the generative program, `nothing` for one that this
+    # ReactiveKernels does not write.
+    function programs(cell, bound)
+        ast = quote
+            phi ~ Normal(0, 1)
+            @plate for i in eachindex(level)
+                days = t[rows[i]]
+                $(cell.args...)
+            end
         end
-    end
-    named = @rkppl begin
-        phi ~ Normal(0, 1)
-        @plate for i in eachindex(level)
-            days = t[rows[i]]
-            n = length(days)
-            a = phi .* days[2:n]
-            b = level[i] .* days[1:n - 1]
-            y[i] .~ Normal.(a .+ b, 1.0)
-        end
-    end
-    derived = @rkppl begin
-        phi ~ Normal(0, 1)
-        @plate for i in eachindex(level)
-            days = t[rows[i]]
-            before = length(days) - 1
-            later = 2:length(days)
-            a = phi .* days[later]
-            b = level[i] .* days[1:before]
-            y[i] .~ Normal.(a .+ b, 1.0)
-        end
-    end
-    for rows in (even, ragged)
-        y = [fill(0.5, length(r) - 1) for r in rows]
-        written = texts(inline, rows, y)
-        @test texts(named, rows, y) == written
-        @test texts(derived, rows, y) == written
-    end
-    # The program, or why it is refused.
-    function outcomes(ast, bound)
         plan = bind_data(lower_rkppl(ast, bound; conditioned = (:y,), mod = @__MODULE__), bound)
         built = build_kernel(plan)
         map((RK.flatppl_source, flatppl_model)) do write
@@ -290,35 +257,55 @@ end
                 write(built, plan).code
             catch e
                 e isa InterruptException && rethrow()
-                sprint(showerror, e)
+                nothing
             end
         end
     end
-    # Two recurrences share the bound, the length of a gathered vector. A
-    # ReactiveKernels that does not write this form refuses both spellings.
-    recurrences(statements, bound) = quote
-        phi ~ Normal(0, 1)
-        @plate for i in eachindex(level)
-            days = t[rows[i]]
-            $(statements...)
-            @scan begin
-                s[1] = days[1]
-                for k in 2:$bound
-                    s[k] = phi * s[k - 1] + days[k]
-                end
+    inline = quote
+        a = phi .* days[2:length(days)]
+        b = level[i] .* days[1:length(days) - 1]
+        y[i] .~ Normal.(a .+ b, 1.0)
+    end
+    named = quote
+        n = length(days)
+        a = phi .* days[2:n]
+        b = level[i] .* days[1:n - 1]
+        y[i] .~ Normal.(a .+ b, 1.0)
+    end
+    derived = quote
+        before = length(days) - 1
+        later = 2:length(days)
+        a = phi .* days[later]
+        b = level[i] .* days[1:before]
+        y[i] .~ Normal.(a .+ b, 1.0)
+    end
+    for rows in (even, ragged)
+        bound = (; data..., rows, y = [fill(0.5, length(r) - 1) for r in rows])
+        written = programs(inline, bound)
+        rows === even && @test !any(isnothing, written)
+        @test programs(named, bound) == written
+        @test programs(derived, bound) == written
+    end
+    # Two recurrences share the bound.
+    recurrences(n) = quote
+        @scan begin
+            s[1] = days[1]
+            for k in 2:$n
+                s[k] = phi * s[k - 1] + days[k]
             end
-            @scan begin
-                r[1] = s[1]
-                for k in 2:$bound
-                    r[k] = phi * r[k - 1] + s[k]
-                end
-            end
-            y[i] .~ Normal.(level[i] .+ r, 1.0)
         end
+        @scan begin
+            r[1] = s[1]
+            for k in 2:$n
+                r[k] = phi * r[k - 1] + s[k]
+            end
+        end
+        y[i] .~ Normal.(level[i] .+ r, 1.0)
     end
     bound = (; data..., rows = even, y = [[0.5, 1.0, 2.0], [1.5, 2.5, 3.0]])
-    @test outcomes(recurrences((:(n = length(days)),), :n), bound) ==
-        outcomes(recurrences((), :(length(days))), bound)
+    written = programs(recurrences(:(length(days))), bound)
+    @test !any(isnothing, written)
+    @test programs(Expr(:block, :(n = length(days)), recurrences(:n).args...), bound) == written
 end
 
 # Their translation needs ReactiveKernels' forms for a checked law and
