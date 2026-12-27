@@ -8,8 +8,9 @@
 #
 # What a finished program calls would run there tens of times slower, without
 # an error. `@optimized` before a method of these three files keeps it in this
-# module. `test_setup_code.jl` follows the calls of finished programs and names
-# each method that lacks the mark.
+# module, and so do `@inline` and `@traceable`, which such methods have anyway.
+# `test_setup_code.jl` follows the calls of finished programs and names each
+# method that lacks the mark.
 module Setup
 Base.Experimental.@compiler_options optimize=0
 end
@@ -25,10 +26,11 @@ macro optimized(definition)
     return esc(definition)
 end
 
-# Macros that leave the definition after them a method. `@kernel function`, say,
-# defines a kernel instead, and `@optimized` keeps its method in this module.
-const _METHOD_MACROS = Set(Symbol.(("@inline", "@noinline", "@propagate_inbounds",
-    "@constprop", "@assume_effects", "@nospecializeinfer", "@generated", "@traceable")))
+# Macros that leave the definition after them a setup method. `@kernel function`,
+# say, defines a kernel instead, and a finished program calls what is marked
+# `@optimized`, `@inline` or `@traceable`.
+const _METHOD_MACROS = Set(Symbol.(("@noinline", "@propagate_inbounds",
+    "@constprop", "@assume_effects", "@nospecializeinfer", "@generated")))
 _macro_name(@nospecialize(x)) = x isa Expr && x.head === :. ? _macro_name(x.args[end]) :
     x isa QuoteNode ? x.value : x isa GlobalRef ? x.name : x
 

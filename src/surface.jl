@@ -5026,7 +5026,7 @@ end
 # use Julia's own function call. Arguments are evaluated once in caller
 # scope, even when unused. The body then sees all its parameters together
 # (decisions `0qvzfus`, `05g605p`).
-@optimized @inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+@inline _apply_anonymous(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
 # A comprehension stays as written, `[value for …]` as `T[value for …]` does:
 # Julia's array over any iterator (a tuple's too), and ReactiveKernels compiles

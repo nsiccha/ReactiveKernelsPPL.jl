@@ -69,6 +69,9 @@ end
     @test isempty(wrong)
 
     @test isempty(missing_marks())
+    # `@inline` and `@traceable` keep a method optimized without `@optimized`.
+    @test all(m -> m.module === PPL, [methods(PPL._ppl_rows)...,
+        methods(PPL._ppl_categorical_logit_ref_tail)...])
 end
 
 # The search above finds a setup method also behind an optimized one.

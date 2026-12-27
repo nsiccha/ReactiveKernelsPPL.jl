@@ -2541,8 +2541,8 @@ _value_type(::_AbsentNumber{T}) where {T} = T
 
 # Reading a conditioned scalar must refuse absence before a downstream law
 # dispatches on its concrete numeric type (for example an integer count).
-@optimized @inline _conditioned_scalar_value(x) = x
-@optimized @inline _conditioned_scalar_value(x::_AbsentNumber) =
+@inline _conditioned_scalar_value(x) = x
+@inline _conditioned_scalar_value(x::_AbsentNumber) =
     throw(AbsentObservationError(x.name))
 
 _absent_like(name::Symbol, ::Type{T}, dims::Tuple) where {T} =
