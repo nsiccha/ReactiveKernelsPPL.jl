@@ -135,12 +135,12 @@ OptimizationOptimJL = {url = "https://github.com/nsiccha/Optimization.jl", rev =
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3c8788e3aaed0a7b2ad2c73181e5af6bbb4e0b3b"}
 Pathfinder = {url = "https://github.com/nsiccha/Pathfinder.jl", rev = "2bca4aa6468290fb0e542da41faccc9f3039c46f"}
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd"}
-ReactiveKernelsCpp = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsCpp"}
-ReactiveKernelsFlatPPL = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsFlatPPL"}
-ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsJAX"}
-ReactiveKernelsJS = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsJS"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernels"}
+ReactiveKernelsCpp = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernelsCpp"}
+ReactiveKernelsFlatPPL = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernelsFlatPPL"}
+ReactiveKernelsJAX = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernelsJAX"}
+ReactiveKernelsJS = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernelsJS"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "11012049eccf0e9e878e857326024eaef146f87e", subdir = "packages/ReactiveKernelsDistributionKernels"}
 RecipesBase = {url = "https://github.com/nsiccha/Plots.jl", rev = "27d626b6ee13fc89bac5a318dba45071931c311f", subdir = "RecipesBase"}
 ReparametrizableDistributions = {url = "https://github.com/nsiccha/ReparametrizableDistributions.jl", rev = "65292283d6d5399971f20be3bb9f3c8fa3446790"}
 SciMLBase = {url = "https://github.com/nsiccha/SciMLBase.jl", rev = "2b957c12f4b7b48ab835bc1ce0f28435e146489f"}

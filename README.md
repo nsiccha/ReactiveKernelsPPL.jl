@@ -51,7 +51,9 @@ pkg> add https://github.com/nsiccha/OutputSignatures.jl https://github.com/nsicc
 
 The command follows the current ReactiveKernels branch. For a Git pin at
 0.2.404 or later, set `subdir = "packages/ReactiveKernels"` for the core in
-`[sources]`. Earlier revisions use the repository root.
+`[sources]`. Earlier revisions use the repository root. If you also use a
+code generator such as `ReactiveKernelsJAX`, install it from the same Git
+revision as the core. The JAX printer moved out of the core in 0.2.395.
 
 `Project.toml`'s `[sources]` names the package's runtime source requirements.
 `test/Project.toml` adds the test dependencies and their source pins, including
