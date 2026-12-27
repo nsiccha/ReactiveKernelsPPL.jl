@@ -1478,6 +1478,11 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
     ast = _authored_statements(_capture_names(source, bindings), data, observing, m.mod)
     ast, broadcasts = _broadcast_submodel_calls(ast, m.mod; data,
         observed = union(data, observing), scalar_data = scalars)
+    # An observed partition's labels are data its law observes (`partitions.jl`).
+    ast, partitions = _observed_partition_definitions(ast, data, observing, m.mod; values)
+    for z in partitions
+        haskey(values, z) && (values[_bound_value_input(z)] = pop!(values, z))
+    end
     ast = _normalize_scalar_sampling(ast, data, m.mod; observing, scalars,
         arrays = Set{Symbol}(k for (k, v) in values if v isa AbstractArray))
     # Observations the call leaves without a value bind absent.
@@ -1513,7 +1518,7 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
         omitted = unsupplied, response_args, scoped_edits = Union{Symbol,Expr}[
             sort!(collect(keys(scoped)))...; m.rewrites...; sort!(collect(keys(scoped_observed)))...],
         bindings = captures)
-    if reusable && isempty(draw_source.scopes) && isempty(scoped_values)
+    if reusable && isempty(draw_source.scopes) && isempty(scoped_values) && isempty(partitions)
         _remember_source!(cache, key, source, ast, draw_source, names.count)
     end
     return ast, draw_source, scopes, ctx, data, observing
@@ -2026,6 +2031,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
         observed = union(data, observing),
         scalar_data = values === nothing ? scalars : union(scalars,
             Set{Symbol}(k for (k, v) in pairs(values) if v isa Number)))
+    ast, _ = _observed_partition_definitions(ast, data, observing, mod; values)
     ast = _normalize_scalar_sampling(ast, data, mod; scalars, observing,
         unbound_scalars = true,
         arrays = values === nothing ? Set{Symbol}() :

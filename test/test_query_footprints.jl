@@ -165,7 +165,7 @@ end
         read = names[Base.invokelatest(footprint, u, i).unconstrained]
         @test Set(read) == Set([:sigma, Symbol("pop.beta.1"), Symbol("pop.beta.2"),
             Symbol("effect.tau.$s.1"), Symbol("effect.tau.$s.2"),
-            Symbol("effect.L.1.1"), Symbol("effect.L.1.2"), Symbol("effect.L.1.3"),
+            Symbol("effect.L.1.$s"),   # the factor of the cell's own stratum only
             Symbol("effect.z.$g.1"), Symbol("effect.z.$g.2")])
     end
     # The gradient stays within the footprint, whose coordinates it matches.

@@ -25,6 +25,7 @@ const SITE_PAGES = [
         "Eight schools" => "eight-schools.md",
         "Conditional latent states" => "discrete-latents.md",
         "Dirichlet process mixture" => "dirichlet-process-mixture.md",
+        "Dirichlet process mixture without truncation" => "dirichlet-process-partition.md",
     ],
     "Reference" => [
         "PPL API" => "ppl-api.md",

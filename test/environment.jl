@@ -73,7 +73,7 @@ run(`$julia --project=$env $(joinpath(libenzyme, "canaries.jl"))`)
 run(`$julia --project=$env -e '
     using Enzyme
     isdefined(Enzyme, :require_dogfood_repairs) ||
-        error("ReactiveKernelsPPL test environment needs Enzyme dogfood b7a80241 or later")
+        error("ReactiveKernelsPPL test environment needs Enzyme dogfood 3c0370e3 or later")
     Enzyme.require_dogfood_repairs(
         :frozen_constant_arguments,
         :shared_callee_roots_arguments,
@@ -82,8 +82,15 @@ run(`$julia --project=$env -e '
         :ignored_call_primals,
         :forwarded_argument_roots,
         :noinline_replaced_calls,
-        :constant_merged_addresses;
+        :constant_merged_addresses,
+        :constant_record_neighbours;
         requester = "ReactiveKernelsPPL test environment")
+    # On Julia 1.13, Reverse of a row gather from a reshaped view can
+    # mistake a dimension for the row index pointer (test_array_definition_gathers.jl).
+    if VERSION.major == 1 && VERSION.minor == 13
+        Enzyme.require_dogfood_repairs(:partial_argument_copies;
+            requester = "ReactiveKernelsPPL row gather tests on Julia 1.13")
+    end
 '`)
 run(`$julia --project=$env -e 'using Pkg; Pkg.precompile()'`)
 println("ReactiveKernelsPPL test environment: Julia ", VERSION, ", Enzyme ", enzyme["rev"])

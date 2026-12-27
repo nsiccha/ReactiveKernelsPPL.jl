@@ -1970,6 +1970,8 @@ import .._declared_codes, .._ppl_levels, .._ppl_unique, .._ppl_values
 # response; `preprocessing.jl`).
 import .._ordinal_stage_obs, .._ordinal_stage_idx, .._ordinal_effects_matrix
 import .._broadcast_gather
+# A partition's number of clusters sizes per-cluster arrays (`1:nclusters(z)`).
+import ..nclusters
 # Per-element prior arguments of a two-axis array, in packed order.
 import .._array_prior_cells
 # Multivariate slice priors (`mv_slices.jl`): orientations, per-slice

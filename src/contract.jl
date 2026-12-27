@@ -3111,7 +3111,8 @@ end
 # observation does.
 _valueless_external_eltype(p) =
     _mentions(p.args.rhs, GlobalRef(@__MODULE__, :_ppl_categorical_logdensity)) ||
-        _mentions(p.args.rhs, _MULTINOMIAL_LOGDENSITY) ? Int : Float64
+        _mentions(p.args.rhs, _MULTINOMIAL_LOGDENSITY) ||
+        _mentions(p.args.rhs, _CRP_LOGDENSITY) ? Int : Float64
 _mentions(ex, target) = isequal(ex, target) || ex isa Expr && any(a -> _mentions(a, target), ex.args)
 
 function _prepare_missing_external_observation!(plan::StructuralPlan, columns::AbstractDict, p)

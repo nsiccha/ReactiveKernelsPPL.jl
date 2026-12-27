@@ -764,6 +764,16 @@ function _mvnormal_preparation!(pre, prepared, stem, obs_shape, mu_shape, matrix
     return pre
 end
 
+# The density of `value` under the law `rhs`. A `LogDensity(f, args...)` that
+# this package's lowering wrote states its density itself: `f(value, args...)`.
+function _external_density_call(density, rhs, value)
+    direct = Meta.isexpr(rhs, :call) && length(rhs.args) > 1 &&
+        rhs.args[1] == GlobalRef(@__MODULE__, :LogDensity) &&
+        !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), rhs.args)
+    return direct ? Expr(:call, rhs.args[2], value, rhs.args[3:end]...) :
+        Expr(:call, density, rhs, value)
+end
+
 function _external_density_statements(p; observation = p.name, present = nothing, law = nothing,
         node = Symbol(:_ppl_prior_, p.name), pointwise = Symbol(:_ppl_pw_prior_, p.name))
     density = GlobalRef(@__MODULE__, :sampling_logdensity)
@@ -780,7 +790,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
             statements[end] = :($node::Float64 = $(statements[end]))
             return statements
         end
-        return Expr[:($node::Float64 = $density($(p.args.rhs), $(p.name)))]
+        return Expr[:($node::Float64 = $(_external_density_call(density, p.args.rhs, p.name)))]
     end
     pre = Expr[]
     inputs = Any[observation]
@@ -923,7 +933,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
             push!(inputs, Expr(:call, GlobalRef(@__MODULE__, :_sampling_rhs_broadcast), p.args.rhs))
             _dovar(length(inputs))
         end
-        Expr(:call, density, rhs, _dovar(1))
+        _external_density_call(density, rhs, _dovar(1))
     end
     if present !== nothing
         # A missing entry contributes nothing, and its law is never evaluated:

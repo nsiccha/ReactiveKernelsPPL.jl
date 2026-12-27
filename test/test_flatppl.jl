@@ -2,13 +2,14 @@ module FlatPPLTests
 
 # The FlatPPL entry: RKPPL selects the sampler cut and binds its data;
 # ReactiveKernels translates the graph. These tests check the program RKPPL
-# assembles around that translation and the bundle it writes. No test
-# evaluates the program: whether its density agrees with native RK is not
-# checked for the current format, `RKPPL-FlatPPL-2`.
+# assembles around that translation and the bundle it writes. No test runs a
+# program with the FlatPPL tools: whether its density agrees with native RK is
+# not checked for the current format, `RKPPL-FlatPPL-2`. The programs of an
+# observed multivariate normal are evaluated in Julia (`evaluate`).
 using Test, ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsFlatPPL
 using ReactiveKernels: @traceable
 using LogExpFunctions: logistic
-import JSON, SHA
+import JSON, LinearAlgebra, SHA
 import Distributions as D
 const RK = ReactiveKernels
 const P = ReactiveKernelsPPL
@@ -199,6 +200,117 @@ end
         out = RK.flatppl_source(build_kernel(bound), bound)
         @test occursin("model_logdensity(u) = model(u", out.code)
     end
+end
+
+# The FlatPPL names in the programs of a multivariate normal observation, with
+# their meaning in Julia. The definitions of these programs are Julia syntax, so
+# their text can be evaluated. FlatPPL's `MvNormal` averages the two triangles of
+# its covariance, and `ifelse` evaluates both arms in either language.
+const FLATPPL_NAMES = (; inf = Inf, lall = all, indicesof = x -> collect(eachindex(x)),
+    rowstack = rows -> permutedims(reduce(hcat, rows)), colstack = columns -> reduce(hcat, columns),
+    splitblocks = (x, n) -> [x[i:i + n - 1] for i in 1:n:length(x)], diag = LinearAlgebra.diag,
+    MvNormal = (mean, S) -> D.MvNormal(mean, LinearAlgebra.Symmetric((S + S') / 2)),
+    logdensityof = D.logpdf,
+    lower_cholesky = function (S)
+        F = LinearAlgebra.cholesky(LinearAlgebra.Symmetric((S + S') / 2); check = false)
+        LinearAlgebra.issuccess(F) ? Matrix(F.L) : fill(NaN, size(S))
+    end)
+function evaluate(out, u)
+    program = Module()
+    # The data hold a matrix by its rows.
+    matrix(x) = x isa Vector{<:Vector} ? permutedims(reduce(hcat, x)) : x
+    bound = (; (Symbol(field) => matrix(value) for (field, value) in out.data)...)
+    for (name, value) in pairs((; FLATPPL_NAMES..., bound))
+        Core.eval(program, :($name = $value))
+    end
+    for line in split(sized(out), '\n')
+        occursin(r"^\w+\([^=]*\) = ", line) && Core.eval(program, Meta.parse(line))
+    end
+    return Core.eval(program, :(model_logdensity($u)))
+end
+
+# One vector under a multivariate normal law, and the rows of a matrix with one
+# mean or with a mean per row.
+@testset "flatppl_source: an observed multivariate normal" begin
+    vector = @rkppl begin
+        mu[1:K] .~ Normal.(0, 1)
+        y ~ MvNormal(mu, S)
+    end
+    scaled = @rkppl begin
+        mu[1:K] .~ Normal.(0, 1)
+        tau ~ Exponential(1)
+        y ~ MvNormal(mu, tau .* S)
+    end
+    vector_factor = @rkppl begin
+        mu[1:K] .~ Normal.(0, 1)
+        y ~ MvNormalCholesky(mu, S)
+    end
+    rows = @rkppl begin
+        mu[1:K] .~ Normal.(0, 1)
+        eachrow(Y) .~ MvNormal(mu, S)
+    end
+    rows_factor = @rkppl begin
+        mu[1:K] .~ Normal.(0, 1)
+        eachrow(Y) .~ MvNormalCholesky(mu, S)
+    end
+    means = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        b[1:K] .~ Normal.(0, 1)
+        M = a' .+ x .* b'
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(S))
+    end
+    means_factor = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        b[1:K] .~ Normal.(0, 1)
+        M = a' .+ x .* b'
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(S))
+    end
+    S = ([1.0 0.3; 0.3 0.8], [1.0 0.3 0.1; 0.3 0.8 -0.2; 0.1 -0.2 1.5])
+    L = ([1.0 0.0; 0.3 0.9], [1.0 0.0 0.0; 0.3 0.8 0.0; 0.1 -0.2 1.5])
+    indefinite, asymmetric = [1.0 2.0; 2.0 1.0], [1.0 0.2; 0.3 1.0]
+    covariances = (indefinite, asymmetric)
+    factors = ([1.0 0.0; 0.3 0.0], [1.0 0.0; 0.3 -0.9], asymmetric)
+    x = [0.1, -0.4, 0.7]
+    Y(k) = [sin(i + 2j) for i in 1:3, j in 1:k]
+    vectors(model) = M -> model(; K = size(M, 1), S = M) | (; y = Y(size(M, 1))[1, :])
+    matrices(model) = M -> model(; K = size(M, 1), S = M) | (; Y = Y(size(M, 1)))
+    located(model) = M -> model(; K = size(M, 1), S = M, x) | (; Y = Y(size(M, 1)))
+    for (name, bind, accepted, refused) in (
+            ("one vector", vectors(vector), S, covariances),
+            ("a computed covariance", vectors(scaled), S, covariances),
+            ("one vector by its factor", vectors(vector_factor), L, factors),
+            ("rows", matrices(rows), S, covariances),
+            ("rows by their factor", matrices(rows_factor), L, factors),
+            ("a mean per row", located(means), S, ()),
+            ("a mean per row by the factor", located(means_factor), L, ()))
+        @testset "$name" begin
+            programs = map(accepted) do M
+                bound = bind(M)
+                built = build_kernel(bound)
+                out = RK.flatppl_source(built, bound)
+                u = [0.4 * sin(1.3k) for k in 1:built.layout.total]
+                @test evaluate(out, u) ≈ prepare_query(built, bound, :sampler)(u) rtol = 1e-12
+                @test occursin("logdensityof(MvNormal(", flatppl_model(built, bound).code)
+                out
+            end
+            @test allequal(out.code for out in programs)
+            for M in refused
+                bound = bind(M)
+                built = build_kernel(bound)
+                u = fill(0.1, built.layout.total)
+                @test_throws Union{RK.FactorizationFailure,ArgumentError} prepare_query(
+                    built, bound, :sampler)(u)
+                @test evaluate(RK.flatppl_source(built, bound), u) == -Inf
+            end
+        end
+    end
+    # A program is written for one size of each array, so sizes that do not agree
+    # are refused where it is written.
+    bound = vector(; K = 2, S = S[2]) | (; y = [0.2, 0.1])
+    @test_throws "MvNormal observes a vector of length 2" RK.flatppl_source(build_kernel(bound), bound)
+    bound = vector_factor(; K = 2, S = L[2]) | (; y = [0.2, 0.1])
+    @test_throws "MvNormalCholesky observes a vector of length 2" RK.flatppl_source(
+        build_kernel(bound), bound)
 end
 
 # An AR(1) series per group: FlatPPL takes the end of the recurrence from the

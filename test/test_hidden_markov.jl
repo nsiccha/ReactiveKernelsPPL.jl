@@ -241,8 +241,10 @@ end
     program = string(Base.remove_linenums!(ReactiveKernels.code_expr(likelihood)))
     # Each cell reads one entry of the law's prepared scales and one of their
     # logarithms (the values it binds have other names where the program
-    # evaluates the cell inline).
-    entry(prepared) = occursin(Regex("_hmm_at\\(var\"[^\"]*\\.log_emissions\\.$prepared\","), program)
+    # evaluates the cell inline). The program calls the read by its name or as
+    # one of the plate's functions.
+    entry(prepared) = occursin(Regex("(?:_hmm_at|var\"##plate_callable#\\d+\")" *
+        "\\(var\"[^\"]*\\.log_emissions\\.$prepared\","), program)
     @test entry("checked_scales")
     @test entry("log_scales")
     u = [0.3, -0.4, 0.1, 0.5, -0.2, 0.3]
