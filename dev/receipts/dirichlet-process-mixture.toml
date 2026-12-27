@@ -1,12 +1,12 @@
-reactivekernelsppl_version = "0.2.163"
+reactivekernelsppl_version = "0.2.164"
 page = "dirichlet-process-mixture"
-source_sha256 = "8085d74fe88fc2a051abd4113c30f8239dba320c56233889ca327f4d3f80ee5b"
-reactivekernels_version = "0.2.340"
+source_sha256 = "a83d5eccaef0f8e131675dbecf86f8086f50e4438ebcce5c90926e6b011cda76"
+reactivekernels_version = "0.2.386"
 julia_version = "1.13.5"
 
 [checks]
-largest_last_weight = 0.003617936880240683
-divergent = 38
+largest_last_weight = 0.005235220815664944
+divergent = 41
 admitted = 4
-percentile_99_last_weight = 3.0039884103780326e-5
+percentile_99_last_weight = 2.771101345190751e-5
 mode = 5

@@ -155,18 +155,11 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">def _rk_check(valid: ArrayLike, message: str) -&gt; None:</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # ReactiveKernels._runtime_check: raises when the program runs on values</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # that fail the check. Tuples hold the checks of one run of code in their</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # order, and the first that fails raises. None is a check that cannot fail.</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    several = isinstance(message, tuple)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if several:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        held = [(jnp.all(v), m) for v, m in zip(valid, message) if v is not None]</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not held:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            return</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        valid, message = jnp.stack([v for v, _ in held]), tuple(m for _, m in held)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # that fail the check.</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    def check(v):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        import numpy as np</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not np.all(v):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(message[int(np.argmin(v))] if several else message)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(message)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # A plate checks all active lanes together. Re-entering checked</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # batches outer vmap axes too; an empty axis executes no checks.</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    @jax.custom_batching.custom_vmap</span></span>
@@ -179,7 +172,7 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if axis_size:</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            # The lanes&#39; flags are stored first. Without the barrier the GPU</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            # compiler puts what computes them into the reducing kernel.</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            checked(jnp.all(jax.lax.optimization_barrier(v), axis=0 if several else None))</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            checked(jnp.all(jax.lax.optimization_barrier(v)))</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return (), ()</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    # Indexed reads may batch this call: every lane shares its failure guard.</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    checked_batch._rk_checks_all_lanes = True</span></span>
@@ -513,27 +506,55 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not (jnp.asarray(ppl_prior_b_spread_log_scale).ndim == 0 and (jnp.asarray(ppl_prior_b_spread_log_scale).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if not (unconstrained.size == ppl_last_b_z):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        holds_2 = (((1 &gt;= 1) &amp; (1 &lt;= unconstrained.shape[0]))) if not ((1) &gt;= 1 and (1) &lt;= unconstrained.shape[0]) else None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((1) &gt;= 1 and (1) &lt;= unconstrained.shape[0]): _rk_check(((1 &gt;= 1) &amp; (1 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_mean = unconstrained[0]</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        holds_3 = (((2 &gt;= 1) &amp; (2 &lt;= unconstrained.shape[0]))) if not ((2) &gt;= 1 and (2) &lt;= unconstrained.shape[0]) else None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(location_binding).ndim == 0 and (jnp.asarray(location_binding).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding).ndim == 0 and (jnp.asarray(scale_binding).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(a_mean).ndim == 0 and (jnp.asarray(a_mean).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((2) &gt;= 1 and (2) &lt;= unconstrained.shape[0]): _rk_check(((2 &gt;= 1) &amp; (2 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument = unconstrained[1]</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        _rk_check((holds_2, holds_3), (&quot;BoundsError: index outside array axis 1&quot;, &quot;BoundsError: index outside array axis 1&quot;))</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument).ndim == 0 and (jnp.asarray(u_argument).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_constrain = jnp.exp(u_argument)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_checked_call = a_spread_constrain</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread = a_spread_checked_call</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        holds_4 = (((3 &gt;= 1) &amp; (3 &lt;= unconstrained.shape[0]))) if not ((3) &gt;= 1 and (3) &lt;= unconstrained.shape[0]) else None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_2).ndim == 0 and (jnp.asarray(scale_binding_2).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(a_spread).ndim == 0 and (jnp.asarray(a_spread).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((3) &gt;= 1 and (3) &lt;= unconstrained.shape[0]): _rk_check(((3 &gt;= 1) &amp; (3 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_mean = unconstrained[2]</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        holds_5 = (((4 &gt;= 1) &amp; (4 &lt;= unconstrained.shape[0]))) if not ((4) &gt;= 1 and (4) &lt;= unconstrained.shape[0]) else None</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(location_binding_2).ndim == 0 and (jnp.asarray(location_binding_2).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_3).ndim == 0 and (jnp.asarray(scale_binding_3).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(b_mean).ndim == 0 and (jnp.asarray(b_mean).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((4) &gt;= 1 and (4) &lt;= unconstrained.shape[0]): _rk_check(((4 &gt;= 1) &amp; (4 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_2 = unconstrained[3]</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        _rk_check((holds_4, holds_5), (&quot;BoundsError: index outside array axis 1&quot;, &quot;BoundsError: index outside array axis 1&quot;))</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_2).ndim == 0 and (jnp.asarray(u_argument_2).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_constrain = jnp.exp(u_argument_2)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread_checked_call = b_spread_constrain</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        b_spread = b_spread_checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_4).ndim == 0 and (jnp.asarray(scale_binding_4).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(b_spread).ndim == 0 and (jnp.asarray(b_spread).dtype == jnp.float64)):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;, &quot;log_likelihood&quot;, &quot;constrain&quot;):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((ppl_last_a_z &lt; 5) or (1 &lt;= 5 and ppl_last_a_z &lt;= unconstrained.shape[0])):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;BoundsError: range exceeds array bounds&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_z = unconstrained[(4 if 5 &lt;= ppl_last_a_z else 0):(ppl_last_a_z if 5 &lt;= ppl_last_a_z else 0)]</span></span>
@@ -626,11 +647,13 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_prior&quot;):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        prior = a[&quot;ppl_prior_mean&quot;] + a[&quot;ppl_prior_spread&quot;] + b[&quot;ppl_prior_mean&quot;] + b[&quot;ppl_prior_spread&quot;] + a[&quot;ppl_prior_z&quot;] + b[&quot;ppl_prior_z&quot;]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;, &quot;log_jacobian&quot;):</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((2) &gt;= 1 and (2) &lt;= unconstrained.shape[0]): _rk_check(((2 &gt;= 1) &amp; (2 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_3 = unconstrained[1]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_3).ndim == 0 and (jnp.asarray(u_argument_3).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_logjac_checked_call = u_argument_3</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        a_spread_logjac = a_spread_logjac_checked_call</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not ((4) &gt;= 1 and (4) &lt;= unconstrained.shape[0]): _rk_check(((4 &gt;= 1) &amp; (4 &lt;= unconstrained.shape[0])), &quot;BoundsError: index outside array axis 1&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        u_argument_4 = unconstrained[3]</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(u_argument_4).ndim == 0 and (jnp.asarray(u_argument_4).dtype == jnp.float64)):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
@@ -640,44 +663,14 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry in (&quot;log_density&quot;,):</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        posterior = prior + ppl_lik_y_resp + log_jacobian_2</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry == &quot;log_density&quot;:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(location_binding).ndim == 0 and (jnp.asarray(location_binding).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding).ndim == 0 and (jnp.asarray(scale_binding).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(a_mean).ndim == 0 and (jnp.asarray(a_mean).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_2).ndim == 0 and (jnp.asarray(scale_binding_2).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(a_spread).ndim == 0 and (jnp.asarray(a_spread).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(location_binding_2).ndim == 0 and (jnp.asarray(location_binding_2).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_3).ndim == 0 and (jnp.asarray(scale_binding_3).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(b_mean).ndim == 0 and (jnp.asarray(b_mean).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(scale_binding_4).ndim == 0 and (jnp.asarray(scale_binding_4).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (jnp.asarray(b_spread).ndim == 0 and (jnp.asarray(b_spread).dtype == jnp.float64)):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;authored argument requires Float64&quot;)</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (unconstrained.size == ppl_last_b_z):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return jnp.asarray(posterior, dtype=jnp.float64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry == &quot;log_prior&quot;:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (unconstrained.size == ppl_last_b_z):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return jnp.asarray(prior, dtype=jnp.float64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry == &quot;log_likelihood&quot;:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (unconstrained.size == ppl_last_b_z):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return jnp.asarray(ppl_lik_y_resp, dtype=jnp.float64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry == &quot;log_jacobian&quot;:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (unconstrained.size == ppl_last_b_z):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return jnp.asarray(log_jacobian_2, dtype=jnp.float64)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">    if _entry == &quot;constrain&quot;:</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        if not (unconstrained.size == ppl_last_b_z):</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">            raise ValueError(&quot;[layout] packed length ≠ layout total: a packed point holds the coordinates of the binding whose layout packed it&quot;)</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">        return {&quot;a&quot;: {&quot;mean&quot;: jnp.asarray(a_mean, dtype=jnp.float64), &quot;spread&quot;: jnp.asarray(a_spread, dtype=jnp.float64), &quot;z&quot;: jnp.asarray(a_z)}, &quot;b&quot;: {&quot;mean&quot;: jnp.asarray(b_mean, dtype=jnp.float64), &quot;spread&quot;: jnp.asarray(b_spread, dtype=jnp.float64), &quot;z&quot;: jnp.asarray(b_z)}}</span></span>
 <span class="line"></span>
 <span class="line"></span>
