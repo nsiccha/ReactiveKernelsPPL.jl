@@ -3247,7 +3247,7 @@ function _observations_statement(points::Vector{Pair{Symbol,Any}},
     return Expr(:(=), :_ppl_observations, values)
 end
 
-_ppl_observations_unsupported(names::Tuple) = throw(ContractValidationError(
+@optimized _ppl_observations_unsupported(names::Tuple) = throw(ContractValidationError(
     "[query] :observations has no named distribution parameters for " *
     join(names, ", ")))
 
@@ -3792,18 +3792,18 @@ end
 
 # Packed observations keep their own axis. Every other observation input
 # uses the same retained gather plate, including bounds, weights and trials.
-_mi_row_value(x::Number, i) = x
-@traceable _mi_row_value(x::AbstractVector, i) = x[i]
+@optimized _mi_row_value(x::Number, i) = x
+@optimized @traceable _mi_row_value(x::AbstractVector, i) = x[i]
 
 # `cpp_source` translates both methods from their recorded sources, and the
 # gather's lets a non-allocating kernel gather into a buffer of its own.
-@traceable _ppl_range_values(x::Number, indices) = x
-@traceable _ppl_range_values(x::AbstractArray, indices) = x[indices]
+@optimized @traceable _ppl_range_values(x::Number, indices) = x
+@optimized @traceable _ppl_range_values(x::AbstractArray, indices) = x[indices]
 # It reads `x` at `indices` only, so a cell or partition query computes `x` at
 # the selected rows (`ReactiveKernels._cell_gather_call`) and reads that window
 # as the gather reads the whole value: one row as its entry, several rows in
 # the order read. A number has no rows and stays shared.
-@inline _ppl_range_values(x::ReactiveKernels._CellWindow, indices) = x[indices]
+@optimized @inline _ppl_range_values(x::ReactiveKernels._CellWindow, indices) = x[indices]
 ReactiveKernels._cell_gather_call(::typeof(_ppl_range_values)) = true
 # The selected rows (columns) of a matrix holding one slice per observation.
 @traceable _ppl_range_rows(x::AbstractMatrix, indices) = x[indices, :]
@@ -3813,10 +3813,10 @@ ReactiveKernels._cell_gather_call(::typeof(_ppl_range_values)) = true
 # vector already holding one Float64 per row is that location value itself,
 # including a view. Other values (integer, singleton or mismatched)
 # keep Julia's broadcast against the rows, including its dimension errors.
-@inline _ppl_rows(x::Float64, n::Int) = fill(x, n)
-@inline _ppl_rows(x::AbstractVector{Float64}, n::Int) =
+@optimized @inline _ppl_rows(x::Float64, n::Int) = fill(x, n)
+@optimized @inline _ppl_rows(x::AbstractVector{Float64}, n::Int) =
     axes(x, 1) == Base.OneTo(n) ? x : ones(n) .* x
-@inline _ppl_rows(x, n::Int) = ones(n) .* x
+@optimized @inline _ppl_rows(x, n::Int) = ones(n) .* x
 
 # The same at a cell's rows (`ReactiveKernels._cell_row_method`): the cell reads
 # the location at its rows, so it reads `x` at them and never computes all of
@@ -5943,7 +5943,7 @@ end
 # zero-information likelihood).
 # A guarded data-only plate may leave a scalar placeholder at a missing
 # observation; validate its shape before attempting any vector reads.
-_ordinal_cutpoints_valid(c) = c isa AbstractVector && all(c[2:end] .> c[1:end-1])
+@optimized _ordinal_cutpoints_valid(c) = c isa AbstractVector && all(c[2:end] .> c[1:end-1])
 _threshold_input(name::Symbol) = :(Ref($name))
 _threshold_input(rows::ThresholdRows) = rows.name
 _threshold_validity(name::Symbol) =

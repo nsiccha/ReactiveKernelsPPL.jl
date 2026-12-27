@@ -513,6 +513,8 @@ const _PPL_TEST_FILES = (
     "test_ppl_nonallocating_sampler.jl",
     "test_ppl_design_product_nonallocating_ad.jl",
     "test_ppl_jax_ode_rejection.jl",
+    # Last: it follows the calls of every program the files above compiled.
+    "test_setup_code.jl",
 )
 
 include("sharding.jl")
