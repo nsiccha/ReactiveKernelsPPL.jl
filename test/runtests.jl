@@ -674,6 +674,24 @@ end
     end
     @test failures == ["fixture" => ErrorException("boom")]
     @test m.after == 1
+    # A test set runs in its module, and calls the local function defined last
+    # before the call, as in a file included directly.
+    for ex in code(Meta.parseall("""
+            module LocalFunctions
+            using Test
+            const called = Int[]
+            @testset "one name twice" begin
+                f() = 1
+                push!(called, f())
+                f() = 2
+                push!(called, f())
+            end
+            end
+            """).args)
+        Core.eval(m, continuing(ex))
+    end
+    @test Core.eval(m, :(LocalFunctions.called)) == [1, 2]
+    @test length(failures) == 1
     # A failing case does not end the loop over the others.
     @test _PPL_LOOP_FIXTURE.ran == [1, 2, 3]
     @test first.(_PPL_LOOP_FIXTURE.failures) == ["loop"]

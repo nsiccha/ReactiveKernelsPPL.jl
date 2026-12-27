@@ -126,15 +126,22 @@ _skipped_tests(_) = false
 # `include` map: runs each top-level `@test…` call, recording a thrown failure
 # as `label => exception` in `failures` instead of stopping the include, and in
 # `skipped` whether a test was skipped.
+#
+# Each call is evaluated as a top-level expression of its own, as a plain
+# `include` evaluates it. Within a larger expression that uses its result, Julia
+# before 1.14 defines all local functions of a test set before its body runs. Of
+# two with one name, every call then runs the second.
 function _continuing_tests(failures, label, skipped = Ref(false))
-    note(result) = (skipped[] |= _skipped_tests(result); nothing)
-    record(test) = :(try
-        $note($(_enclosed_loop(label, test)))
-    catch err
-        $note(err)
-        $push!($failures, $Pair($label, err))
-        nothing
-    end)
+    function run(m, test)
+        try
+            skipped[] |= _skipped_tests(Core.eval(m, test))
+        catch err
+            skipped[] |= _skipped_tests(err)
+            push!(failures, label => err)
+        end
+        return nothing
+    end
+    record(test) = :($run(@__MODULE__, $(QuoteNode(_enclosed_loop(label, test)))))
     mapexpr(ex) = _map_tests(mapexpr, record, ex)
     return mapexpr
 end
