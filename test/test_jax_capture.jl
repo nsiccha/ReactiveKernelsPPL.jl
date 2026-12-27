@@ -1,7 +1,7 @@
 module JAXCaptureTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A module lookup under the original spelling would select this function.
 transform(x) = -x

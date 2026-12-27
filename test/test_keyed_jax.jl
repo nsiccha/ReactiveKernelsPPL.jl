@@ -3,7 +3,7 @@ using ReactiveKernelsCpp, ReactiveKernelsJAX
 using ReactiveKernels: JAXSource, JAXEmissionError
 using ReactiveKernelsPPL: RetainedRows
 isdefined(@__MODULE__, :rk_jax_available) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 # The keyed generated query's JAX module, `jax_source(q)`, and the cut it is
 # made of, `jax_source(built, plan; have)` (todo

@@ -6,7 +6,7 @@ using DifferentiationInterface: AutoEnzyme
 using SpecialFunctions: logbeta
 using ReactiveKernelsDistributionKernels: DistributionKernelSources as DK
 import Distributions as D
-include(pkgdir(ReactiveKernels, "test", "jax_python.jl"))
+include("jax_python.jl")
 @isdefined(jax_raw_data) || include(joinpath(@__DIR__, "jax_ppl_data.jl"))
 
 # A call whose result has no stated shape.

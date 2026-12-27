@@ -2,7 +2,7 @@ using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 isdefined(@__MODULE__, :_INDEXED_MODEL) || include("indexed_value_fixture.jl")
 isdefined(@__MODULE__, :rk_jax_available) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 # Exercise the public handoff, including an entry_data call before export.
 function _indexed_export(q)

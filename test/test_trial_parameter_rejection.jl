@@ -9,7 +9,7 @@ using ReactiveKernelsCpp, ReactiveKernelsJAX, ReactiveKernelsJS
 using ReactiveKernels: DistributionParameterFailure
 import Distributions as D, Enzyme
 using DifferentiationInterface: AutoEnzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 const PPL = ReactiveKernelsPPL
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)

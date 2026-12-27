@@ -443,7 +443,7 @@ end
         occursin("y[i][t] .~", sprint(showerror, err))
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 @testset "jax_source: dotted observed scans over numbers; margins refused" begin

@@ -3,7 +3,7 @@ using ReactiveKernelsJAX
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal_hmm_log_weights_logdensity,
     lower_truncated_lognormal, upper_truncated_lognormal
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # JAX modules of built `@rkppl` programs (todo 1l3nni7). `log_density` is the
 # `:sampler` value over the same boundary as `prepare_query`, and `jax.grad`

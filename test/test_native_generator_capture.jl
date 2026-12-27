@@ -1,8 +1,44 @@
 using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme, Distributions
 using DifferentiationInterface: AutoEnzyme
 
-# The same ordinary functions serve the standalone backend and PPL probes.
-include(joinpath(pkgdir(ReactiveKernels), "benchmark", "repro_enzyme_generator_const_array_capture.jl"))
+# Readers from ReactiveKernels.jl at 11012049e, in
+# benchmark/repro_enzyme_generator_const_array_capture.jl. The installed core
+# omits the repository's benchmarks. Keep the generator and collection forms
+# intact because they give Enzyme different closures to differentiate.
+module NativeGeneratorCaptureRepro
+
+struct PublicPrepared{S}
+    state::S
+end
+
+ordinary_reader(b, x, idx) =
+    [b[idx[i], 1] + b[idx[i], 2] * x[i] for i in eachindex(idx)]
+
+native_reader(t, b, f) =
+    [b[f.idx[i], 1] + b[f.idx[i], 2] * t.state.x[i] for i in eachindex(f.idx)]
+
+function prepared_reader(b, inputs)
+    t = only(inputs)
+    native_reader(t, b, only(t.state.fields))
+end
+
+typed_reader(b, x, idx) =
+    eltype(b)[b[idx[i], 1] + b[idx[i], 2] * x[i] for i in eachindex(idx)]
+
+function inline_collect_reader(b, x, idx)
+    values = (b[idx[i], 1] + b[idx[i], 2] * x[i] for i in eachindex(idx))
+    @inline collect(values)
+end
+
+function loop_reader(b, x, idx)
+    out = similar(b, length(idx))
+    for i in eachindex(idx)
+        out[i] = b[idx[i], 1] + b[idx[i], 2] * x[i]
+    end
+    out
+end
+
+end
 const _NGC = NativeGeneratorCaptureRepro
 
 @testset "ordinary array reader native reverse boundary" begin

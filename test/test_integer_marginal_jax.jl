@@ -1,7 +1,7 @@
 module IntegerMarginalJAXTests
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @testset "finite integer marginalization in emitted JAX" begin
     mixture = @rkppl begin

@@ -15,7 +15,7 @@ using ReactiveKernelsPPL: IdentityLink, LogLink
 using SpecialFunctions
 using Libdl
 using Test
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # Lower + bind + build + query a VM program; return
 # `(bound, built, kern, layout)`.

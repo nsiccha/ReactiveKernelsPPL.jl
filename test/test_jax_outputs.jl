@@ -1,7 +1,7 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 isdefined(@__MODULE__, :rk_jax_available) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 @testset "JAX constant Jacobian is a numerical device output" begin
     model = @rkppl begin

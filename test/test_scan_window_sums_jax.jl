@@ -2,7 +2,7 @@ using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 # The native window tests define the same authored program and independent
 # Julia oracle. Both scan shapes must retain their meaning in standalone JAX.

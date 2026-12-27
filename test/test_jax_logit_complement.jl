@@ -3,7 +3,7 @@ using ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 isdefined(@__MODULE__, :jax_raw_data) || include("jax_ppl_data.jl")
 
 # A logit mean's complement in an emitted JAX module (snag

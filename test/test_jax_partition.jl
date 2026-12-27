@@ -2,7 +2,7 @@ using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsCpp, ReactiveKernelsJAX
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Libdl
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("partition_targets.jl")
 
 function _partition_reference(f, u)
@@ -223,7 +223,7 @@ end
             # with the imports an emitted module gives it: Python before 3.14
             # evaluates its `ArrayLike` annotation when it is defined (todo 0glndfx).
             write(joinpath(dir, "checks.py"), "import jax\nimport jax.numpy as jnp\n" *
-                "from jax.typing import ArrayLike\n" * ReactiveKernels._JAX_CHECK)
+                "from jax.typing import ArrayLike\n" * ReactiveKernelsJAX.CHECK)
             cp(joinpath(@__DIR__, "jax_partition.py"), joinpath(dir, "run.py"))
             @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "run.py"))`;
                 stdout = stdout, stderr = stderr))

@@ -217,7 +217,7 @@ end
     @test occursin("needs `order` to be a permutation", sprint(showerror, err))
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 @testset "jax_source of a merged observation" begin

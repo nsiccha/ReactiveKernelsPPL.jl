@@ -2,7 +2,7 @@ module PlateChartTests
 
 using Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 const PPL = ReactiveKernelsPPL
 
 @rkppl basis(n) = begin

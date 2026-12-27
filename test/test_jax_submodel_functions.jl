@@ -1,7 +1,7 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
 using DifferentiationInterface, Enzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @rkppl jax_named_effect(loc, scale, spread_rate, n) = begin
     "Mean of the effect."

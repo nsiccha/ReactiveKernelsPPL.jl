@@ -5,7 +5,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _student_log
 using SpecialFunctions: logbeta
 import Enzyme
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 const _JAX_STUDENT_TOY = @rkppl begin
     mu ~ Normal(0, prior_scale)

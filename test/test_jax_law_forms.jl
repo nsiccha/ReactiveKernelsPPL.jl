@@ -1,6 +1,6 @@
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 # A spliced law keeps its authored names and single-expression arms (snag
 # jax-source-on-rk-d32d60bd). A literal prior location stays a literal.

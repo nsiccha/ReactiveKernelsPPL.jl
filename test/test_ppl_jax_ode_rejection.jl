@@ -11,7 +11,7 @@ using DifferentiationInterface: AutoEnzyme
 # Loads ReactiveKernels' native RK45 solve (ReactiveKernelsLowOrderRKExt).
 import OrdinaryDiffEqLowOrderRK, SciMLBase, SciMLSensitivity
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 # dy/dt = k y^2 from y0 blows up at t = 1 / (k y0).
 _ppl_ode_blowup(t, y, k) = k .* y .^ 2

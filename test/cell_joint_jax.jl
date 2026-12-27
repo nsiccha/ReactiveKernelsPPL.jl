@@ -1,5 +1,5 @@
 # Included in CellJointFootprintTests to share its laws and ragged fixture.
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 struct AnchoredLaw{N}

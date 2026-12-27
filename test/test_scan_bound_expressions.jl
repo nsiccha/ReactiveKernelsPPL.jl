@@ -176,7 +176,7 @@ end
 end
 
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include("jax_python.jl")
 
 prepare_inputs(src) =
     first.(only(g for g in src.functions if g.name == "prepare_data").inputs)

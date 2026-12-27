@@ -14,7 +14,7 @@ module JAXCompactObservationTests
 
 using ReactiveKernels, ReactiveKernelsPPL, Test
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 const ROWS = (; x = [[1.0, -0.5], [0.3], [2.0], [0.25, 1.25, -0.5]],

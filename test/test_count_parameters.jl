@@ -176,7 +176,7 @@ end
         ReactiveKernelsPPL.logsumexp(weights) + logpdf(Gamma(2, 1), lam) + only(u)
 end
 
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 
 @testset "counts in emitted JAX" begin
     negative_binomial = @rkppl begin

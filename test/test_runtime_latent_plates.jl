@@ -1,7 +1,7 @@
 module RuntimeLatentPlateTests
 using DifferentiationInterface, Enzyme, Random, Test, ReactiveKernels, ReactiveKernelsPPL
 using ReactiveKernelsJAX
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include("jax_python.jl")
 include("jax_ppl_data.jl")
 
 normal(x, m, s) = -0.5abs2((x - m) / s) - log(s) - 0.5log(2pi)
