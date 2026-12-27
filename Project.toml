@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b96933a222d9f48d1f6969ae1696fab0047351ba"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "b96933a222d9f48d1f6969ae1696fab0047351ba", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "8de1b39cc8747837f9790686bf284d367ea201fd", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -172,8 +172,9 @@ Preferences = "1.4"
 # `jax_source` module runs every check of its inputs, and before it reads them.
 # From 0.2.377 a cell reads the entries of a broadcast at an index that the cell
 # computes. ReactiveKernelsCpp translates `eachrow` and `eachcol` from 0.1.7.
-# From 0.2.366 to 0.2.383 a matrix assembled from a plate's rows was computed whole.
-ReactiveKernels = "0.2.384"
+# From 0.2.366 to 0.2.383 a matrix assembled from a plate's rows was computed whole, and
+# before 0.2.386 a prepared gradient could keep the old method of a redefined function.
+ReactiveKernels = "0.2.386"
 ReactiveKernelsCpp = "0.1.7"
 ReactiveKernelsFlatPPL = "0.1.4"
 ReactiveKernelsJAX = "0.1"
