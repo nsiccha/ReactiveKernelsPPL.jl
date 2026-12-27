@@ -4901,9 +4901,8 @@ _standard_name(fn::Symbol) = !(fn in (:~, :.~)) &&
     (any(m -> isdefined(m, fn), _STANDARD_NAME_MODULES) ||
      fn in ELEMENTWISE_FNS || fn in _COMPOSED_UNARY)
 
-# `v` is the standard function named `fn`: the one a standard library binds
-# under that name, or a StatsFuns function of it (`normcdf`), which RKPPL
-# does not load.
+# Whether `v` is the standard function named `fn`. Inverse links have a
+# stricter identity check in `_module_own_binding`.
 function _standard_binding(v, fn::Symbol)
     for m in _STANDARD_NAME_MODULES
         isdefined(m, fn) && getglobal(m, fn) === v && return true
@@ -4916,6 +4915,11 @@ end
 # module binds the standard function or nothing under that name.
 function _module_own_binding(mod::Module, fn::Symbol)
     _standard_name(fn) && isdefined(mod, fn) || return nothing
+    # A mutable binding or a same-named function cannot establish a link.
+    if haskey(_AUXILIARY_LINKS, fn)
+        ref = GlobalRef(mod, fn)
+        return _inverse_link_head(ref) === fn ? nothing : ref
+    end
     _standard_binding(getglobal(mod, fn), fn) && return nothing
     return GlobalRef(mod, fn)
 end
@@ -5596,7 +5600,7 @@ end
 
 # The module a value path names (`LinearAlgebra` in `LinearAlgebra.I`), or
 # `nothing` when the path starts at a model name or names no module.
-function _value_path_module(ex, mod::Module, names::Set{Symbol})
+function _value_path_module(ex, mod::Module, names)
     m = if ex isa _SourceRef
         _callee_binding(ex, mod)
     elseif ex isa Symbol
@@ -5720,7 +5724,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where, calle
             args = Any[_resolve_function_arg(a, mod, names, where, caller)
                 for a in args]
         end
-        return Expr(:call, head, args...)
+        return Expr(:call, _cdf_value_head(head, args), args...)
     elseif _is_dotted_call(ex)
         head = _resolve_call_head(ex.args[1], mod, names, where;
             dotted = true, bind_reductions, caller)
@@ -5729,7 +5733,7 @@ function _resolve_module_calls(ex, mod::Module, names::Set{Symbol}, where, calle
             args = Any[_resolve_function_arg(a, mod, names, where, caller)
                 for a in args]
         end
-        return Expr(:., head, Expr(:tuple, args...))
+        return Expr(:., _cdf_value_head(head, args), Expr(:tuple, args...))
     end
     return Expr(ex.head, Any[recur(a) for a in ex.args]...)
 end
@@ -5992,7 +5996,7 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
                     # `Base.exp.(eta)` is the spelling `exp.(eta)`, not a
                     # definition the model names. Calls inside its argument
                     # are named as any other.
-                    link = _inverse_link_call(value, mod)
+                    link = _inverse_link_call(value, mod, names)
                     if link !== nothing
                         inner = _bind_module_calls(link.arg) do call
                             name!(call, stem, nothing)
@@ -8879,7 +8883,7 @@ end
 _cell_link_refusal(head::Symbol, ex) = _author_names(
     "`$head` in `$ex` takes a number; write `$head.(...)` to broadcast it")
 
-function _cell_alias_link(ex, locals, mod::Module)
+function _cell_alias_link(ex, locals, mod::Module, names)
     definition = ex
     aliased = false
     for (name, rhs) in Iterators.reverse(locals)
@@ -8888,7 +8892,7 @@ function _cell_alias_link(ex, locals, mod::Module)
             aliased = true
         end
     end
-    return _inverse_link_call(definition, mod), definition, aliased
+    return _inverse_link_call(definition, mod, names), definition, aliased
 end
 
 # A cell reads a model value defined outside its plate by index (`p[i]`,
@@ -8915,7 +8919,7 @@ function _cell_preserve_link(ex, link_names, broadcast::Bool, locals, lnames::Se
         column::Bool = false, model = nothing)
     checked = _checked_distribution_argument(ex)
     raw = checked === nothing ? ex : checked
-    link, definition, aliased = _cell_alias_link(raw, locals, mod)
+    link, definition, aliased = _cell_alias_link(raw, locals, mod, lnames)
     link === nothing && model !== nothing &&
         (link = _cell_entry_link(definition, link_names, broadcast, lnames, mod, model))
     link !== nothing && haskey(link_names, link.head) &&
@@ -15852,21 +15856,35 @@ function _inverse_link_head(ref::_SourceRef)
     return nothing
 end
 
+# Splitting a definition revisits the authored call, before module resolution.
+# Look up only the head, keeping the operand in its original scope. A model
+# value called as a function still goes through ordinary call validation.
+function _inverse_link_head(head, mod::Module, names)
+    if head isa Symbol
+        haskey(_AUXILIARY_LINKS, head) && return head
+        head in names && return nothing
+        isdefined(mod, head) || return nothing
+        head = GlobalRef(mod, head)
+    elseif Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode &&
+            head.args[2].value isa Symbol
+        qualifier = _value_path_module(head.args[1], mod, names)
+        name = head.args[2].value::Symbol
+        qualifier === nothing && return nothing
+        isdefined(qualifier, name) || return nothing
+        head = GlobalRef(qualifier, name)
+    end
+    return head isa _SourceRef ? _inverse_link_head(head) : nothing
+end
+
 # A recognized inverse link's scalar function and operand, preserving Julia
 # binding identity for qualified calls, aliases and re-exports.
-function _inverse_link_call(ex, mod)
+function _inverse_link_call(ex, mod, names = ())
     dotted = _is_dotted_call(ex)
     dotted || Meta.isexpr(ex, :call, 2) || return nothing
     args = dotted ? ex.args[2].args : ex.args[2:end]
     length(args) == 1 || return nothing
-    head = ex.args[1]
-    if Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode &&
-            _symbol_haskey(_AUXILIARY_LINKS, head.args[2].value)
-        qualifier = _resolve_module_path(head.args[1], mod, "inverse link")
-        head = _module_binding(qualifier, head.args[2].value, "inverse link", head)
-    end
-    head isa _SourceRef && (head = _inverse_link_head(head))
-    _symbol_haskey(_AUXILIARY_LINKS, head) || return nothing
+    head = _inverse_link_head(ex.args[1], mod, names)
+    head === nothing && return nothing
     # `head::Symbol`: every reader looks the link up by this name, and a lookup
     # of a key of unknown type compares it with a Symbol untyped, which a
     # package's `==` with a Symbol invalidates (snag untyped-symbol-l-ccd041ca).
@@ -15963,7 +15981,7 @@ function _plate_output_link(c, indices, locals, outputs, mod::Module)
     Meta.isexpr(c, :(=), 2) || return nothing
     name = _plate_entry_name(c.args[1], indices)
     name === nothing && return nothing
-    link, definition, aliased = _cell_alias_link(c.args[2], locals, mod)
+    link, definition, aliased = _cell_alias_link(c.args[2], locals, mod, Iterators.map(first, locals))
     link !== nothing && !link.dotted && (!aliased || allunique(first.(locals))) ||
         return nothing
     argument = _plate_entry_name(link.arg, indices)
@@ -16552,6 +16570,16 @@ _link_function(head) = head === :logistic ? GlobalRef(PPLGeneratedModels, :_ppl_
     head === :normcdf ? GlobalRef(PPLGeneratedModels, :_ppl_normcdf) :
     head === :cexpexp ? GlobalRef(LogExpFunctions, :cexpexp) : head
 
+# Use the same normal CDF for a retained value as for an inline probit.
+# StatsFuns also defines a three-argument normcdf, which is not an inverse link.
+function _cdf_value_head(head, args)
+    length(args) == 1 || return head
+    if head === :normcdf || (head isa _SourceRef && _inverse_link_head(head) === :normcdf)
+        return _link_function(:normcdf)
+    end
+    return head
+end
+
 function _argument_value_calls(ex, resolve = identity)
     ex isa Expr || return resolve(ex)
     args = Any[_argument_value_calls(a, resolve) for a in ex.args]
@@ -16811,7 +16839,7 @@ function _lower_argument_use(lhs, slot, value, ctx, predictors, pred_idx,
     # in the slot does, so naming a value does not change the density code.
     argument = value isa Symbol ?
         _symbol_get(ctx.detmap, _alias_target(value, ctx), nothing) : value
-    call = _inverse_link_call(argument, ctx.mod)
+    call = _inverse_link_call(argument, ctx.mod, ctx.taken)
     # A named definition whose argument is an expression is split, so the
     # argument is computed once (`_split_linked_definitions`). Where it could
     # not be split and another reader keeps the definition as a value, the law

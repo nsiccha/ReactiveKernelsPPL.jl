@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.165
+
+- **Fixed:** With `const f = StatsFuns.normcdf`, `p = f.(eta)` and
+  `q = p[rows]`, `y .~ Bernoulli.(q)` now scores the gathered predictors
+  on the probit scale, even when a probability rounds to one. The same
+  holds for a complementary log-log link under an alias of
+  `LogExpFunctions.cexpexp`. Other uses of `p` and `q` still read
+  probabilities in Julia and JAX.
+
 ## 0.2.164
 
 - **Added:** Dirichlet process mixtures with no maximum number of clusters.
