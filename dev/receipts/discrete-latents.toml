@@ -1,7 +1,7 @@
 reactivekernelsppl_version = "0.2.165"
 page = "discrete-latents"
 source_sha256 = "93da3b3ac5691355a1ebb5e9c6d533a8db0a4ee788f46379b9ff218884c4832f"
-reactivekernels_version = "0.2.386"
+reactivekernels_version = "0.2.405"
 julia_version = "1.13.5"
 
 [checks]
