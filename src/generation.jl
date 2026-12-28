@@ -372,6 +372,51 @@ function _scan_read(st, scan)
     end
 end
 
+# A program whose recurrences carry no array of `observed`. Lowering writes an
+# observed array's density at each entry into an array of its own, which takes
+# the observed one's place among the carried arrays (`_observed_scan_rewrite`).
+# With the same statements the names and positions above are the layout's, for
+# either order of the arrays. An entry of the observed array is then read from
+# the data. No draw reads the densities, so their entries here are zero.
+function _draws_on_data(ast, observed)
+    out = Any[]
+    for st in ast.args
+        loop = _plate_loop(st)
+        if loop === nothing
+            push!(out, _scan_on_data(st, observed, nothing))
+            continue
+        end
+        index, cell = loop.args[1].args[1], loop.args[2].args
+        written = Any[_scan_on_data(s, observed, index) for s in cell]
+        push!(out, all(splat(===), zip(written, cell)) ? st : Expr(:macrocall, st.args[1:end-1]...,
+            Expr(:for, loop.args[1], Expr(:block, written...))))
+    end
+    return out
+end
+
+# In a `@plate` cell over `index`, the observed array is `y[index]`.
+function _scan_on_data(st, observed, index)
+    Meta.isexpr(st, :macrocall) && length(st.args) >= 3 && st.args[1] === Symbol("@scan") &&
+        Meta.isexpr(st.args[end], :block) || return st
+    changed = false
+    function write(s)
+        s isa Expr && (_is_sample(s) || _is_broadcast_sample(s)) &&
+            Meta.isexpr(_stmt_lhs(s), :ref, 2) || return s
+        array, entry = _stmt_lhs(s).args
+        if index !== nothing
+            Meta.isexpr(array, :ref, 2) && array.args[2] === index || return s
+            array = array.args[1]
+        end
+        array isa Symbol && array in observed || return s
+        changed = true
+        return Expr(:(=), Expr(:ref, Symbol(:_rkppl_scan_logdensity_, array), entry), 0.0)
+    end
+    block = Any[Meta.isexpr(s, :for, 2) && Meta.isexpr(s.args[2], :block) ?
+        Expr(:for, s.args[1], Expr(:block, Any[write(x) for x in s.args[2].args]...)) : write(s)
+        for s in st.args[end].args]
+    return changed ? Expr(:macrocall, st.args[1:end-1]..., Expr(:block, block...)) : st
+end
+
 # A cell's seed value stands at the cell's place in the plate. Its step
 # values follow those of the cells before it.
 _cell_scan_step(offsets, cell, t, lo) = offsets[cell] + t - lo + 1
@@ -1612,7 +1657,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     # individual declaration can be sampled.
     prior && any(p -> p.name ∉ observed, plan.factors) &&
         _sfail("the prior has a density factor on a computed value; supply a normalized joint generation law")
-    fitted, order = _draw_declarations(src.draws.args, observed;
+    fitted, order = _draw_declarations(_draws_on_data(src.draws, observed), observed;
         factors = Set(p.name for p in plan.factors))
     parameters = Set(e.name for e in layout.entries)
     drawn = Set(src.generated_sites)
