@@ -38,6 +38,8 @@ jobs:
             files: test_cpp_cell_latents.jl
           - group: jax
             files: test_jax_source.jl
+          - group: links-and-image
+            files: test_gathered_link_folding.jl,test_inverse_link_aliases.jl,test_precompiled_build.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

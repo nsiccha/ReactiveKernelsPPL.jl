@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, Test
+using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, Test, TOML
 
 # A downstream package builds an RKPPL model while its own image is generated:
 # in a PrecompileTools workload, and as a constant the image keeps. Julia
@@ -11,6 +11,14 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
     root = dirname(dirname(pathof(ReactiveKernels)))
     paths = (root, dirname(dirname(pathof(ReactiveKernelsDistributionKernels))),
              dirname(dirname(pathof(ReactiveKernelsPPL))))
+    # The revisions these packages pin for others (`[sources]`). Where two name
+    # one package, the first counts, so ReactiveKernels' exact commit does.
+    projects = [TOML.parsefile(joinpath(path, "Project.toml")) for path in paths]
+    pins = Dict{String,Tuple{String,String}}()
+    for project in projects, (name, source) in get(project, "sources", Dict())
+        haskey(source, "url") && !any(p -> p["name"] == name, projects) &&
+            get!(pins, name, (source["url"], source["rev"]))
+    end
     mktempdir() do env
         built = joinpath(env, "PrecompiledPPLBuild")
         prepared = joinpath(env, "PrecompiledPPLPrepare")
@@ -103,10 +111,9 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
             """)
         setup = """
             using Pkg
-            include($(repr(joinpath(root, "deps", "source_dependencies.jl"))))
-            # Julia 1.10 does not read the root package's [sources] table.
-            Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
-                $(repr((paths..., built, prepared)))]; rk_source_dependencies()])
+            # Julia 1.10 does not read the [sources] of a package.
+            Pkg.add([PackageSpec(; name, url, rev) for (name, (url, rev)) in $(repr(pins))])
+            Pkg.develop([PackageSpec(; path) for path in $(repr((paths..., built, prepared)))])
             # The probe takes reverse gradients after loading the images.
             Pkg.add(["DifferentiationInterface", "Enzyme"])
             Pkg.precompile()

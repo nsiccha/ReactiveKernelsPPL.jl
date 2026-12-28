@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.166
+## 0.2.167
 
 - **Fixed:** A latent `@plate` over a value that is not data, such as
   another latent plate, a declared array or a computed vector
@@ -32,6 +32,13 @@ are recorded in the git history only.
   compiled without optimization. A new Julia process reaches the first gradient
   of a small hidden Markov model with 10% fewer instructions. Finished programs
   are compiled as before.
+
+## 0.2.166
+
+- **Fixed:** A model with a nested `@plate` whose inner cell reads an inverse
+  link by a name or an index, such as `y[i][j] ~ Bernoulli(p[groups[i][j]])`
+  with `p = logistic.(eta)`, lowers again. In 0.2.165 it stopped with a
+  `MethodError` for `_cell_alias_link`.
 
 ## 0.2.165
 
