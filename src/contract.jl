@@ -2508,7 +2508,8 @@ _absent_cells(name::Symbol, ::Type{A}, cells, rows::Symbol = :known) where {A<:A
 
 Base.size(a::_AbsentArray) = a.dims
 Base.IndexStyle(::Type{<:_AbsentArray}) = IndexCartesian()
-function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
+# A program that binds statistics of a response reads it, absent or not.
+@optimized function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
     a.elements === nothing && throw(AbsentObservationError(a.name))
     return _frozen_input_stub(a.name, a.elements[I...])
 end
