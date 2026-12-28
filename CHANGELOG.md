@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.167
+
+- **Fixed:** Calling a name that the model defines as a value is refused, as
+  Julia raises a `MethodError` for it. With `exp = 2a`, a later `exp(0.5)`
+  silently called Julia's `exp`. In a `@plate` or `@scan`, `twice(0.5)` after
+  `twice = a * x[i]` silently called the module's `twice`. To call the
+  function, give the value another name.
+
 ## 0.2.166
 
 - **Fixed:** A model with a nested `@plate` whose inner cell reads an inverse

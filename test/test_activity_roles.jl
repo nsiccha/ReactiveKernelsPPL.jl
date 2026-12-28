@@ -447,6 +447,71 @@ end
     @test assign_layout(p).total == 0
 end
 
+# Julia calls the value there, a `MethodError`. These models computed with the
+# function that the name means outside the model.
+twice(x) = 2x
+@testset "a call on a name that a statement or a loop defines is refused" begin
+    refused = "which is a model value, not a function"
+    flat = (; x = [-1.0, 1.0], y = [0.1, 0.2])
+    ragged = (; x = [-1.0, 1.0], y = [[0.1, 0.2], [0.3]])
+    lower(source, data) = bind_data(lower_rkppl(source, data; mod = @__MODULE__,
+        conditioned = (:y,)), data)
+    for head in (:twice, :exp)
+        @test_throws refused lower(quote
+            a ~ Normal(0, 1)
+            $head = 2a
+            y .~ Normal.($head(0.5), 1)
+        end, flat)
+        @test_throws "in a `@plate` cell, the statement at line" lower(quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                $head = a * x[i]
+                m = $head(0.5)
+                y[i] ~ Normal(m, 1)
+            end
+        end, flat)
+        # The enclosing cell's value, and a call per element.
+        @test_throws refused lower(quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                $head = a * x[i]
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Normal($head(0.5), 1)
+                end
+            end
+        end, ragged)
+        @test_throws refused lower(quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                $head = a * x[i]
+                y[i] .~ Normal.($head.(0.5), 1)
+            end
+        end, ragged)
+        @test_throws "in a `@scan`, the statement at line" lower(quote
+            a ~ Normal(0, 1)
+            @scan begin
+                s[1] = a
+                for t in 2:length(y)
+                    $head = a * x[t]
+                    s[t] = s[t - 1] + $head(0.5)
+                end
+            end
+            y .~ Normal.(s, 1)
+        end, flat)
+    end
+    # A name that a function binds is its own, and a cell's name ends with the cell.
+    kept = lower(quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            twice = a * x[i]
+            m = sum(v -> v * twice, x)
+            y[i] ~ Normal(m + twice, 1)
+        end
+        z = twice(a)
+    end, flat)
+    @test prepare_query(build_kernel(kept), kept, (:z,))([0.7]) ≈ 1.4
+end
+
 @testset "a cell local read outside its plate is refused by name" begin
     # Nothing but the misplaced read reaches the plate. Cut, the read would
     # be of a name nothing defines; kept, lowering names the cell local.
