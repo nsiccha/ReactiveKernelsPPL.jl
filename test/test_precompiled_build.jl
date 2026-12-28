@@ -236,6 +236,8 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
         # that build on another binding after loading compiles no lowering.
         # Julia 1.10 kept RK's recursive lowering in such an image for its
         # return type only, without code, and every process compiled it again.
+        # On 1.10 this fails again since ReactiveKernels 0.2.405 or earlier, with
+        # any Enzyme (ReactiveKernels snag `lowering-image-n-d4bce2fb`).
         trace = joinpath(env, "trace_compile.jl")
         lowering = """
             using ReactiveKernelsPPL, PrecompiledPPLBuild, PrecompiledPPLPrepare
