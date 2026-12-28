@@ -83,7 +83,8 @@ run(`$julia --project=$env -e '
         :forwarded_argument_roots,
         :noinline_replaced_calls,
         :constant_merged_addresses,
-        :constant_record_neighbours;
+        :constant_record_neighbours,
+        :compared_const_arrays;
         requester = "ReactiveKernelsPPL test environment")
     # On Julia 1.13, Reverse of a row gather from a reshaped view can
     # mistake a dimension for the row index pointer (test_array_definition_gathers.jl).
