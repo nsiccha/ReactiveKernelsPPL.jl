@@ -64,6 +64,45 @@ end
     @test occursin("UNTRANSLATED = {}", string(jax_source(built, plan; values = (:p, :q))))
 end
 
+# 0.2.165 stopped on every one of these with a MethodError.
+@testset "An inner cell keeps the predictor of an alias its enclosing cell calls" begin
+    data = (; x = [-1.0, 1.0], y = [[0, 1], [0]])
+    for head in (:probability, :(Links.probability), :normcdf)
+        enclosing = quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                p = $head(a * x[i])
+                @plate for j in eachindex(y[i])
+                    y[i][j] ~ Bernoulli(p)
+                end
+            end
+        end
+        inner = quote
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(y)
+                eta = a * x[i]
+                @plate for j in eachindex(y[i])
+                    p = $head(eta)
+                    y[i][j] ~ Bernoulli(p)
+                end
+            end
+        end
+        for source in (enclosing, inner)
+            plan = bind_data(lower_rkppl(source, data; mod = @__MODULE__,
+                conditioned = (:y,)), data)
+            @test all(r -> r.link === ReactiveKernelsPPL.ProbitLink, plan.responses)
+            likelihood = prepare_query(build_kernel(plan), plan, :likelihood)
+            # At a = 9 the probability of group 2 rounds to one, but log P(y = 0) is finite.
+            for a in (0.4, 9.0)
+                @test likelihood([a]) ≈ sum(eachindex(data.y)) do i
+                    sum(y -> y == 0 ? StatsFuns.normlogccdf(a * data.x[i]) :
+                        StatsFuns.normlogcdf(a * data.x[i]), data.y[i])
+                end
+            end
+        end
+    end
+end
+
 module Other
 const probability = identity
 const eventprob = identity
