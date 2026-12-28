@@ -60,15 +60,19 @@ function ReactiveKernelsCpp.translate_call(ctx, ::typeof(_check_slice_vector_arg
     ReactiveKernelsCpp.Operand("", Nothing)
 end
 
-# Plain helpers of the multivariate slice densities (src/mv_slices.jl): the
-# slices' number and length, a vector as one row, and the `Float64` methods that
-# hand a solve and its margins to their recorded loops. Each is translated from
-# the method's own definition, as RK translates another package's plain helper
-# (`_cpp_lowered_source`), so that definition stays the only one.
-const _CppSliceHelper = Union{typeof(_slice_count),typeof(_slice_length),typeof(_slice_rows),
+# Plain helpers of this package, each translated from the method's own
+# definition, as RK translates another package's plain helper
+# (`_cpp_lowered_source`), so that definition stays the only one:
+# - the inverse links a program computes as values (`p = normcdf.(eta)`);
+# - of the multivariate slice densities (src/mv_slices.jl), the slices' number
+#   and length, a vector as one row, and the `Float64` methods that hand a solve
+#   and its margins to their recorded loops.
+const _CppPlainHelper = Union{typeof(PPLGeneratedModels._ppl_logistic),
+    typeof(PPLGeneratedModels._ppl_normcdf),
+    typeof(_slice_count),typeof(_slice_length),typeof(_slice_rows),
     typeof(_arg_rows),typeof(_row_of),typeof(_lower_solve_rows),typeof(_solved_rows_logpdf),
     typeof(_solved_rows_mvt_logpdf)}
-function ReactiveKernelsCpp.translate_call(ctx, f::_CppSliceHelper, args)
+function ReactiveKernelsCpp.translate_call(ctx, f::_CppPlainHelper, args)
     types = ReactiveKernelsCpp.operand_types(args)
     source = all(T -> T isa Type, types) ? ReactiveKernels._lowered_source(f, types) : nothing
     source isa Tuple || ReactiveKernelsCpp.refuse(ctx, source === nothing ?

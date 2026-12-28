@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.167
+## 0.2.169
 
 - **Fixed:** A latent `@plate` over a value that is not data, such as
   another latent plate, a declared array or a computed vector
@@ -32,6 +32,32 @@ are recorded in the git history only.
   compiled without optimization. A new Julia process reaches the first gradient
   of a small hidden Markov model with 10% fewer instructions. Finished programs
   are compiled as before.
+
+## 0.2.168
+
+- **Fixed:** `cpp_source` and `cpp_entry` translate a probability that a model
+  reads as a value, such as `p = normcdf.(eta)` or `p = logistic.(eta)` with
+  `z .~ Normal.(p, s)`. They stopped with "call to `_ppl_normcdf` … has no C++
+  translation or captured source yet", or the same for `_ppl_logistic`.
+
+## 0.2.167
+
+- **Fixed:** Calling a name that the model defines as a value is refused, as
+  Julia raises a `MethodError` for it. With `exp = 2a`, a later `exp(0.5)`
+  silently called Julia's `exp`. In a `@plate` or `@scan`, `twice(0.5)` after
+  `twice = a * x[i]` silently called the module's `twice`. To call the
+  function, give the value another name.
+- **Fixed:** `condition(plan; y = …)` and `plan | (; y)` accept a bound plan
+  whose response has a loop over its own indices (`@plate for i in
+  eachindex(y)`, `y[:] .~ …`, `y .~ row.(…)` with a submodel `row`) or whose
+  latent has one entry per such index. They stopped with "internal input …
+  drop it from bind_data" for an input the caller never supplied.
+- **Fixed:** A recurrence per `@plate` cell, `z[p][t] ~ …` in a `@scan` or
+  `z[p] ~ ar1(mu)` with a submodel, is generated when no likelihood reads `z`,
+  as at model level. It was sampled with the parameters, so the model had a
+  coordinate for every entry. If its number of steps was the length of a value
+  that reads a parameter, `2:length(mu)` with `mu = a .+ x[p]`, the model did
+  not bind.
 
 ## 0.2.166
 

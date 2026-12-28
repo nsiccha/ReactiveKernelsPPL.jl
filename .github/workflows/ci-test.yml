@@ -38,8 +38,16 @@ jobs:
             files: test_cpp_cell_latents.jl
           - group: jax
             files: test_jax_source.jl
+          - group: listing-and-footprints
+            files: test_authored_values.jl,test_plate_local_names.jl,test_runtime_capture.jl,test_cell_composed_reads.jl,test_query_footprints.jl,test_query_barrier.jl,test_query_derivatives.jl
+          - group: gradients
+            files: test_ppl_nonallocating_sampler.jl,test_plate_reverse.jl,test_bound_statistics_runtime.jl
+          - group: summed-plates
+            files: test_density_factors.jl,test_lognormal_statistics_reverse.jl,test_location_scale_responses.jl
           - group: links-and-image
             files: test_gathered_link_folding.jl,test_inverse_link_aliases.jl,test_precompiled_build.jl
+          - group: names
+            files: test_activity_roles.jl,test_rewrites.jl,test_plate_local_names.jl,test_julia_syntax.jl,test_scan.jl,test_contract.jl,test_composed.jl,test_submodel_broadcasts.jl,test_plate_link_folding.jl,test_sweep_failclosed.jl,test_retired_constructs.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

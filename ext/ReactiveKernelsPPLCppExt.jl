@@ -10,7 +10,7 @@ import ReactiveKernelsCpp
 using ReactiveKernels: @traceable
 using ReactiveKernelsPPL
 using ReactiveKernelsPPL:
-    _KeyedDrawQuery, _PlanSource, _arg_rows, _array_prior_cells_mismatch,
+    PPLGeneratedModels, _KeyedDrawQuery, _PlanSource, _arg_rows, _array_prior_cells_mismatch,
     _bound_array_value, _bound_plan, _bound_value, _check_slice_vector_arg,
     _conditioned_scalar_value, _cpp_entry_plan, _empty_prepared_mvnormal_factor,
     _keyed_have, _keyed_wants,
