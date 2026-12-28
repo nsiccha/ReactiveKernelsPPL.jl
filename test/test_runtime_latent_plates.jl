@@ -229,13 +229,24 @@ const OVER_VALUES = (
     observation = (over(:(eachindex(z)), latent(:(eachindex(t)), :z), :(t .~ Normal.(z, 1))),
         n -> (; t=0.1 .* (1:n)), (q, d) -> standard(q.z) + cells(q.w, q.z) +
             sum((normal(d.t[i], q.z[i], 1) for i in eachindex(d.t)); init=0.0)),
+    # Two operands of one length, each with its own way to give it.
+    shifted = (over(:(eachindex(z)), latent(:(eachindex(x)), :v), :(z = v .+ x)),
+        n -> (; x=0.1 .* (1:n)), (q, d) -> standard(q.v) + cells(q.w, q.v .+ d.x)),
+    joined = (over(:(eachindex(z)), latent(:(1:N), :v), :(u[1:N] .~ Normal.(0, 1)), :(z = v .+ u)),
+        n -> (; N=n), (q, d) -> standard(q.v) + standard(q.u) + cells(q.w, q.v .+ q.u)),
+    solid = (over(:(eachindex(z)), :(a ~ Normal(0, 1)), :(z = a .* x)),
+        n -> (; x=reshape(0.1 .* (1:n), 1, 1, n)),
+        (q, d) -> standard(q.a) + cells(q.w, vec(q.a .* d.x))),
+    residual = (over(:(eachindex(z)), latent(:(eachindex(t)), :v), :(t .~ Normal.(v, 1)), :(z = v .+ t)),
+        n -> (; t=0.1 .* (1:n)), (q, d) -> standard(q.v) + cells(q.w, q.v .+ d.t) +
+            sum((normal(d.t[i], q.v[i], 1) for i in eachindex(d.t)); init=0.0)),
 )
 
 @testset "a latent plate over another value reads its size from data: $kind" for kind in keys(OVER_VALUES)
     ast, inputs, prior = OVER_VALUES[kind]
     y = [0.3, -0.6]
     data(n) = merge(map(v -> v isa Number ? v : collect(v), inputs(n)), (; y))
-    observed = kind === :observation ? (:t, :y) : (:y,)
+    observed = kind in (:observation, :residual) ? (:t, :y) : (:y,)
     plan = lower_rkppl(ast, keys(data(1)); mod=@__MODULE__, conditioned=observed)
     bodies = Expr[]
     for n in (0, 2, 4)
@@ -263,7 +274,8 @@ const OVER_VALUES = (
         @test gradient ≈ reference rtol=5e-6 atol=1e-7
         push!(bodies, body(bound, built))
         @test d == saved
-        if n == 2 && rk_jax_available()
+        # The JAX emitter refuses `eachindex` over three axes.
+        if n == 2 && kind !== :solid && rk_jax_available()
             src = jax_source(built, bound)
             @test occursin("UNTRANSLATED = {}", string(src))
             r = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(bound, src)...);

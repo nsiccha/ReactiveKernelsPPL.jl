@@ -26,6 +26,8 @@ are recorded in the git history only.
 - **Fixed:** Without the observation `y`, the prior of a model with a latent
   `@plate for i in eachindex(y)` is refused, naming `y`, when no other data give
   `y` its length. It was served for one cell, whatever number the fit had.
+  Two observations of one loop, `y1[i]` and `y2[i]` over `eachindex(y1)`, give
+  each other this length, in either order; without both it is not known.
 
 ## 0.2.165
 

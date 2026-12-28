@@ -1315,6 +1315,82 @@ end
             @test _ao_refused(() -> prepare_query(built, other, :sampler), :t)
         end
     end
+    # A size that no row of `y` decides stays known without it.
+    for (setup, range) in (((:(M = [y y .^ 2]), :(K = size(M, 2))), :(1:K)),
+            ((:(M = [y y .^ 2]),), :(1:size(M, 2))))
+        src = quote
+            $(setup...)
+            $(cells(:z, range))
+            y .~ Normal.(sum(z), 1)
+        end
+        data = Dict{Symbol,Any}(:y => Y)
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+        without = bind_data(fit, Dict{Symbol,Any}())
+        @test _ao_eval(prepare_query(build_kernel(fit), without, :prior), [0.1, 0.2]) ≈
+            sum(logpdf.(Normal(0, 1), [0.1, 0.2])) rtol = 1e-12
+    end
+    # A matrix observation keeps its width without its rows: a value over its
+    # columns is served, the prior of a latent over its rows is not.
+    for range in (:(1:size(Y, 2)), :(axes(Y, 2)))
+        src = quote
+            $(cells(:be, range))
+            sb = sum(be)
+            $(cells(:z, :(axes(Y, 1))))
+            L ~ LKJCholesky(2, 2.0)
+            m1 = z .+ sb
+            m2 = z .- sb
+            eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(m1, m2)), Ref(L))
+        end
+        data = Dict{Symbol,Any}(:Y => [0.1 0.2; 0.3 0.4; 0.5 0.6])
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:Y,), mod = @__MODULE__), data)
+        built = build_kernel(fit)
+        without = bind_data(fit, Dict{Symbol,Any}())
+        u = [0.1i for i in 1:built.layout.total]
+        @test _ao_eval(prepare_query(built, without, (:sb,)), u) ≈
+            sum(constrain(built.layout, u).be) rtol = 1e-12
+        @test _ao_refused(() -> prepare_query(built, without, :prior), :Y)
+    end
+    # Two values that share one length: either gives it, and without both it is
+    # not known, wherever the model observes them.
+    y1, y2 = :(y1[i] ~ Normal(0, 1)), :(y2[i] ~ Normal(0, 1))
+    loop(range, statements...) = :(@plate for i in $range
+        $(statements...)
+    end)
+    names = (:y1, :y2)
+    for shared in ((loop(:(eachindex(y1)), y1, y2),), (loop(:(eachindex(y1)), y2, y1),),
+            (loop(:(1:length(y1)), y1, y2),),
+            (cells(:y2, :(eachindex(y1))), :(y1 .~ Normal.(y2, 1)))) # a latent, itself observed
+        src = quote
+            $(shared...)
+            $(after(:(eachindex(y2)))...)
+        end
+        data = Dict{Symbol,Any}(:y1 => Y, :y2 => X, :t => T)
+        fit = bind_data(lower_rkppl(src, data; conditioned = (names..., :t),
+            mod = @__MODULE__), data)
+        built = build_kernel(fit)
+        u = [0.1, 0.2, 0.3, 0.4]
+        for name in names
+            one = bind_data(fit, delete!(copy(data), name))
+            @test _ao_eval(prepare_query(built, one, :prior), u) ≈
+                sum(logpdf.(Normal(0, 1), u)) rtol = 1e-12
+        end
+        neither = bind_data(fit, Dict{Symbol,Any}(:t => T))
+        refused = any(name -> _ao_refused(() -> prepare_query(built, neither, :prior), name), names)
+        @test refused
+    end
+    # `x` gives `y1` its rows, and `y1` gives them to `y2`, in either order.
+    for statements in ((:(y1[i] ~ Normal(x[i], 1)), y2), (y2, :(y1[i] ~ Normal(x[i], 1))))
+        src = quote
+            $(loop(:(eachindex(y1)), statements...))
+            $(after(:(eachindex(y2)))...)
+        end
+        data = Dict{Symbol,Any}(:y1 => Y, :y2 => X, :x => X, :t => T)
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y1, :y2, :t),
+            mod = @__MODULE__), data)
+        without = bind_data(fit, Dict{Symbol,Any}(:x => X[1:3], :t => T))
+        @test _ao_eval(prepare_query(build_kernel(fit), without, :prior), [0.1, 0.2, 0.3]) ≈
+            sum(logpdf.(Normal(0, 1), [0.1, 0.2, 0.3])) rtol = 1e-12
+    end
     # An observation of one array per index, whose count nothing else gives,
     # and one that reads as many arrays `x[i]`.
     for loc in (:(z[i]), :(z[i] .+ x[i]))

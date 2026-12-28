@@ -756,25 +756,32 @@ end
 # The length of `eachindex(v)` / `axes(v, d)` as a read of the data that shape
 # `v`, or `nothing` when they do not. The layout, the JAX module and the C++
 # data entry all read a plate's size over a value this way.
-function _value_extent_read(plan::StructuralPlan, iterator::Expr,
-        seen::Set{Symbol} = Set{Symbol}())
-    shape = _value_axes(plan, iterator.args[2], seen; symbolic_data = true)
+function _value_extent_read(plan::StructuralPlan, iterator::Expr)
+    shape = _value_axes(plan, iterator.args[2]; symbolic_data = true)
     shape === nothing && return nothing
     sizes = map(_array_axis_read, shape)
     length(iterator.args) == 2 && return foldl(_read_mul, sizes; init = 1)
     return iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
 end
 
-# A latent plate's cell count as a declared dimension that reads the data, or
-# `nothing` when no authored range gives it.
-function _symbolic_plate_dim(plan::StructuralPlan, p::PlateParameter, seen::Set{Symbol})
+# A latent plate's axis in the form a declaration gives the same axis, or
+# `nothing` when no authored range gives it: a plate over `eachindex(x)` has
+# `x`'s own axis and one over `1:N` that of `z[1:N]`, so a broadcast of the two
+# keeps it.
+function _symbolic_plate_dim(plan::StructuralPlan, p::PlateParameter, seen::Set{Symbol},
+        walked)
     r = p.range
     r isa UnitRange && return length(r)
-    _plate_count_range(r) && return _read_length(_property_read(r))
+    _plate_count_range(r) &&
+        return r.args[2] === 1 ? r.args[3] : _read_length(_property_read(r))
     iterator = r isa Symbol ? Expr(:call, :eachindex, r) : r
     Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes)) ||
         return nothing
-    return _value_extent_read(plan, iterator, seen)
+    dims = _declared_dims(_value_metadata(plan, iterator.args[2], seen;
+        data_axes = false, symbolic_data = true, walked))
+    dims === nothing && return nothing
+    length(iterator.args) == 3 && return get(dims, iterator.args[3], 1)
+    return length(dims) == 1 ? only(dims) : foldl(_read_mul, map(_array_axis_read, dims); init = 1)
 end
 
 # The facts of the bound data that `_value_metadata` reads: a column's type
@@ -1159,7 +1166,7 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
             i = findfirst(p -> p.name === ex, plan.plate_parameters)
             if i !== nothing
                 p = plan.plate_parameters[i]
-                dim = _symbolic_plate_dim(plan, p, push!(copy(seen), ex))
+                dim = _symbolic_plate_dim(plan, p, push!(copy(seen), ex), walked)
                 return dim === nothing ? _OS.ValueInfo() : _parameter_metadata(p, Any[dim])
             end
             i = findfirst(s -> ex in s.states, plan.scans)

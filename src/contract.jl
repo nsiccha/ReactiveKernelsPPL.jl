@@ -2747,7 +2747,11 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
     end
     plates = Set(keys(plate_axes))
     operands = union(perobs, plates)
-    for r in plan.responses
+    # A loop over another absent observation has its rows, so that one is sized
+    # first, wherever the model observes it.
+    after(r) = r.range isa Expr && _reads_through_definitions(
+        n -> n in absent && n !== r.response, plan, r.range.args[2])
+    for r in sort(plan.responses; by = after)
         names = filter(in(absent), [r.response, r.count_columns..., r.extra_responses...])
         isempty(names) && continue
         shape = ()
@@ -2785,8 +2789,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         rows = isempty(shape) ? :one : :known
         # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
         # authored range (`1:N`, `2:4`) selects its cells from the response:
-        # the stand-in covers them. The range's bounds are source literals or
-        # bound data, so they are known without the response.
+        # the stand-in covers them. They are known unless they need the rows of
+        # an absent observation that has none.
         if r.range isa Expr && (_authored_response_range(r) ||
                 _response_range_source(r) !== r.response &&
                 get(columns, _response_range_source(r), nothing) isa AbstractArray)
@@ -2795,7 +2799,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             # operand sets an outer extent. The singleton is only a fallback.
             dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(indices; init = 0)),
                 Base.tail(dims)...)
-            rows = :known
+            rows = isempty(shape) && _unsized_observation(plan, columns,
+                _iterator_size_read(r.range.args[2])) !== nothing ? :one : :known
         end
         shapes = _absent_cell_shapes(plan, columns, r.response)
         cells = _ranked_absent_cells(plan, r.response, shapes, first(dims),
@@ -11373,24 +11378,52 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
     return inputs
 end
 
-# The absent observation that gives latent plate `p` its size, where nothing
-# this binding holds gives that observation's rows; else `nothing`.
-function _absent_plate_source(plan::StructuralPlan, p::PlateParameter)
-    _plate_observation_extent(plan, p) || return nothing
-    source = Ref{Union{Nothing,Symbol}}(nothing)
-    function unsized(name)
-        v = get(plan.columns, name, nothing)
-        v isa Union{_AbsentArray,_AbsentCells} && v.rows === :one || return false
-        source[] = _absent_source(v)
-        return true
+# The absent observation whose number of rows latent plate `p`'s size needs and
+# nothing this binding holds gives; else `nothing`.
+_absent_plate_source(plan::StructuralPlan, p::PlateParameter) =
+    _plate_observation_extent(plan, p) ?
+        _unsized_observation(plan, plan.columns, _iterator_size_read(p.range)) : nothing
+
+# The number of indices of `1:N`, `eachindex(v)` (also written `v`) or
+# `axes(v, d)`, as a read.
+_iterator_size_read(v::Symbol) = _read_length(v)
+_iterator_size_read(iterator::Expr) =
+    iterator.args[1] === :(:) ? _read_length(_property_read(iterator)) :
+    length(iterator.args) == 2 ? _read_length(iterator.args[2]) :
+        _read_size(iterator.args[2], iterator.args[3])
+
+# The absent observation whose unknown number of rows the size `ex` needs, or
+# `nothing`. `size(M, 2)` of `M = [y y .^ 2]` needs none (`_known_size_read`),
+# nor does a definition a caller froze.
+function _unsized_observation(plan::StructuralPlan, columns::AbstractDict, ex)
+    reads = _absent_reads(plan, columns)
+    reads === nothing && return nothing
+    exprs = first(_definition_exprs(plan))
+    seen = Set{Symbol}()
+    function source(ex)
+        ex = _observed_widths(reads, ex)
+        _known_size_read(reads, ex) === nothing || return nothing
+        for name in _expr_value_symbols(ex)
+            name in seen && continue
+            push!(seen, name)
+            v = get(columns, name, nothing)
+            v isa Union{_AbsentArray,_AbsentCells} && v.rows === :one && return _absent_source(v)
+            found = haskey(exprs, name) ? source(exprs[name]) : nothing
+            found === nothing || return found
+        end
+        return nothing
     end
-    r = p.range
-    if _plate_count_range(r)
-        _reads_through_definitions(unsized, plan, r)
-    elseif !(Meta.isexpr(r, :call, 3) && r.args[3] !== 1) # `axes(y, 2)` is known
-        unsized(r isa Symbol ? r : r.args[2])
-    end
-    return source[]
+    return source(ex)
+end
+
+# `ex` with the later axes of the absent observations it measures: those of
+# their stand-ins, whose rows alone may be unknown.
+function _observed_widths(reads, ex)
+    ex isa Expr || return ex
+    of = _absent_size_of(ex, reads.absent)
+    of !== nothing && something(of[2], 1) > 1 && _has_column(reads.shapes, of[1]) &&
+        return size(reads.held[of[1]], of[2])
+    return Expr(ex.head, Any[_observed_widths(reads, a) for a in ex.args]...)
 end
 
 # The names every definition reads, once per structure (shared).

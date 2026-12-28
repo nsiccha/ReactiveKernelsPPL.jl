@@ -2169,6 +2169,8 @@ function _array_axis_read(d)
         return _read_length(_axis_labels_expr(d))
     elseif (cnt = _levels_count(d)) !== nothing
         return _read_add(_read_length(_axis_labels_expr(:levels, cnt[1], Colon())), -cnt[2])
+    elseif Meta.isexpr(d, :call, 3) && d.args[1] === :axes
+        return _read_size(d.args[2], d.args[3]) # also a bound array's third axis
     elseif _is_bound_extent_dim(d)
         return _property_read(d)
     else
