@@ -22,9 +22,10 @@ are recorded in the git history only.
   (`prepare_query(built, plan, want; inputs = (:x,))`) compiles the data-only
   `@plate` columns it computes from them. It evaluated their expressions row by
   row on every call: at 2,000 rows a column took about 20 ms, and now takes
-  0.02 to 0.5 ms. Preparing the query takes some hundredths of a second longer
-  for each such column. Values, element types and errors are the same. A cell
-  with an anonymous function (`sum(v -> v * x[i], w)`) is evaluated as before.
+  0.02 to 0.5 ms. Preparing the query takes longer: about 3 s for the first one
+  with such a column in a Julia process, and up to 0.1 s for each column after
+  that. Values, element types and errors are the same. A cell with an anonymous
+  function (`sum(v -> v * x[i], w)`) is evaluated as before.
 
 ## 0.2.169
 
