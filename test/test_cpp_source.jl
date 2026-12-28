@@ -2218,3 +2218,100 @@ end
         end
     end
 end
+
+# A probability is also a value of its own: here a Normal reads `p` while the
+# Bernoulli reads the predictor behind it.
+const CPP_PROBABILITY_READS = (
+    probit = (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        p = normcdf.(a .+ b .* x)
+        q = p[rows]
+        y .~ Bernoulli.(q)
+        z .~ Normal.(p, 1.0)
+    end),
+    logit = (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        p = logistic.(a .+ b .* x)
+        q = p[rows]
+        y .~ Bernoulli.(q)
+        z .~ Normal.(p, 1.0)
+    end))
+
+@testset "cpp_source of a probability read as a value ($link)" for (link, model) in pairs(CPP_PROBABILITY_READS)
+    x, rows, y, z = [-1.0, 1.0], [2, 1, 2], [false, true, false], [0.6, 0.3]
+    plan = model(; x, rows) | (; y, z)
+    built = build_kernel(plan)
+    sampler, probability = prepare_query(built, plan, :sampler), prepare_query(built, plan, (:p,))
+    lp_source = cpp_source(built, plan; name = :reads_lp, gradient = :unconstrained)
+    p_source = cpp_source(built, plan; want = :p, name = :reads_p)
+    # One probability rounds to one at the first two points, and the zeros it
+    # speaks against then had the log density `-Inf`. The last keeps both tails.
+    points = ([4.0, 5.0], [0.0, 40.0], [0.2, 0.5], [0.0, -9.0])
+    data = "const double* rk_unconstrained_data, int64_t rk_unconstrained_size, const int64_t* rk_rows_data, " *
+        "int64_t rk_rows_size, const double* rk_x_data, int64_t rk_x_size, const bool* rk_y_data, " *
+        "int64_t rk_y_size, const double* rk_z_data, int64_t rk_z_size, double* rk_result_data"
+    # The entries are called through pointers below.
+    @test occursin("int reads_lp($data);", cpp_header(lp_source))
+    @test occursin("int reads_lp_gradient($data, double* rk_unconstrained_gradient);", cpp_header(lp_source))
+    @test occursin("int reads_p($data, int64_t rk_result_capacity, int64_t* rk_result_length);", cpp_header(p_source))
+    compiler, tools = Sys.which("c++"), !any(isnothing, cpp_library_tools())
+    tools || @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entry"
+    else
+        mktempdir() do dir
+            function opened(call, name, source)
+                file, library = joinpath(dir, "$name.cpp"), joinpath(dir, "$name." * Libdl.dlext)
+                write(file, source)
+                run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    call(Libdl.dlsym(handle, name))
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+            opened(:reads_lp, cpp_source(built, plan; name = :reads_lp)) do entry
+                for u in points
+                    value = Ref(NaN)
+                    @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Cdouble}, Int64,
+                        Ptr{Bool}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}), u, 2, rows, 3, x, 2,
+                        y, 3, z, 2, value) == 0
+                    @test isfinite(value[])
+                    @test value[] ≈ sampler(u) rtol = 1e-13
+                end
+            end
+            opened(:reads_p, p_source) do entry
+                for u in points
+                    p, n = fill(NaN, 2), Ref(Int64(0))
+                    @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Cdouble}, Int64,
+                        Ptr{Bool}, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Int64}), u, 2,
+                        rows, 3, x, 2, y, 3, z, 2, p, 2, n) == 0
+                    @test n[] == 2
+                    # Entry by entry: a probability of 1e-19 keeps its digits.
+                    @test all(isapprox.(p, probability(u); rtol = 1e-12))
+                end
+            end
+            if tools
+                handle = Libdl.dlopen(cpp_library(lp_source; dir))
+                try
+                    entry = Libdl.dlsym(handle, :reads_lp_gradient)
+                    for u in points
+                        value, du = Ref(NaN), fill(NaN, 2)
+                        @test ccall(entry, Cint, (Ptr{Cdouble}, Int64, Ptr{Int64}, Int64, Ptr{Cdouble}, Int64,
+                            Ptr{Bool}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}, Ptr{Cdouble}), u, 2,
+                            rows, 3, x, 2, y, 3, z, 2, value, du) == 0
+                        native_value, native_du = cpp_native_gradient(built, plan, u)
+                        @test value[] ≈ native_value rtol = 1e-13
+                        @test all(isfinite, du)
+                        @test du ≈ native_du rtol = 1e-12
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
