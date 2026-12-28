@@ -579,7 +579,8 @@ function _latent_cell_scans(ast::Expr, given)
         push!(out, changed ? Expr(:macrocall, st.args[1:end-1]...,
             Expr(:for, loop.args[1], Expr(:block, cells...))) : st)
     end
-    return Expr(ast.head, out...)
+    # A program without one stays itself.
+    return all(splat(===), zip(out, ast.args)) ? ast : Expr(ast.head, out...)
 end
 
 # A `@scan` block in a `@plate for ivar in …` cell whose carried arrays are
