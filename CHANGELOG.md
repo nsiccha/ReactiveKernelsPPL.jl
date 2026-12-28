@@ -32,11 +32,6 @@ are recorded in the git history only.
   compiled without optimization. A new Julia process reaches the first gradient
   of a small hidden Markov model with 10% fewer instructions. Finished programs
   are compiled as before.
-- **Changed:** A query with runtime `inputs` runs a compiled program of each
-  `@plate` column it computes from them. It evaluated the cell's expression row
-  by row on every call: 40 ms for 2,000 rows of a simple formula, now 0.02 ms.
-  Binding compiles such a column over data from 20,000 rows on. Values, element
-  types and errors are the same.
 
 ## 0.2.166
 

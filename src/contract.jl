@@ -9246,36 +9246,19 @@ end
 # evaluation runs the column's kernel.
 _is_kernel_cell(ex) = _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
 
-# A plate column as a prepared program, and the captured functions that end its
-# arguments. It gives the value `_eval_plate_column` gives, to the last digit:
-# where that interprets the cell, the program runs the cell's own operations,
-# without the accuracy rewrites of a preparation (`exp(x) - 1` as `expm1(x)`).
-function _plate_column_program(ex, names)
-    spec, captured = _plate_column_kernel(ex, names)
-    simplify = _is_kernel_cell(ex) ? nothing : false
-    return ReactiveKernels.prepare(spec; simplify), captured
+# The inputs of a plate column, and its number of rows.
+function _plate_lanes(ex, lookup, label; applied = nothing)
+    lanes = Any[_eval_value_expr(a, lookup, label; applied) for a in ex.args[1].args[2:end]]
+    zipped = filter(l -> !(l isa Base.RefValue), lanes)
+    isempty(zipped) && throw(ContractValidationError(
+        "[bind] $label: a plate column needs a per-index input"))
+    n = length(first(zipped))
+    all(l -> length(l) == n, zipped) || throw(ContractValidationError(
+        "[bind] $label: plate inputs differ in length"))
+    return lanes, n
 end
 
-# The rows from which compiling a plate column takes less time than
-# interpreting its cell once per row.
-const _COMPILED_PLATE_ROWS = 20_000
-
-# A plate column evaluated by its compiled kernel, or `nothing` where the
-# interpreter has to: a cell whose values Julia infers no single type for
-# (the interpreter's column has the type its values turn out to have), and a
-# cell that fails (the interpreter's error names the row's own cause).
-function _compiled_plate_column(ex, lookup)
-    names = sort!(collect(Symbol, _plate_column_reads(ex)))
-    args = Any[lookup(name) for name in names]
-    column = try
-        program, captured = _plate_column_program(ex, names)
-        program(args..., captured...)
-    catch e
-        e isa InterruptException && rethrow()
-        return nothing
-    end
-    return column isa Array && isconcretetype(eltype(column)) ? column : nothing
-end
+_plate_formals(lam) = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
 
 # A data-only plate column at binding: the cell, once per index, over the
 # zipped inputs (`plate(lanes...) do args...; cell; end`).
@@ -9292,14 +9275,8 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
         spec, captured = _plate_column_kernel(ex, names)
         return _call_value(applied, spec, append!(Any[lookup(name) for name in names], captured))
     end
-    call, lam = ex.args
-    lanes = Any[_eval_value_expr(a, lookup, label; applied) for a in call.args[2:end]]
-    zipped = filter(l -> !(l isa Base.RefValue), lanes)
-    isempty(zipped) && throw(ContractValidationError(
-        "[bind] $label: a plate column needs a per-index input"))
-    n = length(first(zipped))
-    all(l -> length(l) == n, zipped) || throw(ContractValidationError(
-        "[bind] $label: plate inputs differ in length"))
+    lam = ex.args[2]
+    lanes, n = _plate_lanes(ex, lookup, label; applied)
     if n == 0
         # No iteration can reveal the result type to the interpreter. Use
         # the same typed empty-domain evaluation as a nested plate, without
@@ -9308,11 +9285,7 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
         spec, captured = _plate_column_kernel(ex, names)
         return spec((lookup(name) for name in names)..., captured...)
     end
-    if applied === nothing && n >= _COMPILED_PLATE_ROWS
-        column = _compiled_plate_column(ex, lookup)
-        column === nothing || return column
-    end
-    formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
+    formals = _plate_formals(lam)
     return [begin
         # A loop, not `Dict(… for (f, lane) in zip(formals, lanes))`: the
         # comprehension's closure holds `formals` and `lanes` untyped, and
@@ -10608,9 +10581,9 @@ function _definition_lookup(plan::StructuralPlan, columns::AbstractDict, exprs,
         # definition before it was materialized.
         ex = nm in vector_defs ?
             _guard_missing_observation_argument(nm, exprs[nm], plan, columns) : exprs[nm]
-        # `plates`: the plate columns the caller holds a prepared program of.
+        # `plates`: the plate columns the caller holds a program of.
         value = plates !== nothing && ex === exprs[nm] && haskey(plates, nm) ?
-            plates[nm](lookup) : _eval_value_expr(ex, lookup, nm; calls,
+            _run_plate(plates[nm], ex, lookup, nm) : _eval_value_expr(ex, lookup, nm; calls,
                 kernels = spec -> _prepared_kernel(plan, spec))
         # Only a rewritten private observation argument owns this guarded
         # result. Promote its numeric storage after lazy cell evaluation;

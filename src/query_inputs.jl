@@ -9,18 +9,127 @@
 # holds stays the binding's: the call checks that what it changes keeps the
 # type and size the binding gave the program.
 
-# A data-only plate column as a prepared program. Binding interprets such a
-# column's cell once per row, which takes no compilation. A query evaluates it
-# on every call, where a compiled loop over the rows is worth its compilation.
-struct _PlateProgram
+# The program of a data-only plate column. Binding evaluates such a column's
+# cell from its expression, once per row, which takes no compilation. A query
+# evaluates the column on every call, which is worth compiling: the cell as the
+# Julia function it is written as (`_PlateCell`) or, where binding runs the
+# column's kernel, that kernel, prepared once (`_PlateKernel`). The kernel is no
+# substitute for the function: it evaluates what a branch skips, and writes
+# `exp(x) - 1` as `expm1(x)`.
+struct _PlateCell
+    cell::Any
+    # The names the cell reads, then the callables it captured: the function's
+    # arguments after its row's inputs.
+    reads::Vector{Symbol}
+    captured::Vector{Any}
+end
+struct _PlateKernel
     kernel::Any
-    # The names the column reads, then the functions its cell captured: the
+    # The names the column reads, then the callables its cell captured: the
     # kernel's arguments.
     reads::Vector{Symbol}
     captured::Vector{Any}
 end
-(p::_PlateProgram)(lookup) =
-    p.kernel((lookup(nm) for nm in p.reads)..., p.captured...)
+
+# Whether the cell `ex` as a Julia function gives what binding's evaluation of
+# it gives. `assigned` collects the names assigned so far. Not so for:
+# - an anonymous function: `sum(v -> v * x[i], w)` adds up in another order once
+#   Julia compiles that function into the loop, which changes last digits;
+# - a name assigned twice: to binding's evaluation, an assignment in a nested
+#   block of a value stays in that block;
+# - a form binding's evaluation refuses, such as a splat, a loop or a keyword of
+#   a broadcast. A branch not taken at binding can hold one.
+# Both run a comprehension as Julia code.
+const _PLATE_CELL_HEADS = (:block, :if, :elseif, :&&, :||, :call, :parameters, :ref,
+    :tuple, :vect, :., :curly, Symbol("'"))
+_runs_as_julia(ex) = ex.head in (:generator, :flatten) || _is_comprehension(ex)
+function _evaluates_as_julia(ex, assigned = Set{Symbol}())
+    ex isa Expr || return true
+    _runs_as_julia(ex) && return true
+    args = ex.args
+    if ex.head === :(=)
+        name = args[1]
+        name isa Symbol && !(name in assigned) || return false
+        push!(assigned, name)
+        return _evaluates_as_julia(args[2], assigned)
+    end
+    ex.head in _PLATE_CELL_HEADS || return false
+    if ex.head === :call || _is_dotted_call(ex)
+        args[1] isa Expr && return false
+        ex.head === :. && any(a -> Meta.isexpr(a, :parameters), args[2].args) && return false
+    end
+    if ex.head in (:call, :parameters)
+        args = Any[Meta.isexpr(a, :kw, 2) ? a.args[2] : a for a in args]
+    end
+    return all(a -> _evaluates_as_julia(a, assigned), args)
+end
+
+# The cell in the steps binding's evaluation takes. Every broadcast finishes
+# before the next one reads it: Julia fuses nested dots, which gives another value
+# where the inner result is a range or, over numbers alone, a tuple. A function of
+# the model's module is compiled on its own: `@fastmath` or `@simd` in it may
+# round otherwise once Julia compiles it into the cell.
+_stepwise(ex) = ex
+function _stepwise(ex::Expr)
+    _runs_as_julia(ex) && return ex
+    finished(a) = _is_dotted_call(a) || _is_dotted_operator_call(a) ?
+        Expr(:call, GlobalRef(Base, :identity), _stepwise(a)) : _stepwise(a)
+    _is_dotted_operator_call(ex) &&
+        return Expr(:call, ex.args[1], map(finished, ex.args[2:end])...)
+    _is_dotted_call(ex) &&
+        return Expr(:., ex.args[1], Expr(:tuple, map(finished, ex.args[2].args)...))
+    args = map(_stepwise, ex.args)
+    ex.head === :call && args[1] isa _SourceRef || return Expr(ex.head, args...)
+    iskw(a) = Meta.isexpr(a, (:kw, :parameters))
+    keywords = Any[k for a in args if iskw(a) for k in (a.head === :kw ? (a,) : a.args)]
+    positional = filter(!iskw, args)
+    # `f(x; k)` is `Core.kwcall((; k), f, x)`. A helper with keywords of its own
+    # would be slow for every call.
+    isempty(keywords) || pushfirst!(positional, GlobalRef(Core, :kwcall),
+        Expr(:tuple, Expr(:parameters, keywords...)))
+    return Expr(:call, GlobalRef(@__MODULE__, :_call_apart), positional...)
+end
+@noinline _call_apart(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+
+# The program of the column `ex`, or `nothing` where binding's evaluation stays.
+function _plate_program(ex)
+    if _is_kernel_cell(ex)
+        reads = sort!(collect(Symbol, _plate_column_reads(ex)))
+        spec, captured = _plate_column_kernel(ex, reads)
+        return _PlateKernel(ReactiveKernels.prepare(spec), reads, captured)
+    end
+    lam = ex.args[2]
+    _evaluates_as_julia(lam.args[2]) || return nothing
+    reads = sort!(collect(Symbol, _plate_column_reads(Expr(:do, Expr(:call, :plate), lam))))
+    inputs = Dict{Symbol,Any}()
+    body = _capture_reads(_value_math_rewrite(_stepwise(lam.args[2])); inputs)
+    ports = _sorted_names(keys(inputs))
+    source = Expr(:->, Expr(:tuple, _plate_formals(lam)..., reads..., ports...), body)
+    scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
+    return _PlateCell(ReactiveKernels._constructor_source(source, scope), reads,
+        Any[inputs[name] for name in ports])
+end
+
+function _plate_value(p::_PlateCell, ex, lookup, label)
+    lanes, n = _plate_lanes(ex, lookup, label)
+    return _plate_rows(p.cell, Tuple(lanes), (map(lookup, p.reads)..., p.captured...), n)
+end
+_plate_value(p::_PlateKernel, ex, lookup, label) =
+    p.kernel(map(lookup, p.reads)..., p.captured...)
+_plate_rows(cell::F, lanes::L, values::V, n::Int) where {F,L<:Tuple,V<:Tuple} =
+    [cell(map(lane -> _plate_lane_value(lane, k), lanes)..., values...) for k in 1:n]
+
+# A column's value by its program. Where that fails, binding's evaluation gives
+# the value or names the cause: a program first evaluates every definition the
+# cell names, also one that only a branch not taken reads.
+function _run_plate(program, ex, lookup, label)
+    try
+        return _plate_value(program, ex, lookup, label)
+    catch e
+        e isa InterruptException && rethrow()
+    end
+    return _eval_plate_column(ex, lookup, label)
+end
 
 # The per-call evaluation of what a binding computes from runtime inputs.
 struct _DerivedInputs
@@ -42,7 +151,7 @@ struct _DerivedInputs
     exprs::Dict{Symbol,Any}
     vector_defs::Set{Symbol}
     # The plate columns among the definitions a call evaluates.
-    plates::Dict{Symbol,_PlateProgram}
+    plates::Dict{Symbol,Union{_PlateCell,_PlateKernel}}
 end
 
 # `S` counts the call's arguments before the runtime inputs: the integer
@@ -339,7 +448,8 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     passed = Symbol[m.name for m in matrices]
     append!(passed, (nm for nm in names if nm in columns))
     derived = _DerivedInputs(plan, ports, matrices, names, columns, passed,
-        Dict{Symbol,Any}(), base, exprs, vector_defs, Dict{Symbol,_PlateProgram}())
+        Dict{Symbol,Any}(), base, exprs, vector_defs,
+        Dict{Symbol,Union{_PlateCell,_PlateKernel}}())
     # The binding's own values, evaluated again: the per-call evaluation must
     # reproduce what binding bound before it may replace it.
     memo = try
@@ -362,18 +472,25 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     return derived
 end
 
-# Prepare a program for each plate column that evaluating `d` interpreted.
-# `memo` holds the values it gave: a program replaces the interpreter only
-# where it gives the same value.
+# Make a program of each plate column with rows that evaluating `d` read. `memo`
+# holds the values binding's evaluation gave. That evaluation stays where a
+# column has no program or one that fails or gives another value, and where it
+# skipped a definition the cell names, which a program would evaluate per call.
 function _prepare_plates!(d::_DerivedInputs, memo::Dict{Symbol,Any})
+    evaluated = sort!(collect(keys(memo)))
     lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo)
-    for nm in sort!(collect(keys(memo)))
+    known = Set{Symbol}(Iterators.flatten((evaluated, keys(d.base))))
+    for nm in evaluated
         ex = get(d.exprs, nm, nothing)
-        _is_plate_column_expr(ex) || continue
-        reads = sort!(collect(Symbol, _plate_column_reads(ex)))
-        kernel, captured = _plate_column_program(ex, reads)
-        program = _PlateProgram(kernel, reads, captured)
-        _same_derived_value(program(lookup), memo[nm]) && (d.plates[nm] = program)
+        _is_plate_column_expr(ex) && !isempty(memo[nm]) || continue
+        try
+            program = _plate_program(ex)
+            program !== nothing && issubset(program.reads, known) &&
+                _same_derived_value(_plate_value(program, ex, lookup, nm), memo[nm]) &&
+                (d.plates[nm] = program)
+        catch e
+            e isa InterruptException && rethrow()
+        end
     end
     return d
 end
