@@ -113,7 +113,8 @@ const _WORLD_ANSWERS_LOCK = ReentrantLock()
 const _FALLIBLE_ENTRIES = Ref{Any}(nothing)
 
 function _fallible_entries()
-    modules = (@__MODULE__, _loaded_extensions((@__MODULE__,))...)
+    # A closure of setup code belongs to `Setup` (`setup_code.jl`).
+    modules = (@__MODULE__, Setup, _loaded_extensions((@__MODULE__,))...)
     lock(_WORLD_ANSWERS_LOCK) do
         cached = _FALLIBLE_ENTRIES[]
         cached !== nothing && first(cached) == modules && return last(cached)

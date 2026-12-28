@@ -3249,7 +3249,7 @@ function _observations_statement(points::Vector{Pair{Symbol,Any}},
     return Expr(:(=), :_ppl_observations, values)
 end
 
-_ppl_observations_unsupported(names::Tuple) = throw(ContractValidationError(
+@optimized _ppl_observations_unsupported(names::Tuple) = throw(ContractValidationError(
     "[query] :observations has no named distribution parameters for " *
     join(names, ", ")))
 
@@ -3794,7 +3794,7 @@ end
 
 # Packed observations keep their own axis. Every other observation input
 # uses the same retained gather plate, including bounds, weights and trials.
-_mi_row_value(x::Number, i) = x
+@optimized _mi_row_value(x::Number, i) = x
 @traceable _mi_row_value(x::AbstractVector, i) = x[i]
 
 # `cpp_source` translates both methods from their recorded sources, and the
@@ -5945,7 +5945,7 @@ end
 # zero-information likelihood).
 # A guarded data-only plate may leave a scalar placeholder at a missing
 # observation; validate its shape before attempting any vector reads.
-_ordinal_cutpoints_valid(c) = c isa AbstractVector && all(c[2:end] .> c[1:end-1])
+@optimized _ordinal_cutpoints_valid(c) = c isa AbstractVector && all(c[2:end] .> c[1:end-1])
 _threshold_input(name::Symbol) = :(Ref($name))
 _threshold_input(rows::ThresholdRows) = rows.name
 _threshold_validity(name::Symbol) =

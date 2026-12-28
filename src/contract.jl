@@ -63,8 +63,8 @@ end
 # `lower_rkppl`), a data-only call that `bind_data` evaluates once, so the
 # kernel takes the number as a typed scalar argument — exactly as a
 # definition `s = 2.0` would read, except the value binds at the call.
-_bound_value(x) = x
-_bound_array_value(x::AbstractArray) = x
+@optimized _bound_value(x) = x
+@optimized _bound_array_value(x::AbstractArray) = x
 _bound_value_input(name::Symbol) = Symbol("_rkppl_value_", name)
 # The caller's name of that input.
 _bound_value_name(input::Symbol) = Symbol(chopprefix(String(input), "_rkppl_value_"))
@@ -95,15 +95,15 @@ _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
 # through this call instead, where the graph computes it: a number passes
 # unchanged and anything else raises `refusal`, the message lowering wrote
 # for the statement, which names the dotted constructor.
-_one_distribution_argument(x::Number, refusal::Symbol) = x
-@noinline _one_distribution_argument(x, refusal::Symbol) = throw(
+@optimized _one_distribution_argument(x::Number, refusal::Symbol) = x
+@optimized @noinline _one_distribution_argument(x, refusal::Symbol) = throw(
     ContractValidationError(string(refusal, " (it is ", _summary(x), ")")))
 # Julia's truncation/censoring endpoints may be `nothing`. Keep that value
 # when evaluating the authored constructor; internal support metadata uses
 # the corresponding open endpoint instead.
-_one_distribution_keyword_bound(x, refusal::Symbol) =
+@optimized _one_distribution_keyword_bound(x, refusal::Symbol) =
     x === nothing ? nothing : _one_distribution_argument(x, refusal)
-_open_distribution_bound(x, side::Symbol) =
+@optimized _open_distribution_bound(x, side::Symbol) =
     x === nothing ? (side === :lower ? -Inf : Inf) : x
 _is_bound_array_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] == GlobalRef(@__MODULE__, :_bound_array_value)
@@ -1192,7 +1192,7 @@ _BindingData(ranks = Dict{Symbol,Int}(), values = Dict{Symbol,Any}()) =
 # Only named values and response shapes belong to the copy. Query preparation
 # registers its graphs with a fresh owner. Copying either weak table directly
 # can leave untracked WeakRefs behind after their targets are collected.
-function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
+@optimized function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
     haskey(stackdict, data) && return stackdict[data]
     values = lock(data.lock) do
         Base.deepcopy_internal(data.values, stackdict)
@@ -3285,7 +3285,7 @@ end
 # does not. With no present position, every position is its own: no
 # observation reads the column then. Straight-line, so `jax_source`
 # translates it as it is.
-function _present_positions(present)
+@optimized function _present_positions(present)
     own = Base.broadcast(|, present, !any(present))
     return Base.broadcast(ifelse, own, eachindex(present), argmax(present))
 end
@@ -3325,7 +3325,7 @@ end
 # another type (a vector per row) hold a present row's value at the skipped
 # rows instead: no reader reads them, since each is guarded by a presence the
 # cell's own includes.
-function _concrete_guarded_numeric_storage(value)
+@optimized function _concrete_guarded_numeric_storage(value)
     value isa AbstractArray && !isconcretetype(eltype(value)) && !isempty(value) ||
         return value
     if all(v -> v isa Real, value)

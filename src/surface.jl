@@ -8282,11 +8282,11 @@ function _shifted_index(e, by, cell)
 end
 
 """Position of index `e` in the stepped range `r`, whose entries a `@plate` defines."""
-function _ppl_range_position(r::AbstractRange{<:Integer}, e::Integer)
+@optimized function _ppl_range_position(r::AbstractRange{<:Integer}, e::Integer)
     e in r || throw(BoundsError(r, e))
     return div(e - first(r), step(r)) + 1
 end
-_ppl_range_position(r::AbstractRange{<:Integer}, e::AbstractArray) =
+@optimized _ppl_range_position(r::AbstractRange{<:Integer}, e::AbstractArray) =
     map(i -> _ppl_range_position(r, i), e)
 
 # The last index of a range: `5` for `1:2:6`.
@@ -13188,7 +13188,7 @@ function _cell_pin_definitions(ctx::_ScopeExpansion, start::Int, cells)
 end
 
 # A per-cell pin's column at binding: one entry per cell of its plate.
-function _cell_pin_column(column::AbstractVector, cells, key::Symbol)
+@optimized function _cell_pin_column(column::AbstractVector, cells, key::Symbol)
     n, k = length(column), length(cells)
     n == k || throw(ArgumentError("merge pin `$key` has $n $(n == 1 ? "entry" : "entries") " *
         "for the $k $(k == 1 ? "cell" : "cells") of its plate: a pin of a local of a " *
