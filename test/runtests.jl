@@ -542,7 +542,9 @@ const _PPL_TEST_FAILURES = _run_ppl_test_files(_PPL_TEST_FILES, ENV)
 if isempty(get(ENV, "RKPPL_TEST_FILES", ""))
     try
         @testset "finished programs call no setup code" begin
-            @test isempty(SetupCodeCalls.missing_marks())
+            marks = SetupCodeCalls.missing_marks()
+            foreach(mark -> println("missing_marks: ", mark), marks)
+            @test isempty(marks)
         end
     catch err
         push!(_PPL_TEST_FAILURES, "setup_code_calls.jl" => err)

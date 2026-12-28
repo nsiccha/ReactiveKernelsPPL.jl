@@ -4,7 +4,7 @@ module SetupCode
 using ReactiveKernelsPPL, DifferentiationInterface, Distributions
 using LinearAlgebra, Random, Test
 import Enzyme
-using ..SetupCodeCalls: compiled!, level, missing_marks, unoptimized
+using ..SetupCodeCalls: compiled!, level, matching, missing_marks, unoptimized
 const PPL = ReactiveKernelsPPL
 
 function globals!(found, @nospecialize(x))
@@ -74,14 +74,48 @@ end
         methods(PPL._ppl_categorical_logit_ref_tail)...])
 end
 
-# The search above finds a setup method also behind an optimized one.
+# The search above finds a setup method behind an optimized one, whether Julia
+# resolved the call, left it to run time, or passes keywords. It does not look
+# into a preparation, which runs once also where a call prepares for itself.
 Core.eval(PPL.Setup, :(@noinline _test_unmarked(x) = x + 1))
 Core.eval(PPL, :(@noinline _test_caller(x) = 2 * Setup._test_unmarked(x)))
+Core.eval(PPL, :(@noinline _test_late_caller(x) = Setup._test_unmarked(x[1])))
+Core.eval(PPL, :(@noinline _test_keyword_caller(x; by) = by * Setup._test_unmarked(x)))
+Core.eval(PPL, :(@noinline prepare_test_query(x; by) = by * Setup._test_unmarked(x)))
+Core.eval(PPL, :(@noinline _test_preparing_caller(x) = prepare_test_query(x; by = 3)))
 @testset "a missing mark is found" begin
-    root = PPL._test_caller
-    root(1.0)
-    roots = Core.MethodInstance[]
-    foreach(m -> compiled!(roots, m), methods(root))
-    @test [m.name for m in keys(unoptimized(roots))] == [:_test_unmarked]
+    function found(sig)
+        roots = Core.MethodInstance[]
+        for m in matching(sig)
+            compiled!(roots, m.method, m.spec_types)
+        end
+        @test !isempty(roots)
+        methods, unread = unoptimized(roots)
+        @test isempty(unread)
+        return [m.name for m in keys(methods)]
+    end
+    @test PPL._test_caller(1.0) == 4
+    @test found(Tuple{typeof(PPL._test_caller),Any}) == [:_test_unmarked]
+    # `x[1]` of a `Vector{Any}` has no known type.
+    @test PPL._test_late_caller(Any[1.0]) == 2
+    @test found(Tuple{typeof(PPL._test_late_caller),Any}) == [:_test_unmarked]
+    @test PPL._test_keyword_caller(1.0; by = 3) == 6
+    @test found(Tuple{typeof(Core.kwcall),Any,typeof(PPL._test_keyword_caller),Any}) == [:_test_unmarked]
+    @test PPL._test_preparing_caller(1.0) == 6
+    @test isempty(found(Tuple{typeof(PPL._test_preparing_caller),Any}))
+end
+
+# The site's API pages list the docstrings of the main module.
+@testset "docstrings of setup code belong to the main module" begin
+    documented = Base.Docs.meta(PPL)
+    for name in (:bind_data, :build_kernel, :lower_rkppl, :kernel_expr, :validate_plan)
+        docs = documented[Base.Docs.Binding(PPL, name)].docs
+        @test !isempty(docs)
+        for doc in values(docs)
+            @test doc.data[:module] === PPL
+            @test basename(doc.data[:path]) in ("contract.jl", "generator.jl", "surface.jl")
+        end
+    end
+    @test isempty(Base.Docs.meta(PPL.Setup))
 end
 end

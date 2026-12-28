@@ -1,16 +1,22 @@
 # Three files read a model, bind it to data and write its program:
-# `contract.jl`, `generator.jl` and `surface.jl`. That code runs once per model,
-# and optimizing it takes longer than it saves. Julia chooses the optimization
-# level by the module a method is defined in, so `include(_setup_code, file)`
-# defines the methods of such a file in the submodule `Setup`, which Julia
-# compiles without optimization. Functions, names, constants and types stay in
-# this module, and so does everything in the other files.
+# `contract.jl`, `generator.jl` and `surface.jl`. Nearly all of that code runs
+# once per model, and optimizing it takes longer than it saves. Julia chooses
+# the optimization level by the module a method is defined in, so
+# `include(_setup_code, file)` defines the methods of such a file in the
+# submodule `Setup`, which Julia compiles without optimization. Functions,
+# names, constants, types and docstrings stay in this module, and so does
+# everything in the other files.
 #
-# What a finished program calls would run there tens of times slower, without
-# an error. `@optimized` before a method of these three files keeps it in this
-# module, and so do `@inline` and `@traceable`, which such methods have anyway.
-# `test_setup_code.jl` follows the calls of finished programs and names each
-# method that lacks the mark.
+# A loop over numbers would run there tens of times slower, without an error.
+# `@optimized` before a method of these three files keeps it in this module, and
+# so do `@inline` and `@traceable`. What a finished program calls has one of
+# them, and so has a loop over all of the data's entries. `test_setup_code.jl`
+# follows the calls of finished programs and queries and names the methods it
+# finds without a mark (`test/setup_code_calls.jl` says which calls it follows).
+#
+# Two functions without a mark also run after the model is built: a bound that
+# reads other values and a data definition over a query's runtime input are
+# evaluated from their expressions (`_value_symbols`, `_eval_value_expr`).
 module Setup
 Base.Experimental.@compiler_options optimize=0
 end
@@ -81,7 +87,24 @@ function _define_setup(definition::Expr)
     expanded = macroexpand(@__MODULE__, definition)
     _import_setup!(_names!(Set{Symbol}(), expanded))
     doc = _take_setup_docstring!()
-    Core.eval(Setup, doc === nothing ? expanded : :(Core.@doc $doc $expanded))
+    doc === nothing && return (Core.eval(Setup, expanded); nothing)
+    # The macro below records its own place; the docstring is from the file's.
+    origin = (; (key => doc.data[key] for key in (:module, :path, :linenumber))...)
+    Core.eval(Setup, :(Core.@doc $doc $expanded))
+    _move_setup_docs!(origin)
+    return nothing
+end
+
+# A docstring goes to the table of the module that evaluates it, `Setup`. The
+# site's API pages and `Docs.meta` read this module's.
+function _move_setup_docs!(origin::NamedTuple)
+    documented = Base.Docs.meta(Setup)
+    for (binding, multidoc) in documented, signature in multidoc.order
+        doc = multidoc.docs[signature]
+        merge!(doc.data, pairs(origin))
+        Base.Docs.doc!(@__MODULE__, binding, doc, signature)
+    end
+    empty!(documented)
     return nothing
 end
 

@@ -28,6 +28,10 @@ are recorded in the git history only.
   `y` its length. It was served for one cell, whatever number the fit had.
   Two observations of one loop, `y1[i]` and `y2[i]` over `eachindex(y1)`, give
   each other this length, in either order; without both it is not known.
+- **Changed:** The code that reads a model, binds it and writes its program is
+  compiled without optimization. A new Julia process reaches the first gradient
+  of a small hidden Markov model with 10% fewer instructions. Finished programs
+  are compiled as before.
 
 ## 0.2.165
 

@@ -41,8 +41,8 @@ const _SuppliedColumn = ColumnData
 # Row count of a bound value read per observation: length for vectors, row
 # count for matrices. Numbers and higher-dimensional arrays carry no
 # observation axis.
-_column_nrows(col::AbstractVector) = length(col)
-_column_nrows(col::AbstractMatrix) = size(col, 1)
+@optimized _column_nrows(col::AbstractVector) = length(col)
+@optimized _column_nrows(col::AbstractMatrix) = size(col, 1)
 
 """Normalize caller-supplied data values to the plan's value table (numbers
 and arrays — anything else fails closed here, not in a converter)."""
@@ -7776,7 +7776,7 @@ _cell_broadcast_operand(plan::StructuralPlan, c::Symbol) =
 _array_entries(col) = isempty(col) || all(isempty, col) ?
     eltype(eltype(col))[] : _untyped(broadcast)(identity, collect(Iterators.flatten(col)))
 # Arrays of one concrete element type: the same entries, filled in one pass.
-function _array_entries(col::Vector{<:AbstractArray{T}}) where {T}
+@optimized function _array_entries(col::Vector{<:AbstractArray{T}}) where {T}
     isconcretetype(T) || return invoke(_array_entries, Tuple{Any}, col)
     out = Vector{T}(undef, sum(length, col; init = 0))
     i = 0
@@ -10519,25 +10519,25 @@ end
 # intact while leaving structured, sparse and custom `AbstractArray` values
 # (`SparseMatrixCSC`, `Diagonal`, lazy linear operators, and wrappers over
 # them such as `A'`) untouched without elementwise densification.
-_is_dense_backing(v::Array) = true
-_is_dense_backing(v::BitArray) = true
-_is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+@optimized _is_dense_backing(v::Array) = true
+@optimized _is_dense_backing(v::BitArray) = true
+@optimized _is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
         Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
     _is_dense_backing(parent(v))
-_is_dense_backing(v) = false
+@optimized _is_dense_backing(v) = false
 
-_is_normalized_dense_array(v::BitArray) = true
-_is_normalized_dense_array(v::AbstractRange) = true
-_is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+@optimized _is_normalized_dense_array(v::BitArray) = true
+@optimized _is_normalized_dense_array(v::AbstractRange) = true
+@optimized _is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
         Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
     _is_dense_backing(parent(v))
-_is_normalized_dense_array(v) = false
+@optimized _is_normalized_dense_array(v) = false
 
 # The value a data definition binds as a column. Dense views/masks/ranges
 # materialize to dense `Array` storage; `Array`, `_Absent`, sparse, structured
 # and custom read-only `AbstractArray` values keep their concrete type and
 # storage verbatim, matching caller-supplied `bind_data` columns.
-_bound_column_value(v) = _is_normalized_dense_array(v) ?
+@optimized _bound_column_value(v) = _is_normalized_dense_array(v) ?
     (v isa AbstractVector ? collect(v) : Array(v)) : v
 
 # The definitions of `plan` by name, and the names of its derived (per
@@ -10816,7 +10816,7 @@ function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
 end
 
 # One value matrix over the values `column(c)` of its data columns.
-function _value_matrix(m::DesignMatrix, column)
+@optimized function _value_matrix(m::DesignMatrix, column)
     n = _column_nrows(column(first(c for c in m.columns if c !== nothing)))
     parts = Any[c === nothing ? ones(n) : column(c) for c in m.columns]
     return try
