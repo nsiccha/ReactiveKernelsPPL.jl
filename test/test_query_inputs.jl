@@ -246,7 +246,7 @@ end
 end
 
 # Plate columns over data alone: binding interprets their cells row by row, and
-# a query runs a program of each (17844fc). It is the cell as Julia code, so it
+# a query runs a program of most (17844fc). It is the cell as Julia code, so it
 # skips what a branch skips, and calls a kernel as a call does.
 half(v) = v > 0 ? v / 2 : 0.0
 present(v) = v < 5 ? v : missing
@@ -449,7 +449,7 @@ function simd_total(a, v; n)
 end
 # The column `z` of a plate with the statements `cell`, bound to the data.
 const QI_CELL_DATA = (; x = [2.5, 0.5, -1.5, 1.5, -0.25], X = randn(5, 40),
-    k = [1, 2, 3, 4, 5], v = randn(40), y = zeros(5))
+    k = [1, 2, 3, 4, 5], v = randn(40), d = 10.0, y = zeros(5))
 function _plate_column(cell)
     model = Meta.parse("""begin
         level ~ Normal(0.0, 1.0)
@@ -473,29 +473,37 @@ end
             "z[i] = x[i] > 0 ? k[i]^-2 + x[i]^4 : x[i]^-3 + sum(v .^ -1)",
             "z[i] = x[i] > 0 && k[i] < 4 || x[i] < -1 ? sum(X[i, 2:end]) : X[i, end]",
             "z[i] = x[i] > 0 ? sum(exp.(2 .* X[i, :] .+ x[i])) : 0.0",
-            # Fused, these two differ: a range has its own arithmetic, and
-            # `maximum` would take the tuple of a row, not its entries.
-            "z[i] = x[i] > 0 ? sum((0.1:0.1:4.0) .* x[i] .+ 0.3) : 0.0",
-            "z[i] = maximum(maximum.(tuple.(x[i], 0.0)))",
+            # Fused, `first` would take the tuple's first entry.
+            "z[i] = sum(first.(tuple.(x[i], 1.0)))",
             "z[i] = x[i] > -9 ? fast_over(fast_times(x[i])) : 0.0",
+            "z[i] = x[i] > -9 ? fast_over.(fast_times.(x[i])) : 0.0",
             "z[i] = x[i] > -9 ? simd_total(x[i], v; n = 8) + simd_total(x[i], v, n = 40) : 0.0",
             "z[i] = x[i] > 0 ? sum([a * x[i] for a in v if a > 0]) : round(x[i]; digits = 1)",
-            "z[i] = if x[i] > 0\n t = 2 * x[i]\n t + 1\n else\n -x[i]\n end")
+            # The names of an arm of the cell are the cell's.
+            "z[i] = if x[i] > 0\n t = 2 * x[i]\n t + 1\n else\n t = -x[i]\n t\n end",
+            "z[i] = if x[i] > 0\n t = x[i]\n if x[i] > 1\n t = 1.0\n end\n 2 * t\n else\n 0.0\n end",
+            # Those of a block inside a value are the block's.
+            "z[i] = (x[i] > 1 ? (d = 2 * x[i]; d + 1) : 0.0) + d",
+            "z[i] = (x[i] > 0 ? (t = x[i]; x[i] > 1 ? (t = 1.0; t) : 0.0; 2 * t) : 0.0) + d",
+            "z[i] = (x[i] > 0 ? (t = 3 * x[i]; sum([a * t for a in v])) : 0.0) + d",
+            "z[i] = x[i] > 0 ? (t = 3 * x[i]; sum([a * t for a in v])) : 0.0")
         ex, program = column(cell)
         @test program isa ReactiveKernelsPPL._PlateCell
         value = ReactiveKernelsPPL._plate_value(program, ex, lookup, :z)
         bound = ReactiveKernelsPPL._eval_plate_column(ex, lookup, :z)
         @test typeof(value) === typeof(bound) && isequal(value, bound)
     end
-    # Binding's evaluation gives these another value than Julia, or refuses
-    # them where a row takes the branch.
+    # Compiled, the first adds up in another order. Binding's evaluation refuses
+    # the others where a row takes the branch.
     for cell in (
             "z[i] = sum(a -> a * x[i], v)",
-            "z[i] = if x[i] > 0\n t = x[i]\n if x[i] > 1\n t = 1.0\n end\n 2 * t\n else\n 0.0\n end",
+            "z[i] = x[i] > 100 ? (u = (t = 2 * x[i]; t + 1); u * t) : x[i]",
+            "z[i] = x[i] > 100 ? (x[i] > 200 && (t = 1.0); x[i]) : x[i]",
+            "z[i] = x[i] > 100 ? .+(x[i], 1.0; k = 1) : x[i]",
             "z[i] = x[i] > 100 ? max(X[i, 1:3]...) : x[i]",
             "z[i] = x[i] > 100 ? sum(round.(X[i, :]; digits = 1)) : x[i]",
             "z[i] = x[i] > 100 ? sum(Vector{Float64}(X[i, :])) : x[i]")
-        @test last(column(cell)) === nothing
+        @test_throws ArgumentError column(cell)
     end
 end
 

@@ -31,67 +31,125 @@ struct _PlateKernel
     captured::Vector{Any}
 end
 
-# Whether the cell `ex` as a Julia function gives what binding's evaluation of
-# it gives. `assigned` collects the names assigned so far. Not so for:
-# - an anonymous function: `sum(v -> v * x[i], w)` adds up in another order once
-#   Julia compiles that function into the loop, which changes last digits;
-# - a name assigned twice: to binding's evaluation, an assignment in a nested
-#   block of a value stays in that block;
-# - a form binding's evaluation refuses, such as a splat, a loop or a keyword of
-#   a broadcast. A branch not taken at binding can hold one.
-# Both run a comprehension as Julia code.
-const _PLATE_CELL_HEADS = (:block, :if, :elseif, :&&, :||, :call, :parameters, :ref,
-    :tuple, :vect, :., :curly, Symbol("'"))
-_runs_as_julia(ex) = ex.head in (:generator, :flatten) || _is_comprehension(ex)
-function _evaluates_as_julia(ex, assigned = Set{Symbol}())
-    ex isa Expr || return true
-    _runs_as_julia(ex) && return true
-    args = ex.args
-    if ex.head === :(=)
-        name = args[1]
-        name isa Symbol && !(name in assigned) || return false
-        push!(assigned, name)
-        return _evaluates_as_julia(args[2], assigned)
+# The code of a plate column's cell for `_PlateCell`. It takes the steps of
+# binding's evaluation, case by case (`_eval_plate_cell`, `_eval_value_expr`), so
+# every row gets the same value. Where Julia's own reading of the cell differs:
+# - a name assigned in a block of a value belongs to that block, so it is renamed;
+# - a broadcast finishes before the next one reads it: Julia fuses nested dots,
+#   which over numbers alone passes on a tuple where `broadcast` takes its entries;
+# - a function the model's module resolves, unlike one of the vocabulary, is
+#   compiled apart (`_call_apart`): `@fastmath` or `@simd` in it may round
+#   otherwise once compiled into the cell.
+# `names` maps each name the code may read to its name in the program. `count`
+# numbers the renamed ones. A form without a case here has no program. Binding's
+# evaluation refuses most of these. It accepts an anonymous function, but
+# `sum(v -> v * x[i], w)` adds up in another order once Julia compiles that
+# function into the loop.
+_no_program(what) = throw(ArgumentError("[query] no program for $(repr(what))"))
+function _plate_cell_code(ex, names, count)
+    if Meta.isexpr(ex, :block)
+        return Expr(:block, Any[_plate_cell_code(st, names, count)
+            for st in ex.args if !(st isa LineNumberNode)]...)
+    elseif Meta.isexpr(ex, :if)
+        return Expr(:if, _value_code(ex.args[1], names, count),
+            Any[_plate_cell_code(arm, names, count) for arm in ex.args[2:end]]...)
+    elseif Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        value = _value_code(ex.args[2], names, count)
+        names[ex.args[1]] = ex.args[1]
+        return Expr(:(=), ex.args[1], value)
     end
-    ex.head in _PLATE_CELL_HEADS || return false
-    if ex.head === :call || _is_dotted_call(ex)
-        args[1] isa Expr && return false
-        ex.head === :. && any(a -> Meta.isexpr(a, :parameters), args[2].args) && return false
-    end
-    if ex.head in (:call, :parameters)
-        args = Any[Meta.isexpr(a, :kw, 2) ? a.args[2] : a for a in args]
-    end
-    return all(a -> _evaluates_as_julia(a, assigned), args)
+    return _value_code(ex, names, count)
 end
 
-# The cell in the steps binding's evaluation takes. Every broadcast finishes
-# before the next one reads it: Julia fuses nested dots, which gives another value
-# where the inner result is a range or, over numbers alone, a tuple. A function of
-# the model's module is compiled on its own: `@fastmath` or `@simd` in it may
-# round otherwise once Julia compiles it into the cell.
-_stepwise(ex) = ex
-function _stepwise(ex::Expr)
-    _runs_as_julia(ex) && return ex
-    finished(a) = _is_dotted_call(a) || _is_dotted_operator_call(a) ?
-        Expr(:call, GlobalRef(Base, :identity), _stepwise(a)) : _stepwise(a)
-    _is_dotted_operator_call(ex) &&
-        return Expr(:call, ex.args[1], map(finished, ex.args[2:end])...)
-    _is_dotted_call(ex) &&
-        return Expr(:., ex.args[1], Expr(:tuple, map(finished, ex.args[2].args)...))
-    args = map(_stepwise, ex.args)
-    ex.head === :call && args[1] isa _SourceRef || return Expr(ex.head, args...)
-    iskw(a) = Meta.isexpr(a, (:kw, :parameters))
-    keywords = Any[k for a in args if iskw(a) for k in (a.head === :kw ? (a,) : a.args)]
-    positional = filter(!iskw, args)
-    # `f(x; k)` is `Core.kwcall((; k), f, x)`. A helper with keywords of its own
-    # would be slow for every call.
-    isempty(keywords) || pushfirst!(positional, GlobalRef(Core, :kwcall),
-        Expr(:tuple, Expr(:parameters, keywords...)))
-    return Expr(:call, GlobalRef(@__MODULE__, :_call_apart), positional...)
+function _value_code(ex, names, count)
+    ex isa Union{Number,String,Char,AbstractArray,QuoteNode,_SourceRef} && return ex
+    ex === :(:) && return ex
+    ex isa Symbol && return haskey(names, ex) ? names[ex] : _no_program(ex)
+    ex isa Expr || _no_program(ex)
+    code(a) = _value_code(a, names, count)
+    h = ex.head
+    if h === :call && _literal_power(ex)
+        dotted = ex.args[1] === Symbol(".^")
+        power = Any[GlobalRef(Base, :literal_pow), _callee_code(dotted ? :^ : ex.args[1]),
+            code(ex.args[2]), Val(ex.args[3])]
+        dotted && pushfirst!(power, GlobalRef(Base, :broadcast))
+        return Expr(:call, power...)
+    elseif h === :call
+        keywords, positional = Any[], Any[]
+        keyword!(p) = push!(keywords, Meta.isexpr(p, :kw, 2) ?
+            Expr(:kw, p.args[1], code(p.args[2])) : Expr(:kw, p::Symbol, code(p)))
+        for a in ex.args[2:end]
+            Meta.isexpr(a, :parameters) ? foreach(keyword!, a.args) :
+                Meta.isexpr(a, :kw) ? keyword!(a) : push!(positional, code(a))
+        end
+        _is_dotted_operator_call(ex) ||
+            return _call_code(_callee_code(ex.args[1]), positional, keywords)
+        isempty(keywords) || _no_program(ex)
+        return _broadcast_code(_callee_code(Symbol(string(ex.args[1])[2:end])), positional)
+    elseif _is_dotted_call(ex)
+        return _broadcast_code(_callee_code(ex.args[1]), map(code, ex.args[2].args))
+    elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return Expr(:., code(ex.args[1]), ex.args[2])
+    elseif h === :ref
+        # `end` and `begin` belong to the innermost index.
+        outside = filter(p -> !(first(p) in (:end, :begin)), names)
+        inside = merge(outside, Dict(:end => :end, :begin => :begin))
+        return Expr(:ref, _value_code(ex.args[1], outside, count),
+            Any[_value_code(i, inside, count) for i in ex.args[2:end]]...)
+    elseif h === :tuple
+        fields = _named_tuple_fields(ex)
+        fields === nothing && return Expr(:tuple, map(code, ex.args)...)
+        return Expr(:tuple, Expr(:parameters,
+            Any[Expr(:kw, first(f), code(last(f))) for f in fields]...))
+    elseif h in (:if, :elseif)
+        return Expr(:if, map(code, ex.args)...)
+    elseif h in (:&&, :||, :vect, :curly)
+        return Expr(h, map(code, ex.args)...)
+    elseif h === Symbol("'") && length(ex.args) == 1
+        return Expr(:call, GlobalRef(Base, :adjoint), code(ex.args[1]))
+    elseif h === :block
+        scope, statements = copy(names), Any[]
+        for st in ex.args
+            st isa LineNumberNode && continue
+            if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+                value = _value_code(st.args[2], scope, count)
+                renamed = scope[st.args[1]] = Symbol(st.args[1], "#", count[] += 1)
+                push!(statements, Expr(:(=), renamed, value))
+            else
+                push!(statements, _value_code(st, scope, count))
+            end
+        end
+        return Expr(:block, statements...)
+    elseif h in (:generator, :flatten) || _is_comprehension(ex)
+        # Julia code in binding's evaluation too, with the values it reads.
+        reads = _sorted_names(_expr_value_symbols(ex))
+        all(nm -> haskey(names, nm) && !(nm in (:end, :begin)), reads) || _no_program(ex)
+        return Expr(:let, Expr(:block, Any[Expr(:(=), nm, names[nm]) for nm in reads]...),
+            Expr(:block, _value_math_rewrite(ex)))
+    end
+    return _no_program(ex)
 end
+
+# The function `_eval_callee` gives.
+function _callee_code(fn)
+    fn isa Union{_SourceRef,ReactiveKernels.KernelSpec} && return fn
+    fn isa Symbol && isdefined(PPLGeneratedModels, fn) || _no_program(fn)
+    return GlobalRef(PPLGeneratedModels, fn === :logistic ? :_ppl_logistic : fn)
+end
+_is_model_function(f) =
+    f isa _SourceRef && !(f isa GlobalRef && f.mod === PPLGeneratedModels)
+function _call_code(f, positional, keywords)
+    # `f(x; k)` is `Core.kwcall((; k), f, x)`. A `_call_apart` with keywords of its
+    # own would be slow for every call.
+    call = isempty(keywords) ? Any[f, positional...] : Any[GlobalRef(Core, :kwcall),
+        Expr(:tuple, Expr(:parameters, keywords...)), f, positional...]
+    return Expr(:call, _apart(f)..., call...)
+end
+_broadcast_code(f, args) = Expr(:call, _apart(f)..., GlobalRef(Base, :broadcast), f, args...)
+_apart(f) = _is_model_function(f) ? (GlobalRef(@__MODULE__, :_call_apart),) : ()
 @noinline _call_apart(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
 
-# The program of the column `ex`, or `nothing` where binding's evaluation stays.
+# The program of the column `ex`. Throws where it has none.
 function _plate_program(ex)
     if _is_kernel_cell(ex)
         reads = sort!(collect(Symbol, _plate_column_reads(ex)))
@@ -99,12 +157,13 @@ function _plate_program(ex)
         return _PlateKernel(ReactiveKernels.prepare(spec), reads, captured)
     end
     lam = ex.args[2]
-    _evaluates_as_julia(lam.args[2]) || return nothing
+    formals = _plate_formals(lam)
     reads = sort!(collect(Symbol, _plate_column_reads(Expr(:do, Expr(:call, :plate), lam))))
+    names = Dict{Symbol,Symbol}(nm => nm for nm in Iterators.flatten((formals, reads)))
     inputs = Dict{Symbol,Any}()
-    body = _capture_reads(_value_math_rewrite(_stepwise(lam.args[2])); inputs)
+    body = _capture_reads(_plate_cell_code(lam.args[2], names, Ref(0)); inputs)
     ports = _sorted_names(keys(inputs))
-    source = Expr(:->, Expr(:tuple, _plate_formals(lam)..., reads..., ports...), body)
+    source = Expr(:->, Expr(:tuple, formals..., reads..., ports...), body)
     scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
     return _PlateCell(ReactiveKernels._constructor_source(source, scope), reads,
         Any[inputs[name] for name in ports])
@@ -485,7 +544,7 @@ function _prepare_plates!(d::_DerivedInputs, memo::Dict{Symbol,Any})
         _is_plate_column_expr(ex) && !isempty(memo[nm]) || continue
         try
             program = _plate_program(ex)
-            program !== nothing && issubset(program.reads, known) &&
+            issubset(program.reads, known) &&
                 _same_derived_value(_plate_value(program, ex, lookup, nm), memo[nm]) &&
                 (d.plates[nm] = program)
         catch e
