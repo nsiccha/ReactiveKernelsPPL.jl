@@ -245,4 +245,138 @@ end
     _changed_input_helper()
 end
 
+# Plate columns over data alone: binding interprets their cells row by row, and
+# a query runs a program of each (17844fc).
+half(v) = v > 0 ? v / 2 : 0.0
+const QI_PLATE_BRANCH = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? half(x[i]) : exp(x[i]) - 1.0
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_SCAN = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        @scan begin
+            s[1] = x[i]
+            for t in 2:3
+                s[t] = 0.5 * s[t - 1] + x[i]
+            end
+        end
+        z[i] = s[3]
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_INDEX = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        k = trunc(Int, x[i])
+        z[i] = x[i] > 0 ? table[k] : 0.0
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_MIXED = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? 1 : x[i]
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_ACCURACY = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? log(1 + exp(x[i])) - sum(x) : log(1 - exp(x[i]))
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+
+@testset "a query runs a program of a data-only plate column" begin
+    n = 200
+    x0, x1 = randn(n), randn(n)
+    for model in (QI_PLATE_BRANCH, QI_PLATE_ACCURACY, QI_PLATE_SCAN)
+        design = _design(model; x = x0)
+        built = build_kernel(design)
+        q = prepare_query(built, design, (:background,); inputs = (:x,))
+        @test :z in keys(q.derived.plates)
+        programs = copy(q.derived.plates)
+        values = [q([0.25], x) for x in (x1, x0)]
+        @test values[1] == _rebound(built, _design(model; x = x1), (:background,), [0.25])
+        @test values[2] == _rebound(built, design, (:background,), [0.25])
+        # The interpreter allocates for every operation of every row.
+        compiled = @allocated q([0.25], x1)
+        empty!(q.derived.plates)
+        @test [q([0.25], x) for x in (x1, x0)] == values
+        @test compiled < (@allocated q([0.25], x1)) / 10
+        merge!(q.derived.plates, programs)
+        # One query on several tasks: a program holds no state of a call.
+        tasks = [Threads.@spawn(q([0.25], isodd(k) ? x1 : x0)) for k in 1:8]
+        @test all(k -> fetch(tasks[k]) == values[isodd(k) ? 1 : 2], 1:8)
+    end
+    # A row that fails names its cause, as at binding.
+    table = randn(5)
+    design = _design(QI_PLATE_INDEX; x = [1.0, 5.0, 2.0], table)
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [2.0, -1.0, 5.0]) == cumsum([table[2], 0.0, table[5]])
+    @test _refused(() -> q([0.0], [1.0, 9.0, 2.0]), "BoundsError")
+    # A column whose rows have several types keeps the type its values have,
+    # which a call may not change.
+    design = _design(QI_PLATE_MIXED; x = [-1.0, -2.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test isempty(q.derived.plates)
+    @test q([0.0], [-3.0, -4.0]) == [-3.0, -7.0]
+    @test _mismatch(() -> q([0.0], [3.0, -4.0]), "Vector{Real}")
+end
+
+@testset "a long data-only plate column is compiled at binding" begin
+    n = ReactiveKernelsPPL._COMPILED_PLATE_ROWS
+    interpreted(f, x) = cumsum([f(v) for v in x])
+    x = randn(n)
+    bound(model, x; kw...) = _design(model; x, kw...).columns[:w]
+    @test bound(QI_PLATE_BRANCH, x) ==
+        interpreted(v -> v > 0 ? half(v) : exp(v) - 1.0, x)
+    @test bound(QI_PLATE_SCAN, x) == interpreted(v -> 0.5 * (0.5 * v + v) + v, x)
+    mixed = bound(QI_PLATE_MIXED, x)
+    @test mixed isa Vector{Real} && mixed == interpreted(v -> v > 0 ? 1 : v, x)
+    x[end] = 9.0
+    @test _refused(() -> bound(QI_PLATE_INDEX, x; table = ones(8)), "BoundsError")
+    # The two evaluations of one column, digit for digit: a preparation would
+    # write these cells in more accurate forms (`expm1`, `log1p`, `log1pexp`).
+    x = x[1:50]
+    lookup(nm) = nm === :x ? x : error("unexpected read of $nm")
+    for model in (QI_PLATE_BRANCH, QI_PLATE_ACCURACY)
+        column = ReactiveKernelsPPL._definition_exprs(_design(model; x))[1][:z]
+        compiled = ReactiveKernelsPPL._compiled_plate_column(column, lookup)
+        @test compiled isa Vector{Float64}
+        @test compiled == ReactiveKernelsPPL._eval_plate_column(column, lookup, :z)
+    end
+end
+
+# The program of a cell calls the methods of the caller that prepared it.
+function _changed_cell_helper()
+    x = [0.5, -0.5]
+    plan = _design(QI_PLATE_BRANCH; x)
+    built = build_kernel(plan)
+    @eval half(v::Float64) = 100.0
+    q = prepare_query(built, plan, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [0.25, 1.0]) == cumsum([0.125, 0.5])
+    @test Base.invokelatest(half, 0.25) == 100.0
+end
+
+@testset "a plate column's program uses the preparing caller's methods" begin
+    _changed_cell_helper()
+end
+
 end # module

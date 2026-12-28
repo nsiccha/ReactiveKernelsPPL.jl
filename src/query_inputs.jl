@@ -9,6 +9,19 @@
 # holds stays the binding's: the call checks that what it changes keeps the
 # type and size the binding gave the program.
 
+# A data-only plate column as a prepared program. Binding interprets such a
+# column's cell once per row, which takes no compilation. A query evaluates it
+# on every call, where a compiled loop over the rows is worth its compilation.
+struct _PlateProgram
+    kernel::Any
+    # The names the column reads, then the functions its cell captured: the
+    # kernel's arguments.
+    reads::Vector{Symbol}
+    captured::Vector{Any}
+end
+(p::_PlateProgram)(lookup) =
+    p.kernel((lookup(nm) for nm in p.reads)..., p.captured...)
+
 # The per-call evaluation of what a binding computes from runtime inputs.
 struct _DerivedInputs
     plan::StructuralPlan
@@ -28,6 +41,8 @@ struct _DerivedInputs
     base::Dict{Symbol,Any}
     exprs::Dict{Symbol,Any}
     vector_defs::Set{Symbol}
+    # The plate columns among the definitions a call evaluates.
+    plates::Dict{Symbol,_PlateProgram}
 end
 
 # `S` counts the call's arguments before the runtime inputs: the integer
@@ -138,7 +153,8 @@ function _derived_memo(d::_DerivedInputs, args::Tuple)
         memo[m.name] = _value_matrix(m, c -> haskey(memo, c) ? memo[c] : d.base[c])
     end
     isempty(d.names) && return memo
-    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo)
+    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo;
+        d.plates)
     for nm in d.names
         v = try
             lookup(nm)
@@ -323,7 +339,7 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     passed = Symbol[m.name for m in matrices]
     append!(passed, (nm for nm in names if nm in columns))
     derived = _DerivedInputs(plan, ports, matrices, names, columns, passed,
-        Dict{Symbol,Any}(), base, exprs, vector_defs)
+        Dict{Symbol,Any}(), base, exprs, vector_defs, Dict{Symbol,_PlateProgram}())
     # The binding's own values, evaluated again: the per-call evaluation must
     # reproduce what binding bound before it may replace it.
     memo = try
@@ -342,7 +358,24 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     for nm in Iterators.flatten((passed, names))
         derived.templates[nm] = memo[nm]
     end
+    _prepare_plates!(derived, memo)
     return derived
+end
+
+# Prepare a program for each plate column that evaluating `d` interpreted.
+# `memo` holds the values it gave: a program replaces the interpreter only
+# where it gives the same value.
+function _prepare_plates!(d::_DerivedInputs, memo::Dict{Symbol,Any})
+    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo)
+    for nm in sort!(collect(keys(memo)))
+        ex = get(d.exprs, nm, nothing)
+        _is_plate_column_expr(ex) || continue
+        reads = sort!(collect(Symbol, _plate_column_reads(ex)))
+        kernel, captured = _plate_column_program(ex, reads)
+        program = _PlateProgram(kernel, reads, captured)
+        _same_derived_value(program(lookup), memo[nm]) && (d.plates[nm] = program)
+    end
+    return d
 end
 
 # Prepare `want` with the `inputs` of `plan` left as call arguments, after the

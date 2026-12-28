@@ -9242,6 +9242,41 @@ function _plate_column_kernel(ex, names)
     return _eval_kernel_def(Expr(:(=), signature, body)), Any[captured[n] for n in ports]
 end
 
+# Whether the interpreter below cannot evaluate a column's cell, so that every
+# evaluation runs the column's kernel.
+_is_kernel_cell(ex) = _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
+
+# A plate column as a prepared program, and the captured functions that end its
+# arguments. It gives the value `_eval_plate_column` gives, to the last digit:
+# where that interprets the cell, the program runs the cell's own operations,
+# without the accuracy rewrites of a preparation (`exp(x) - 1` as `expm1(x)`).
+function _plate_column_program(ex, names)
+    spec, captured = _plate_column_kernel(ex, names)
+    simplify = _is_kernel_cell(ex) ? nothing : false
+    return ReactiveKernels.prepare(spec; simplify), captured
+end
+
+# The rows from which compiling a plate column takes less time than
+# interpreting its cell once per row.
+const _COMPILED_PLATE_ROWS = 20_000
+
+# A plate column evaluated by its compiled kernel, or `nothing` where the
+# interpreter has to: a cell whose values Julia infers no single type for
+# (the interpreter's column has the type its values turn out to have), and a
+# cell that fails (the interpreter's error names the row's own cause).
+function _compiled_plate_column(ex, lookup)
+    names = sort!(collect(Symbol, _plate_column_reads(ex)))
+    args = Any[lookup(name) for name in names]
+    column = try
+        program, captured = _plate_column_program(ex, names)
+        program(args..., captured...)
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+    return column isa Array && isconcretetype(eltype(column)) ? column : nothing
+end
+
 # A data-only plate column at binding: the cell, once per index, over the
 # zipped inputs (`plate(lanes...) do args...; cell; end`).
 function _eval_plate_column(ex, lookup, label; applied = nothing)
@@ -9252,7 +9287,7 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
     # an observed scan's entry density whose law has only written numbers)
     # is a kernel graph value, which the interpreter does not evaluate either,
     # and so is a cell holding a data-only `@scan` (`a[t] = 0.5a[t - 1] + x[t, j]`).
-    if _contains_do_block(ex.args[2]) || _contains_endpoint_call(ex.args[2])
+    if _is_kernel_cell(ex)
         names = sort!(collect(_plate_column_reads(ex)))
         spec, captured = _plate_column_kernel(ex, names)
         return _call_value(applied, spec, append!(Any[lookup(name) for name in names], captured))
@@ -9272,6 +9307,10 @@ function _eval_plate_column(ex, lookup, label; applied = nothing)
         names = sort!(collect(_plate_column_reads(ex)))
         spec, captured = _plate_column_kernel(ex, names)
         return spec((lookup(name) for name in names)..., captured...)
+    end
+    if applied === nothing && n >= _COMPILED_PLATE_ROWS
+        column = _compiled_plate_column(ex, lookup)
+        column === nothing || return column
     end
     formals = Meta.isexpr(lam.args[1], :tuple) ? lam.args[1].args : Any[lam.args[1]]
     return [begin
@@ -10556,7 +10595,7 @@ _definition_exprs(plan::StructuralPlan) =
 # identical module calls share one evaluation (`(Xf, Zp) = f(x)` reads
 # `f(x)` twice): within one evaluation every name has one value.
 function _definition_lookup(plan::StructuralPlan, columns::AbstractDict, exprs,
-        vector_defs, memo::Dict{Symbol,Any} = _definition_memo(plan))
+        vector_defs, memo::Dict{Symbol,Any} = _definition_memo(plan); plates = nothing)
     calls = Dict{Any,Any}()
     function read(nm::Symbol)
         haskey(memo, nm) && return memo[nm]
@@ -10569,8 +10608,10 @@ function _definition_lookup(plan::StructuralPlan, columns::AbstractDict, exprs,
         # definition before it was materialized.
         ex = nm in vector_defs ?
             _guard_missing_observation_argument(nm, exprs[nm], plan, columns) : exprs[nm]
-        value = _eval_value_expr(ex, lookup, nm; calls,
-            kernels = spec -> _prepared_kernel(plan, spec))
+        # `plates`: the plate columns the caller holds a prepared program of.
+        value = plates !== nothing && ex === exprs[nm] && haskey(plates, nm) ?
+            plates[nm](lookup) : _eval_value_expr(ex, lookup, nm; calls,
+                kernels = spec -> _prepared_kernel(plan, spec))
         # Only a rewritten private observation argument owns this guarded
         # result. Promote its numeric storage after lazy cell evaluation;
         # supplied columns, frozen values and other definitions keep theirs.
