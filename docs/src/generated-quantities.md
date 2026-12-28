@@ -61,7 +61,9 @@ one of:
 Roles follow dependencies and observations, regardless of statement order.
 `authored_roles(bound)` lists each name once under `observed`, `fitted`,
 `generated` or `unreached` without building a kernel. Submodel names use
-dotted paths such as `Symbol("z.x")`. A definition that reads no draw and
+dotted paths such as `Symbol("z.x")`. A response observed by a call
+`z ~ sm(...)` is listed as `z`, the name you condition on and the name in
+`:pointwise`. A definition that reads no draw and
 reaches no likelihood is `unreached`. Queries compute it on demand.
 
 Lowering analyzes roles once and excludes generated statements from the

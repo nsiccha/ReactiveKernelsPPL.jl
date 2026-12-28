@@ -136,4 +136,76 @@ end
     @test q((;), Xoshiro(1)).members.z == [rand(rng, Normal(mu, 1)) for mu in x]
 end
 
+@rkppl series(mu, phi) = begin
+    @scan begin
+        y[1] ~ Normal(mu[1], 1.0)
+        for t in 2:length(mu)
+            y[t] ~ Normal(mu[t] + phi * (y[t - 1] - mu[t - 1]), 1.0)
+        end
+    end
+    return y
+end
+
+@rkppl spread_row(m) = begin
+    tau ~ Exponential(1)
+    z ~ Normal(m, tau)
+    return z
+end
+
+@rkppl stream(m) = begin
+    slot .~ Normal.(m, 1.0)
+    return slot
+end
+
+@rkppl nested_stream(m, reading) = begin
+    b ~ Normal(m, 1)
+    reading ~ stream(b)
+    return b
+end
+
+@testset "An observed response has the name the caller conditions on" begin
+    x, z = [0.1, 0.2, 0.3], [1.0, 1.1, 0.9]
+    per_cell = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(x)
+            mu = a .+ x[p]
+            z[p] ~ series(mu, 0.5)
+        end
+    end
+    model_scope = @rkppl begin
+        a ~ Normal(0, 1)
+        mu = a .+ x
+        z ~ series(mu, 0.5)
+    end
+    broadcast = @rkppl begin
+        a ~ Normal(0, 1)
+        z .~ spread_row.(a .+ x)
+    end
+    nested = @rkppl begin
+        a ~ Normal(0, 1)
+        q ~ nested_stream(a, z)
+    end
+    # The caller names the call's local itself, so its path is its name.
+    b = Symbol("q.b")
+    for (model, inputs, observations, fitted) in (
+            (per_cell, (; x=[x, x[1:2]]), (; z=[z, z[1:2]]), [:a]),
+            (model_scope, (; x), (; z), [:a, :mu]),
+            (broadcast, (; x), (; z), [:a, Symbol("z.tau")]),
+            (nested, (;), (; z), [:a, b]),
+            (nested, (;), (; z, var"q.b"=0.3), [:a]))
+        plan = model(; inputs...) | observations
+        roles = authored_roles(plan)
+        @test Set(roles.observed) == Set(keys(observations))
+        @test roles.fitted == fitted
+        pointwise = prepare_query(build_kernel(plan), plan, :pointwise)
+        values = Base.invokelatest(pointwise, zeros(assign_layout(plan).total))
+        @test Set(keys(values)) == Set(roles.observed)
+    end
+    # Omitted, the response is drawn as the call's record, which names it.
+    omitted = model_scope(; x)
+    @test isempty(authored_roles(omitted).observed)
+    @test Symbol("z.y") in authored_roles(omitted).generated
+    @test Symbol("z.z") in authored_roles(broadcast(; x)).generated
+end
+
 end
