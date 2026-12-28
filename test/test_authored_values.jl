@@ -276,6 +276,40 @@ end
     @test single == [(; name = :a, shape = (), reads = [A], positive = false)]
 end
 
+# The query of a listing is called once, so compiling it as one function for
+# that call is wasted (snag `ReactiveKernelsPPL/snags?sig=authored-values-9df5c4c9`).
+@testset "authored_values does not compile its query" begin
+    RK = ReactiveKernels
+    # Whether Julia compiled code for the body of `k`, which is inlined into its
+    # call. Inference alone leaves an entry without code.
+    function compiled(k)
+        for m in (methods(k)..., methods(RK._prepared_call)...), mi in Base.specializations(m)
+            mi === nothing && continue
+            types = Base.unwrap_unionall(mi.specTypes).parameters
+            any(T -> T === typeof(k), types) && isdefined(mi, :cache) || continue
+            code = mi.cache
+            while true
+                code.invoke == C_NULL || return true
+                isdefined(code, :next) || break
+                code = code.next
+            end
+        end
+        return false
+    end
+    bound = bound_model()
+    built = build_kernel(bound)
+    # The listing asks for the footprints of its query, which keeps the query.
+    kept = RK._FOOTPRINTS_KERNELS.typed
+    before = collect(keys(kept))
+    records = authored_values(built, bound)
+    query = only(k for k in keys(kept) if !any(b -> b === k, before))
+    @test !compiled(query)
+    # An ordinary call compiles it and returns values of the listed shapes.
+    values = query(zeros(built.layout.total))
+    @test compiled(query)
+    @test [ReactiveKernelsPPL._authored_shape(v) for v in values] == [r.shape for r in records]
+end
+
 @testset "record assembly scales with the number of named outputs" begin
     R = ReactiveKernelsPPL
     plan = bound_model()
