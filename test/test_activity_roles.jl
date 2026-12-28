@@ -987,6 +987,89 @@ end
     @test issorted(value.walk)
 end
 
+@rkppl _roles_cell_ar1(mu, sigma, phi) = begin
+    @scan begin
+        y[1] ~ Normal(mu[1], sigma)
+        for t in 2:length(mu)
+            y[t] ~ Normal(mu[t] + phi * (y[t - 1] - mu[t - 1]), sigma)
+        end
+    end
+    return y
+end
+
+@testset "a series per cell without a value is generated" begin
+    x = [[0.1, 0.2, 0.3], [0.4, 0.5]]
+    # The number of steps reads `mu`, whose entries are drawn. Only the data
+    # decide its length.
+    entries = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(x)
+            mu = a .+ x[p]
+            @scan begin
+                z[p][1] ~ Normal(mu[1], 1.0)
+                for t in 2:length(mu)
+                    z[p][t] ~ Normal(mu[t] + 0.5 * (z[p][t - 1] - mu[t - 1]), 1.0)
+                end
+            end
+        end
+    end
+    call = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(x)
+            mu = a .+ x[p]
+            z[p] ~ _roles_cell_ar1(mu, 1.0, 0.5)
+        end
+    end
+    conditional(mu, z, t) = t == 1 ? Normal(mu[1], 1) :
+        Normal(mu[t] + 0.5 * (z[t - 1] - mu[t - 1]), 1)
+    zdata = [[0.3, -0.2, 0.6], [1.1, 0.7]]
+    # A call's series is named by the submodel's own array, as at model level.
+    @testset "$form" for (form, m, series, name) in (
+            ("entries", entries, d -> d.z, :z), ("submodel", call, d -> d.z.y, Symbol("z.y")))
+        p = plan_of(m(; x))
+        @test isempty(coordinates(p))
+        roles = authored_roles(p)
+        @test isempty(roles.fitted) && isempty(roles.observed)
+        @test roles.generated == [:a, name]
+        drawn = prepare_generated(p)(Float64[], Xoshiro(5))
+        @test length.(series(drawn)) == [3, 2]
+        # The same stream, drawn by hand: `a`, then each cell entry by entry.
+        oracle = Xoshiro(5)
+        a = rand(oracle, Normal(0, 1))
+        @test drawn.a == a
+        @test series(drawn) ≈ map(x) do xs
+            mu, z = a .+ xs, Float64[]
+            for t in eachindex(mu)
+                push!(z, rand(oracle, conditional(mu, z, t)))
+            end
+            z
+        end
+        # With its value given the series is an observation, as before.
+        bound = plan_of(m(; x) | (; z = zdata))
+        @test coordinates(bound) == [:a]
+        @test first(density_and_gradient(bound, [0.4])) ≈ logpdf(Normal(0, 1), 0.4) +
+            sum(logpdf(conditional(0.4 .+ xs, z, t), z[t])
+                for (xs, z) in zip(x, zdata) for t in eachindex(z))
+    end
+    # A series that a likelihood reads stays a parameter.
+    latent = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(x)
+            @scan begin
+                z[p][1] ~ Normal(a, 1.0)
+                for t in 2:length(x[p])
+                    z[p][t] ~ Normal(0.5 * z[p][t - 1], 1.0)
+                end
+            end
+            y[p] .~ Normal.(z[p], 0.3)
+        end
+    end
+    p = plan_of(latent(; x) | (; y = zdata))
+    @test isempty(generated(p))
+    @test assign_layout(p).total == 6
+    @test (:a in authored_roles(p).fitted) && (:z in authored_roles(p).fitted)
+end
+
 @testset "a recurrence in a @plate cell follows the same rule" begin
     lengths = [3, 2]
     ydata = [[0.1, 0.2, 0.3], [0.5, -0.5]]
