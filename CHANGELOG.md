@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.167
+
+- **Fixed:** `cpp_source` and `cpp_entry` translate a probability that a model
+  reads as a value, such as `p = normcdf.(eta)` or `p = logistic.(eta)` with
+  `z .~ Normal.(p, s)`. They stopped with "call to `_ppl_normcdf` … has no C++
+  translation or captured source yet", or the same for `_ppl_logistic`.
+
 ## 0.2.166
 
 - **Fixed:** A model with a nested `@plate` whose inner cell reads an inverse
