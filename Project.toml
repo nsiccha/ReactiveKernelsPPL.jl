@@ -1,7 +1,7 @@
 name = "ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.168"
+version = "0.2.170"
 
 [deps]
 Compat = "34da2185-b29b-5c13-b0c7-acf172513d20"
@@ -66,8 +66,8 @@ ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 # the KB resolver stops a consumer whose dependencies declare it differently.
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"}
-ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "7d7f20e4866fcdbbb9fa14a6c6a7396800c38e1b", subdir = "packages/ReactiveKernels"}
-ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "7d7f20e4866fcdbbb9fa14a6c6a7396800c38e1b", subdir = "packages/ReactiveKernelsDistributionKernels"}
+ReactiveKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "1e8fddda95a21e40c655ac456099fcd2b5198c3a", subdir = "packages/ReactiveKernels"}
+ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/ReactiveKernels.jl.git", rev = "1e8fddda95a21e40c655ac456099fcd2b5198c3a", subdir = "packages/ReactiveKernelsDistributionKernels"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "dogfood"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -174,7 +174,8 @@ Preferences = "1.4"
 # computes. ReactiveKernelsCpp translates `eachrow` and `eachcol` from 0.1.7.
 # From 0.2.366 to 0.2.383 a matrix assembled from a plate's rows was computed whole, and
 # before 0.2.386 a prepared gradient could keep the old method of a redefined function.
-ReactiveKernels = "0.2.386"
+# `authored_values` evaluates its one query without compiling it (`_call_once`, 0.2.417).
+ReactiveKernels = "0.2.417"
 ReactiveKernelsCpp = "0.1.7"
 ReactiveKernelsFlatPPL = "0.1.4"
 # The LKJ translation uses host_call(ctx, f, args) from 0.1.9.

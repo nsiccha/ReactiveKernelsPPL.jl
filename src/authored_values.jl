@@ -78,7 +78,9 @@ function authored_values(built, plan::StructuralPlan;
     # one footprint compilation however many values are listed, instead of one
     # compiled query per value (snag `authored-values-0303ca11`, todo `02s20o3`).
     query = prepare_query(built, plan, Tuple(names))
-    all_values = query(u, args...)
+    # The query is called only here, so its steps are interpreted.
+    # `query(u, args...)` would first compile it as one function.
+    all_values = Base.invokelatest(ReactiveKernels._call_once, query, u, args...)
     length(names) == 1 && (all_values = (all_values,))
     footprints = ReactiveKernels.partition_footprints(query, u, args...)
     return _authored_records(names, all_values, footprints, proof)

@@ -1,6 +1,18 @@
 name: Run tests
 on:
+  # The KB runs the full tests once a day, one part after the other, in the places
+  # on GitHub that other tests leave free. It starts each option of `part` but `all`.
   workflow_dispatch:
+    inputs:
+      part:
+        description: The part to test
+        type: choice
+        default: all
+        options: [all, '1', '2', '3', '4']
+      commit:
+        description: The commit to test; empty for the tip of the branch
+        type: string
+        default: ''
   pull_request:
     # `synchronize` fires on new commits pushed to a PR (unlike `edited`, which
     # only fires on title/body edits), so a pushed fix re-runs the suite.
@@ -9,7 +21,8 @@ permissions:
   actions: write       # let julia-actions/cache evict its own caches
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # With the part, so that parts do not cancel each other while they wait.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.part }}
   # Branch runs finish; only PR runs give way to a newer push.
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 env:
@@ -30,6 +43,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
@@ -42,28 +57,32 @@ jobs:
       - name: Compile the test environment
         run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
   test:
-    name: test (${{ matrix.shard }}/${{ strategy.job-total }})
+    name: test (${{ matrix.shard }}/16)
     needs: build
     runs-on: ubuntu-latest
     # One job cannot finish the suite inside GitHub's 360-minute job limit,
     # so the shards split the files into N groups of about equal measured
-    # minutes (test/sharding.jl, test/shard_minutes.toml); N is the matrix
-    # length. The 443 files measure about 3,600 minutes on gordito. This
-    # repository's first hosted run, 48506622438, ran them at about two thirds
-    # of those minutes (median of 298 files), so about 2,600 minutes in all.
-    # A shard needs about 150 to 300 minutes at N = 16, so the timeout is
-    # GitHub's maximum: 180 cancelled 15 of that run's 16 shards.
+    # minutes (test/sharding.jl, test/shard_minutes.toml). N is written out in
+    # this job: `strategy.job-total` would count only the shards of one part.
+    # The 443 files measure about 3,600 minutes on gordito. This repository's
+    # first hosted run, 48506622438, ran them at about two thirds of those
+    # minutes (median of 298 files), so about 2,600 minutes in all. A shard
+    # needs about 150 to 300 minutes at N = 16, so the timeout is GitHub's
+    # maximum: 180 cancelled 15 of that run's 16 shards.
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      # At night the KB starts this workflow (workflow_dispatch). It then takes at
-      # most 4 of the account's 40 places, so that tests before a landing find
-      # runners. 16 is the number of shards: pull requests run them all at once.
-      max-parallel: ${{ github.event_name == 'workflow_dispatch' && 4 || 16 }}
+      # A run of `all` started by hand takes at most 4 of the account's 40 places,
+      # so that tests before a landing find runners. The KB counts the free places
+      # before it starts a part, and pull requests run all 16 shards at once.
+      max-parallel: ${{ inputs.part == 'all' && 4 || 16 }}
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        # `inputs.part` is empty on a pull request, which runs every shard.
+        shard: ${{ fromJSON(inputs.part == '1' && '[1,2,3,4]' || inputs.part == '2' && '[5,6,7,8]' || inputs.part == '3' && '[9,10,11,12]' || inputs.part == '4' && '[13,14,15,16]' || '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]') }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
       # Julia 1.11 and later read [sources], which name the unregistered
       # dependencies; Julia 1.13 and later also read the [sources] of those.
       - uses: julia-actions/setup-julia@v3
@@ -86,6 +105,6 @@ jobs:
         run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
       - name: Test shard
         env:
-          RKPPL_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          RKPPL_TEST_SHARD: ${{ matrix.shard }}/16
         # --check-bounds=yes, as Pkg.test runs it.
         run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl

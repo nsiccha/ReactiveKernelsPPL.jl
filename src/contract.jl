@@ -11440,6 +11440,16 @@ function _observed_widths(reads, ex)
     return Expr(ex.head, Any[_observed_widths(reads, a) for a in ex.args]...)
 end
 
+# The inputs that binding itself adds and refuses from a caller: the indices of
+# a response's own loop and the cell counts above. A caller that binds a bound
+# plan again leaves them out, and binding computes them from the new data.
+function _binding_added_inputs(plan::StructuralPlan)
+    inputs = Set{Symbol}(_response_range_input(r.label) for r in plan.responses
+        if _response_indexed_range(r))
+    union!(inputs, (_plate_extent_input(p.name) for p in plan.plate_parameters))
+    return union!(inputs, (_value_extent_input(it) for (_, it) in _value_plate_iterators(plan)))
+end
+
 # The names every definition reads, once per structure (shared).
 _definition_value_reads(plan::StructuralPlan) =
     _structural(plan, (:definition_value_reads,); columns = :none, fresh = false) do

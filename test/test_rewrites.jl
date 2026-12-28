@@ -219,6 +219,65 @@ _rewrite_data_transform(x) = sum(abs2, x)
         logpdf(truncated(Normal(), 0, Inf), 0.6)
 end
 
+@rkppl _rewrite_row(m, s) = begin
+    yy ~ Normal(m, s)
+    return yy
+end
+@rkppl _rewrite_scaled_row(m) = begin
+    tau ~ Exponential(1.0)
+    yy ~ Normal(m, tau)
+    return yy
+end
+# Binding adds the indices of a response's own loop and the cell counts of a
+# latent plate, and refuses them from a caller. Conditioning a bound plan again
+# computes them from the new data, here also of another length.
+@testset "conditioning again recomputes the inputs binding added" begin
+    row(z, x, a, s = 1.0) = sum(logpdf.(Normal.(a .+ x, s), z))
+    prior(a) = logpdf(Normal(), a)
+    cases = (
+        (@rkppl(begin
+            a ~ Normal(0, 1)
+            z .~ _rewrite_row.(a .+ x, 1.0)
+        end), (u, x, z) -> prior(u[1]) + row(z, x, u[1])),
+        (@rkppl(begin
+            a ~ Normal(0, 1)
+            z[:] .~ Normal.(a .+ x, 1.0)
+        end), (u, x, z) -> prior(u[1]) + row(z, x, u[1])),
+        (@rkppl(begin
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(z)
+                z[i] ~ Normal(a + x[i], 1.0)
+            end
+        end), (u, x, z) -> prior(u[1]) + row(z, x, u[1])),
+        # A sampled local or a latent per cell: `exp` is the scale's transform.
+        (@rkppl(begin
+            a ~ Normal(0, 1)
+            z .~ _rewrite_scaled_row.(a .+ x)
+        end), (u, x, z) -> prior(u[1]) + row(z, x, u[1], exp.(u[2:end])) +
+            sum(u[2:end] .- exp.(u[2:end]))),
+        (@rkppl(begin
+            a ~ Normal(0, 1)
+            @plate for i in eachindex(z)
+                b[i] ~ Normal(a, 1)
+                z[i] ~ Normal(b[i] + x[i], 1.0)
+            end
+        end), (u, x, z) -> prior(u[1]) + sum(logpdf.(Normal(u[1], 1), u[2:end])) +
+            sum(logpdf.(Normal.(u[2:end] .+ x, 1), z))),
+    )
+    x, z = [0.1, 0.2, 0.3], [1.0, 1.1, 0.9]
+    for (model, density) in cases
+        plan = model(; x) | (; z)
+        for (x2, z2) in ((x, [0.5, -0.2, 2.0]), ([0.4, -0.1, 0.2, 0.3, 0.0], [0.3, 0.1, -0.4, 0.8, 1.2]))
+            again = length(x2) == length(x) ? condition(plan; z = z2) :
+                condition(plan; x = x2, z = z2)
+            n = assign_layout(again).total
+            @test n == assign_layout(model(; x = x2) | (; z = z2)).total
+            u = [0.15k - 0.4 for k in 1:n]
+            @test _rewrite_node(again, :sampler, u) ≈ density(u, x2, z2)
+        end
+    end
+end
+
 @testset "conditioned structured and bounded values retain constrained density" begin
     matrix = @rkppl begin
         L ~ LKJCholesky(2, 2)

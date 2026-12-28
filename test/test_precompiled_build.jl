@@ -19,6 +19,10 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
         haskey(source, "url") && !any(p -> p["name"] == name, projects) &&
             get!(pins, name, (source["url"], source["rev"]))
     end
+    # The Enzyme of this suite (test/environment.jl). A registered one defines
+    # `ndims` and `eltype` for its own array type, and on Julia 1.10 loading it
+    # discards the lowering that ReactiveKernels' image holds.
+    enzyme = TOML.parsefile(joinpath(@__DIR__, "enzyme.toml"))
     mktempdir() do env
         built = joinpath(env, "PrecompiledPPLBuild")
         prepared = joinpath(env, "PrecompiledPPLPrepare")
@@ -111,11 +115,17 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
             """)
         setup = """
             using Pkg
+            # Nothing compiles before Enzyme's native library is in place.
+            ENV["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
             # Julia 1.10 does not read the [sources] of a package.
             Pkg.add([PackageSpec(; name, url, rev) for (name, (url, rev)) in $(repr(pins))])
+            Pkg.add([PackageSpec(; name, url = $(repr(enzyme["url"])), rev = $(repr(enzyme["rev"])), subdir)
+                     for (name, subdir) in ("Enzyme" => nothing, "EnzymeCore" => "lib/EnzymeCore")])
             Pkg.develop([PackageSpec(; path) for path in $(repr((paths..., built, prepared)))])
             # The probe takes reverse gradients after loading the images.
-            Pkg.add(["DifferentiationInterface", "Enzyme"])
+            Pkg.add("DifferentiationInterface")
+            install = joinpath(dirname(dirname(Base.find_package("Enzyme"))), "deps", "dogfood-libenzyme", "install.jl")
+            run(`\$(Base.julia_cmd()) --startup-file=no \$install $env`)
             Pkg.precompile()
             """
         julia = Base.julia_cmd()
@@ -226,6 +236,8 @@ using ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, T
         # that build on another binding after loading compiles no lowering.
         # Julia 1.10 kept RK's recursive lowering in such an image for its
         # return type only, without code, and every process compiled it again.
+        # On 1.10 this fails again since ReactiveKernels 0.2.405 or earlier, with
+        # any Enzyme (ReactiveKernels snag `lowering-image-n-d4bce2fb`).
         trace = joinpath(env, "trace_compile.jl")
         lowering = """
             using ReactiveKernelsPPL, PrecompiledPPLBuild, PrecompiledPPLPrepare
