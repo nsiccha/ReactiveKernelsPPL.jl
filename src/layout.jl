@@ -2215,12 +2215,31 @@ function _plate_rows_read(plan::StructuralPlan, tests, p::PlateParameter, value:
     if iterator isa Expr
         Meta.isexpr(iterator, :call) && !isempty(iterator.args) &&
             _symbol_in(iterator.args[1], (:eachindex, :axes)) || return value
-        return _checked_read(tests, _read_length(iterator), value)
+        read = _checked_read(tests, _read_length(iterator), value)
+        read isa Int || return read
+        # Over a value that is not data, such as another latent: the size that
+        # the data give this value.
+        read = _value_extent_read(plan, iterator)
+        read === nothing && return value
+        checked = _checked_read(tests, read, value)
+        return checked isa Int ? _observation_count_read(plan, read, value) : checked
     end
     # No authored range: the rows of the data the latent reads (`_value_rows`).
     columns = sort!(collect(_response_reads(plan, p.name, _row_columns(plan))))
     isempty(columns) && return value
     return _checked_read(tests, _read_size(first(columns), 1), value)
+end
+
+# A size that an observation gives, which a replay may lack: the count bound for
+# a latent plate over this observation (`_bind_plate_extents!`), else `value`.
+function _observation_count_read(plan::StructuralPlan, read, value::Int)
+    for p in plan.plate_parameters
+        input = _plate_extent_input(p.name)
+        haskey(plan.columns, input) && _plate_observation_extent(plan, p) &&
+            _plate_rows(plan, p) == value &&
+            _value_extent_read(plan, :(eachindex($(p.name)))) == read && return input
+    end
+    return value
 end
 
 # An external law's axes and packed size as the program reads them: its

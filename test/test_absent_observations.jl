@@ -1275,6 +1275,82 @@ end
     @test _ao_refused(() -> prepare_query(built, d, :prior), :y)
 end
 
+# A latent `@plate` over an observation has that observation's length. Without
+# it nothing gives the plate its size, unless other data give the observation
+# its rows: then the prior would pack one cell where the fit has one per row.
+# A plate over this latent (`w`) has the same size.
+@testset "absent observations: a latent plate over one" begin
+    Y, T, X = [0.1, 0.2, 0.3, 0.4], [0.3, -0.6], [0.5, 1.0, 1.5, 2.0]
+    cells(name, range) = :(@plate for i in $range
+        $name[i] ~ Normal(0, 1)
+    end)
+    plates(range, more...; loc = :z) = quote
+        $(cells(:z, range))
+        y .~ Normal.($loc, 1)
+        $(more...)
+    end
+    after(range) = (cells(:w, range), :(t .~ Normal.(sum(w), 1)))
+    for (label, src, n) in (
+            ("the plate alone", plates(:(eachindex(y))), 4),
+            ("its axis", plates(:(axes(y, 1))), 4),
+            ("a counted range", plates(:(1:length(y))), 4),
+            ("another plate over it", plates(:(eachindex(y)), after(:(eachindex(z)))...), 8),
+            ("another plate over its axis", plates(:(eachindex(y)), after(:(axes(z, 1)))...), 8))
+        @testset "$label" begin
+            data = n == 8 ? Dict{Symbol,Any}(:y => Y, :t => T) : Dict{Symbol,Any}(:y => Y)
+            fit = bind_data(lower_rkppl(src, data; conditioned = Tuple(keys(data)),
+                mod = @__MODULE__), data)
+            built = build_kernel(fit)
+            u = [0.1i for i in 1:n]
+            prior = sum(logpdf.(Normal(0, 1), u))
+            @test _ao_eval(prepare_query(built, fit, :prior), u) ≈ prior rtol = 1e-12
+            without = bind_data(fit, delete!(copy(data), :y))
+            for want in (:prior, :sampler)
+                @test _ao_refused(() -> prepare_query(built, without, want), :y)
+            end
+            # Leaving out the other observation takes no size away.
+            n == 8 || continue
+            other = bind_data(fit, Dict{Symbol,Any}(:y => Y))
+            @test _ao_eval(prepare_query(built, other, :prior), u) ≈ prior rtol = 1e-12
+            @test _ao_refused(() -> prepare_query(built, other, :sampler), :t)
+        end
+    end
+    # An observation of one array per index, whose count nothing else gives,
+    # and one that reads as many arrays `x[i]`.
+    for loc in (:(z[i]), :(z[i] .+ x[i]))
+        cell(rows) = loc == :(z[i]) ? Dict{Symbol,Any}() :
+            Dict{Symbol,Any}(:x => [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]][rows])
+        src = quote
+            @plate for i in eachindex(y)
+                z[i] ~ Normal(0, 1)
+                y[i] .~ Normal.($loc, 1)
+            end
+        end
+        data = merge!(cell(1:2), Dict{Symbol,Any}(:y => [[0.1, 0.2], [0.3]]))
+        fit = bind_data(lower_rkppl(src, data; conditioned = (:y,), mod = @__MODULE__), data)
+        built = build_kernel(fit)
+        without = bind_data(fit, cell(1:3))
+        if loc == :(z[i])
+            @test _ao_refused(() -> prepare_query(built, without, :prior), :y)
+        else
+            @test _ao_eval(prepare_query(built, without, :prior), [0.1, 0.2, 0.3]) ≈
+                sum(logpdf.(Normal(0, 1), [0.1, 0.2, 0.3])) rtol = 1e-12
+        end
+    end
+    # `x` gives the absent `y` its rows, and so both plates their size.
+    data = Dict{Symbol,Any}(:x => X, :y => Y, :t => T)
+    fit = bind_data(lower_rkppl(plates(:(eachindex(y)), after(:(eachindex(z)))...;
+        loc = :(z .+ x)), data; conditioned = (:y, :t), mod = @__MODULE__), data)
+    built = build_kernel(fit)
+    for rows in (1:4, 2:3, 1:1)
+        d = bind_data(fit, Dict{Symbol,Any}(:x => X[rows]))
+        u = [0.1i for i in 1:2length(rows)]
+        @test ReactiveKernelsPPL.assign_layout(d).total == length(u)
+        @test _ao_eval(prepare_query(built, d, :prior), u) ≈
+            sum(logpdf.(Normal(0, 1), u)) rtol = 1e-12
+    end
+end
+
 # A size the observation's rows or values decide has no value without it. The
 # stand-in for such a matrix has some size, and serving that number would pack
 # another parameter than the fit's.

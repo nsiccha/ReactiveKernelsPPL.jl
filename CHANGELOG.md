@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.166
+
+- **Fixed:** A latent `@plate` over a value that is not data, such as
+  another latent plate, a declared array or a computed vector
+  (`@plate for j in eachindex(z)`), reads its size from the data that shape
+  this value. The generated program held the number before, so each data
+  length had a program of its own. Densities do not change.
+- **Fixed:** Without the observation `y`, the prior of a model with a latent
+  `@plate for i in eachindex(y)` is refused, naming `y`, when no other data give
+  `y` its length. It was served for one cell, whatever number the fit had.
+
 ## 0.2.165
 
 - **Fixed:** With `const f = StatsFuns.normcdf`, `p = f.(eta)` and

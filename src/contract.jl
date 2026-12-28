@@ -2484,10 +2484,11 @@ end
 struct _AbsentCells{A<:AbstractArray} <: AbstractVector{A}
     name::Symbol
     cells::Vector{Tuple{Vararg{Int}}}
+    rows::Symbol # whether its number of cells is `:known`, as an `_AbsentArray`'s rows
     # Written out, not `@_as_field`: `A` is unknown where a caller is compiled
     # for an array type it does not know.
-    _AbsentCells{A}(name, cells) where {A<:AbstractArray} =
-        new{A}(name, _converted(Vector{Tuple{Vararg{Int}}}, cells))
+    _AbsentCells{A}(name, cells, rows::Symbol = :known) where {A<:AbstractArray} =
+        new{A}(name, _converted(Vector{Tuple{Vararg{Int}}}, cells), rows)
 end
 const _Absent = Union{_AbsentArray,_AbsentNumber,_AbsentCells}
 
@@ -2502,8 +2503,8 @@ end
 Base.show(io::IO, c::_AbsentCells{A}) where {A} = print(io, "absent `", c.name,
     "` (", length(c.cells), " cells of ", A, ")")
 Base.show(io::IO, ::MIME"text/plain", c::_AbsentCells) = show(io, c)
-_absent_cells(name::Symbol, ::Type{A}, cells) where {A<:AbstractArray} =
-    _AbsentCells{A}(name, Tuple{Vararg{Int}}[Tuple(d) for d in cells])
+_absent_cells(name::Symbol, ::Type{A}, cells, rows::Symbol = :known) where {A<:AbstractArray} =
+    _AbsentCells{A}(name, Tuple{Vararg{Int}}[Tuple(d) for d in cells], rows)
 
 Base.size(a::_AbsentArray) = a.dims
 Base.IndexStyle(::Type{<:_AbsentArray}) = IndexCartesian()
@@ -2796,8 +2797,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                 Base.tail(dims)...)
             rows = :known
         end
-        cells = _ranked_absent_cells(plan, r.response,
-            _absent_cell_shapes(plan, columns, r.response), first(dims),
+        shapes = _absent_cell_shapes(plan, columns, r.response)
+        cells = _ranked_absent_cells(plan, r.response, shapes, first(dims),
             () -> _computed_cell_rank(axis_plan, r))
         for nm in names
             old = columns[nm]
@@ -2812,7 +2813,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                 columns[nm] = cells === nothing ?
                     _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
                         _is_array_storage(get(plan.columns, nm, nothing)), rows) :
-                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
+                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells,
+                        shapes === nothing ? rows : :known)
             end
         end
     end
@@ -2837,10 +2839,12 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                     "$nm reads per index: " * sprint(showerror, e))
             end
         end
-        cells = _ranked_absent_cells(plan, nm, _absent_cell_shapes(plan, columns, nm),
+        shapes = _absent_cell_shapes(plan, columns, nm)
+        cells = _ranked_absent_cells(plan, nm, shapes,
             isempty(shape) ? 1 : length(only(shape)), () -> _computed_cell_rank(axis_plan, nm))
         cells === nothing && continue
-        columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
+        columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells,
+            shapes === nothing && isempty(shape) ? :one : :known)
     end
     # A value matrix over an absent response has the rows that one now has.
     matrices = _value_design_matrix_names(plan)
@@ -11343,7 +11347,11 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
         (input in reads || _plate_observation_extent(plan, p)) || continue
         haskey(columns, input) && _fail(p.label, "internal input $input " *
             "is the latent's cell count — drop it from bind_data")
-        columns[input] = _plate_rows(plan, p)
+        # A count that only an absent observation gives has no value, only the
+        # one row that stands in: a query that reads it is refused naming the
+        # observation, or it would pack other coordinates than the fit's.
+        source = _absent_plate_source(plan, p)
+        columns[input] = source === nothing ? _plate_rows(plan, p) : _AbsentNumber{Int}(source)
         push!(inputs, input)
     end
     # Retained plate columns over a value (`@plate for i in eachindex(la)`
@@ -11363,6 +11371,26 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
         push!(extents, input)
     end
     return inputs
+end
+
+# The absent observation that gives latent plate `p` its size, where nothing
+# this binding holds gives that observation's rows; else `nothing`.
+function _absent_plate_source(plan::StructuralPlan, p::PlateParameter)
+    _plate_observation_extent(plan, p) || return nothing
+    source = Ref{Union{Nothing,Symbol}}(nothing)
+    function unsized(name)
+        v = get(plan.columns, name, nothing)
+        v isa Union{_AbsentArray,_AbsentCells} && v.rows === :one || return false
+        source[] = _absent_source(v)
+        return true
+    end
+    r = p.range
+    if _plate_count_range(r)
+        _reads_through_definitions(unsized, plan, r)
+    elseif !(Meta.isexpr(r, :call, 3) && r.args[3] !== 1) # `axes(y, 2)` is known
+        unsized(r isa Symbol ? r : r.args[2])
+    end
+    return source[]
 end
 
 # The names every definition reads, once per structure (shared).

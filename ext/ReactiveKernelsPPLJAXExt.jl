@@ -11,7 +11,7 @@ using ReactiveKernelsPPL
 using ReactiveKernelsPPL:
     FactorizationFailure, PPLGeneratedModels, _Absent, _CapturedRef, _IndexedValueQuery,
     _KeyedDrawQuery, _PlanSource, _absent_refusal, _argument_value_calls,
-    _array_axis_read, _binding_build, _binding_value, _binomial_support,
+    _binding_build, _binding_value, _binomial_support,
     _bound_array_value, _bound_extent_indices, _bound_plan, _bound_value,
     _callee_kernel_def, _callee_model_spec, _capture_callees, _categorical_support,
     _chart_pack_cells, _chart_program, _chart_value, _check_built_program,
@@ -55,12 +55,12 @@ using ReactiveKernelsPPL:
     _ppl_prepare_mvnormal_broadcast_cov, _ppl_prepare_mvnormal_cholesky_broadcast_cov,
     _ppl_prepare_mvnormal_cholesky_shared, _ppl_prepare_mvnormal_shared,
     _ppl_range_values, _ppl_rows, _ppl_shared_shape_and_width, _ppl_unique, _ppl_values,
-    _query_bound, _query_have, _range_index_expr, _read_mul,
+    _query_bound, _query_have, _range_index_expr,
     _refuse_integer_conditional_values, _rkppl_fill_missing, _rkppl_marginal_event_rows,
     _rkppl_marginal_event_steps, _rkppl_marginal_row_events, _rkppl_marginal_step_ends,
     _rkppl_merged_identity, _rkppl_merged_rest_parts, _rkppl_merged_rest_rows,
     _rkppl_merged_rows, _rkppl_presence, _sampling_read_literal, _scope_namedtuple,
-    _splice_capture, _structure_readout, _unit_bucket, _value_axes, _value_symbols,
+    _splice_capture, _structure_readout, _unit_bucket, _value_extent_read, _value_symbols,
     logsumexp
 
 include("jax_models.jl")
