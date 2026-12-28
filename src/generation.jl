@@ -1998,13 +1998,19 @@ model's activity analysis found it when the model lowered:
 
 A likelihood term is an observation's law, a law on a value another statement
 gives, or a restriction whose mass depends on a value the model samples. A
-name a submodel holds is listed by its author path (`Symbol("z.x")`). `source`
-is a bound plan or a binding. Nothing is built or drawn.
+name a submodel holds is listed by its author path (`Symbol("z.x")`). A
+response the call `z ~ sm(…)` observes is listed as `z`, its name in the
+`:pointwise` query, whatever `sm` calls the value it returns. `source` is a
+bound plan or a binding. Nothing is built or drawn.
 """
 function authored_roles(plan::StructuralPlan)
     src, outputs = _authored_outputs(plan, :authored_roles)
     pick(names) = (set = Set{Symbol}(names); Symbol[name for (n, name) in outputs if n in set])
-    return (; observed = pick(src.observed), fitted = pick(src.fitted),
+    # A returned local that observes a response shares the identifier of its
+    # call's binding, which is the name the caller conditioned on.
+    responses = Dict{Symbol,Symbol}(s.binding => Symbol(join(s.path, '.')) for s in src.scopes)
+    observed = Symbol[get(responses, n, name) for (n, name) in outputs if n in src.observed]
+    return (; observed, fitted = pick(src.fitted),
         generated = pick(src.generated), unreached = pick(src.unreached))
 end
 authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))

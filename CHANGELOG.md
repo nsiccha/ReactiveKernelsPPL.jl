@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.167
+
+- **Breaking:** `authored_roles(fit).observed` lists a response that a
+  submodel call observes by the name the caller conditions on, which is also
+  its name in the `:pointwise` query. For `z ~ ar1(mu, sigma, phi)` with `z`
+  supplied, it lists `z`. Before, it listed `z.y` when `ar1` returns its local
+  `y`. Code that looks for the dotted name in `observed` must look for `z`.
+  The other roles keep their dotted names, so an omitted `z` is still
+  generated as `z.y`.
+
 ## 0.2.166
 
 - **Fixed:** A model with a nested `@plate` whose inner cell reads an inverse
