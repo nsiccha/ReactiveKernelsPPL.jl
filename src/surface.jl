@@ -467,6 +467,7 @@ function _condition(plan::StructuralPlan; observations = (), factors = ())
     # A value matrix (`X = hcat(x1, x2)`) is bound under its own name; the
     # rebinding builds it again from its columns.
     union!(computed, _value_design_matrix_names(plan))
+    union!(computed, _binding_added_inputs(plan))
     columns = Dict{Symbol,ColumnData}(k => v for (k,v) in plan.columns if k ∉ computed)
     # Bound response storage is numeric. Restore its host-side missing entries
     # before rebinding so replacement data gets a fresh presence mask, while
@@ -2011,6 +2012,7 @@ end
 function _authored_statements(source, data, observing, mod)
     _refuse_authored_plate_do(source, mod, "the model")
     ast = Expr(:block, _desugar_destructuring(source.args)...)
+    _check_called_values(ast.args)
     ast = _module_own_heads(_julia_surface_forms(ast), mod)
     _check_definition_order(ast, union(data, setdiff(observing, _model_assignments(ast.args))))
     return _separate_plate_locals(ast, union(data, observing))
@@ -2097,6 +2099,60 @@ end
 function _check_definition_order(ast::Expr, data)
     _definition_order!(Any[a for a in ast.args], Set{Symbol}(data), Set{Symbol}(), "")
     return nothing
+end
+
+# Calling a name that the model gives a value (`exp = 2a; exp(0.5)`) is Julia's
+# `MethodError`, never the function the name means elsewhere (user decision
+# `0qvzfus`). No statement can name a function, so every name an earlier
+# statement or a loop defines is a value here. An input is left out: a
+# submodel's can be a function. `held` has the names defined so far.
+function _check_called_values(stmts, held::Set{Symbol} = Set{Symbol}(), where::String = "")
+    line = nothing
+    for st in _statement_sequence!(Any[], stmts)
+        st isa LineNumberNode && (line = st; continue)
+        if _order_macro(st)
+            cell = st.args[1] === Symbol("@plate") ? "in a `@plate` cell, " : "in a `@scan`, "
+            body = last(st.args)
+            # As in `_plate_order_reads!`, only the names this block spells.
+            _check_called_values(Any[body], filter(in(held), _symbols_in(body)), cell)
+        elseif Meta.isexpr(st, :for, 2)
+            foreach(r -> _refuse_called_values(r, held, st, line, where), _for_ranges(st.args[1]))
+            _check_called_values(Any[st.args[2]],
+                union(held, _for_variables(st.args[1])), where)
+        else
+            _refuse_called_values(st, held, st, line, where)
+        end
+        union!(held, _statement_definitions(st, Set{Symbol}()))
+    end
+    return nothing
+end
+
+function _refuse_called_values(ex, held, st, line, where)
+    for f in sort!(collect(_called_names!(Set{Symbol}(), ex)))
+        f in held || continue
+        here = line === nothing ? "`$(repr(st))`" : "the statement at line $(line.line)"
+        _sfail("$where$here calls `$f`, which is a model value, not a function: " *
+            "what a model defines is a value. Define the function in the module, " *
+            "or give the value another name")
+    end
+end
+
+# The names an expression calls, `f(x)` or `f.(x)`, except those a function,
+# `let`, comprehension or generator binds (as in `_value_reads!`).
+function _called_names!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    h = ex.head
+    _symbol_in(h, (:quote, :inert, :meta, :line)) && return out
+    h === :generator && return _generator_symbols!(_called_names!, out, ex)
+    if h in (:->, :function, :let, :do, :for)
+        inner = Set{Symbol}()
+        foreach(a -> _called_names!(inner, a), ex.args)
+        return union!(out, setdiff(inner, _scope_bound!(Set{Symbol}(), ex)))
+    end
+    (h === :call || _is_dotted_call(ex)) && !isempty(ex.args) && ex.args[1] isa Symbol &&
+        push!(out, ex.args[1])
+    foreach(a -> _called_names!(out, a), ex.args)
+    return out
 end
 
 # A statement-level `begin` introduces no scope. Keep its statements at
@@ -13227,6 +13283,7 @@ function _submodel_body_parts(sm::RKPPLSubmodel; check_order = true)
     source, _ = _documentation_source(sm.body; definition=sm.name)
     source = _capture_names(source, _submodel_bindings(sm, source))
     _refuse_authored_plate_do(source, sm.mod, "submodel `$(sm.name)`")
+    check_order && _check_called_values(_desugar_destructuring(source.args))
     source = _module_own_heads(_julia_surface_forms(source), sm.mod)
     # Check the final authored body at the call site, before local names
     # are replaced with private identifiers and source lines are stripped.

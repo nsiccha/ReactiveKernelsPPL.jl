@@ -830,6 +830,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         response_args = (), scoped_edits = Union{Symbol,Expr}[],
         bindings = Dict{Symbol,Any}())
     _check_program_writes(ast, mod, union(inputs, observed))
+    ast = _latent_cell_scans(ast, union(inputs, observed))
     roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
     isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
