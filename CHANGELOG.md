@@ -23,6 +23,11 @@ are recorded in the git history only.
   silently called Julia's `exp`. In a `@plate` or `@scan`, `twice(0.5)` after
   `twice = a * x[i]` silently called the module's `twice`. To call the
   function, give the value another name.
+- **Fixed:** `condition(plan; y = …)` and `plan | (; y)` accept a bound plan
+  whose response has a loop over its own indices (`@plate for i in
+  eachindex(y)`, `y[:] .~ …`, `y .~ row.(…)` with a submodel `row`) or whose
+  latent has one entry per such index. They stopped with "internal input …
+  drop it from bind_data" for an input the caller never supplied.
 
 ## 0.2.166
 

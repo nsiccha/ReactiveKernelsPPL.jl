@@ -41,7 +41,7 @@ jobs:
           - group: links-and-image
             files: test_gathered_link_folding.jl,test_inverse_link_aliases.jl,test_precompiled_build.jl
           - group: names
-            files: test_activity_roles.jl,test_plate_local_names.jl,test_julia_syntax.jl,test_scan.jl,test_contract.jl,test_composed.jl,test_submodel_broadcasts.jl,test_plate_link_folding.jl,test_sweep_failclosed.jl,test_retired_constructs.jl
+            files: test_activity_roles.jl,test_rewrites.jl,test_plate_local_names.jl,test_julia_syntax.jl,test_scan.jl,test_contract.jl,test_composed.jl,test_submodel_broadcasts.jl,test_plate_link_folding.jl,test_sweep_failclosed.jl,test_retired_constructs.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

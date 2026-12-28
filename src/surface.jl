@@ -467,6 +467,7 @@ function _condition(plan::StructuralPlan; observations = (), factors = ())
     # A value matrix (`X = hcat(x1, x2)`) is bound under its own name; the
     # rebinding builds it again from its columns.
     union!(computed, _value_design_matrix_names(plan))
+    union!(computed, _binding_added_inputs(plan))
     columns = Dict{Symbol,ColumnData}(k => v for (k,v) in plan.columns if k ∉ computed)
     # Bound response storage is numeric. Restore its host-side missing entries
     # before rebinding so replacement data gets a fresh presence mask, while
