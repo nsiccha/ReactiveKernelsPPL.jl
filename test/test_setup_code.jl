@@ -4,7 +4,7 @@ module SetupCode
 using ReactiveKernelsPPL, DifferentiationInterface, Distributions
 using LinearAlgebra, Random, Test
 import Enzyme
-using ..SetupCodeCalls: compiled!, level, matching, missing_marks, unoptimized
+using ..SetupCodeCalls: compiled!, interprets, level, matching, missing_marks, unoptimized
 const PPL = ReactiveKernelsPPL
 
 function globals!(found, @nospecialize(x))
@@ -75,14 +75,18 @@ end
 end
 
 # The search above finds a setup method behind an optimized one, whether Julia
-# resolved the call, left it to run time, or passes keywords. It does not look
-# into a preparation, which runs once also where a call prepares for itself.
+# resolved the call, left it to run time, passes keywords, or generates the
+# caller from its argument types. It does not look into a preparation, which runs
+# once also where a call prepares for itself, or into `_eval_value_expr`.
 Core.eval(PPL.Setup, :(@noinline _test_unmarked(x) = x + 1))
 Core.eval(PPL, :(@noinline _test_caller(x) = 2 * Setup._test_unmarked(x)))
 Core.eval(PPL, :(@noinline _test_late_caller(x) = Setup._test_unmarked(x[1])))
 Core.eval(PPL, :(@noinline _test_keyword_caller(x; by) = by * Setup._test_unmarked(x)))
 Core.eval(PPL, :(@noinline prepare_test_query(x; by) = by * Setup._test_unmarked(x)))
-Core.eval(PPL, :(@noinline _test_preparing_caller(x) = prepare_test_query(x; by = 3)))
+Core.eval(PPL, :(@noinline _prepare_test_part(x; by) = by * Setup._test_unmarked(x)))
+Core.eval(PPL, :(@noinline _test_preparing_caller(x) =
+    prepare_test_query(x; by = 3) + _prepare_test_part(x; by = 3)))
+Core.eval(PPL, :(@generated _test_generated(x) = x <: Real ? :(2 * Setup._test_unmarked(x)) : :(x)))
 @testset "a missing mark is found" begin
     function found(sig)
         roots = Core.MethodInstance[]
@@ -101,8 +105,19 @@ Core.eval(PPL, :(@noinline _test_preparing_caller(x) = prepare_test_query(x; by 
     @test found(Tuple{typeof(PPL._test_late_caller),Any}) == [:_test_unmarked]
     @test PPL._test_keyword_caller(1.0; by = 3) == 6
     @test found(Tuple{typeof(Core.kwcall),Any,typeof(PPL._test_keyword_caller),Any}) == [:_test_unmarked]
-    @test PPL._test_preparing_caller(1.0) == 6
+    @test PPL._test_preparing_caller(1.0) == 12
     @test isempty(found(Tuple{typeof(PPL._test_preparing_caller),Any}))
+    # Julia has no code for `_test_generated(::Any)`, only for the call that ran.
+    # `invokelatest`, or Julia 1.10 computes this call while compiling.
+    @test Base.invokelatest(PPL._test_generated, 1.0) == 4
+    abstract_call = Core.Compiler.specialize_method(only(matching(Tuple{typeof(PPL._test_generated),Any})))
+    methods, unread = unoptimized([abstract_call])
+    @test [m.name for m in keys(methods)] == [:_test_unmarked] && isempty(unread)
+    # A function with keywords has its body in a method of another name.
+    evaluators = filter(m -> m.name !== :_eval_value_expr, [
+        m for name in names(PPL; all = true) if contains(string(name), "_eval_value_expr")
+        for m in Base.methods(getglobal(PPL, name))])
+    @test all(interprets, [evaluators; collect(Base.methods(PPL._eval_value_expr))])
 end
 
 # The site's API pages list the docstrings of the main module.

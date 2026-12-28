@@ -34,9 +34,14 @@ const PREPARING = (:RKPPLModel, :_KeyedRelower, :_NsRoot, :_ShapeLookup, :_Shape
 # measured, `constrain` and an input query took between 8% less and 6% more time
 # than with optimized code.
 const INTERPRETER = (:_eval_value_expr, :_value_symbols)
-# A `prepare_…` function works once per preparation, also where a call prepares
-# for itself (`predictive_draws(fit, rng)`). Its keyword method is `#prepare_…#1`.
-prepares(m::Method) = own(m.module) && startswith(lstrip(String(m.name), '#'), "prepare_")
+# The name in the source: the method with the body of a function with keywords
+# is `#name#1`.
+source_name(m::Method) = String(first(eachsplit(lstrip(String(m.name), '#'), '#')))
+interprets(m::Method) = own(m.module) && Symbol(source_name(m)) in INTERPRETER
+# A `prepare_…` or `_prepare_…` function works once per preparation, also where
+# a call prepares for itself (`predictive_draws(fit, rng)`) or keeps what it
+# prepared (`slice_value_and_gradient!`).
+prepares(m::Method) = own(m.module) && startswith(lstrip(source_name(m), '_'), "prepare_")
 
 function level(m::Module)
     own = Int(ccall(:jl_get_module_optlevel, Cint, (Any,), m))
@@ -133,13 +138,13 @@ function finished_programs()
     return unique!(roots)
 end
 
-# The methods that lead from one of the roots to `mi`, the nearest caller first.
+# The calls that lead from one of the roots to `mi`, the nearest caller first.
 function path(caller, mi)
-    methods = Method[]
+    callers = Core.MethodInstance[]
     while (mi = caller[mi]) !== nothing
-        push!(methods, mi.def)
+        push!(callers, mi)
     end
-    return methods
+    return callers
 end
 
 # The methods of setup code that `roots` reach, each with its callers, and the
@@ -151,29 +156,48 @@ function unoptimized(roots)
     queue, found, unread = collect(roots), Dict{Method,Any}(), Dict{Method,Any}()
     while !isempty(queue)
         mi = pop!(queue)
-        mi.def.name in INTERPRETER && own(mi.def.module) && continue
-        prepares(mi.def) && continue
+        interprets(mi.def) || prepares(mi.def) || push_callees!(caller, queue, found, unread, mi)
+    end
+    return found, unread
+end
+function push_callees!(caller, queue, found, unread, mi)
+    callees = Core.MethodInstance[]
+    if isdefined(mi.def, :generator) && !Base.may_invoke_generator(mi)
+        # Julia generates no code for argument types that are not known, which
+        # inference also remembers. What ran has known types.
+        compiled!(callees, mi.def, mi.specTypes)
+    else
         code = try
             Base.code_typed_by_type(mi.specTypes; optimize = true)
         catch err
             unread[mi.def] = err
-            continue
+            return nothing
         end
         if own(mi.def.module) && level(mi.def.module) == 0 &&
                 !(!isempty(code) && all(c -> last(c) === Union{}, code))
             get!(() -> path(caller, mi), found, mi.def)
-            continue
+            return nothing
         end
-        for (ci, _) in code, statement in ci.code, callee in callees!(Core.MethodInstance[], ci, statement)
-            haskey(caller, callee) && continue
-            caller[callee] = mi
-            push!(queue, callee)
+        for (ci, _) in code
+            ci isa Core.CodeInfo ? foreach(statement -> callees!(callees, ci, statement), ci.code) :
+                (unread[mi.def] = ErrorException("Julia has no code for $(mi.specTypes)"))
         end
     end
-    return found, unread
+    for callee in callees
+        haskey(caller, callee) && continue
+        caller[callee] = mi
+        push!(queue, callee)
+    end
+    return nothing
 end
 
 place(m::Method) = string(m.name, " at ", basename(string(m.file)), ":", m.line)
+# A program has no name and no file: its arguments tell which one it is.
+function place(mi::Core.MethodInstance)
+    mi.def in methods(Programs.generated_callfunc) || return place(mi.def)
+    program = Base.unwrap_unionall(Base.unwrap_unionall(mi.specTypes).parameters[2])
+    return string("a program of ", program isa DataType ? first(program.parameters) : program)
+end
 function missing_marks()
     found, unread = Base.invokelatest(() -> unoptimized(finished_programs()))
     return sort!([
