@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.166
+
+- **Fixed:** A model with a nested `@plate` whose inner cell reads an inverse
+  link by a name or an index, such as `y[i][j] ~ Bernoulli(p[groups[i][j]])`
+  with `p = logistic.(eta)`, lowers again. In 0.2.165 it stopped with a
+  `MethodError` for `_cell_alias_link`.
+
 ## 0.2.165
 
 - **Fixed:** With `const f = StatsFuns.normcdf`, `p = f.(eta)` and

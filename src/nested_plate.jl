@@ -279,22 +279,26 @@ end
 # cell's statements so far.
 function _enclosing_cell_link!(cells, value, link_names, broadcast::Bool, locals, index,
         taken, mod::Module, model)
-    _, read, aliased = _cell_alias_link(value, locals, mod)
-    name = _indexed_base(read)
     outer = Pair{Symbol,Any}[c.args[1] => c.args[2] for c in cells
         if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol]
+    # The names in sight where the enclosing cell defines a value. A name of a
+    # cell is a value of it, not the module's function of that name.
+    outer_names = Set{Symbol}(first.(outer))
+    _, read, aliased = _cell_alias_link(value, locals, mod,
+        union(outer_names, first.(locals)))
+    name = _indexed_base(read)
     # The inner loop's own names shadow the enclosing cell's.
-    name isa Symbol && any(l -> first(l) === name, outer) && allunique(first.(outer)) &&
+    name isa Symbol && name in outer_names && allunique(first.(outer)) &&
         name !== index && !any(l -> first(l) === name, locals) &&
         (!aliased || allunique(first.(locals))) || return nothing
-    link, definition, _ = _cell_alias_link(name, outer, mod)
+    link, definition, _ = _cell_alias_link(name, outer, mod, outer_names)
     # The link's name and argument as two values, not as one `(; head, arg)`:
     # Julia forgets the field types where the branches join, and a lookup of a
     # name of unknown type is invalidated by a package's `==` with a Symbol.
     head, linked = if link === nothing
         # The entries this inner cell reads in the model value, `p[groups[i]][j]`.
         entries = _cell_entry_link(_reindexed(read, definition), link_names, broadcast,
-            Set{Symbol}(first.(outer)), mod, model)
+            outer_names, mod, model)
         entries === nothing && return nothing
         entries.head, _reindexed(definition, _indexed_base(entries.arg))
     else
