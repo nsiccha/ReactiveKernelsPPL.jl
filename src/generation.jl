@@ -349,11 +349,12 @@ end
 # `st` with each sampled seed and step replaced by the definition of its
 # value: `value(:seed, k)` for the `k`-th sampled seed and `value(:step, j)`
 # for the `j`-th sampled step. The recurrence then reads its sampled values
-# where a draw holds them.
+# where a draw holds them. It still draws a value for which this is `nothing`.
 function _scan_reading(value, st)
     seeds = steps = 0
-    seed(s) = s isa Expr && _is_sample(s) ? Expr(:(=), s.args[2], value(:seed, seeds += 1)) : s
-    step(s) = s isa Expr && _is_sample(s) ? Expr(:(=), s.args[2], value(:step, steps += 1)) : s
+    define(s, held) = held === nothing ? s : Expr(:(=), s.args[2], held)
+    seed(s) = s isa Expr && _is_sample(s) ? define(s, value(:seed, seeds += 1)) : s
+    step(s) = s isa Expr && _is_sample(s) ? define(s, value(:step, steps += 1)) : s
     block = st.args[end]
     stmts = Any[Meta.isexpr(s, :for, 2) ?
         Expr(:for, s.args[1], Expr(:block, Any[step(x) for x in s.args[2].args]...)) : seed(s)
@@ -364,23 +365,36 @@ end
 # Where the layout vector holds step statement `j`'s value at loop index `t`:
 # after the `seeds` seed values, one block of `hi - lo + 1` values per step.
 _scan_position(seeds, j, lo, hi, t) = seeds + (j - 1) * (hi - lo + 1) + (t - lo + 1)
-function _scan_read(st, scan)
-    held, seeds = _scan_values_name(scan), count(_is_sample, scan.seeds)
+# `latent` tells the sampled values the layout holds from observed entries.
+function _scan_read(st, scan, held = _scan_values_name(scan), latent = _ -> true)
+    seeds, steps = filter(_is_sample, scan.seeds), filter(_is_sample, scan.steps)
     return _scan_reading(st) do kind, k
+        stmts = kind === :seed ? seeds : steps
+        latent(stmts[k]) || return nothing
+        k = count(latent, stmts[1:k])
         Expr(:ref, held, kind === :seed ? k : Expr(:call,
-            GlobalRef(@__MODULE__, :_scan_position), seeds, k, scan.lo, scan.hi, scan.index))
+            GlobalRef(@__MODULE__, :_scan_position), count(latent, seeds), k,
+            scan.lo, scan.hi, scan.index))
     end
+end
+# The layout's name for the sampled values of a recurrence with `observed`
+# carried arrays: lowering puts an observed array's density in its place.
+function _scan_held_name(scan, observed)
+    state = first(scan.states)
+    return state in observed ? Symbol(:_ppl_scan_z_, :_rkppl_scan_logdensity_, state) :
+        _scan_values_name(scan)
 end
 
 # A cell's seed value stands at the cell's place in the plate. Its step
 # values follow those of the cells before it.
 _cell_scan_step(offsets, cell, t, lo) = offsets[cell] + t - lo + 1
-function _cell_scan_read(st, scan, index, domain)
+function _cell_scan_read(st, scan, index, domain, drawn = _ -> false)
     seeds, steps = _cell_scan_seed_sites(scan), _cell_scan_step_sites(scan)
     cell = Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_scan_position),
         _draw_axis_expr(domain), index)
     offsets = _cell_scan_offsets_name(scan)
     return _scan_reading(st) do kind, k
+        drawn((kind === :seed ? seeds : steps)[k]) && return nothing
         kind === :seed ? Expr(:ref, seeds[k], cell) : Expr(:ref, steps[k], Expr(:call,
             GlobalRef(@__MODULE__, :_cell_scan_step), offsets, cell, scan.index, scan.lo))
     end
@@ -1209,6 +1223,7 @@ end
 # Read one physical site or an axis from the current binding, including the
 # input spelling of pinned/conditioned values and bound scalar definitions.
 function _draw_input(plan, name)
+    name = _series_data_source(name)
     haskey(plan.draw_source.bindings, name) && return plan.draw_source.bindings[name]
     for key in (_conditioned_input(name), _bound_value_input(name), name)
         haskey(plan.columns, key) || continue
@@ -1341,8 +1356,10 @@ end
 # law of a sampled column, which a prior draw draws in the cell. Returns
 # `nothing` when no statement remains. A cell's recurrence draws its sampled
 # values when `keep` keeps their arrays. Otherwise it reads them, and
-# `offsets` receives what locates each cell's step values.
-function _draw_fitted_plate(st, keep, offsets)
+# `offsets` receives what locates each cell's step values. With `partial`, it
+# draws the kept ones and reads the others: an observed array redrawn beside a
+# latent one (`predictive_series.jl`).
+function _draw_fitted_plate(st, keep, offsets; partial = false)
     loop = _plate_loop(st)
     index, domain = loop.args[1].args
     body = Any[]
@@ -1354,15 +1371,15 @@ function _draw_fitted_plate(st, keep, offsets)
                 push!(body, s)
                 continue
             end
-            any(keep, sites) && _sfail("a draw supplies every sampled value of the " *
+            any(keep, sites) && !partial && _sfail("a draw supplies every sampled value of the " *
                 "recurrence of `$(first(scan.states))` in a `@plate` cell, or none")
             name = _cell_scan_offsets_name(scan)
             haskey(offsets, name) && _sfail("generation cannot tell apart two `@plate` " *
                 "recurrences that both carry `$(first(scan.states))` first")
             offsets[name] = (; index, domain, scan, cell = loop.args[2])
-            push!(body, _cell_scan_read(s, scan, index, domain))
+            push!(body, _cell_scan_read(s, scan, index, domain, keep))
         elseif _plate_loop(s) !== nothing
-            inner = _draw_fitted_plate(s, keep, offsets)
+            inner = _draw_fitted_plate(s, keep, offsets; partial)
             inner === nothing || push!(body, inner)
         elseif s isa Expr && (_is_sample(s) || _is_broadcast_sample(s)) && !(_stmt_lhs(s) isa Symbol)
             keep(_merge_stem(_stmt_lhs(s))) && push!(body, s)
@@ -1601,14 +1618,17 @@ end
 # quantities. `:generated` draws the generated quantities that activity
 # analysis found (`_draw_source`) at a supplied parameter draw. It reads the
 # sites in `given` from that draw, beside the parameters, and draws the rest.
+# With `redraw`, it draws these observed recurrences alone, and refuses to
+# draw a value that is neither theirs nor in the parameter draw.
 function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
-        selection = nothing, with_logdensity::Bool = false) where {R}
+        selection = nothing, with_logdensity::Bool = false, redraw = nothing) where {R}
     isbound(plan) || _sfail("bind the model inputs before preparing a draw")
     src = plan.draw_source
     src === nothing && _sfail("native generation needs the sampling declarations of an authored RKPPL program")
     layout = assign_layout(plan)
     prior = R === :prior
     observed = union(src.observed, plan.conditioned, (r.response for r in plan.responses))
+    redraw === nothing || setdiff!(observed, redraw)
     # A factor on a computed value changes the joint law, even when every
     # individual declaration can be sampled.
     prior && any(p -> p.name ∉ observed, plan.factors) &&
@@ -1631,7 +1651,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     fitted_plates = Dict{Symbol,Any}()
     offsets = Dict{Symbol,Any}()
     for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
-        kept = _draw_fitted_plate(st, keep, offsets)
+        kept = _draw_fitted_plate(st, keep, offsets; partial = redraw !== nothing)
         kept === nothing && continue
         for n in _draw_plate_columns(_plate_loop(kept); strict = false)
             fitted[n] === st && (fitted_plates[n] = kept)
@@ -1644,7 +1664,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     # call; a repeated submodel returning a local directly can use the same
     # identifier for its return and for that local.
     paths = _scope_name_paths(src.scopes)
-    outputs = prior ? [n for n in order if n in sites] : _generated_outputs(src, selection, plan)
+    outputs = prior ? [n for n in order if n in sites] :
+        redraw !== nothing ? redraw : _generated_outputs(src, selection, plan)
     # At a parameter draw, the line that computes a generated quantity, and
     # the recurrence or the `@plate` cells that draw one, name it when they
     # fail (`_draw_failed`): by author path, as `authored_roles` lists it.
@@ -1735,6 +1756,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             st isa _DrawConflict && _draw_second_law(n)
             _plate_loop(st) === nothing ||
                 _sfail("generation reads `$n`, which its `@plate` does not define")
+            redraw === nothing || Meta.isexpr(st, :(=), 2) || _sfail("it reads `$n`, a sampled " *
+                "value that the sampler's coordinates do not hold")
             _draw_rhs(st, n, src.mod, names, rng)
         end
     end
@@ -1789,8 +1812,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     end
     arguments = prior ? Expr(:tuple, stream, bundle) : Expr(:tuple, stream, bundle, params, member_rng)
     expr = Expr(:->, arguments, Expr(:block, lines..., result))
-    if prior
-        # A prior draw draws every site, so a site without a draw refuses now.
+    if prior || redraw !== nothing
+        # This draws every site, so a site without a draw refuses now.
         refusal = _first_draw_refusal(Expr(:block, expr, (last(cell) for cell in cells)...))
         refusal === nothing || _sfail(refusal)
     end

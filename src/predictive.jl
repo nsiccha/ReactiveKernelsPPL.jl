@@ -324,9 +324,11 @@ _ppl_law_array_cells(response::Symbol, fields) = throw(ContractValidationError(
     return :(($entry, evidence = $(_tagged_columns_expr(V.parameters[i], bounds))))
 end
 
+# The laws of an observed recurrence are not values of the graph: `series`
+# names those, which `prepare_predictive` draws itself (`predictive_series.jl`).
 function _predictive_statement(points::Vector{Pair{Symbol,Any}},
-        laws::Vector{Pair{Symbol,Any}})
-    covered = Set(first.(laws))
+        laws::Vector{Pair{Symbol,Any}}, series::Vector{Symbol})
+    covered = union(Set(first.(laws)), series)
     missing = Tuple(name for (name, _) in points if !(name in covered))
     isempty(missing) || return Expr(:(=), :_ppl_predictive, Expr(:call,
         GlobalRef(@__MODULE__, :_ppl_predictive_unsupported),
@@ -356,9 +358,11 @@ A prepared posterior-predictive query (`prepare_predictive`). Call it as
 [`predictive_draws!`](@ref) and [`predictive_laws`](@ref). Not thread-safe:
 prepare one per thread.
 """
-struct PredictiveQuery{K,T}
+struct PredictiveQuery{K,T,S}
     kernel::K
     targets::T
+    # The draws of the observed recurrences (`_SeriesDraw`).
+    series::S
 end
 
 """
@@ -379,13 +383,22 @@ all arguments are shared. Raw `LogDensity`, general mixtures, weighted,
 interval-censored and packed responses and conditioned declarations are
 refused, naming them.
 
+An observed recurrence, `z[t] ~ Normal(a * z[t - 1], s)` in a `@scan` at model
+level or in a `@plate` cell, is drawn as a new series: each entry given the
+entries just drawn before it, not given the observed ones. Its length is the
+one its loop states. A seed or step reads the series only by its earlier
+entries or its length; a definition that reads `z` elsewhere, and any read of
+another observation, is of the data. A latent array of the same `@scan`, such
+as a log-variance, keeps its value at `u`. Recurrences are drawn after the
+other observations, in model order. Each seed and step is one scalar `~`.
+
 Call the prepared query with a packed point and an explicit random-number
 generator. [`predictive_draws!`](@ref) fills existing response storage, and
 [`predictive_laws`](@ref) exposes the corresponding laws.
 """
 function prepare_predictive(built, plan::StructuralPlan; on_error = nothing)
     kernel = _prepare_wants(built, plan, predictive_node(built); on_error)
-    return PredictiveQuery(kernel, predictive_targets(built, plan))
+    return PredictiveQuery(kernel, predictive_targets(built, plan), _prepare_series(plan))
 end
 
 """
@@ -425,6 +438,8 @@ broadcasts with. A response holding one array per `@plate` index takes each
 index's shape. For absent array cells the target has `kind = :cells` and
 `dims = nothing`. The query reads each shape from the current law arguments.
 A `response_cell_ranks` declaration adds the expected `rank` to this target.
+An observed recurrence has `kind = :series`: the graph holds no laws for it,
+and [`prepare_predictive`](@ref) draws it.
 Pass it to
 [`predictive_laws`](@ref) and [`predictive_draws`](@ref) with the value of
 [`predictive_node`](@ref) on a cut over the same design.
@@ -449,9 +464,15 @@ function predictive_targets(built, plan::StructuralPlan)
     builtin = NamedTuple{Tuple(names)}(Tuple(targets))
     extra = Pair{Symbol,Any}[]
     for p in plan.external_observations
+        column = plan.columns[p.name]
+        if _observes_series(p)
+            dims = column isa _Absent ? nothing : _series_size(column)
+            push!(extra, _observation_name(plan, p.name) =>
+                (kind = :series, dims = dims, eltype = eltype(column)))
+            continue
+        end
         ctor = _external_predictive_constructor(plan, p)
         ctor === nothing && continue
-        column = plan.columns[p.name]
         dims = column isa _Absent ? nothing : size(column)
         n = length(_external_arguments(p.args))
         keywords = Tuple(kw.args[1] for kw in _external_keywords(p.args))
@@ -584,6 +605,8 @@ function predictive_laws(value::NamedTuple, targets::NamedTuple; position = noth
 end
 
 function _predictive_entries(value, targets; rng = nothing)
+    series = _series_names(targets)
+    isempty(series) || _refuse_series_laws(series)
     names = keys(targets)
     keys(value) == names || throw(ArgumentError("[query] the predictive value " *
         "holds the laws of $(keys(value)), the targets $(names): pass the targets " *
@@ -777,10 +800,20 @@ stream.
 """
 predictive_draws(value::NamedTuple, targets::NamedTuple, rng; position = nothing) =
     _draws(rng, _predictive_draw_laws(value, targets, rng; position), targets)
-(q::PredictiveQuery)(u::AbstractVector, rng) =
-    predictive_draws(q.kernel(u), q.targets, rng)
+(q::PredictiveQuery)(u::AbstractVector, rng) = _query_draws(q, q.kernel(u), u, (;), rng)
 (q::PredictiveQuery)(u::AbstractVector, discrete::NamedTuple, rng) =
-    predictive_draws(q.kernel(u, discrete), q.targets, rng)
+    _query_draws(q, q.kernel(u, discrete), u, discrete, rng)
+
+function _query_draws(q::PredictiveQuery, value, u, discrete, rng)
+    isempty(q.series) && return predictive_draws(value, q.targets, rng)
+    laws = predictive_draws(value, _law_targets(q.targets), rng)
+    return NamedTuple{keys(q.targets)}(merge(laws, _query_series(q, u, discrete, rng)))
+end
+function _query_series(q::PredictiveQuery, u, discrete, rng)
+    layout = first(q.series).query.layout
+    values = _flat_draw_values(layout, constrain(layout, u, discrete))
+    return merge(map(s -> _draw_series(s, q.targets, values, rng), q.series)...)
+end
 
 _draws(rng, laws::NamedTuple, targets::NamedTuple) =
     NamedTuple{keys(laws)}(map(k -> _draw(rng, laws[k], targets[k].eltype), keys(laws)))
@@ -801,10 +834,28 @@ predictive_draws!(out::NamedTuple, value::NamedTuple, targets::NamedTuple, rng;
         position = nothing) =
     _draws!(rng, out, _predictive_draw_laws(value, targets, rng; position))
 predictive_draws!(out::NamedTuple, q::PredictiveQuery, u::AbstractVector, rng) =
-    predictive_draws!(out, q.kernel(u), q.targets, rng)
+    _query_draws!(out, q, q.kernel(u), u, (;), rng)
 predictive_draws!(out::NamedTuple, q::PredictiveQuery, u::AbstractVector,
         discrete::NamedTuple, rng) =
-    predictive_draws!(out, q.kernel(u, discrete), q.targets, rng)
+    _query_draws!(out, q, q.kernel(u, discrete), u, discrete, rng)
+
+function _query_draws!(out, q::PredictiveQuery, value, u, discrete, rng)
+    predictive_draws!(out, value, _law_targets(q.targets), rng)
+    isempty(q.series) && return out
+    foreach(pairs(_query_series(q, u, discrete, rng))) do (name, series)
+        _copy_series!(getproperty(out, name), series, name)
+    end
+    return out
+end
+function _copy_series!(out, series, name)
+    _series_size(out) == _series_size(series) || throw(DimensionMismatch("[query] the " *
+        "output of `$name` has size $(_series_size(out)), the series $(_series_size(series))"))
+    return copyto!(out, series)
+end
+_copy_series!(out::AbstractVector{<:AbstractArray}, series::AbstractVector{<:AbstractArray}, name) =
+    length(out) == length(series) ? (foreach((o, s) -> _copy_series!(o, s, name), out, series); out) :
+    throw(DimensionMismatch("[query] the output of `$name` has $(length(out)) indices, " *
+        "the series $(length(series))"))
 
 function _draws!(rng, out::NamedTuple, laws::NamedTuple)
     for k in keys(laws)

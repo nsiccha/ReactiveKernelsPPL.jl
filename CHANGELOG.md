@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.169
+
+- **Added:** `prepare_predictive` draws an observed recurrence: `z[t] ~ …` in
+  a `@scan`, or `z[p][t] ~ …` in a `@plate` cell. It used to refuse the whole
+  model. Each draw is a new series with the length the loop states, and each
+  entry is drawn given the entries drawn before it, not given the observed
+  ones. A latent array of the same `@scan` keeps its value at the parameters.
+  `predictive_draws!` and `predictive_draws(fit, rng)` draw them too.
+  `predictive_laws` refuses a recurrence by name, because an entry's law
+  depends on the draw.
+
 ## 0.2.168
 
 - **Fixed:** `cpp_source` and `cpp_entry` translate a probability that a model

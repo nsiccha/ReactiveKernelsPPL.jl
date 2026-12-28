@@ -3039,6 +3039,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
     points = Pair{Symbol,Any}[]
     arguments = Pair{Symbol,Any}[]
     laws = Pair{Symbol,Any}[]
+    series = Symbol[]
     latents = Pair{Symbol,Any}[]
     uncovered_latents = Symbol[]
     for r in plan.responses
@@ -3086,6 +3087,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
             columns = GlobalRef(@__MODULE__, :_ppl_law_columns)
             push!(laws, public_name => :($columns($law, $(QuoteNode(p.name)))))
         end
+        _observes_series(p) && push!(series, public_name)
         # Select the authored observation axis before entering a grouped
         # cell. Its inner observations must not reuse those outer indices.
         append!(stmts, selection)
@@ -3137,7 +3139,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         Expr(:tuple, (Expr(:(=), name, value) for (name, value) in points)...)
     push!(stmts, Expr(:(=), :pointwise, values))
     push!(stmts, _observations_statement(points, arguments))
-    push!(stmts, _predictive_statement(points, laws))
+    push!(stmts, _predictive_statement(points, laws, series))
     _latents_statement!(stmts, latents, uncovered_latents)
     return stmts
 end

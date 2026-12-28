@@ -111,6 +111,25 @@ a custom struct `T` (such as `entry = Reading(mu)`) yields an independent
 nested arrays. Check `f.completion` for omitted slots when lowering
 `min_completed`; keep bound data unchanged.
 
+`predictive_draws` and `prepare_predictive` simulate an observed recurrence as
+a new series, entry by entry. Each entry is drawn given the simulated entries
+before it, not given the observed ones:
+
+```@example ppl
+ar = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    @scan begin
+        z[1] ~ Normal(0, 1)
+        for t in 2:length(z)
+            z[t] ~ Normal(phi * z[t - 1], 1)
+        end
+    end
+end
+ar_plan = ar() | (; z = [0.2, 0.5, -0.3, 0.1])
+simulate = prepare_predictive(build_kernel(ar_plan), ar_plan)
+simulate([0.4], Xoshiro(3)).z
+```
+
 ## Editing density factors
 
 `merge` edits definitions and their factors independently, leaving the original
