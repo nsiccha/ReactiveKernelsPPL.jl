@@ -70,15 +70,17 @@ function _ppl_run_processes(command, names, n::Int; logs = mktempdir(), kwargs..
     return problems
 end
 
-if abspath(PROGRAM_FILE) == @__FILE__
-    length(ARGS) == 1 || error("usage: julia test/processes.jl <number of processes>")
-    names = _ppl_test_names(get(ENV, "RKPPL_TEST_FILES", ""))
-    names === nothing && error("set RKPPL_TEST_FILES")
+function _ppl_processes_main(args)
+    length(args) == 1 || error("usage: julia test/processes.jl <number of processes>")
+    files = _ppl_test_names(get(ENV, "RKPPL_TEST_FILES", ""))
+    files === nothing && error("set RKPPL_TEST_FILES")
     logs = mkpath(get(mktempdir, ENV, "RKPPL_TEST_LOGS"))
     command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(joinpath(@__DIR__, "runtests.jl"))`
-    problems = _ppl_run_processes(command, unique(names), parse(Int, only(ARGS)); logs)
-    for (files, problem) in problems
-        println("RKPPL failure in the process of ", files, ": ", problem)
+    problems = _ppl_run_processes(command, unique(files), parse(Int, only(args)); logs)
+    for (part, problem) in problems
+        println("RKPPL failure in the process of ", part, ": ", problem)
     end
-    isempty(problems) || exit(1)
+    return isempty(problems) ? 0 : 1
 end
+
+abspath(PROGRAM_FILE) == @__FILE__() && exit(_ppl_processes_main(ARGS))
