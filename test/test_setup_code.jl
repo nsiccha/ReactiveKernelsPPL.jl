@@ -140,6 +140,13 @@ Programs.init(@__MODULE__)
     @test all(interprets, [evaluators; collect(Base.methods(PPL._eval_value_expr))])
 end
 
+# A run of the whole suite, or of this file's shard, searches once more after its
+# last file (runtests.jl). It must not find the mark that is missing on purpose.
+@testset "the missing mark above does not outlive its test" begin
+    Base.delete_method(only(Base.methods(PPL.Setup._test_unmarked)))
+    @test isempty(missing_marks())
+end
+
 # The site's API pages list the docstrings of the main module.
 @testset "docstrings of setup code belong to the main module" begin
     documented = Base.Docs.meta(PPL)
