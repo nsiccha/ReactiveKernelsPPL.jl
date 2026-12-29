@@ -111,9 +111,9 @@ generated_dependents(source, (:b, :gain))
 ```
 
 Each dependent appears once in author order, excluding the requested draws.
-Both queries accept a bound model or structural plan and use the dotted
-names of `authored_roles`, such as `Symbol("s.offset")`. They read the
-dependency analysis without running the generator.
+Both queries accept a bound model or structural plan and use the names of
+`authored_roles`. They read the dependency analysis without running the
+generator.
 
 ## Draws
 
@@ -147,8 +147,7 @@ location-scale laws, `Poisson`, `NegativeBinomial`, `NegativeBinomial2`,
 `Ordinal` law's structure and link. `truncated` draws from the truncated
 law, `censored` gives the clamped value and `weighted` draws from the
 unweighted law. A `restricted(...)` whose mass is a constant draws from the
-truncated law too. One whose mass moves with a sampled value is a likelihood
-term, so what it reads is fitted.
+truncated law too.
 
 ## Independent streams for plate members
 
