@@ -249,6 +249,99 @@ end
     @test prepare_prior(p)(Xoshiro(5))._ppl_scan_z_z == values
 end
 
+# A submodel call whose recurrence is not a one-line series: its sampled values
+# have no name of the author's.
+module SeriesCalls
+using ReactiveKernelsPPL, Distributions
+@rkppl one_line(rate, at) = begin
+    @scan begin
+        y[1] ~ Normal(0, 1)
+        for t in 2:length(at)
+            y[t] ~ Normal(rate * y[t - 1], 1)
+        end
+    end
+    return y
+end
+@rkppl with_local(rate, at) = begin
+    @scan begin
+        y[1] ~ Normal(0, 1)
+        for t in 2:length(at)
+            gap = at[t] - at[t - 1]
+            y[t] ~ Normal(rate^gap * y[t - 1], 1)
+        end
+    end
+    return y
+end
+@rkppl with_noise(rate, at) = begin
+    @scan begin
+        y[1] ~ Normal(0, 1)
+        for t in 2:length(at)
+            e ~ Normal(0, 1)
+            y[t] = rate * y[t - 1] + e
+        end
+    end
+    return y
+end
+end
+
+@testset "a draw of a submodel's recurrence packs into the fitted layout" begin
+    fitted = (
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.one_line(rate, at)
+            w ~ Normal(sum(z), 1)
+        end),
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.with_local(rate, at)
+            w ~ Normal(sum(z), 1)
+        end),
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.with_noise(rate, at)
+            w ~ Normal(sum(z), 1)
+        end))
+    generated = (
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.one_line(rate, at)
+            w ~ Normal(rate, 1)
+        end),
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.with_local(rate, at)
+            w ~ Normal(rate, 1)
+        end),
+        (@rkppl begin
+            rate ~ Uniform(-1, 1)
+            z ~ SeriesCalls.with_noise(rate, at)
+            w ~ Normal(rate, 1)
+        end))
+    at = [1, 2, 4]
+    rng = Xoshiro(4)
+    rate, values = rand(rng, Uniform(-1, 1)), [rand(rng, Normal(0, 1)) for _ in at]
+    @testset "$name" for (name, m, g) in zip((:one_line, :with_local, :with_noise), fitted, generated)
+        layout = assign_layout(bind_data(m(; at) | (; w = 0.5)))
+        # Both queries draw `rate` first and then one normal per entry.
+        prior = prepare_prior(bind_data(m(; at)))(Xoshiro(4))
+        u = unconstrain(layout, prior)
+        back = constrain(layout, u)
+        @test back.rate ≈ rate
+        name === :with_noise && @test only(Base.values(back.z)) == values
+        # `constrain` gives the drawn values back, and packs again itself.
+        drawn = haskey(prior, :z) ? only(Base.values(prior.z)) : prior[Symbol("_ppl_scan_z_z.y")]
+        @test only(Base.values(back.z)) == drawn
+        @test unconstrain(layout, back) ≈ u
+        # A generated call's name holds the series it returns.
+        draw = prepare_generated(g(; at) | (; w = 0.5))((; rate), Xoshiro(4))
+        drawn = draw.z isa NamedTuple ? only(Base.values(draw.z)) : draw[Symbol("_ppl_scan_z_z.y")]
+        @test only(Base.values(constrain(layout, unconstrain(layout, merge((; rate), draw))).z)) == drawn
+    end
+    # Values that neither place holds are still missing.
+    layout = assign_layout(bind_data(last(fitted)(; at) | (; w = 0.5)))
+    @test_throws "missing scan state" unconstrain(layout, (; rate = 0.1, z = [1.0, 2.0, 3.0]))
+end
+
 @testset "generated log density respects the selected law and caller's names" begin
     model = @rkppl begin
         values ~ DrawFixtures.DrawOnly()

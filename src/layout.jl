@@ -1329,6 +1329,12 @@ function _flat_draw_values(layout::LayoutTable, nt::NamedTuple)
         name in seen && continue
         push!(seen, name)
         value = _scope_lookup(nt, get(layout.name_paths, name, (name,)))
+        # The sampled values of a recurrence in a submodel call have no name of
+        # the author's. `constrain` returns them in the call's record. A draw
+        # returns them beside it, under the layout's own name, because a
+        # generated call's name holds the value the call returns.
+        value === _MISSING_SCOPED_VALUE && _internal_name(name) &&
+            (value = get(nt, name, _MISSING_SCOPED_VALUE))
         value === _MISSING_SCOPED_VALUE && continue
         haskey(layout.cell_latents, name) &&
             (value = _cell_latent_flat(layout, name, value))
