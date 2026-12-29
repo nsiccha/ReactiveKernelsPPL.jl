@@ -195,9 +195,10 @@ export rk_symmetric_eigvals, rk_symmetric_eigvecs
 @compat public model_text
 
 include("documentation.jl")
+include("setup_code.jl")
 import ReactiveKernelsDistributionKernels: DistributionKernelSources
 include("capture.jl")
-include("contract.jl")
+include(_setup_code, "contract.jl")
 include("structural_cache.jl")
 include("frozen.jl")
 include("sampling.jl")
@@ -211,7 +212,7 @@ include("layout.jl")
 include("discrete_parameters.jl")
 include("parameter_metadata.jl")
 include("preprocessing.jl")
-include("generator.jl")
+include(_setup_code, "generator.jl")
 include("trial_parameters.jl")
 include("trial_kernels.jl")
 include("arrays.jl")
@@ -240,7 +241,7 @@ include("display.jl")
 include("authored_values.jl")
 include("distribution_defaults.jl")
 include("lowering_cache.jl")
-include("surface.jl")
+include(_setup_code, "surface.jl")
 include("statement_writes.jl")
 include("model_text.jl")
 include("fit.jl")
@@ -271,6 +272,7 @@ include("partition_kernels.jl")
 include("mutating.jl")
 include("translation.jl")
 
+_finish_setup_code!()
 include("precompile.jl")
 
 end # module ReactiveKernelsPPL

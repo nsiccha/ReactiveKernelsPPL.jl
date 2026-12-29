@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.178
+## 0.2.180
 
 - **Fixed:** An index may be one number that a call computes. With
   `pick(i) = i - 1` in the model's module, `Normal.(k[pick(4)] .+ k, s)` for a
@@ -30,6 +30,35 @@ are recorded in the git history only.
   messages about a coefficient vector or an unknown function. The value may be
   written inline (`(a .* x)[pick(end)]`); one computed from data alone needs a
   name first, and the message says so.
+
+## 0.2.179
+
+- **Faster:** A query with runtime `inputs`
+  (`prepare_query(built, plan, want; inputs = (:x,))`) compiles the data-only
+  `@plate` columns it computes from them. It evaluated their expressions row by
+  row on every call: at 2,000 rows a column took about 20 ms, and now takes
+  0.02 to 0.5 ms. Preparing the query takes longer: about 3 s for the first one
+  with such a column in a Julia process, and up to 0.1 s for each column after
+  that. Values, element types and errors are the same. A cell with an anonymous
+  function (`sum(v -> v * x[i], w)`) or a dotted call with keywords
+  (`round.(v .* x[i]; digits = 1)`) is evaluated as before.
+
+## 0.2.178
+
+- **Fixed:** A latent `@plate` over a value that is not data, such as
+  another latent plate, a declared array or a computed vector
+  (`@plate for j in eachindex(z)`), reads its size from the data that shape
+  this value. The generated program held the number before, so each data
+  length had a program of its own. Densities do not change.
+- **Fixed:** Without the observation `y`, the prior of a model with a latent
+  `@plate for i in eachindex(y)` is refused, naming `y`, when no other data give
+  `y` its length. It was served for one cell, whatever number the fit had.
+  Two observations of one loop, `y1[i]` and `y2[i]` over `eachindex(y1)`, give
+  each other this length, in either order; without both it is not known.
+- **Changed:** The code that reads a model, binds it and writes its program is
+  compiled without optimization. A new Julia process reaches the first gradient
+  of a small hidden Markov model with 10% fewer instructions. Finished programs
+  are compiled as before.
 
 ## 0.2.177
 

@@ -405,7 +405,7 @@ function _cpp_extent_spec(spec, extents, plan, data_inputs)
             # A value that reads parameters has the shape its data give it,
             # as binding counts it (`_value_iterator_length`): count the cells
             # from those data, as the JAX data definitions do.
-            n = _cpp_data_extent(plan, it)
+            n = _value_extent_read(plan, it)
             n === nothing && continue
             # The data the count reads are inputs or values the data compute
             # (a level column derived from a raw one).
@@ -426,16 +426,6 @@ function _cpp_extent_spec(spec, extents, plan, data_inputs)
             (:($n::$(args[n])) for n in sort!(collect(keys(args))))...),
         Expr(:block, stmts...))
     ReactiveKernels.compose(spec, _eval_kernel_def(def))
-end
-
-# The cell count of a plate over a value, read from the data that shape the
-# value, or `nothing` when they do not.
-function _cpp_data_extent(plan, it)
-    shape = _value_axes(plan, it.args[2]; symbolic_data = true)
-    shape === nothing && return nothing
-    sizes = map(_array_axis_read, shape)
-    length(it.args) == 2 && return foldl(_read_mul, sizes; init = 1)
-    return it.args[3] <= length(sizes) ? sizes[it.args[3]] : 1
 end
 
 # The names an extent read takes as inputs (not the functions it calls).

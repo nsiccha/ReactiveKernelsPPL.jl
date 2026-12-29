@@ -844,15 +844,9 @@ function _jax_data_definitions(plan::StructuralPlan, names, callees)
     # The native binder supplies these cell counts without evaluating a
     # sampled value. Export the same shape calculation over the raw data so
     # Python callers do not have to supply an internal binding column.
-    function extent(input, iterator)
-        shape = _value_axes(plan, iterator.args[2]; symbolic_data = true)
-        shape === nothing && return
-        sizes = map(_array_axis_read, shape)
-        found[input] = length(iterator.args) == 2 ? foldl(_read_mul, sizes; init = 1) :
-            iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
-    end
     for (input, iterator) in b.extents
-        extent(input, iterator)
+        read = _value_extent_read(plan, iterator)
+        read === nothing || (found[input] = read)
     end
     # A latent over an observation axis also has a binding-time count, so
     # native replay can omit the observation. When the module already takes
@@ -862,7 +856,9 @@ function _jax_data_definitions(plan::StructuralPlan, names, callees)
         input in available && _plate_observation_extent(plan, p) || continue
         iterator = p.range isa Symbol ? Expr(:call, :eachindex, p.range) : p.range
         _plate_count_range(iterator) && continue
-        iterator.args[2] in available && extent(input, iterator)
+        iterator.args[2] in available || continue
+        read = _value_extent_read(plan, iterator)
+        read === nothing || (found[input] = read)
     end
     # Binding holds a response's own indices so native queries can reuse the
     # selected range. A Python caller supplies the raw response; reconstruct

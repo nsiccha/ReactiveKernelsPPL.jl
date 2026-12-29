@@ -76,7 +76,8 @@ using ReactiveKernelsPPL, Test
             m === nothing ? name : Symbol(m[1])
         end
         construction(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
-            mi.def.module === ReactiveKernelsPPL && watched_name(mi.def.name) in watched
+            mi.def.module in (ReactiveKernelsPPL, ReactiveKernelsPPL.Setup) &&
+            watched_name(mi.def.name) in watched
         function probe(name, ex)
             log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
             try
@@ -189,7 +190,7 @@ end
         end
         build_kernel(model(; x = [0.0, 1.0, 2.0]) | (; y = [0.2, 1.1, 1.9]))
         ours(m) = m isa Core.MethodInstance && m.def isa Method &&
-            nameof(parentmodule(m.def)) in (:ReactiveKernels, :ReactiveKernelsPPL)
+            nameof(parentmodule(m.def)) in (:ReactiveKernels, :ReactiveKernelsPPL, :Setup)
         function invalidated(ex)
             log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
             Core.eval(Main, ex)
@@ -294,7 +295,7 @@ end
                 x isa Core.MethodInstance ? (x.def isa Method ? parentmodule(x.def) : x.def) :
                 nothing
             ours(x) = (m = owner(x); m isa Module &&
-                nameof(m) in (:ReactiveKernels, :ReactiveKernelsPPL))
+                nameof(m) in (:ReactiveKernels, :ReactiveKernelsPPL, :Setup))
             # Entries are `(code, "verify_methods", cause)` or
             # `(cause, reason, code, matches)`.
             function failed_codes(log)
