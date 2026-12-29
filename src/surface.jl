@@ -5976,7 +5976,9 @@ function _check_endpoint_reads(pname, ex)
     ex isa Expr || return nothing
     foreach(a -> _check_endpoint_reads(pname, a), ex.args)
     ex.head === :ref && any(_computes_on_endpoint, ex.args[2:end]) || return nothing
-    text(e) = sprint(Base.show_unquoted, e)
+    # Julia 1.13 prints an endpoint outside a parsed index as `var"end"`.
+    text(e) = replace(sprint(Base.show_unquoted, e),
+        "var\"end\"" => "end", "var\"begin\"" => "begin")
     base, indices = text(ex.args[1]), join((text(i) for i in ex.args[2:end]), ", ")
     _sfail("predictor $pname: the index `$indices` is computed from the size of " *
         "`$base`, which has no name. Name it first (`v = $base`) and read `v[$indices]`")

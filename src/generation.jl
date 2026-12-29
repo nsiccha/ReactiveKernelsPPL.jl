@@ -336,6 +336,24 @@ _cell_scan_step_sites(scan) = Symbol[
 _cell_scan_sites(scan) = vcat(_cell_scan_seed_sites(scan), _cell_scan_step_sites(scan))
 _cell_scan_offsets_name(scan) = Symbol(_cell_scan_prefix(scan), :_offsets)
 
+# The series the cells of a `@plate` loop sample entry by entry, `z[p][t] ~ …`:
+# each recurrence whose one carried array `z[p] = …` returns
+# (`_latent_cell_scans`), with the name `z`. Its value is the recurrence's
+# sampled values, as at model level.
+function _cell_series_scans(loop)
+    returned = Dict{Symbol,Symbol}(s.args[2] => s.args[1].args[1] for s in loop.args[2].args
+        if Meta.isexpr(s, :(=), 2) && s.args[2] isa Symbol && _internal_name(s.args[2]) &&
+            Meta.isexpr(s.args[1], :ref, 2) && s.args[1].args[1] isa Symbol &&
+            s.args[1].args[2] === loop.args[1].args[1])
+    series = Pair{Any,Symbol}[]
+    for s in loop.args[2].args
+        scan = _scan_statement(s)
+        scan !== nothing && _scan_centered(scan) && haskey(returned, only(scan.states)) &&
+            push!(series, s => returned[only(scan.states)])
+    end
+    return series
+end
+
 # `st` with the law of each sampled seed and step passed through `f`.
 function _with_scan_laws(f, st)
     law(s) = _observed_scan_sample(s) ? Expr(s.head, s.args[1], s.args[2], f(s.args[3])) : s
@@ -459,6 +477,11 @@ end
 _scan_empty() = Union{}[]
 _scan_values(seeds::Tuple, steps::Tuple) = vcat(Union{}[], seeds..., steps...)
 _scan_flatten(columns) = isempty(columns) ? Union{}[] : reduce(vcat, columns)
+# The same values read from the series of the cells: the entries at the seed
+# index `k`, and the entries from the first step on.
+_supplied_series_name(z) = Symbol(:_ppl_scan_supplied_, z)
+_series_seeds(series, k) = map(z -> z[k], series)
+_series_steps(series, lo) = _scan_flatten(map(z -> z[lo:end], series))
 
 # Fitted lowering needs bare unary reductions to recognize whole columns.
 # Draws run as Julia in ReactiveKernels, where the model's Statistics names
@@ -678,7 +701,9 @@ end
 
 # The statements of `ast` and, for each, whether it is generated. `inputs` are
 # the names the caller supplies and `observed` those it conditions on.
-function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
+# `returned` are the statements `z[p] = …` that return a trajectory the author
+# samples as `z[p][t] ~ …` (`_latent_cell_scans`).
+function _activity_roles(ast::Expr, inputs, observed; mod = nothing, returned = ())
     model = union!(Set{Symbol}(inputs), observed)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
     ctx = (; inputs, observed, model, mod, writers = Dict{_ActivityKey,Int}(), plates = Ref(0),
@@ -722,6 +747,12 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing)
                 fitted[w] || push!(queue, w)
             end
         end
+    end
+    # A trajectory is fitted with the recurrence that samples it, whether or
+    # not a term reads it as `z[p]`.
+    for (k, s) in enumerate(statements)
+        s.raw in returned && any(w -> fitted[w], get(writers, first(s.reads), ())) &&
+            (fitted[k] = true)
     end
     # The unreached sites are drawn. A definition that reads a draw, or that
     # writes a name a generated statement writes, is generated with it.
@@ -891,8 +922,8 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         response_args = (), scoped_edits = Union{Symbol,Expr}[],
         bindings = Dict{Symbol,Any}())
     _check_program_writes(ast, mod, union(inputs, observed))
-    ast = _latent_cell_scans(ast, union(inputs, observed))
-    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod)
+    ast, returned = _latent_cell_scans(ast, union(inputs, observed))
+    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod, returned)
     isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
     removed = Base.IdSet{Any}()
     # Each model name in statement order, under the first role a statement
@@ -902,6 +933,11 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     readers = _GeneratedReaders()
     sites = Symbol[]
     site = Set{Symbol}()
+    series = IdDict{Any,Symbol}()
+    for st in ast.args
+        loop = _plate_loop(st)
+        loop === nothing || foreach(p -> series[first(p)] = last(p), _cell_series_scans(loop))
+    end
     for (k, s) in enumerate(roles.statements)
         kind = roles.generated[k] ? :generated : roles.fitted[k] ? :fitted : :unreached
         if kind === :generated
@@ -918,6 +954,11 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         scan = kind === :generated && s.kind === :sample ? _scan_statement(s.raw) : nothing
         held = scan === nothing ? () :
             all(out -> out isa Symbol, s.outputs) ? _scan_sites(scan) : _cell_scan_sites(scan)
+        haskey(series, s.raw) && !isempty(held) && push!(held, series[s.raw])
+        # What reads the recurrence reads its sampled values.
+        for n in held
+            n in s.outputs || haskey(series, s.raw) || (readers[n] = [s.outputs])
+        end
         append!(sites, held)
         union!(site, held)
         for out in (s.outputs..., held...)
@@ -1411,13 +1452,34 @@ end
 # values when `keep` keeps their arrays. Otherwise it reads them, and
 # `offsets` receives what locates each cell's step values. With `partial`, it
 # draws the kept ones and reads the others: an observed array redrawn beside a
-# latent one (`predictive_series.jl`).
-function _draw_fitted_plate(st, keep, offsets; partial = false)
+# latent one (`predictive_series.jl`). A cell takes its series `z[p]` from a
+# value `supplied` for `z` and does not run the recurrence. `entries` receives
+# what gives the cells that value, and the names the layout holds it under.
+function _draw_fitted_plate(st, keep, offsets; partial = false, supplied = (),
+        entries = Dict{Symbol,Any}())
     loop = _plate_loop(st)
     index, domain = loop.args[1].args
     body = Any[]
+    given = IdDict{Any,Symbol}(s => z for (s, z) in _cell_series_scans(loop) if z in supplied)
     for s in loop.args[2].args
         scan = _scan_statement(s)
+        if haskey(given, s)
+            z = given[s]
+            entries[_supplied_series_name(z)] = z
+            for (seed, site) in zip(scan.seeds, _cell_scan_seed_sites(scan))
+                entries[site] = Expr(:call, GlobalRef(@__MODULE__, :_series_seeds), z,
+                    _stmt_lhs(seed).args[2])
+            end
+            entries[only(_cell_scan_step_sites(scan))] =
+                Expr(:call, GlobalRef(@__MODULE__, :_series_steps), z, scan.lo)
+            continue
+        elseif Meta.isexpr(s, :(=), 2) && Meta.isexpr(s.args[1], :ref, 2) &&
+                s.args[1].args[1] in values(given)
+            push!(body, Expr(:(=), s.args[1], Expr(:ref, _supplied_series_name(s.args[1].args[1]),
+                Expr(:call, GlobalRef(@__MODULE__, :_ppl_cell_scan_position),
+                    _draw_axis_expr(domain), index))))
+            continue
+        end
         if scan !== nothing
             sites = _cell_scan_sites(scan)
             if all(keep, sites)
@@ -1432,7 +1494,7 @@ function _draw_fitted_plate(st, keep, offsets; partial = false)
             offsets[name] = (; index, domain, scan, cell = loop.args[2])
             push!(body, _cell_scan_read(s, scan, index, domain, keep))
         elseif _plate_loop(s) !== nothing
-            inner = _draw_fitted_plate(s, keep, offsets; partial)
+            inner = _draw_fitted_plate(s, keep, offsets; partial, supplied, entries)
             inner === nothing || push!(body, inner)
         elseif s isa Expr && (_is_sample(s) || _is_broadcast_sample(s)) && !(_stmt_lhs(s) isa Symbol)
             keep(_merge_stem(_stmt_lhs(s))) && push!(body, s)
@@ -1703,16 +1765,18 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     keep = prior ? (n -> n ∉ observed) : (n -> n in drawn && !(n in supplied))
     fitted_plates = Dict{Symbol,Any}()
     offsets = Dict{Symbol,Any}()
+    entries = Dict{Symbol,Any}()
     for st in unique(objectid, [st for st in Base.values(fitted) if st isa Expr && _plate_loop(st) !== nothing])
-        kept = _draw_fitted_plate(st, keep, offsets; partial = redraw !== nothing)
+        kept = _draw_fitted_plate(st, keep, offsets; partial = redraw !== nothing, supplied, entries)
         kept === nothing && continue
         for n in _draw_plate_columns(_plate_loop(kept); strict = false)
-            fitted[n] === st && (fitted_plates[n] = kept)
+            # Outside its cell a supplied series is the value given.
+            fitted[n] === st && !(n in supplied) && (fitted_plates[n] = kept)
         end
     end
     sites = union(parameters, drawn)
     names = _collect_binders!(union(keys(fitted), src.inputs, sites, keys(offsets),
-        keys(src.bindings)), src.model)
+        keys(entries), keys(src.bindings)), src.model)
     # A submodel's private locals are reached through the binding of its
     # call; a repeated submodel returning a local directly can use the same
     # identifier for its return and for that local.
@@ -1788,7 +1852,9 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
             total))
     end
     function valueof(n, inputs, fitted_column)
-        if n in partial
+        if haskey(entries, n)
+            entries[n]
+        elseif n in partial
             retained = Expr(:call, GlobalRef(Base, :getproperty), params, QuoteNode(n))
             _draw_site(fitted[n], n, src.mod, names, rng, retained)
         elseif haskey(plates, n)
@@ -1832,7 +1898,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         haskey(fitted, n) || _sfail("prior site `$n` needs an explicit sampling declaration with a generation law")
     end
     for plate in unique(objectid, collect(Base.values(fitted_plates)))
-        columns = filter(n -> n in needed && fitted_plates[n] === plate,
+        columns = filter(n -> n in needed && get(fitted_plates, n, nothing) === plate,
             _draw_plate_columns(_plate_loop(plate)))
         isempty(columns) && continue
         cell = _draw_plate_cell(plate, columns, src.mod, names, rng, cells; member_rng, paths)
@@ -2092,9 +2158,22 @@ function authored_roles(plan::StructuralPlan)
 end
 authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))
 
+# The generated sampled sites by the names a draw holds them under: the
+# authored ones in author order, then the values of each recurrence that no
+# authored name holds.
 function _generated_sampled_outputs(src, outputs)
     sampled = Set(src.generated_sites)
-    return (pair for pair in outputs if first(pair) in sampled)
+    named = Pair{Symbol,Symbol}[pair for pair in outputs if first(pair) in sampled]
+    held = Set{Symbol}()
+    for st in src.draws.args
+        loop = _plate_loop(st)
+        loop === nothing && continue
+        foreach(p -> union!(held, _cell_scan_sites(_scan_statement(first(p)))), _cell_series_scans(loop))
+    end
+    paths = _scope_name_paths(src.scopes)
+    append!(named, (n => _draw_site_name(paths, n) for n in src.generated_sites
+        if _internal_name(n) && !(n in held) && !any(p -> first(p) === n, named)))
+    return named
 end
 
 """
@@ -2104,6 +2183,12 @@ List the sampled sites in the `generated` group of [`authored_roles`](@ref)
 in author order. This includes omitted responses and uses dotted names for
 submodel draws, such as `Symbol("s.offset")`. Definitions and computed return
 values are excluded.
+
+A recurrence that samples its one array at every entry, `z[t] ~ …` or
+`z[p][t] ~ …` in a `@plate` cell, is listed as `z`. No authored name holds the
+sampled values of another recurrence, such as `h[t] = phi * h[t - 1] + e` with
+`e ~ …`. The list ends with the names a draw returns these values under.
+Supply all of one recurrence's values to [`prepare_generated`](@ref), or none.
 
 Pass a bound model or structural plan. The query uses activity analysis
 without running the generator. Use [`generated_dependents`](@ref) to find

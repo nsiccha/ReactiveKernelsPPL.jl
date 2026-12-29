@@ -1044,6 +1044,25 @@ end
             end
             z
         end
+        # The list names the series, and its value supplies the recurrence. The
+        # draw also returns the entries as the layout of a fit holds them.
+        @test generated_sampled_sites(p) == [:a, name]
+        @test generated_dependents(p, :a) == [name]
+        @test isempty(generated_dependents(p, name))
+        q = prepare_generated(p)
+        seeds, steps = (only(filter(contains(part) ∘ string, keys(drawn))) for part in ("_seed_", "_draw_"))
+        given = form == "entries" ? (; z = zdata) : (; z = (; y = zdata))
+        for draw in (given, merge(drawn, given))
+            again = q(draw, Xoshiro(6))
+            @test series(again) === zdata
+            @test again[seeds] == [0.3, 1.1] && again[steps] == [-0.2, 0.6, 0.7]
+        end
+        # Drawn on its own and passed on, the draw comes back unchanged.
+        listed = prepare_generated(p, generated_sampled_sites(p))(Float64[], Xoshiro(5))
+        @test series(listed) == series(drawn)
+        @test q(listed, Xoshiro(8)) == drawn
+        prior = prepare_prior(p)(Xoshiro(5))
+        @test prior.a == drawn.a && series(prior) == series(drawn)
         # With its value given the series is an observation, as before.
         bound = plan_of(m(; x) | (; z = zdata))
         @test coordinates(bound) == [:a]
@@ -1068,6 +1087,44 @@ end
     @test isempty(generated(p))
     @test assign_layout(p).total == 6
     @test (:a in authored_roles(p).fitted) && (:z in authored_roles(p).fitted)
+end
+
+@testset "a supplied series per cell is read by its cell and by later statements" begin
+    n = [9, 3, 1, 2]
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in 2:4
+            @scan begin
+                z[p][1] ~ Normal(a, 1.0)
+                for t in 2:n[p]
+                    z[p][t] ~ Normal(0.5 * z[p][t - 1], 1.0)
+                end
+            end
+            total[p] = sum(z[p])
+            zrep[p] .~ Normal.(z[p], 0.25)
+        end
+        third = 2 * total[4]
+    end
+    p = plan_of(model(; n))
+    @test generated_sampled_sites(p) == [:a, :z, :zrep]
+    @test generated_dependents(p, :z) == [:total, :zrep, :third]
+    q = prepare_generated(p)
+    drawn = q(Float64[], Xoshiro(3))
+    @test length.(drawn.z) == [3, 1, 2]
+    # The entries alone, under the names the draw returns, supply it too.
+    parts = NamedTuple{Tuple(filter(contains("_scan_") ∘ string, keys(drawn)))}(drawn)
+    @test length(parts) == 2
+    again = q(parts, Xoshiro(4))
+    @test again.z == drawn.z && again.total == drawn.total
+    z = [[0.1, 0.2, 0.3], [1.0], [-2.0, 0.5]]
+    given = q((; z), Xoshiro(4))
+    @test given.z === z
+    @test given.total ≈ sum.(z) && given.third ≈ -3.0
+    oracle = Xoshiro(4)
+    @test given.a == rand(oracle, Normal(0, 1))
+    @test given.zrep ≈ [[rand(oracle, Normal(v, 0.25)) for v in c] for c in z]
+    # Asked for alone, a quantity still reads the value given.
+    @test prepare_generated(p, (:total,))((; z), Xoshiro(4)).total ≈ sum.(z)
 end
 
 @testset "a recurrence in a @plate cell follows the same rule" begin
@@ -1156,7 +1213,10 @@ end
     end
     @test r.logdensity ≈ expected
     @test unconstrain(layout, value) ≈ [phi, log(sigma), seeds..., innovations...]
-    # The draw's sampled values supply the recurrences again.
+    # The draw's sampled values supply the recurrences again. No authored name
+    # holds the innovations, so the list gives the names the draw returns.
+    @test generated_sampled_sites(drawn) == [:phi, :sigma, :y, :yrep, seed_site, step_site]
+    @test generated_dependents(drawn, step_site) == [:loc, :y, :yrep]
     again = q((; phi, sigma, seed_site => seeds, step_site => innovations), Xoshiro(7))
     @test again.loc == value.loc
     @test again.y != value.y
@@ -1304,6 +1364,107 @@ end
         @test Tuple(keys(prior)) == (coordinates(p)..., :xrep)
         @test length(unconstrain(built.layout, prior)) == built.layout.total
     end
+end
+
+@testset "a generated quantity reads the latent series `x[p]` written beside `y[p]`" begin
+    ns = [3, 1, 2]
+    ydata = [[0.4, -0.3, 0.9], [1.2], [0.1, 0.6]]
+    latent_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                x[p][1] ~ Normal(a, 1.0)
+                y[p][1] ~ Normal(x[p][1], 0.5)
+                for t in 2:ns[p]
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1], 1.0)
+                    y[p][t] ~ Normal(x[p][t], 0.5)
+                end
+            end
+        end
+    end
+    latent_first_read = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                x[p][1] ~ Normal(a, 1.0)
+                y[p][1] ~ Normal(x[p][1], 0.5)
+                for t in 2:ns[p]
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1], 1.0)
+                    y[p][t] ~ Normal(x[p][t], 0.5)
+                end
+            end
+            g[p] .~ Normal.(x[p], 0.25)
+        end
+    end
+    observed_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                y[p][1] ~ Normal(a, 0.5)
+                x[p][1] ~ Normal(a, 1.0)
+                for t in 2:ns[p]
+                    y[p][t] ~ Normal(x[p][t - 1], 0.5)
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1] + 0.125 * y[p][t - 1], 1.0)
+                end
+            end
+        end
+    end
+    observed_first_read = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                y[p][1] ~ Normal(a, 0.5)
+                x[p][1] ~ Normal(a, 1.0)
+                for t in 2:ns[p]
+                    y[p][t] ~ Normal(x[p][t - 1], 0.5)
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1] + 0.125 * y[p][t - 1], 1.0)
+                end
+            end
+            g[p] .~ Normal.(x[p], 0.25)
+        end
+    end
+    function terms(a, x, y, first_observed)
+        n = length(y)
+        if first_observed
+            return logpdf(Normal(a, 0.5), y[1]) + logpdf(Normal(a, 1.0), x[1]) +
+                sum(logpdf(Normal(x[t - 1], 0.5), y[t]) for t in 2:n; init = 0.0) +
+                sum(logpdf(Normal(0.5 * x[t - 1] + 0.125 * y[t - 1], 1.0), x[t]) for t in 2:n; init = 0.0)
+        end
+        return logpdf(Normal(a, 1.0), x[1]) + sum(logpdf.(Normal.(x, 0.5), y)) +
+            sum(logpdf(Normal(0.5 * x[t - 1], 1.0), x[t]) for t in 2:n; init = 0.0)
+    end
+    for (model, read, first_observed) in ((latent_first, latent_first_read, false),
+            (observed_first, observed_first_read, true))
+        alone = plan_of(model(; ns) | (; y = ydata))
+        p = plan_of(read(; ns) | (; y = ydata))
+        @test authored_roles(alone).fitted == authored_roles(p).fitted == [:a, :x]
+        @test authored_roles(p).generated == generated(p) == [:g]
+        @test isempty(authored_roles(p).unreached)
+        # The quantity changes neither the coordinates nor the density.
+        built = build_kernel(p)
+        @test coordinates(p) == coordinates(alone)
+        u = collect(range(-0.4, 0.6; length = built.layout.total))
+        value, gradient = density_and_gradient(p, u)
+        @test (value, gradient) == density_and_gradient(alone, u)
+        x = Base.invokelatest(prepare_query(built, p, (:x,)), u)
+        @test length.(x) == ns
+        @test value ≈ logpdf(Normal(0, 1), u[1]) +
+            sum(terms(u[1], x[k], ydata[k], first_observed) for k in eachindex(ns))
+        oracle = Xoshiro(1)
+        @test prepare_generated(p)(u, Xoshiro(1)).g ≈
+            [[rand(oracle, Normal(v, 0.25)) for v in c] for c in x]
+        @test length(unconstrain(built.layout, prepare_prior(p)(Xoshiro(2)))) == built.layout.total
+    end
+    # With nothing observed, both series are generated. They are one
+    # recurrence, so the list names its values as the draw does.
+    p = plan_of(latent_first(; ns))
+    @test isempty(coordinates(p))
+    @test authored_roles(p).generated == [:a, :x, :y]
+    sites = generated_sampled_sites(p)
+    @test first(sites) == :a && length(sites) == 5
+    q = prepare_generated(p)
+    drawn = q(Float64[], Xoshiro(3))
+    @test q(NamedTuple{Tuple(sites)}(drawn), Xoshiro(4)) == drawn
 end
 
 # A submodel written with `@rkppl`, whose value is an array.

@@ -30,6 +30,8 @@ jobs:
             files: test_inline_computed_reads.jl,test_inline_call_values.jl,test_inline_scalar_reads.jl,test_inline_gathered_values.jl,test_changelog.jl
           - group: surface
             files: test_surface.jl,test_submodels_full.jl,test_submodel_return_values.jl
+          - group: generated
+            files: test_activity_roles.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
