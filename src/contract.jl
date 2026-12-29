@@ -4857,14 +4857,15 @@ function _collect_vector_refs!(refs, ex, plan, label, bound::Bool)
     if head === :ref && length(ex.args) == 2
         # Gather (`cum[c]`): a whole model-level value indexed by a
         # row-varying integer column keeps n_obs. A literal range (`z[4:10]`)
-        # reads positions, as in an assignment: it names nothing.
+        # or endpoint (`k[end]`) reads positions, as in an assignment: it
+        # names nothing.
         _check_gather_index(ex, plan, label, bound)
         bound && _data_check(plan) do plan
             _check_plate_range_ref!(ex, plan, label)
             _check_data_range_ref(ex, plan, label)
         end
         _collect_opaque_refs!(refs, ex.args[1], plan, label, bound)
-        _is_range_position(ex.args[2]) ||
+        _is_endpoint_position(ex.args[2]) || _is_range_position(ex.args[2]) ||
             _collect_vector_refs!(refs, ex.args[2], plan, label, bound)
         return nothing
     end
