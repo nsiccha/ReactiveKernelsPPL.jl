@@ -51,13 +51,20 @@ function _series_scan(st, data, drawn = Set{Symbol}(keys(data)))
     return Expr(:macrocall, st.args[1:end-1]..., Expr(:block, block...))
 end
 
+# A `@scan` this file draws samples each entry with a scalar `~`. The draw
+# planner also reads `.~`, whose entries may hold a vector of margins.
+function _series_scan_statement(st)
+    scan = _scan_statement(st)
+    return scan !== nothing && all(_is_sample, _scan_sampled(scan)) ? scan : nothing
+end
+
 # The statement `st` of the program with the recurrences of the observed
 # `series` in it drawn, or `nothing` when it holds none. Also returns the
 # series and the program names of their sampled values.
 function _series_statement(st, series, taken)
     loop = _plate_loop(st)
     if loop === nothing
-        scan = _scan_statement(st)
+        scan = _series_scan_statement(st)
         scan === nothing && return nothing
         names = filter(in(series), scan.states)
         isempty(names) && return nothing
@@ -91,7 +98,7 @@ function _series_statement(st, series, taken)
         locals = Dict(o.args[1].args[1] => o.args[2] for o in written[2:end])
         data = Dict(n => _series_data_name(n) for n in held)
         block = _series_scan(first(written), data, Set{Symbol}(Base.values(locals)))
-        scan = _scan_statement(block)
+        scan = _series_scan_statement(block)
         scan === nothing && return nothing
         push!(cell, block)
         append!(cell, written[2:end])

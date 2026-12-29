@@ -42,9 +42,11 @@ end
 #   otherwise once compiled into the cell.
 # `names` maps each name the code may read to its name in the program. `count`
 # numbers the renamed ones. A form without a case here has no program. Binding's
-# evaluation refuses most of these. It accepts an anonymous function, but
-# `sum(v -> v * x[i], w)` adds up in another order once Julia compiles that
-# function into the loop.
+# evaluation refuses most of these. It accepts two of them:
+# - an anonymous function, but `sum(v -> v * x[i], w)` adds up in another order
+#   once Julia compiles that function into the loop;
+# - keywords of a dotted call, but over no entries the compiled `f.(x; k = 1)` has
+#   the element type Julia infers, and binding's has `Any`.
 _no_program(what) = throw(ArgumentError("[query] no program for $(repr(what))"))
 function _plate_cell_code(ex, names, count)
     if Meta.isexpr(ex, :block)

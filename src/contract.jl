@@ -3530,7 +3530,7 @@ function _observation_array_operand(plan, ex,
     end
     ex isa Expr || return false
     if _is_dotted_call(ex)
-        return any(x -> _observation_array_operand(plan, x, known), ex.args[2].args)
+        return any(x -> _observation_array_operand(plan, x, known), _broadcast_operands(ex))
     elseif ex.head === :call && _symbol_in(ex.args[1], ELEMENTWISE_OPS)
         return any(x -> _observation_array_operand(plan, x, known), ex.args[2:end])
     end
@@ -4345,9 +4345,10 @@ function _collect_assignment_refs!(refs, ex, plan, label, bound::Bool)
             ex.args[2].head === :tuple
         # Model-level broadcast (`tanh.(w)`, `f.(zeta, s)`): operands are
         # model-level values; a bare column operand fails as row-varying.
-        for arg in ex.args[2].args
+        for arg in _broadcast_operands(ex)
             _collect_assignment_refs!(refs, arg, plan, label, bound)
         end
+        _collect_broadcast_keywords!(refs, ex, plan, label, bound)
         return nothing
     end
     head === :. && _fail(
@@ -4927,15 +4928,15 @@ function _collect_vector_dot!(refs, ex, plan, label, bound::Bool)
         return _fail(label, "field access does not lower in vector " *
                             "expressions (dotted calls take `f.(...)`)")
     f = ex.args[1]
-    args = ex.args[2].args
     if f isa _SourceRef
         # Module function broadcast (functions as values): elementwise over
         # its operands, any arity.
-        for arg in args
+        for arg in _broadcast_operands(ex)
             _collect_vector_refs!(refs, arg, plan, label, bound)
         end
-        return nothing
+        return _collect_broadcast_keywords!(refs, ex, plan, label, bound)
     end
+    args = _broadcast_operands(ex)
     if f === :ifelse
         length(args) == 3 ||
             _fail(label, "`ifelse` takes `ifelse.(condition, x, y)`")
@@ -4957,6 +4958,16 @@ function _collect_vector_dot!(refs, ex, plan, label, bound::Bool)
     _check_numeric_position!(args, plan, label, bound)
     for arg in args
         _collect_vector_refs!(refs, arg, plan, label, bound)
+    end
+    return _collect_broadcast_keywords!(refs, ex, plan, label, bound)
+end
+
+# A keyword's value of a dotted call goes whole to each of its calls
+# (`_broadcast_operands`): columns, arrays and numbers alike, as an argument
+# of an undotted module call.
+function _collect_broadcast_keywords!(refs, ex, plan, label, bound::Bool)
+    for value in _broadcast_keyword_values(ex)
+        _collect_opaque_refs!(refs, value, plan, label, bound)
     end
     return nothing
 end
@@ -5063,7 +5074,7 @@ function _is_vector_valued(ex, plan::StructuralPlan)
         length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple ||
             return false
-        return any(a -> _is_vector_valued(a, plan), ex.args[2].args)
+        return any(a -> _is_vector_valued(a, plan), _broadcast_operands(ex))
     end
     return false
 end
@@ -5090,7 +5101,7 @@ function _is_matrix_value(ex, plan::StructuralPlan, known::Dict{Symbol,Bool})
     ex isa Expr || return false
     # A function applied to each entry keeps the matrix: `exp.(X)`.
     _is_dotted_call(ex) &&
-        return any(a -> _is_matrix_value(a, plan, known), ex.args[2].args)
+        return any(a -> _is_matrix_value(a, plan, known), _broadcast_operands(ex))
     ex.head === :call && !isempty(ex.args) || return false
     fn = ex.args[1]
     fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
@@ -6138,13 +6149,18 @@ function _validate_composed_tree(tree, subs::Vector{Symbol},
                 "composed tree map $(repr(f)). is not admitted (" *
                 "$(join(string.(_COMPOSED_UNARY, "."), ", ")), the dotted " *
                 "built-in math functions, `ifelse.`, or a module function)")
-            Meta.isexpr(tup, :tuple) && !isempty(tup.args) || _fail(label,
+            operands = Meta.isexpr(tup, :tuple) ? _broadcast_operands(node) : Any[]
+            isempty(operands) && _fail(label,
                 "composed tree map $f. takes operands, got $(repr(node))")
-            f isa Symbol && length(tup.args) != _elementwise_arity(f) &&
+            f isa Symbol && length(operands) != _elementwise_arity(f) &&
                 _fail(label, "composed tree map $f. takes " *
                     "$(_operands_phrase(_elementwise_arity(f))), got " *
                     "$(repr(node))")
-            foreach(walk, tup.args)
+            foreach(walk, operands)
+            # A keyword passes a value whole, a Julia constant included.
+            for value in _broadcast_keyword_values(node)
+                value isa Union{Symbol,Expr} && walk(value)
+            end
             return nothing
         end
         node isa Expr && node.head === :call && !isempty(node.args) &&
@@ -10118,9 +10134,10 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
                 visit(a, inner)
             end
         elseif _is_dotted_call(ex)
-            for a in ex.args[2].args
+            for a in _broadcast_operands(ex)
                 visit(a, inside)
             end
+            foreach(a -> visit(a, true), _broadcast_keyword_values(ex))
         elseif ex.head === :ref && (length(ex.args) == 2 ||
                 length(ex.args) > 2 && all(_is_scalar_position, ex.args[2:end]))
             # A gather `v[c]` and a single entry `M[1, end]` read their
@@ -10156,7 +10173,7 @@ function _matrix_product_operand(ex::Expr, matrices::AbstractSet{Symbol})
             _base_arithmetic_head(fn) || return false
         return any(a -> _matrix_product_operand(a, matrices), ex.args[2:end])
     elseif _is_dotted_call(ex)
-        return any(a -> _matrix_product_operand(a, matrices), ex.args[2].args)
+        return any(a -> _matrix_product_operand(a, matrices), _broadcast_operands(ex))
     elseif ex.head === Symbol("'") && length(ex.args) == 1
         return _matrix_product_operand(ex.args[1], matrices)
     end
@@ -10661,6 +10678,32 @@ _definition_read_orders(plan::StructuralPlan, supplied::Tuple = ()) =
 # Calls of a definition's evaluation (`_eval_value_expr`).
 _call_value(::Nothing, @nospecialize(f), pos::Vector{Any}, kws = ()) = f(pos...; kws...)
 
+# The positional and keyword values of a call's arguments: `ev` evaluates an
+# expression, `lookup` reads the name a shorthand keyword (`f(x; by)`) passes.
+function _eval_call_arguments(ev, lookup, args, label)
+    pos = Any[]
+    kws = Pair{Symbol,Any}[]
+    for a in args
+        if a isa Expr && a.head === :parameters
+            for p in a.args
+                if p isa Expr && p.head === :kw
+                    push!(kws, p.args[1] => ev(p.args[2]))
+                elseif p isa Symbol
+                    push!(kws, p => lookup(p))
+                else
+                    throw(ContractValidationError(
+                        "[bind] $label: unsupported keyword form $(repr(p))"))
+                end
+            end
+        elseif a isa Expr && a.head === :kw
+            push!(kws, a.args[1] => ev(a.args[2]))
+        else
+            push!(pos, ev(a))
+        end
+    end
+    return pos, kws
+end
+
 # The calls of an absent definition's evaluation. Their arguments come from
 # stand-ins (ones), which a function may reject although it takes every value
 # the binding would supply: `log(w - 1.2)` at `w = 1`. The program reads the
@@ -10877,26 +10920,7 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing,
             Any[x -> Base.literal_pow(g, x, p), ev(ex.args[2])])
     elseif h === :call
         f = _eval_callee(ex.args[1], label)
-        pos = Any[]
-        kws = Pair{Symbol,Any}[]
-        for a in ex.args[2:end]
-            if a isa Expr && a.head === :parameters
-                for p in a.args
-                    if p isa Expr && p.head === :kw
-                        push!(kws, p.args[1] => ev(p.args[2]))
-                    elseif p isa Symbol
-                        push!(kws, p => lookup(p))
-                    else
-                        throw(ContractValidationError(
-                            "[bind] $label: unsupported keyword form $(repr(p))"))
-                    end
-                end
-            elseif a isa Expr && a.head === :kw
-                push!(kws, a.args[1] => ev(a.args[2]))
-            else
-                push!(pos, ev(a))
-            end
-        end
+        pos, kws = _eval_call_arguments(ev, lookup, ex.args[2:end], label)
         # A kernel called positionally runs `prepare(f)`: `kernels` prepares
         # it once, where the caller keeps it (`spec(args...)` prepares anew).
         kernels !== nothing && f isa ReactiveKernels.KernelSpec && isempty(kws) &&
@@ -10909,7 +10933,11 @@ function _eval_value_expr(ex, lookup, label; calls = nothing, kernels = nothing,
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa Expr &&
             ex.args[2].head === :tuple
         f = _eval_callee(ex.args[1], label)
-        return _call_value(applied, broadcast, Any[f, (ev(a) for a in ex.args[2].args)...])
+        pos, kws = _eval_call_arguments(ev, lookup, ex.args[2].args, label)
+        # Base's `broadcast` takes no keywords. Julia gives them to every call
+        # of `f` (`Base.Broadcast.broadcasted_kwsyntax`), and so does this.
+        g = isempty(kws) ? f : (args...) -> f(args...; kws...)
+        return _call_value(applied, broadcast, Any[g, pos...])
     elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
         # Geometry hooks return authored AST, before model lowering rewrites
         # property reads to calls. Preserve Julia's getproperty dispatch here

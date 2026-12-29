@@ -3995,7 +3995,7 @@ function _column_reads!(aligned, ex, cands, detmap, visited, data,
     # Typed (`_is_dotted_call` checked `ex.args[2] isa Expr`), so the
     # `foreach` calls below are not invalidated by a package that adds a
     # `foreach` method (JSON 1.x; snag downstream-workl-75f8cba4).
-    args = dotted ? (ex.args[2]::Expr).args : ex.args[2:end]
+    args = dotted ? _broadcast_operands(ex) : ex.args[2:end]
     if fn === :* && !dotted && length(args) == 2
         # A data matrix times a vector: rows from the matrix, the vector
         # whole. (`s * z`, a scalar times a column, reads both.)
@@ -4032,7 +4032,7 @@ function _reads_obs(ex, data, detmap, known::Dict{Symbol,Bool})
         fn isa _SourceRef && !dotted && return false
         fn isa Symbol && (fn in REDUCTION_FNS || fn in _WHOLE_READ_FNS) &&
             return false
-        args = dotted ? (ex.args[2]::Expr).args : ex.args[2:end]
+        args = dotted ? _broadcast_operands(ex) : ex.args[2:end]
         return any(a -> _reads_obs(a, data, detmap, known), args)
     end
     return any(a -> _reads_obs(a, data, detmap, known), ex.args)
@@ -4145,7 +4145,7 @@ function _shape_of_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env::_Sh
         # Over a declared array value the elementwise array rules apply
         # (`sd .* z` stays an array; `z .+ x` checks Julia's actual axes).
         if _is_dotted_call(ex)
-            argsh = [shape(a) for a in ex.args[2].args]
+            argsh = [shape(a) for a in _broadcast_operands(ex)]
             (:array in argsh || :invalid in argsh) &&
                 return _elementwise_shape(argsh)
         end
@@ -4342,7 +4342,7 @@ function _is_row_matrix_expr(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env
     base = ex.head === :call && !isempty(ex.args) && _base_arithmetic_head(ex.args[1])
     sh === :vector || base || return false
     matrix(a) = _is_row_matrix(a, data, detmap, memo, walk, env)
-    _is_dotted_call(ex) && return any(matrix, ex.args[2].args)
+    _is_dotted_call(ex) && return any(matrix, _broadcast_operands(ex))
     ex.head === :call && !isempty(ex.args) || return false
     fn = base ? ex.args[1].name : ex.args[1]
     fn isa Symbol || return false
@@ -4405,7 +4405,7 @@ function _expr_obs_axis(ex::Expr, data, detmap, memo, walk::_ShapeWalk, env)
             ex.args[2:end])
     elseif _is_dotted_call(ex)
         return any(a -> _obs_axis(a, data, detmap, memo, walk, env),
-            ex.args[2].args)
+            _broadcast_operands(ex))
     elseif ex.head === :ref
         _observation_slice_shape(ex, data, detmap, memo, walk, env) ===
             nothing || return true
@@ -4674,7 +4674,7 @@ function _maybe_array_operand(ex, detmap, env::_ShapeEnv,
             !(ex.args[1] isa Symbol)
     elseif _is_dotted_call(ex)
         ex.args[1] isa _SourceRef && return true
-        return any_arg(ex.args[2].args)
+        return any_arg(_broadcast_operands(ex))
     elseif ex.head === Symbol("'")
         return _maybe_array_operand(ex.args[1], detmap, env, known)
     end
@@ -5547,6 +5547,17 @@ end
 _is_dotted_call(ex) =
     ex isa Expr && ex.head === :. && length(ex.args) == 2 &&
     ex.args[2] isa Expr && ex.args[2].head === :tuple
+
+# Julia's broadcast pairs up the entries of a dotted call's positional
+# arguments. A keyword's value goes whole to every one of its calls, however
+# many entries it has: `f.(x; by = w)` is `[f(v; by = w) for v in x]`. So the
+# result's shape and rows come from the operands, and a keyword's value is a
+# whole read, as an undotted call's argument is.
+_is_keyword_argument(a) = Meta.isexpr(a, (:parameters, :kw))
+_broadcast_operands(ex::Expr) =
+    Any[a for a in (ex.args[2]::Expr).args if !_is_keyword_argument(a)]
+_broadcast_keyword_values(ex::Expr) =
+    _scan_value_args(filter(_is_keyword_argument, (ex.args[2]::Expr).args))
 
 # Apply `f` to each child of `ex`, returning `ex` itself when every child is
 # unchanged by object identity (`===`). Never calls value equality (`==`) on
@@ -6460,8 +6471,11 @@ function _classify_cell_reads!(whole, aligned, ex, known, ivar, full=false)
             _classify_cell_reads!(whole, aligned, a, known, ivar, context)
         end
     elseif _is_dotted_call(ex)
-        for a in ex.args[2].args
+        for a in _broadcast_operands(ex)
             _classify_cell_reads!(whole, aligned, a, known, ivar, full)
+        end
+        for a in _broadcast_keyword_values(ex)
+            _classify_cell_reads!(whole, aligned, a, known, ivar, true)
         end
     else
         _classify_reads!(whole, aligned, ex, known, full)
@@ -8426,8 +8440,11 @@ _own_ends(ex, ends) = ex isa Symbol ? get(ends, ex, ex) :
 # Elementwise in columns of one range and known scalars: that range, else `nothing`.
 function _elementwise_range(ex, outputs, scalars)
     ex isa Symbol && haskey(outputs, ex) && return outputs[ex]
-    operands = if Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
-        ex.args[2].args
+    operands = if _is_dotted_call(ex)
+        # A keyword reads a column whole, not at the indices of the result.
+        any(a -> any(s -> haskey(outputs, s), _value_symbols(a)),
+            _broadcast_keyword_values(ex)) && return nothing
+        _broadcast_operands(ex)
     elseif Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && Base.isoperator(ex.args[1]) &&
             startswith(string(ex.args[1]), ".")
         ex.args[2:end]
@@ -9590,6 +9607,10 @@ function _retained_cell_expr(ex::Expr, ivar, perlocals)
         f = ex.args[1]
         args = ex.args[2:end]
         f === GlobalRef(@__MODULE__, :_one_distribution_argument) && return true
+        # A keyword's value goes whole to each call of a broadcast, so one that
+        # differs by index (`round(x[i]; digits = n[i])`) has no dotted form.
+        f isa Symbol && !_cell_object_call(f) &&
+            any(a -> _is_keyword_argument(a) && per(a), args) && return true
         if any(per, args)
             f isa Symbol && startswith(string(f), ".") && return true
             f isa Symbol && f in REDUCTION_FNS && return true
@@ -12734,7 +12755,7 @@ function _broadcast_operand_shape(ex, s::_BroadcastShapes, active = Set{Symbol}(
     end
     ex isa Expr || return :unknown
     operands = if _is_dotted_call(ex)
-        ex.args[2].args
+        _broadcast_operands(ex)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             _undotted_operator(ex.args[1]) !== nothing
         ex.args[2:end]
@@ -12776,7 +12797,7 @@ function _broadcast_array_names!(out::Vector{Symbol}, ex, s::_BroadcastShapes)
     if ex isa Symbol
         _broadcast_operand_shape(ex, s) === :array && !_symbol_in(ex, out) && push!(out, ex)
     elseif ex isa Expr && _broadcast_operand_shape(ex, s) === :array
-        operands = _is_dotted_call(ex) ? ex.args[2].args : ex.args[2:end]
+        operands = _is_dotted_call(ex) ? _broadcast_operands(ex) : ex.args[2:end]
         foreach(a -> _broadcast_array_names!(out, a, s), operands)
     end
     return out
@@ -17844,7 +17865,7 @@ function _composed_has_sub(node, ctx, allow_factor::Bool = false,
     known = reading.reads_sub[allow_factor ? 2 : 1]
     haskey(known, node) && return known[node]
     return known[node] = any(a -> _composed_has_sub(a, ctx, allow_factor, reading),
-        node.head === :call ? node.args[2:end] : node.args)
+        node.head in (:call, :kw) ? node.args[2:end] : node.args)
 end
 
 # A sub-predictor whose value exists only as an LP node: one already
@@ -17865,7 +17886,8 @@ function _composed_has_lp_sub(node, ctx, reading::_ComposedReading)
         end
     end
     node isa Expr || return false
-    return any(a -> _composed_has_lp_sub(a, ctx, reading), node.args)
+    return any(a -> _composed_has_lp_sub(a, ctx, reading),
+        node.head === :kw ? node.args[2:end] : node.args)
 end
 
 function _composed_has_scalar_leaf(node, ctx)
@@ -18100,14 +18122,18 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
             "$(join(string.(_COMPOSED_UNARY, "."), ", ")), the dotted " *
             "built-in math functions, `ifelse.`, and dotted functions " *
             "visible in the model module")
-        fargs = node.args[2].args
+        fargs = _broadcast_operands(node)
         f isa Symbol && length(fargs) != _elementwise_arity(f) &&
             return _sfail("$where $(repr(f)). takes " *
                 _operands_phrase(_elementwise_arity(f)))
         isempty(fargs) && return _sfail("$where $(repr(f)). takes at " *
             "least one operand")
-        return Expr(:., f, Expr(:tuple, (_extract_composed_tree(pname, a,
-            ctx, subs, scalars, datas, reading) for a in fargs)...))
+        # A keyword's value is a leaf or tree of its own, which each call
+        # takes whole. A constant that is no number (`by = :sum`) is its own.
+        return Expr(:., f, Expr(:tuple, _scan_map_values(node.args[2].args) do a
+            a isa Union{Symbol,Expr,Number} || return a
+            _extract_composed_tree(pname, a, ctx, subs, scalars, datas, reading)
+        end...))
     end
     node.head === :call || return _sfail("$where composition node " *
         "$(repr(node)) is not admitted (v1: `. .*`/`.+`/`.−` over " *

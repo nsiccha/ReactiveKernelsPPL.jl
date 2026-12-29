@@ -351,6 +351,15 @@ const QI_PLATE_LAMBDA = @rkppl begin
     background = level .+ w
     y .~ Normal.(background, 1.0)
 end
+const QI_PLATE_KEYWORD = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = sum(round.(v .* x[i]; digits = 1))
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
 const QI_PLATE_MISSING = @rkppl begin
     level ~ Normal(0.0, 1.0)
     @plate for i in eachindex(x)
@@ -427,14 +436,18 @@ end
     q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
     @test isempty(q.derived.plates)
     @test q([0.0], [1.0, 8.0]) == cumsum([1.0, log(8.0)])
-    # Compiled into the loop of `sum`, an anonymous function changes the order
-    # of the additions, so binding's evaluation stays.
+    # Binding's evaluation stays for these two. Compiled into the loop of `sum`,
+    # an anonymous function changes the order of the additions. A dotted call with
+    # keywords over no entries gives an array of `Any`, compiled one of numbers.
     v = randn(100)
-    design = _design(QI_PLATE_LAMBDA; x = [1.0, 2.0], v)
-    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
-    @test isempty(q.derived.plates)
-    @test q([0.0], [3.0, 2.0]) == _rebound(build_kernel(design),
-        _design(QI_PLATE_LAMBDA; x = [3.0, 2.0], v), (:background,), [0.0])
+    for model in (QI_PLATE_LAMBDA, QI_PLATE_KEYWORD)
+        design = _design(model; x = [1.0, 2.0], v)
+        built = build_kernel(design)
+        q = prepare_query(built, design, (:background,); inputs = (:x,))
+        @test isempty(q.derived.plates)
+        @test q([0.0], [3.0, 2.0]) ==
+            _rebound(built, _design(model; x = [3.0, 2.0], v), (:background,), [0.0])
+    end
 end
 
 # Compiled together, these round otherwise than one by one.
@@ -493,15 +506,16 @@ end
         bound = ReactiveKernelsPPL._eval_plate_column(ex, lookup, :z)
         @test typeof(value) === typeof(bound) && isequal(value, bound)
     end
-    # Compiled, the first adds up in another order. Binding's evaluation refuses
-    # the others where a row takes the branch.
+    # Compiled, the first adds up in another order and the second gives an empty
+    # array another element type. Binding's evaluation refuses the others where a
+    # row takes the branch.
     for cell in (
             "z[i] = sum(a -> a * x[i], v)",
+            "z[i] = sum(round.(X[i, :]; digits = 1))",
             "z[i] = x[i] > 100 ? (u = (t = 2 * x[i]; t + 1); u * t) : x[i]",
             "z[i] = x[i] > 100 ? (x[i] > 200 && (t = 1.0); x[i]) : x[i]",
             "z[i] = x[i] > 100 ? .+(x[i], 1.0; k = 1) : x[i]",
             "z[i] = x[i] > 100 ? max(X[i, 1:3]...) : x[i]",
-            "z[i] = x[i] > 100 ? sum(round.(X[i, :]; digits = 1)) : x[i]",
             "z[i] = x[i] > 100 ? sum(Vector{Float64}(X[i, :])) : x[i]")
         @test_throws ArgumentError column(cell)
     end

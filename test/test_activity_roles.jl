@@ -1191,6 +1191,121 @@ end
         [[rand(oracle, Normal(mean, 0.3)) for mean in level] for level in levels]
 end
 
+# The layout holds the latent values of a state-space recurrence, not the
+# entries of the array it observes beside them.
+@testset "a generated quantity reads the latent series beside an observed one" begin
+    ydata = fill(50.0, 4)
+    latent_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            x[1] ~ Normal(a, 1.0)
+            y[1] ~ Normal(x[1], 0.5)
+            for t in 2:n
+                x[t] ~ Normal(0.5 * x[t - 1], 1.0)
+                y[t] ~ Normal(x[t], 0.5)
+            end
+        end
+        xrep .~ Normal.(x, 0.25)
+    end
+    observed_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Normal(a, 0.5)
+            x[1] ~ Normal(a, 1.0)
+            for t in 2:n
+                y[t] ~ Normal(x[t - 1], 0.5)
+                x[t] ~ Normal(0.5 * x[t - 1], 1.0)
+            end
+        end
+        xrep .~ Normal.(x, 0.25)
+    end
+    # Two latent arrays around the observed one, and a step that reads it.
+    between = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            w[1] ~ Normal(a, 1.0)
+            y[1] ~ Normal(w[1], 0.5)
+            x[1] = a
+            for t in 2:n
+                w[t] ~ Normal(0.5 * w[t - 1], 1.0)
+                y[t] ~ Normal(w[t], 0.5)
+                e ~ Normal(0, 1)
+                x[t] = 0.5 * x[t - 1] + e + w[t] + 0.125 * y[t - 1]
+            end
+        end
+        xrep .~ Normal.(x, 0.25)
+    end
+    for model in (latent_first, observed_first, between)
+        p = plan_of(model(; n = 4) | (; y = ydata))
+        built = build_kernel(p)
+        @test generated(p) == [:xrep]
+        u = collect(range(-0.4, 0.6; length = built.layout.total))
+        x = Base.invokelatest(prepare_query(built, p, (:x,)), u)
+        oracle = Xoshiro(1)
+        @test prepare_generated(p)(u, Xoshiro(1)).xrep ≈ [rand(oracle, Normal(v, 0.25)) for v in x]
+        # A prior draw names the values as the layout does, so it packs into it.
+        prior = prepare_prior(p)(Xoshiro(2))
+        @test Tuple(keys(prior)) == (coordinates(p)..., :xrep)
+        @test length(unconstrain(built.layout, prior)) == built.layout.total
+    end
+    # Seeds first, then each step statement's values.
+    p = plan_of(observed_first(; n = 4) | (; y = ydata))
+    held = only(n for n in coordinates(p) if n !== :a)
+    oracle = Xoshiro(2)
+    a = rand(oracle, Normal(0, 1))
+    x = [rand(oracle, Normal(a, 1.0))]
+    foreach(_ -> push!(x, rand(oracle, Normal(0.5 * x[end], 1.0))), 2:4)
+    @test prepare_prior(p)(Xoshiro(2))[held] == x
+end
+
+@testset "a generated quantity reads the latent series of an observed one per @plate cell" begin
+    lengths = [3, 2]
+    ydata = [fill(50.0, 3), fill(50.0, 2)]
+    latent_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(n)
+            @scan begin
+                x[1] ~ Normal(a, 1.0)
+                y[p][1] ~ Normal(x[1], 0.5)
+                for t in 2:n[p]
+                    x[t] ~ Normal(0.5 * x[t - 1], 1.0)
+                    y[p][t] ~ Normal(x[t], 0.5)
+                end
+            end
+            loc[p] = x
+            xrep[p] .~ Normal.(loc[p], 0.25)
+        end
+    end
+    observed_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(n)
+            @scan begin
+                y[p][1] ~ Normal(a, 0.5)
+                x[1] ~ Normal(a, 1.0)
+                for t in 2:n[p]
+                    y[p][t] ~ Normal(x[t - 1], 0.5)
+                    x[t] ~ Normal(0.5 * x[t - 1] + 0.125 * y[p][t - 1], 1.0)
+                end
+            end
+            loc[p] = x
+            xrep[p] .~ Normal.(loc[p], 0.25)
+        end
+    end
+    for model in (latent_first, observed_first)
+        p = plan_of(model(; n = lengths) | (; y = ydata))
+        built = build_kernel(p)
+        @test generated(p) == [:xrep]
+        u = collect(range(-0.4, 0.6; length = built.layout.total))
+        loc = Base.invokelatest(prepare_query(built, p, (:loc,)), u)
+        oracle = Xoshiro(1)
+        @test prepare_generated(p)(u, Xoshiro(1)).xrep ≈
+            [[rand(oracle, Normal(v, 0.25)) for v in x] for x in loc]
+        prior = prepare_prior(p)(Xoshiro(2))
+        @test Tuple(keys(prior)) == (coordinates(p)..., :xrep)
+        @test length(unconstrain(built.layout, prior)) == built.layout.total
+    end
+end
+
 # A submodel written with `@rkppl`, whose value is an array.
 @rkppl effects(design, ncoef, loc, scale) = begin
     beta[1:ncoef] .~ Normal.(loc, scale)

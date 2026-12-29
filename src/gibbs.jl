@@ -224,7 +224,8 @@ function _gibbs_elementwise_expr(ex, elementwise, dependent, positions=Set{Symbo
     if ex.head === :ref && length(ex.args) == 2
         return free(ex.args[1]) && ex.args[2] isa Symbol && _symbol_in(ex.args[2], elementwise)
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
-        return free(ex.args[1]) && all(item, ex.args[2].args)
+        return free(ex.args[1]) && all(item, _broadcast_operands(ex)) &&
+            all(free, _broadcast_keyword_values(ex))
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             startswith(string(ex.args[1]), ".")
         return all(item, ex.args[2:end])
