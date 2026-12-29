@@ -85,6 +85,71 @@ end
     @test empty((;), Xoshiro(1)) == (; values=(;), logdensity=0.0)
 end
 
+@testset "a dotted scan draws each entry in its plate cell" begin
+    model = @rkppl begin
+        mu ~ Normal(0, 1)
+        @plate for i in eachindex(shift)
+            @scan begin
+                z[i][1] .~ Normal.(mu .+ shift[i], 1)
+                for t in 2:steps[i]
+                    z[i][t] .~ Normal.(mu .+ 0.2 .* z[i][t - 1], 1)
+                end
+            end
+        end
+        ya ~ Normal(mu, 1)
+    end
+    # One stream in cell, time, margin order. Each step reads the entry
+    # just drawn, including when cells have different numbers of margins.
+    mu = 0.35
+    for (shift, steps) in (([0.2, 0.3], [3, 3]),
+            ([[0.2, -0.1], [0.3, 0.6]], [3, 3]),
+            ([[0.2], [0.3, 0.6], Float64[]], [1, 4, 2]))
+        p = model(; shift, steps) | (; ya = 0.4)
+        @test authored_roles(p) == (; observed = [:ya], fitted = [:mu],
+            generated = [:z], unreached = Symbol[])
+        rng = Xoshiro(1)
+        expected = map(shift, steps) do x, n
+            series = [rand.(Ref(rng), Normal.(mu .+ x, 1))]
+            for t in 2:n
+                push!(series, rand.(Ref(rng), Normal.(mu .+ 0.2 .* last(series), 1)))
+            end
+            series
+        end
+        q = prepare_generated(p)
+        draw = q([mu], Xoshiro(1))
+        @test draw.z == expected
+        @test q(merge((; mu), draw), Xoshiro(2)).z == expected
+        scored = prepare_generated(p, (:z,); with_logdensity = true)([mu], Xoshiro(1))
+        @test scored.values == (; z = expected)
+        @test scored.logdensity ≈ sum(logpdf(Normal(mu + offset, 1), value)
+            for (x, series) in zip(shift, expected) for t in eachindex(series)
+            for (offset, value) in zip(t == 1 ? x : 0.2 .* series[t - 1], series[t]))
+        observed = model(; shift, steps) | (; ya = 0.4, z = expected)
+        @test authored_roles(observed).observed == [:z, :ya]
+    end
+end
+
+@testset "a dotted scan counts each sampled seed and innovation once" begin
+    model = @rkppl begin
+        @scan begin
+            z[1] .~ Normal.(0, 1)
+            for t in 2:T
+                noise .~ Normal.(0, 1)
+                z[t] = z[t - 1] + noise
+            end
+        end
+    end
+    p = model(; T = 4)
+    q = prepare_generated(p)
+    rng = Xoshiro(5)
+    values = [rand(rng, Normal(0, 1)) for _ in 1:4]
+    draw = q(Float64[], Xoshiro(5))
+    @test draw.z ≈ cumsum(values)
+    @test draw._ppl_scan_z_z == values
+    @test q(draw, Xoshiro(6)).z == draw.z
+    @test prepare_prior(p)(Xoshiro(5))._ppl_scan_z_z == values
+end
+
 @testset "generated log density respects the selected law and caller's names" begin
     model = @rkppl begin
         values ~ DrawFixtures.DrawOnly()

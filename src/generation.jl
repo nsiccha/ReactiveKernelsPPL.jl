@@ -280,7 +280,8 @@ _with_statement(raw, body, new) = raw === body ? new :
 # A top-level `@scan begin <seeds>; for t in lo:hi <steps> end end` whose
 # statements are fills and writes this file reads: its seed and step
 # statements, loop variable and bounds, and the arrays it carries. Any other
-# statement, another `@scan` shape included, is `nothing`.
+# statement, another `@scan` shape included, is `nothing`. Use the same
+# syntax as an observed scan: both `~` and `.~` sample an entry.
 function _scan_statement(st)
     Meta.isexpr(st, :macrocall) && length(st.args) >= 3 && st.args[1] === Symbol("@scan") ||
         return nothing
@@ -295,10 +296,9 @@ function _scan_statement(st)
     index isa Symbol && Meta.isexpr(range, :call, 3) && range.args[1] === :(:) || return nothing
     seeds = stmts[1:end-1]
     steps = Any[a for a in loop.args[2].args if !(a isa LineNumberNode)]
-    target(s) = s isa Expr && (_is_sample(s) || Meta.isexpr(s, :(=), 2)) ? _stmt_lhs(s) : nothing
     states = Symbol[]
     for s in seeds
-        lhs = target(s)
+        lhs = _observed_scan_lhs(s)
         Meta.isexpr(lhs, :ref, 2) || return nothing
         state = lhs.args[1]
         state isa Symbol || return nothing
@@ -306,13 +306,13 @@ function _scan_statement(st)
     end
     isempty(states) && return nothing
     for s in steps
-        lhs = target(s)
+        lhs = _observed_scan_lhs(s)
         lhs isa Symbol || (Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol) || return nothing
     end
     return (; seeds, index, lo = range.args[2], hi = range.args[3], steps, states)
 end
 
-_scan_sampled(scan) = Any[s for s in (scan.seeds..., scan.steps...) if _is_sample(s)]
+_scan_sampled(scan) = Any[s for s in (scan.seeds..., scan.steps...) if _observed_scan_sample(s)]
 
 # How the layout names a recurrence's sampled values. At model level, a
 # recurrence that samples its one carried array at every seed and step is
@@ -320,8 +320,8 @@ _scan_sampled(scan) = Any[s for s in (scan.seeds..., scan.steps...) if _is_sampl
 # its sampled seeds and step values. In a `@plate` cell each sampled seed and
 # each sampled step has its own array over the cells: one seed value per
 # cell, and the cells' step values end to end (`_stochastic_cell_scan`).
-_scan_centered(scan) = length(scan.states) == 1 && all(_is_sample, scan.seeds) &&
-    length(scan.steps) == 1 && _is_sample(only(scan.steps)) &&
+_scan_centered(scan) = length(scan.states) == 1 && all(_observed_scan_sample, scan.seeds) &&
+    length(scan.steps) == 1 && _observed_scan_sample(only(scan.steps)) &&
     Meta.isexpr(_stmt_lhs(only(scan.steps)), :ref)
 _scan_values_name(scan) = Symbol(:_ppl_scan_z_, first(scan.states))
 _scan_sites(scan) = isempty(_scan_sampled(scan)) ? Symbol[] :
@@ -329,16 +329,16 @@ _scan_sites(scan) = isempty(_scan_sampled(scan)) ? Symbol[] :
 _cell_scan_prefix(scan) = Symbol(:_rkppl_scan_, first(scan.states))
 _cell_scan_seed_sites(scan) = Symbol[
     Symbol(_cell_scan_prefix(scan), :_seed_, _stmt_lhs(s).args[1], :_, _stmt_lhs(s).args[2])
-    for s in scan.seeds if _is_sample(s)]
+    for s in scan.seeds if _observed_scan_sample(s)]
 _cell_scan_step_sites(scan) = Symbol[
     Symbol(_cell_scan_prefix(scan), :_draw_, _merge_stem(_stmt_lhs(s)))
-    for s in scan.steps if _is_sample(s)]
+    for s in scan.steps if _observed_scan_sample(s)]
 _cell_scan_sites(scan) = vcat(_cell_scan_seed_sites(scan), _cell_scan_step_sites(scan))
 _cell_scan_offsets_name(scan) = Symbol(_cell_scan_prefix(scan), :_offsets)
 
 # `st` with the law of each sampled seed and step passed through `f`.
 function _with_scan_laws(f, st)
-    law(s) = s isa Expr && _is_sample(s) ? Expr(s.head, s.args[1], s.args[2], f(s.args[3])) : s
+    law(s) = _observed_scan_sample(s) ? Expr(s.head, s.args[1], s.args[2], f(s.args[3])) : s
     block = st.args[end]
     stmts = Any[Meta.isexpr(s, :for, 2) ?
         Expr(:for, s.args[1], Expr(:block, map(law, s.args[2].args)...)) : law(s)
@@ -353,8 +353,8 @@ end
 function _scan_reading(value, st)
     seeds = steps = 0
     define(s, held) = held === nothing ? s : Expr(:(=), s.args[2], held)
-    seed(s) = s isa Expr && _is_sample(s) ? define(s, value(:seed, seeds += 1)) : s
-    step(s) = s isa Expr && _is_sample(s) ? define(s, value(:step, steps += 1)) : s
+    seed(s) = _observed_scan_sample(s) ? define(s, value(:seed, seeds += 1)) : s
+    step(s) = _observed_scan_sample(s) ? define(s, value(:step, steps += 1)) : s
     block = st.args[end]
     stmts = Any[Meta.isexpr(s, :for, 2) ?
         Expr(:for, s.args[1], Expr(:block, Any[step(x) for x in s.args[2].args]...)) : seed(s)
@@ -367,7 +367,8 @@ end
 _scan_position(seeds, j, lo, hi, t) = seeds + (j - 1) * (hi - lo + 1) + (t - lo + 1)
 # `latent` tells the sampled values the layout holds from observed entries.
 function _scan_read(st, scan, held = _scan_values_name(scan), latent = _ -> true)
-    seeds, steps = filter(_is_sample, scan.seeds), filter(_is_sample, scan.steps)
+    seeds = filter(_observed_scan_sample, scan.seeds)
+    steps = filter(_observed_scan_sample, scan.steps)
     return _scan_reading(st) do kind, k
         stmts = kind === :seed ? seeds : steps
         latent(stmts[k]) || return nothing
@@ -433,9 +434,10 @@ function _draw_scan(scan, mod, names, rng, observed)
     inner = union(names, Base.values(rename))
     where = first(scan.states)
     function valueof(s)
-        _is_sample(s) || return _resolve_draw_calls(_hsubst(s.args[2], rename), mod, inner, where)
+        _observed_scan_sample(s) ||
+            return _resolve_draw_calls(_hsubst(s.args[2], rename), mod, inner, where)
         law = _generation_law(_hsubst(s.args[3], rename), mod, inner, where)
-        return Expr(:call, GlobalRef(@__MODULE__, :_draw_event), rng, law, ())
+        return _draw_sample(s, rng, law, ())
     end
     lo, hi = gensym(:lo), gensym(:hi)
     lines = Any[Expr(:(=), lo, _resolve_draw_calls(scan.lo, mod, names, where)),
@@ -446,7 +448,7 @@ function _draw_scan(scan, mod, names, rng, observed)
         base = _stmt_lhs(s).args[1]
         base in observed && continue
         value = valueof(s)
-        if _is_sample(s)
+        if _observed_scan_sample(s)
             push!(seed_values, gensym(:seed))
             push!(lines, Expr(:(=), last(seed_values), value))
             value = last(seed_values)
@@ -462,7 +464,7 @@ function _draw_scan(scan, mod, names, rng, observed)
         base = lhs isa Symbol ? lhs : lhs.args[1]
         base in observed && continue
         value = valueof(s)
-        if _is_sample(s)
+        if _observed_scan_sample(s)
             push!(step_values, gensym(:steps))
             drawn = gensym(:step)
             push!(body, Expr(:(=), drawn, value), Expr(:(=), last(step_values),
@@ -1200,6 +1202,12 @@ function _draw_site(st, name, mod, names, rng, retained=nothing)
         dim = lhs.args[1] === :eachrow ? 1 : 2
         return Expr(:call, GlobalRef(@__MODULE__, :_draw_slices), rng, law, shape, dim)
     end
+    return _draw_sample(st, rng, law, shape)
+end
+
+# A scan's index locates an entry in the series. It declares no axes for
+# the entry itself, so a dotted draw takes its shape from the laws.
+function _draw_sample(st, rng, law, shape)
     draw = _is_broadcast_sample(st) ? :_draw_elements : :_draw_event
     return Expr(:call, GlobalRef(@__MODULE__, draw), rng, law, shape)
 end

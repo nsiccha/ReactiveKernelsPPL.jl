@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.171
+
+- **Fixed:** When a series in a `@plate` cell is omitted and no likelihood
+  reads it, `authored_roles` lists it as generated even when its `@scan`
+  uses `.~`. `prepare_generated` draws each entry in order, one number for
+  a scalar law or one draw per margin for a vector of laws.
+
 ## 0.2.170
 
 - **Breaking:** `authored_roles(fit).observed` lists a response that a
