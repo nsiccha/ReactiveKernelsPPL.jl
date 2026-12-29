@@ -517,6 +517,7 @@ const _PPL_TEST_FILES = (
     "test_ppl_nonallocating_sampler.jl",
     "test_ppl_design_product_nonallocating_ad.jl",
     "test_ppl_jax_ode_rejection.jl",
+    "test_setup_code.jl",
 )
 
 include("sharding.jl")
@@ -534,8 +535,23 @@ using Test
 # What most files load, so that the first one does not wait for it.
 import DifferentiationInterface, Distributions, Enzyme
 include("constructor_checks.jl")
+include("setup_code_calls.jl")
 
 const _PPL_TEST_FAILURES = _run_ppl_test_files(_PPL_TEST_FILES, ENV)
+
+# Whether a program of these files calls unoptimized setup code. Named files
+# (`RKPPL_TEST_FILES`) are short runs, and test_setup_code.jl has its own programs.
+if isempty(get(ENV, "RKPPL_TEST_FILES", ""))
+    try
+        @testset "finished programs call no setup code" begin
+            marks = SetupCodeCalls.missing_marks()
+            foreach(mark -> println("missing_marks: ", mark), marks)
+            @test isempty(marks)
+        end
+    catch err
+        push!(_PPL_TEST_FAILURES, "setup_code_calls.jl" => err)
+    end
+end
 
 @testset "package skeleton" begin
     @test isdefined(ReactiveKernelsPPL, :ReactiveKernels)

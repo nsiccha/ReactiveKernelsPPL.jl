@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.178
+
+- **Fixed:** A latent `@plate` over a value that is not data, such as
+  another latent plate, a declared array or a computed vector
+  (`@plate for j in eachindex(z)`), reads its size from the data that shape
+  this value. The generated program held the number before, so each data
+  length had a program of its own. Densities do not change.
+- **Fixed:** Without the observation `y`, the prior of a model with a latent
+  `@plate for i in eachindex(y)` is refused, naming `y`, when no other data give
+  `y` its length. It was served for one cell, whatever number the fit had.
+  Two observations of one loop, `y1[i]` and `y2[i]` over `eachindex(y1)`, give
+  each other this length, in either order; without both it is not known.
+- **Changed:** The code that reads a model, binds it and writes its program is
+  compiled without optimization. A new Julia process reaches the first gradient
+  of a small hidden Markov model with 10% fewer instructions. Finished programs
+  are compiled as before.
+
 ## 0.2.177
 
 - **Fixed:** A generated quantity can read the latent series `x[p]` of a

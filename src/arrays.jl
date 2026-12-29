@@ -753,6 +753,37 @@ function _value_axes(plan::StructuralPlan, ex::Symbol, seen::Set{Symbol} = Set{S
     return _structural(walk, plan, (:value_axes, ex, throw_conflicts); columns = :none)
 end
 
+# The length of `eachindex(v)` / `axes(v, d)` as a read of the data that shape
+# `v`, or `nothing` when they do not. The layout, the JAX module and the C++
+# data entry all read a plate's size over a value this way.
+function _value_extent_read(plan::StructuralPlan, iterator::Expr)
+    shape = _value_axes(plan, iterator.args[2]; symbolic_data = true)
+    shape === nothing && return nothing
+    sizes = map(_array_axis_read, shape)
+    length(iterator.args) == 2 && return foldl(_read_mul, sizes; init = 1)
+    return iterator.args[3] <= length(sizes) ? sizes[iterator.args[3]] : 1
+end
+
+# A latent plate's axis in the form a declaration gives the same axis, or
+# `nothing` when no authored range gives it: a plate over `eachindex(x)` has
+# `x`'s own axis and one over `1:N` that of `z[1:N]`, so a broadcast of the two
+# keeps it.
+function _symbolic_plate_dim(plan::StructuralPlan, p::PlateParameter, seen::Set{Symbol},
+        walked)
+    r = p.range
+    r isa UnitRange && return length(r)
+    _plate_count_range(r) &&
+        return r.args[2] === 1 ? r.args[3] : _read_length(_property_read(r))
+    iterator = r isa Symbol ? Expr(:call, :eachindex, r) : r
+    Meta.isexpr(iterator, :call) && _symbol_in(iterator.args[1], (:eachindex, :axes)) ||
+        return nothing
+    dims = _declared_dims(_value_metadata(plan, iterator.args[2], seen;
+        data_axes = false, symbolic_data = true, walked))
+    dims === nothing && return nothing
+    length(iterator.args) == 3 && return get(dims, iterator.args[3], 1)
+    return length(dims) == 1 ? only(dims) : foldl(_read_mul, map(_array_axis_read, dims); init = 1)
+end
+
 # The facts of the bound data that `_value_metadata` reads: a column's type
 # and axes, and the sizes the data decide. A fact's reader runs again on
 # later bindings, so it takes its plan as its argument. `within` holds the
@@ -1140,6 +1171,20 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
                 (s.hi isa Int || haskey(plan.columns, s.hi)) ||
                     return _OS.ValueInfo()
                 return _sampled_metadata(Any[_bound_scan_length(plan, s)])
+            end
+        elseif symbolic_data
+            i = findfirst(p -> p.name === ex, plan.plate_parameters)
+            if i !== nothing
+                p = plan.plate_parameters[i]
+                dim = _symbolic_plate_dim(plan, p, push!(copy(seen), ex), walked)
+                return dim === nothing ? _OS.ValueInfo() : _parameter_metadata(p, Any[dim])
+            end
+            i = findfirst(s -> ex in s.states, plan.scans)
+            if i !== nothing
+                s = plan.scans[i]
+                dim = s.hi isa Int ? _bound_scan_length(plan, s) :
+                    get(plan.columns, s.hi, nothing) isa Integer ? s.hi : nothing
+                return dim === nothing ? _OS.ValueInfo() : _sampled_metadata(Any[dim])
             end
         end
         i = findfirst(p -> p.name === ex, plan.parameters)

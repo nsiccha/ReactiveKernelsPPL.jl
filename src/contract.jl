@@ -41,8 +41,8 @@ const _SuppliedColumn = ColumnData
 # Row count of a bound value read per observation: length for vectors, row
 # count for matrices. Numbers and higher-dimensional arrays carry no
 # observation axis.
-_column_nrows(col::AbstractVector) = length(col)
-_column_nrows(col::AbstractMatrix) = size(col, 1)
+@optimized _column_nrows(col::AbstractVector) = length(col)
+@optimized _column_nrows(col::AbstractMatrix) = size(col, 1)
 
 """Normalize caller-supplied data values to the plan's value table (numbers
 and arrays — anything else fails closed here, not in a converter)."""
@@ -63,8 +63,8 @@ end
 # `lower_rkppl`), a data-only call that `bind_data` evaluates once, so the
 # kernel takes the number as a typed scalar argument — exactly as a
 # definition `s = 2.0` would read, except the value binds at the call.
-_bound_value(x) = x
-_bound_array_value(x::AbstractArray) = x
+@optimized _bound_value(x) = x
+@optimized _bound_array_value(x::AbstractArray) = x
 _bound_value_input(name::Symbol) = Symbol("_rkppl_value_", name)
 # The caller's name of that input.
 _bound_value_name(input::Symbol) = Symbol(chopprefix(String(input), "_rkppl_value_"))
@@ -95,15 +95,15 @@ _is_bound_value_call(ex) = ex isa Expr && ex.head === :call &&
 # through this call instead, where the graph computes it: a number passes
 # unchanged and anything else raises `refusal`, the message lowering wrote
 # for the statement, which names the dotted constructor.
-_one_distribution_argument(x::Number, refusal::Symbol) = x
-@noinline _one_distribution_argument(x, refusal::Symbol) = throw(
+@optimized _one_distribution_argument(x::Number, refusal::Symbol) = x
+@optimized @noinline _one_distribution_argument(x, refusal::Symbol) = throw(
     ContractValidationError(string(refusal, " (it is ", _summary(x), ")")))
 # Julia's truncation/censoring endpoints may be `nothing`. Keep that value
 # when evaluating the authored constructor; internal support metadata uses
 # the corresponding open endpoint instead.
-_one_distribution_keyword_bound(x, refusal::Symbol) =
+@optimized _one_distribution_keyword_bound(x, refusal::Symbol) =
     x === nothing ? nothing : _one_distribution_argument(x, refusal)
-_open_distribution_bound(x, side::Symbol) =
+@optimized _open_distribution_bound(x, side::Symbol) =
     x === nothing ? (side === :lower ? -Inf : Inf) : x
 _is_bound_array_value_call(ex) = ex isa Expr && ex.head === :call &&
     length(ex.args) == 2 && ex.args[1] == GlobalRef(@__MODULE__, :_bound_array_value)
@@ -1192,7 +1192,7 @@ _BindingData(ranks = Dict{Symbol,Int}(), values = Dict{Symbol,Any}()) =
 # Only named values and response shapes belong to the copy. Query preparation
 # registers its graphs with a fresh owner. Copying either weak table directly
 # can leave untracked WeakRefs behind after their targets are collected.
-function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
+@optimized function Base.deepcopy_internal(data::_BindingData, stackdict::IdDict)
     haskey(stackdict, data) && return stackdict[data]
     values = lock(data.lock) do
         Base.deepcopy_internal(data.values, stackdict)
@@ -2484,10 +2484,11 @@ end
 struct _AbsentCells{A<:AbstractArray} <: AbstractVector{A}
     name::Symbol
     cells::Vector{Tuple{Vararg{Int}}}
+    rows::Symbol # whether its number of cells is `:known`, as an `_AbsentArray`'s rows
     # Written out, not `@_as_field`: `A` is unknown where a caller is compiled
     # for an array type it does not know.
-    _AbsentCells{A}(name, cells) where {A<:AbstractArray} =
-        new{A}(name, _converted(Vector{Tuple{Vararg{Int}}}, cells))
+    _AbsentCells{A}(name, cells, rows::Symbol = :known) where {A<:AbstractArray} =
+        new{A}(name, _converted(Vector{Tuple{Vararg{Int}}}, cells), rows)
 end
 const _Absent = Union{_AbsentArray,_AbsentNumber,_AbsentCells}
 
@@ -2502,12 +2503,13 @@ end
 Base.show(io::IO, c::_AbsentCells{A}) where {A} = print(io, "absent `", c.name,
     "` (", length(c.cells), " cells of ", A, ")")
 Base.show(io::IO, ::MIME"text/plain", c::_AbsentCells) = show(io, c)
-_absent_cells(name::Symbol, ::Type{A}, cells) where {A<:AbstractArray} =
-    _AbsentCells{A}(name, Tuple{Vararg{Int}}[Tuple(d) for d in cells])
+_absent_cells(name::Symbol, ::Type{A}, cells, rows::Symbol = :known) where {A<:AbstractArray} =
+    _AbsentCells{A}(name, Tuple{Vararg{Int}}[Tuple(d) for d in cells], rows)
 
 Base.size(a::_AbsentArray) = a.dims
 Base.IndexStyle(::Type{<:_AbsentArray}) = IndexCartesian()
-function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
+# A program that binds statistics of a response reads it, absent or not.
+@optimized function Base.getindex(a::_AbsentArray{T,N}, I::Vararg{Int,N}) where {T,N}
     a.elements === nothing && throw(AbsentObservationError(a.name))
     return _frozen_input_stub(a.name, a.elements[I...])
 end
@@ -2746,7 +2748,11 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
     end
     plates = Set(keys(plate_axes))
     operands = union(perobs, plates)
-    for r in plan.responses
+    # A loop over another absent observation has its rows, so that one is sized
+    # first, wherever the model observes it.
+    after(r) = r.range isa Expr && _reads_through_definitions(
+        n -> n in absent && n !== r.response, plan, r.range.args[2])
+    for r in sort(plan.responses; by = after)
         names = filter(in(absent), [r.response, r.count_columns..., r.extra_responses...])
         isempty(names) && continue
         shape = ()
@@ -2784,8 +2790,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         rows = isempty(shape) ? :one : :known
         # An `@plate` loop over another array (`y[eachindex(x)]`) or over an
         # authored range (`1:N`, `2:4`) selects its cells from the response:
-        # the stand-in covers them. The range's bounds are source literals or
-        # bound data, so they are known without the response.
+        # the stand-in covers them. They are known unless they need the rows of
+        # an absent observation that has none.
         if r.range isa Expr && (_authored_response_range(r) ||
                 _response_range_source(r) !== r.response &&
                 get(columns, _response_range_source(r), nothing) isa AbstractArray)
@@ -2794,10 +2800,11 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
             # operand sets an outer extent. The singleton is only a fallback.
             dims = (max(isempty(shape) ? 0 : first(dims), _untyped(maximum)(indices; init = 0)),
                 Base.tail(dims)...)
-            rows = :known
+            rows = isempty(shape) && _unsized_observation(plan, columns,
+                _iterator_size_read(r.range.args[2])) !== nothing ? :one : :known
         end
-        cells = _ranked_absent_cells(plan, r.response,
-            _absent_cell_shapes(plan, columns, r.response), first(dims),
+        shapes = _absent_cell_shapes(plan, columns, r.response)
+        cells = _ranked_absent_cells(plan, r.response, shapes, first(dims),
             () -> _computed_cell_rank(axis_plan, r))
         for nm in names
             old = columns[nm]
@@ -2812,7 +2819,8 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                 columns[nm] = cells === nothing ?
                     _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
                         _is_array_storage(get(plan.columns, nm, nothing)), rows) :
-                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
+                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells,
+                        shapes === nothing ? rows : :known)
             end
         end
     end
@@ -2837,10 +2845,12 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                     "$nm reads per index: " * sprint(showerror, e))
             end
         end
-        cells = _ranked_absent_cells(plan, nm, _absent_cell_shapes(plan, columns, nm),
+        shapes = _absent_cell_shapes(plan, columns, nm)
+        cells = _ranked_absent_cells(plan, nm, shapes,
             isempty(shape) ? 1 : length(only(shape)), () -> _computed_cell_rank(axis_plan, nm))
         cells === nothing && continue
-        columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells)
+        columns[nm] = _absent_cells(nm, Array{eltype(columns[nm]),_absent_cell_rank(cells)}, cells,
+            shapes === nothing && isempty(shape) ? :one : :known)
     end
     # A value matrix over an absent response has the rows that one now has.
     matrices = _value_design_matrix_names(plan)
@@ -3276,7 +3286,7 @@ end
 # does not. With no present position, every position is its own: no
 # observation reads the column then. Straight-line, so `jax_source`
 # translates it as it is.
-function _present_positions(present)
+@optimized function _present_positions(present)
     own = Base.broadcast(|, present, !any(present))
     return Base.broadcast(ifelse, own, eachindex(present), argmax(present))
 end
@@ -3316,7 +3326,7 @@ end
 # another type (a vector per row) hold a present row's value at the skipped
 # rows instead: no reader reads them, since each is guarded by a presence the
 # cell's own includes.
-function _concrete_guarded_numeric_storage(value)
+@optimized function _concrete_guarded_numeric_storage(value)
     value isa AbstractArray && !isconcretetype(eltype(value)) && !isempty(value) ||
         return value
     if all(v -> v isa Real, value)
@@ -7784,7 +7794,7 @@ _cell_broadcast_operand(plan::StructuralPlan, c::Symbol) =
 _array_entries(col) = isempty(col) || all(isempty, col) ?
     eltype(eltype(col))[] : _untyped(broadcast)(identity, collect(Iterators.flatten(col)))
 # Arrays of one concrete element type: the same entries, filled in one pass.
-function _array_entries(col::Vector{<:AbstractArray{T}}) where {T}
+@optimized function _array_entries(col::Vector{<:AbstractArray{T}}) where {T}
     isconcretetype(T) || return invoke(_array_entries, Tuple{Any}, col)
     out = Vector{T}(undef, sum(length, col; init = 0))
     i = 0
@@ -10528,25 +10538,25 @@ end
 # intact while leaving structured, sparse and custom `AbstractArray` values
 # (`SparseMatrixCSC`, `Diagonal`, lazy linear operators, and wrappers over
 # them such as `A'`) untouched without elementwise densification.
-_is_dense_backing(v::Array) = true
-_is_dense_backing(v::BitArray) = true
-_is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+@optimized _is_dense_backing(v::Array) = true
+@optimized _is_dense_backing(v::BitArray) = true
+@optimized _is_dense_backing(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
         Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
     _is_dense_backing(parent(v))
-_is_dense_backing(v) = false
+@optimized _is_dense_backing(v) = false
 
-_is_normalized_dense_array(v::BitArray) = true
-_is_normalized_dense_array(v::AbstractRange) = true
-_is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
+@optimized _is_normalized_dense_array(v::BitArray) = true
+@optimized _is_normalized_dense_array(v::AbstractRange) = true
+@optimized _is_normalized_dense_array(v::Union{SubArray,Base.ReshapedArray,PermutedDimsArray,
         Base.ReinterpretArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
     _is_dense_backing(parent(v))
-_is_normalized_dense_array(v) = false
+@optimized _is_normalized_dense_array(v) = false
 
 # The value a data definition binds as a column. Dense views/masks/ranges
 # materialize to dense `Array` storage; `Array`, `_Absent`, sparse, structured
 # and custom read-only `AbstractArray` values keep their concrete type and
 # storage verbatim, matching caller-supplied `bind_data` columns.
-_bound_column_value(v) = _is_normalized_dense_array(v) ?
+@optimized _bound_column_value(v) = _is_normalized_dense_array(v) ?
     (v isa AbstractVector ? collect(v) : Array(v)) : v
 
 # The definitions of `plan` by name, and the names of its derived (per
@@ -10851,7 +10861,7 @@ function _absent_value_matrix(m::DesignMatrix, columns::AbstractDict)
 end
 
 # One value matrix over the values `column(c)` of its data columns.
-function _value_matrix(m::DesignMatrix, column)
+@optimized function _value_matrix(m::DesignMatrix, column)
     n = _column_nrows(column(first(c for c in m.columns if c !== nothing)))
     parts = Any[c === nothing ? ones(n) : column(c) for c in m.columns]
     return try
@@ -11372,7 +11382,11 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
         (input in reads || _plate_observation_extent(plan, p)) || continue
         haskey(columns, input) && _fail(p.label, "internal input $input " *
             "is the latent's cell count — drop it from bind_data")
-        columns[input] = _plate_rows(plan, p)
+        # A count that only an absent observation gives has no value, only the
+        # one row that stands in: a query that reads it is refused naming the
+        # observation, or it would pack other coordinates than the fit's.
+        source = _absent_plate_source(plan, p)
+        columns[input] = source === nothing ? _plate_rows(plan, p) : _AbsentNumber{Int}(source)
         push!(inputs, input)
     end
     # Retained plate columns over a value (`@plate for i in eachindex(la)`
@@ -11392,6 +11406,54 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
         push!(extents, input)
     end
     return inputs
+end
+
+# The absent observation whose number of rows latent plate `p`'s size needs and
+# nothing this binding holds gives; else `nothing`.
+_absent_plate_source(plan::StructuralPlan, p::PlateParameter) =
+    _plate_observation_extent(plan, p) ?
+        _unsized_observation(plan, plan.columns, _iterator_size_read(p.range)) : nothing
+
+# The number of indices of `1:N`, `eachindex(v)` (also written `v`) or
+# `axes(v, d)`, as a read.
+_iterator_size_read(v::Symbol) = _read_length(v)
+_iterator_size_read(iterator::Expr) =
+    iterator.args[1] === :(:) ? _read_length(_property_read(iterator)) :
+    length(iterator.args) == 2 ? _read_length(iterator.args[2]) :
+        _read_size(iterator.args[2], iterator.args[3])
+
+# The absent observation whose unknown number of rows the size `ex` needs, or
+# `nothing`. `size(M, 2)` of `M = [y y .^ 2]` needs none (`_known_size_read`),
+# nor does a definition a caller froze.
+function _unsized_observation(plan::StructuralPlan, columns::AbstractDict, ex)
+    reads = _absent_reads(plan, columns)
+    reads === nothing && return nothing
+    exprs = first(_definition_exprs(plan))
+    seen = Set{Symbol}()
+    function source(ex)
+        ex = _observed_widths(reads, ex)
+        _known_size_read(reads, ex) === nothing || return nothing
+        for name in _expr_value_symbols(ex)
+            name in seen && continue
+            push!(seen, name)
+            v = get(columns, name, nothing)
+            v isa Union{_AbsentArray,_AbsentCells} && v.rows === :one && return _absent_source(v)
+            found = haskey(exprs, name) ? source(exprs[name]) : nothing
+            found === nothing || return found
+        end
+        return nothing
+    end
+    return source(ex)
+end
+
+# `ex` with the later axes of the absent observations it measures: those of
+# their stand-ins, whose rows alone may be unknown.
+function _observed_widths(reads, ex)
+    ex isa Expr || return ex
+    of = _absent_size_of(ex, reads.absent)
+    of !== nothing && something(of[2], 1) > 1 && _has_column(reads.shapes, of[1]) &&
+        return size(reads.held[of[1]], of[2])
+    return Expr(ex.head, Any[_observed_widths(reads, a) for a in ex.args]...)
 end
 
 # The inputs that binding itself adds and refuses from a caller: the indices of
