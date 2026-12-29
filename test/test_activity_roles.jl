@@ -1127,6 +1127,191 @@ end
     @test prepare_generated(p, (:total,))((; z), Xoshiro(4)).total ≈ sum.(z)
 end
 
+# An AR(1) at the times `at`, with its step on one line and with the time
+# difference named first.
+@rkppl _roles_timed_ar1_one_line(rate, at) = begin
+    @scan begin
+        y[1] ~ Normal(0, 1)
+        for t in 2:length(at)
+            y[t] ~ Normal(rate^(at[t] - at[t - 1]) * y[t - 1], 1)
+        end
+    end
+    return y
+end
+@rkppl _roles_timed_ar1(rate, at) = begin
+    @scan begin
+        y[1] ~ Normal(0, 1)
+        for t in 2:length(at)
+            gap = at[t] - at[t - 1]
+            y[t] ~ Normal(rate^gap * y[t - 1], 1)
+        end
+    end
+    return y
+end
+
+# A series is the array its recurrence samples, whether or not a step names a
+# value first (snag `cell-series-with-7623c89e`).
+@testset "a series whose step computes a local is listed and supplied as the array" begin
+    at = [1, 2, 4]
+    times = [at, [1, 3]]
+    one_line = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @scan begin
+            z[1] ~ Normal(0, 1)
+            for t in 2:length(at)
+                z[t] ~ Normal(rate^(at[t] - at[t - 1]) * z[t - 1], 1)
+            end
+        end
+        total = sum(z)
+    end
+    with_local = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @scan begin
+            z[1] ~ Normal(0, 1)
+            for t in 2:length(at)
+                gap = at[t] - at[t - 1]
+                z[t] ~ Normal(rate^gap * z[t - 1], 1)
+            end
+        end
+        total = sum(z)
+    end
+    call_one_line = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        z ~ _roles_timed_ar1_one_line(rate, at)
+        total = sum(z)
+    end
+    call = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        z ~ _roles_timed_ar1(rate, at)
+        total = sum(z)
+    end
+    cells_one_line = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @plate for p in eachindex(times)
+            @scan begin
+                z[p][1] ~ Normal(0, 1)
+                for t in 2:length(times[p])
+                    z[p][t] ~ Normal(rate^(times[p][t] - times[p][t - 1]) * z[p][t - 1], 1)
+                end
+            end
+        end
+        total = sum.(z)
+    end
+    cells_with_local = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @plate for p in eachindex(times)
+            @scan begin
+                z[p][1] ~ Normal(0, 1)
+                for t in 2:length(times[p])
+                    gap = times[p][t] - times[p][t - 1]
+                    z[p][t] ~ Normal(rate^gap * z[p][t - 1], 1)
+                end
+            end
+        end
+        total = sum.(z)
+    end
+    cells_call_one_line = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @plate for p in eachindex(times)
+            z[p] ~ _roles_timed_ar1_one_line(rate, times[p])
+        end
+        total = sum.(z)
+    end
+    cells_call = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @plate for p in eachindex(times)
+            z[p] ~ _roles_timed_ar1(rate, times[p])
+        end
+        total = sum.(z)
+    end
+    whole, parts = [1.0, 2.0, 3.0], [[1.0, 2.0, 3.0], [4.0, 5.0]]
+    own, called = (d -> d.z), (d -> d.z.y)
+    @testset "$form" for (form, m, control, data, series, name, value) in (
+            ("model", with_local, one_line, (; at), own, :z, whole),
+            ("model call", call, call_one_line, (; at), called, Symbol("z.y"), whole),
+            ("cells", cells_with_local, cells_one_line, (; times), own, :z, parts),
+            ("cell calls", cells_call, cells_call_one_line, (; times), called, Symbol("z.y"), parts))
+        p, plain = plan_of(m(; data...)), plan_of(control(; data...))
+        # The one-line step gives the same answers.
+        @test generated_sampled_sites(p) == generated_sampled_sites(plain) == [:rate, name]
+        @test generated_dependents(p, :rate) == generated_dependents(plain, :rate)
+        @test generated_dependents(p, name) == generated_dependents(plain, name)
+        @test :total in generated_dependents(p, name)
+        q = prepare_generated(p)
+        drawn = q((; rate = 0.5), Xoshiro(1))
+        expected = prepare_generated(plain)((; rate = 0.5), Xoshiro(1))
+        # `z` has the control's form too: a call's `z` is the record of its locals.
+        @test drawn.z == expected.z && drawn.total == expected.total
+        prior = prepare_prior(p)(Xoshiro(2))
+        @test prior.z == prepare_prior(plain)(Xoshiro(2)).z
+        # A value given for the series is read, beside a draw's own values too.
+        given = name === :z ? (; z = value) : (; z = (; y = value))
+        for draw in ((; rate = 0.5, given...), merge(drawn, given))
+            again = q(draw, Xoshiro(3))
+            @test series(again) === value
+            @test again.total == (value === whole ? 6.0 : [6.0, 9.0])
+        end
+        @test prepare_generated(p, (:total,))((; rate = 0.5, given...), Xoshiro(3)).total ==
+            (value === whole ? 6.0 : [6.0, 9.0])
+        # The listed draws alone give the whole draw back.
+        listed = prepare_generated(p, generated_sampled_sites(p))(Float64[], Xoshiro(5))
+        @test q(listed, Xoshiro(6)) == q(Float64[], Xoshiro(5))
+        # A series given adds nothing to the log density of the draw.
+        scored = prepare_generated(p; with_logdensity = true)
+        @test scored((; rate = 0.5, given...), Xoshiro(3)).logdensity == 0
+    end
+
+    # The draw still holds the sampled values under the name the fitted layout
+    # gives them, equal to the series, and they still supply it.
+    q = prepare_generated(plan_of(with_local(; at)))
+    drawn = q((; rate = 0.5), Xoshiro(1))
+    @test drawn._ppl_scan_z_z == drawn.z
+    @test q((; rate = 0.5, _ppl_scan_z_z = whole), Xoshiro(1)).z == whole
+    @test q((; rate = 0.5, z = whole), Xoshiro(1))._ppl_scan_z_z == whole
+
+    # A draw packs into the layout of the model with its response observed,
+    # and holds the values the layout gives back.
+    read = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @scan begin
+            z[1] ~ Normal(0, 1)
+            for t in 2:length(at)
+                gap = at[t] - at[t - 1]
+                z[t] ~ Normal(rate^gap * z[t - 1], 1)
+            end
+        end
+        w ~ Normal(sum(z), 1)
+    end
+    read_cells = @rkppl begin
+        rate ~ Uniform(-1, 1)
+        @plate for p in eachindex(times)
+            z[p] ~ _roles_timed_ar1(rate, times[p])
+        end
+        w ~ Normal(sum(sum.(z)), 1)
+    end
+    for (m, data) in ((read, (; at)), (read_cells, (; times)))
+        drawn = prepare_prior(plan_of(m(; data...)))(Xoshiro(4))
+        layout = assign_layout(plan_of(m(; data...) | (; w = 0.5)))
+        back = constrain(layout, unconstrain(layout, drawn))
+        @test back.rate ≈ drawn.rate
+        for name in filter(n -> occursin("scan", String(n)), keys(drawn))
+            @test back[name] ≈ drawn[name]
+        end
+    end
+
+    # The array of a step that adds drawn noise is not sampled itself.
+    noise = @rkppl begin
+        @scan begin
+            z[1] ~ Normal(0, 1)
+            for t in 2:length(at)
+                e ~ Normal(0, 1)
+                z[t] = z[t - 1] + e
+            end
+        end
+    end
+    @test generated_sampled_sites(plan_of(noise(; at))) == [:_ppl_scan_z_z]
+end
+
 @testset "a recurrence in a @plate cell follows the same rule" begin
     lengths = [3, 2]
     ydata = [[0.1, 0.2, 0.3], [0.5, -0.5]]

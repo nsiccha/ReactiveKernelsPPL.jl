@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.184
+
+- **Fixed:** `generated_sampled_sites` lists a series whose `@scan` step
+  computes a local before it samples the entry, such as
+  `gap = time[t] - time[t - 1]` and then `z[t] ~ Normal(phi^gap * z[t - 1], 1)`,
+  as `z`, like the same step written on one line. `generated_dependents` accepts
+  that name and `prepare_generated` reads a value supplied for it. This holds at
+  model level, in a `@plate` cell (`z[p][t] ~ …`) and for a series a submodel
+  returns. The list gave internal names instead, and a supplied `z` was ignored
+  without a message: the query drew a new series. `prepare_prior` returns such a
+  series when it is generated. A draw still holds the internal names, and
+  supplying them still works. The coordinates of a fit keep their names.
+  **Breaking:** for `z ~ sub(…)` outside a `@plate`, where `sub` returns such a
+  series `y`, a draw's `z` is now the record of the call's sampled locals, as it
+  is for the one-line step. It was the array. Read `draw.z.y`.
+  `generated_dependents` refuses the internal name of such a series: pass the
+  name `generated_sampled_sites` lists.
+
 ## 0.2.183
 
 - **Fixed:** `unconstrain` packs a prior or generated draw of a submodel call
