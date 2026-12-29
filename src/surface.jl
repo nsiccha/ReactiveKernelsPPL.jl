@@ -18444,7 +18444,11 @@ function _inline_structure_expr(ex, ctx, visited, where, expanded)
         return Expr(:parameters, (a isa Symbol ? Expr(:kw, a, sub(a)) : sub(a)
             for a in ex.args)...)
     end
-    if ex.head === :ref && _is_model_value_def(ex.args[1], ctx)
+    # One entry of a signed column (`q = .-r; q[2]`) reads `q` by name, as an
+    # entry of `q = -1.0 .* r` does. Folded in, it would be an entry of the
+    # unnamed `.-r`, which no scalar position reads.
+    if ex.head === :ref && (_is_model_value_def(ex.args[1], ctx) ||
+            _is_signed_column(ex.args[1], ctx) && _canon_shape(ex, ctx) === :scalar)
         return Expr(:ref, ex.args[1], (sub(a) for a in ex.args[2:end])...)
     end
     return Expr(ex.head, (sub(a) for a in ex.args)...)
@@ -18528,6 +18532,11 @@ end
 _is_signed_alias(rhs) = Meta.isexpr(rhs, :call) && length(rhs.args) == 2 &&
     _symbol_in(rhs.args[1], (:-, :.-, :+, :.+)) &&
     (rhs.args[2] isa Symbol || _is_signed_alias(rhs.args[2]))
+
+# A signed alias of a per-observation value. A coefficient's (`nb = -b`) has a
+# parameter's shape, not a column's.
+_is_signed_column(name, ctx) = name isa Symbol && haskey(ctx.detmap, name) &&
+    get(ctx.detshape, name, :scalar) === :vector && _is_signed_alias(ctx.detmap[name])
 
 function _collect_signed!(out, ex, sign::Int, pname)
     if ex isa Expr && ex.head === :call && !isempty(ex.args)

@@ -132,6 +132,59 @@ end
     end
 end
 
+@rkppl _vpo_one_column_cells(a1, b) = begin
+    @plate for i in eachindex(a1)
+        p[i] = [b * a1[i], 2.0 * b * a1[i]]
+    end
+    return p
+end
+
+# `q = (-).(r)` counts as another name for `r`, so one entry `q[2]` was read out
+# of the unnamed `.-r` and refused as a per-observation column, while an entry of
+# `-1.0 .* r` lowered (snag `rkppl-refuses-a-fda811b8`). It happened for vector
+# cells that read one column (a cell over several columns checks their lengths,
+# which already kept `q` named), and for a plain column in a law with a term per
+# observation.
+@testset "one entry of a negated column" begin
+    cells = :(@plate for i in eachindex(a1)
+        r[i] = [b * a1[i], 2.0 * b * a1[i]]
+    end)
+    composed = :(r ~ _vpo_one_column_cells(a1, b))
+    bound(statements, data) = bind_data(lower_rkppl(
+        Expr(:block, :(b ~ Normal(0.0, 1.0)), statements...), data;
+        conditioned = (:obs,), mod = @__MODULE__), data)
+    data = (; a1 = _VPO_A1, obs = _VPO_OBS)
+    # `_vpo_cells(b)[i][1]` is `b * a1[i]`.
+    cell(c, i) = c[i][1] .* [1.0, 2.0]
+    for (statements, location) in (
+            ([cells, :(q = (-).(r)), :(obs .~ Normal.(q[2], 1.0))], c -> -cell(c, 2)),
+            ([cells, :(q = (-).((-).(r))), :(obs .~ Normal.(q[end], 1.0))],
+                c -> cell(c, lastindex(c))),
+            ([cells, :(q = (+).(r)), :(obs .~ Normal.(q[1], 1.0))], c -> cell(c, 1)),
+            ([cells, :(obs .~ Normal.((-).(r)[2], 1.0))], c -> -cell(c, 2)),
+            ([composed, :(q = (-).(r)), :(obs .~ Normal.(q[2], 1.0))], c -> -cell(c, 2)))
+        _vpo_check(bound(statements, data), location)
+    end
+    # No plate: `k` is `b .* v`, whose second entry is `b * v[2]`.
+    column = [:(k = b .* v), :(q = (-).(k)), :(obs .~ Normal.(q[2] .+ k, 1.0))]
+    v = [0.5, -2.0]
+    # The first cell is `b .* [1, 2]`, so its first entry is `b`.
+    _vpo_check(bound(column, (; v, obs = _VPO_OBS)), c -> c[1][1] .* (v .- v[2]))
+    # The program is the same for more cells or rows, and Julia checks the bounds
+    # when it runs.
+    source(statements, data) = (m = bound(statements, data);
+        string(ReactiveKernelsPPL.kernel_expr(m, build_kernel(m).layout)))
+    negated = [cells, :(q = (-).(r)), :(obs .~ Normal.(q[2], 1.0))]
+    twice(d) = map(x -> repeat(x, 2), d)
+    @test source(negated, data) == source(negated, merge(data, twice((; data.a1))))
+    @test source(column, (; v, obs = _VPO_OBS)) == source(column, twice((; v, obs = _VPO_OBS)))
+    for a in (_VPO_A1[1:1], Float64[])
+        short = bound(negated, (; a1 = a, obs = _VPO_OBS))
+        query = prepare_query(build_kernel(short), short, :sampler)
+        @test_throws BoundsError Base.invokelatest(query, [0.3])
+    end
+end
+
 @testset "a comprehension over a tuple is a vector" begin
     # As in Julia, where `map` over the same tuple is a tuple.
     X = [1.0 2.0; 0.5 -1.0]
