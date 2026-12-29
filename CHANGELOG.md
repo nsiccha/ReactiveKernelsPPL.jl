@@ -23,6 +23,8 @@ are recorded in the git history only.
   (`e ~ …; y[t] = rate * y[t - 1] + e`). It stopped with "missing scan state
   _ppl_scan_z_z.y". The names in a draw and in the result of `constrain` stay
   as they are.
+- **Fixed:** `prepare_generated` reads the values of such a `z` from the result
+  of `constrain`. It ignored them without a message and drew a new `z`.
 
 ## 0.2.182
 

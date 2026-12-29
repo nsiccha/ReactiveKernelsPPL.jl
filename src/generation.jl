@@ -1393,6 +1393,9 @@ struct _NativeDrawQuery{Role,Scored,F,D,L}
     # supplies with its parameter draw, one program reads those values and
     # draws the others, prepared from `plan` when it is first asked for.
     sites::Vector{Symbol}
+    # Where `constrain` returns the sampled values of a generated recurrence in
+    # a submodel call. A draw returns them beside the call's value.
+    records::Dict{Symbol,Tuple{Vararg{Symbol}}}
     plan::StructuralPlan
     variants::Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}
     lock::ReentrantLock
@@ -2027,9 +2030,18 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     program = isempty(cells) ? compiled : ReactiveKernels._ArrayFunction(compiled)
     merge!(paths, layout.name_paths)
     return _NativeDrawQuery{R,with_logdensity,typeof(program),typeof(values),typeof(layout)}(
-        program, values, layout, paths, copy(src.generated_sites), plan,
+        program, values, layout, paths, copy(src.generated_sites), _generated_scan_records(src), plan,
         Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}(), ReentrantLock(),
         selection === nothing ? nothing : collect(Symbol, selection))
+end
+
+function _generated_scan_records(src::_DrawSource)
+    scans = (_scan_statement(st) for st in src.draws.args if st isa Expr)
+    states = Symbol[first(scan.states) for scan in scans
+        if scan !== nothing && _scan_values_name(scan) in src.generated_sites]
+    paths = _scan_value_paths!(_scope_name_paths(src.scopes), src.scopes, states)
+    held = Set(Symbol(:_ppl_scan_z_, state) for state in states)
+    return filter!(pair -> first(pair) in held, paths)
 end
 
 """
@@ -2176,12 +2188,18 @@ function (q::_NativeDrawQuery{:prior})(rng, count::Integer)
 end
 (q::_NativeDrawQuery{:generated})(u::AbstractVector, rng; member_rng = nothing) =
     q(constrain(q.layout, u), rng; member_rng)
+# A generated site's value in a supplied draw, by the name a draw returns it
+# under or the one `constrain` does.
+function _supplied_site(q, draw, n)
+    value = _scope_lookup(draw, get(q.paths, n, (n,)))
+    value === _MISSING_SCOPED_VALUE && haskey(q.records, n) || return value
+    return _scope_lookup(draw, q.records[n])
+end
 _retained_count(x) = Int(x isa RetainedRows)
 _retained_count(x::NamedTuple) = sum(_retained_count, values(x); init=0)
 function (q::_NativeDrawQuery{:generated,Scored})(draw::NamedTuple, rng; member_rng = nothing) where {Scored}
-    given = Tuple(n for n in q.sites
-        if _scope_lookup(draw, get(q.paths, n, (n,))) !== _MISSING_SCOPED_VALUE)
-    values = NamedTuple{given}(Tuple(_scope_lookup(draw, get(q.paths, n, (n,))) for n in given))
+    given = Tuple(n for n in q.sites if _supplied_site(q, draw, n) !== _MISSING_SCOPED_VALUE)
+    values = NamedTuple{given}(Tuple(_supplied_site(q, draw, n) for n in given))
     partial = Tuple(n for n in given if values[n] isa RetainedRows)
     length(partial) == _retained_count(draw) || throw(ArgumentError(
         "RetainedRows must name a generated sampled site, not a fitted value or definition"))

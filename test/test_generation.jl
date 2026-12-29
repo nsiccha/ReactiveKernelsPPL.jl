@@ -334,9 +334,13 @@ end
         @test only(Base.values(back.z)) == drawn
         @test unconstrain(layout, back) ≈ u
         # A generated call's name holds the series it returns.
-        draw = prepare_generated(g(; at) | (; w = 0.5))((; rate), Xoshiro(4))
+        q = prepare_generated(g(; at) | (; w = 0.5))
+        draw = q((; rate), Xoshiro(4))
         drawn = draw.z isa NamedTuple ? only(Base.values(draw.z)) : draw[Symbol("_ppl_scan_z_z.y")]
         @test only(Base.values(constrain(layout, unconstrain(layout, merge((; rate), draw))).z)) == drawn
+        # The query reads supplied values under either name, and draws nothing.
+        @test q(merge((; rate), draw), Xoshiro(5)) == draw
+        @test q(constrain(layout, unconstrain(layout, merge((; rate), draw))), Xoshiro(5)) == draw
     end
     # Values that neither place holds are still missing.
     layout = assign_layout(plan(last(fitted)(; at) | (; w = 0.5)))
