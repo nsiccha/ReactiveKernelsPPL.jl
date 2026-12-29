@@ -1,8 +1,8 @@
 # Tests a commit before it lands, on GitHub's free runners. The KB pushes the
 # commit to a temporary `ci/` branch (`kb-ci-test`) and deletes the branch
-# afterwards. Each group names the test files the commit can affect, about 40
-# minutes in all; edit the groups in the commit you test. A name that is not in
-# `test/runtests.jl` fails its job. `test.yml` runs the whole suite on `master`.
+# afterwards. Edit the groups in the commit you test: name the test files it can
+# affect. A name that is not in `test/runtests.jl` fails its job. `test.yml` runs
+# the whole suite on `master`.
 name: Test a commit
 on:
   push:
@@ -14,22 +14,46 @@ env:
   JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
   JULIA_PKG_USE_CLI_GIT: 'true'        # a faster fetch, see `test.yml`
 jobs:
-  # Each group restores the packages `master` compiled (the cache name is the one
-  # in `test.yml`) and compiles what the commit changed. One build job for all
-  # groups, as in `test.yml`, would save about 15 minutes in each, but the groups
-  # would wait for a runner twice: 93 to 108 more minutes on 24 December 2026.
+  # Compiles the test environment once for all groups. Set `if: true` for three
+  # groups or more. Each group then saves 14 to 36 minutes of compiling, but it
+  # waits for a runner a second time: 18 to 162 minutes on 29 December 2026, when
+  # all places were taken. Without this job each group starts from the packages
+  # `master` compiled (the cache name is the one in `test.yml`) and compiles what
+  # the commit changed.
+  build:
+    name: build the test environment
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-cache;tests
+          include-matrix: false
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
+      - name: Compile the test environment
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
   test:
     name: ${{ matrix.group }}
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
+        # Three processes share the files of a group (`test/processes.jl`). Five
+        # files that took 23 minutes in one process took 13 in three, with 9.6 of
+        # 16 GB in use at the end and rising. So give a group at most about 45
+        # minutes of files. `processes: 1` runs a group in one process.
         include:
-          - group: marginalized-scan
-            files: test_marginalized_scan.jl
-          - group: marginalize
-            files: test_marginalize_bound_plan.jl,test_predictive_draws.jl,test_integer_array_marginal.jl,test_changelog.jl
+          - group: changed
+            files: test_changelog.jl,test_setup_code.jl,test_julia_syntax.jl,test_corpus.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -63,4 +87,19 @@ jobs:
       - name: Test the group
         env:
           RKPPL_TEST_FILES: ${{ matrix.files }}
-        run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
+          RKPPL_TEST_LOGS: ${{ runner.temp }}/logs
+          PROCESSES: ${{ matrix.processes || 3 }}
+        run: |
+          nproc; free -m
+          while sleep 60; do free -m | awk '/^Mem:/ {print $2 - $7}'; done > "$RUNNER_TEMP/memory" 2> /dev/null &
+          tests="test/runtests.jl"
+          [ "$PROCESSES" = 1 ] || tests="test/processes.jl $PROCESSES"
+          rc=0
+          time julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" $tests || rc=$?
+          kill $! || true
+          echo "Memory used, in MB, once a minute: $(tr '\n' ' ' < "$RUNNER_TEMP/memory")"
+          exit $rc
+      # What a process wrote before the job reached its time limit.
+      - name: Logs of unfinished processes
+        if: always()
+        run: find "$RUNNER_TEMP/logs" -name '*.log' -exec tail -n +1 {} + 2> /dev/null || true

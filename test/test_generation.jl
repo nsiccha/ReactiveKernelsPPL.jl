@@ -129,6 +129,105 @@ end
     end
 end
 
+# Outside a `@scan` as inside one, the index of `z[i][k]` locates an entry and
+# is no size. The cell holds that entry, in the shape of its laws, as it does
+# when the entry is observed (`test_cell_entry_observations.jl`).
+@testset "a plate cell draws the one entry its statement names" begin
+    mu = 0.35
+    first_entry = @rkppl begin
+        mu ~ Normal(0, 1)
+        @plate for i in eachindex(shift)
+            z[i][1] .~ Normal.(mu .+ shift[i], 1)
+        end
+        ya ~ Normal(mu, 1)
+    end
+    loop = @rkppl begin
+        mu ~ Normal(0, 1)
+        @plate for i in eachindex(shift)
+            @plate for t in 1:1
+                z[i][t] .~ Normal.(mu .+ shift[i], 1)
+            end
+        end
+        ya ~ Normal(mu, 1)
+    end
+    for shift in ([0.2, 0.3], [[0.2, -0.1], [0.3, 0.6]], [[0.2], [0.3, 0.6], Float64[]])
+        rng = Xoshiro(1)
+        expected = [[rand.(Ref(rng), Normal.(mu .+ x, 1))] for x in shift]
+        p = first_entry(; shift) | (; ya = 0.4)
+        @test authored_roles(p).generated == [:z]
+        q = prepare_generated(p)
+        draw = q([mu], Xoshiro(1))
+        @test draw == (; z = expected)
+        @test typeof(draw.z) == typeof(expected)
+        @test q(merge((; mu), draw), Xoshiro(2)) == draw
+        # The statement is the one-iteration loop.
+        @test prepare_generated(loop(; shift) | (; ya = 0.4))([mu], Xoshiro(1)) == draw
+        scored = prepare_generated(p, (:z,); with_logdensity = true)([mu], Xoshiro(1))
+        @test scored.values == draw
+        @test scored.logdensity ≈ sum(logpdf(Normal(mu + offset, 1), value)
+            for (x, z) in zip(shift, expected) for (offset, value) in zip(x, only(z)))
+        # The drawn value has the shape the same statement observes.
+        observed = first_entry(; shift) | (; ya = 0.4, z = draw.z)
+        likelihood = prepare_query(build_kernel(observed), observed, :likelihood)
+        @test Base.invokelatest(likelihood, [mu]) ≈ scored.logdensity + logpdf(Normal(mu, 1), 0.4)
+    end
+    # Any index names one entry, whatever its number, dotted or not.
+    shift, k = [0.2, -0.1, 0.3], [3, 1, 2]
+    rng = Xoshiro(1)
+    expected = [[rand(rng, Normal(mu + x, 1))] for x in shift]
+    for m in ((@rkppl begin
+            mu ~ Normal(0, 1)
+            @plate for i in eachindex(shift)
+                z[i][k[i]] .~ Normal.(mu .+ shift[i], 1)
+            end
+            ya ~ Normal(mu, 1)
+        end), (@rkppl begin
+            mu ~ Normal(0, 1)
+            @plate for i in eachindex(shift)
+                z[i][k[i]] ~ Normal(mu + shift[i], 1)
+            end
+            ya ~ Normal(mu, 1)
+        end))
+        @test prepare_generated(m(; shift, k) | (; ya = 0.4))([mu], Xoshiro(1)).z == expected
+    end
+    # The model reads the entry at its own index, in the cell and outside it.
+    read = @rkppl begin
+        mu ~ Normal(0, 1)
+        @plate for i in eachindex(shift)
+            j = k[i]
+            z[i][j] .~ Normal.(mu .+ shift[i], 1)
+            w[i] = sum(z[i][j])
+        end
+        @plate for i in eachindex(shift)
+            u[i] = 2 * sum(z[i][k[i]])
+        end
+        v = z[2][at]
+        ya ~ Normal(mu, 1)
+    end
+    vectors = [[0.2, -0.1], [0.3, 0.6]]
+    p = read(; shift = vectors, k = [3, 1], at = 1) | (; ya = 0.4)
+    draw = prepare_generated(p)([mu], Xoshiro(1))
+    rng = Xoshiro(1)
+    entries = [rand.(Ref(rng), Normal.(mu .+ x, 1)) for x in vectors]
+    @test draw == (; z = [[e] for e in entries], w = sum.(entries), u = 2 .* sum.(entries), v = entries[2])
+    given = prepare_generated(p)((; mu, z = [[[1.0, 2.0]], [[3.0, 4.0]]]), Xoshiro(1))
+    @test (given.w, given.u, given.v) == ([3.0, 7.0], [6.0, 14.0], [3.0, 4.0])
+    # The cell drew no entry 2: Julia's loop would not have filled it either.
+    @test_throws "BoundsError" prepare_generated(read(; shift = vectors, k = [3, 1], at = 2) |
+        (; ya = 0.4))([mu], Xoshiro(1))
+    # A range still declares the cell's axis.
+    sized = @rkppl begin
+        mu ~ Normal(0, 1)
+        @plate for i in eachindex(shift)
+            z[i][1:K] .~ Normal.(mu .+ shift[i], 1)
+        end
+        ya ~ Normal(mu, 1)
+    end
+    rng = Xoshiro(1)
+    expected = [[rand(rng, Normal(mu + x, 1)) for _ in 1:2] for x in shift]
+    @test prepare_generated(sized(; shift, K = 2) | (; ya = 0.4))([mu], Xoshiro(1)).z == expected
+end
+
 @testset "a dotted scan counts each sampled seed and innovation once" begin
     model = @rkppl begin
         @scan begin
