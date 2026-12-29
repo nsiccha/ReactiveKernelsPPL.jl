@@ -1434,6 +1434,8 @@ function _pointwise_shape(ex, values, indices, gathers, bound_names)
     ex isa Symbol && haskey(gathers, ex) && return values[ex]
     shape(a) = _pointwise_shape(a, values, indices, gathers, bound_names)
     if Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+        # With keywords the type of an entry is not known (`_broadcast_shape_call`).
+        any(_is_keyword_argument, ex.args[2].args) && return _pointwise_unknown(ex, values)
         return _pointwise_call(ex, _PointwiseValue[shape(a) for a in ex.args[2].args],
             bound_names)
     elseif Meta.isexpr(ex, :call) && !isempty(ex.args) &&
@@ -1524,7 +1526,10 @@ function _pointwise_broadcast_operand(ex, name, bound)
     dotted = _is_dotted_call(ex)
     dotted || _is_dotted_operator_call(ex) || return false
     _pointwise_occurrences(ex.args[1], name) == 0 || return false
-    return all(dotted ? ex.args[2].args : ex.args[2:end]) do a
+    # A keyword passes the container itself to every call.
+    dotted && any(a -> _is_keyword_argument(a) && _pointwise_occurrences(a, name) > 0,
+        ex.args[2].args) && return false
+    return all(dotted ? _broadcast_operands(ex) : ex.args[2:end]) do a
         a === name || a isa Number || (a isa Symbol && a in bound) ||
             _pointwise_broadcast_operand(a, name, bound)
     end
@@ -2724,8 +2729,8 @@ function _composed_rewrite(node, subs::Vector{Symbol}, plan::StructuralPlan,
     # Dotted map `f.(x, ...)`: `Expr(:., f, Expr(:tuple, x, ...))`, the
     # map renamed to its generated-module math binding.
     node.head === :. && return Expr(:., _composed_map_emit(node.args[1]),
-        Expr(:tuple, (_composed_rewrite(a, subs, plan, pred)
-            for a in node.args[2].args)...))
+        Expr(:tuple, _scan_map_values(a -> _composed_rewrite(a, subs, plan, pred),
+            node.args[2].args)...))
     return Expr(node.head, node.args[1],
         (_composed_rewrite(a, subs, plan, pred) for a in node.args[2:end])...)
 end

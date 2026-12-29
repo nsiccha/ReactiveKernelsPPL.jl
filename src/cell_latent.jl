@@ -617,7 +617,7 @@ function _cell_latent_shape(ex, cx::_CellShapes, walk::_CellShapeWalk = _CellSha
             !(ex.args[1] in cx.scalars) && !haskey(cx.arrays, ex.args[1])
         return _cell_read_shape(ex.args[1], ex.args[2:end], cx, walk)
     end
-    dotted = _is_dotted_call(ex) ? ex.args[2].args :
+    dotted = _is_dotted_call(ex) ? _broadcast_operands(ex) :
         Meta.isexpr(ex, :call) && ex.args[1] isa Symbol &&
             startswith(string(ex.args[1]), ".") ? ex.args[2:end] : nothing
     if dotted !== nothing
@@ -760,7 +760,7 @@ function _cell_number_checks!(checks, ex, cx::_CellShapes, walk::_CellShapeWalk,
     end
     operands = ex.head in (:vcat, :hcat, :row) ? ex.args :
         _is_dotted_call(ex) && ex.args[1] isa Symbol && ex.args[1] in _CELL_SCALAR_CALLS ?
-            ex.args[2].args :
+            _broadcast_operands(ex) :
         Meta.isexpr(ex, :call) && ex.args[1] isa Symbol &&
             (ex.args[1] in _CELL_SCALAR_CALLS || ex.args[1] in REDUCTION_FNS ||
              ex.args[1] in (:adjoint, :transpose, :vec, :vcat, :hcat) ||

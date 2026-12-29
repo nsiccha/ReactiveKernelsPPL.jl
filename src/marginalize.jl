@@ -699,7 +699,7 @@ function _shape_of(ex, leaf)
     ex isa Expr || return :unknown
     shape(a) = _shape_of(a, leaf)
     if ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
-        return _combine_shapes([shape(a) for a in ex.args[2].args])
+        return _combine_shapes([shape(a) for a in _broadcast_operands(ex)])
     elseif ex.head === :call && !isempty(ex.args)
         f = ex.args[1]
         if f isa GlobalRef
