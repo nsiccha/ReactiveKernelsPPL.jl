@@ -16,6 +16,24 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.173
+
+- **Fixed:** A generated quantity can read the latent series `x[p]` of a
+  `@scan` that writes `x[p][t] ~ …` beside an observed `y[p][t] ~ …` in a
+  `@plate` cell. Binding refused the model with "reads `x`, which neither the
+  model, its inputs nor module `Main` defines". `authored_roles` lists `x` as
+  fitted.
+- **Fixed:** `generated_sampled_sites` lists a series `z[p][t] ~ …` per
+  `@plate` cell as `z`, and `prepare_generated` reads a value supplied for it.
+  The list left it out, and a supplied value was ignored: the query drew a new
+  series.
+- **Fixed:** `generated_sampled_sites` also lists the sampled values of a
+  recurrence that no authored name holds, such as the noise `e` of
+  `h[t] = phi * h[t - 1] + e`, under the names a draw returns them. Code that
+  reused only the listed sites silently drew that recurrence again.
+  `generated_dependents` accepts these names. `prepare_prior` returns `z` as
+  well.
+
 ## 0.2.172
 
 - **Fixed:** `prepare_generated` and `prepare_prior` draw from a `@scan` that
