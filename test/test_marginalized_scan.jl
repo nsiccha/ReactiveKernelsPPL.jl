@@ -1734,6 +1734,41 @@ end
     end
 end
 
+# The same recurrence as an array of the cell and as the loop index's own series.
+const CELL_LOCAL_SERIES = @rkppl begin
+    s ~ Exponential(1)
+    @plate for g in eachindex(y)
+        @scan begin
+            x[1] ~ Normal(0, s)
+            for t in 2:length(y[g])
+                x[t] ~ Normal(0.8 * x[t-1], 0.4 * s)
+            end
+        end
+        y[g] .~ Normal.(x, 0.3)
+    end
+end
+
+const CELL_INDEXED_SERIES = @rkppl begin
+    s ~ Exponential(1)
+    @plate for g in eachindex(y)
+        @scan begin
+            x[g][1] ~ Normal(0, s)
+            for t in 2:length(y[g])
+                x[g][t] ~ Normal(0.8 * x[g][t-1], 0.4 * s)
+            end
+        end
+        y[g] .~ Normal.(x[g], 0.3)
+    end
+end
+
+@testset "a series written `x[g][t]` in a plate cell is integrated out" begin
+    y = [[0.3, -0.6, 0.2], [-0.1], [0.7, 0.5, -0.2, 0.1]]
+    own, indexed = (marginalize(m(), :x) | (; y) for m in (CELL_LOCAL_SERIES, CELL_INDEXED_SERIES))
+    a, b = build_kernel(own), build_kernel(indexed)
+    @test coordinate_names(b.layout) == [:s]
+    @test same_density(a, own, b, indexed, [0.2])
+end
+
 @testset "marginalized plate observations gather a shared predictor by each cell's rows" begin
     function model(offset, logscale)
         RKPPLModel(quote
