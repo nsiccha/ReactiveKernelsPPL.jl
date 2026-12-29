@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.174
+
+- **Fixed:** One entry of a column's negation lowers. `q = (-).(r)` or
+  `q = .-r` followed by `y .~ Normal.(q[2], 1)` was refused with `r is a
+  derived column`, while `q = -1.0 .* r` lowered. It happened when `r` is a
+  `@plate` output whose cells are vectors over one column
+  (`r[i] = [a * x[i], b * x[i]]`), and for a column `r = a .* x` when the law
+  also has a term per observation (`Normal.(q[2], exp.(x))`). The same holds
+  for `(+).(r)` and for the entry written inline, `(-).(r)[2]`.
+
 ## 0.2.173
 
 - **Added:** A dotted call takes keywords wherever a dotted call lowers:
