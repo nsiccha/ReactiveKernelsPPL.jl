@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.171
+
+- **Added:** A read by position of a value that the model computes lowers
+  inside a dotted expression. With `k = a .* eta` and a `@plate` output `num`,
+  `Normal.(k[2] .* a .+ eta, 1)`, `k[g] .* k`, `exp(k[2]) .* b .* eta` and
+  `num[[1, 3]] .* w` give the density of the same read under a name of its own
+  (`r = k[2]`). They were refused with `composition node :(k[2]) is not
+  admitted`.
+- **Fixed:** `m[end] .* eta` over a computed vector `m`, also with `begin` or
+  `end - 1`, stopped in `bind_data` with `derived column references unknown
+  name end`.
+
 ## 0.2.170
 
 - **Breaking:** `authored_roles(fit).observed` lists a response that a

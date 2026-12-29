@@ -17841,6 +17841,10 @@ function _composed_has_sub(node, ctx, allow_factor::Bool = false,
         reading::_ComposedReading = _ComposedReading())
     node isa Symbol && return _is_composed_sub(node, ctx, allow_factor, reading)
     node isa Expr || return false
+    # A read by position (`k[2]`, `k[g]`, `num[[1, 3]]`) is a value taken out
+    # of the array, as its named spelling `r = k[2]` is: it reads the array
+    # whole and combines no predictor.
+    node.head === :ref && return false
     known = reading.reads_sub[allow_factor ? 2 : 1]
     haskey(known, node) && return known[node]
     return known[node] = any(a -> _composed_has_sub(a, ctx, allow_factor, reading),
@@ -18085,10 +18089,11 @@ function _extract_composed_tree(pname, node, ctx, subs::Vector{Symbol},
         "$(repr(node)) is not admitted (v1: `. .*`/`.+`/`.−` over " *
         "sub-predictors and scalars)")
     # A gather is one per-observation value, extracted as a column as in an
-    # affine summand: a declared array's (`z[g]`), or a data value's
-    # (`v[g]`), as its named spelling `vg = v[g]` is a data-only leaf.
-    if node.head === :ref && (_reads_array_value(node, ctx; follow = false) ||
-            !_composed_has_sub(node, ctx, true, reading))
+    # affine summand: of a declared array (`z[g]`), of data (`v[g]`, as its
+    # named spelling `vg = v[g]` is a data-only leaf), or of a computed
+    # vector or a plate's output (`k[g]`, `num[[1, 3]]`), which lowering then
+    # keeps as a named value for all its readers.
+    if node.head === :ref
         column = _extract_column(pname, node, ctx)
         push!(datas, column)
         return column
