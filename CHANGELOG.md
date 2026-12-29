@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.175
+
+- **Fixed:** A response argument may call a function on a read at `end` or
+  `begin`: `Normal.(shift.(k, k[end]), s)`, `shift.(x; by = x[end]) .* a` and
+  `max.(k, c[begin])` give the density of the same call on a named read
+  (`r = k[end]`). They stopped with "calls `shift.`, which is neither a
+  built-in value function nor defined in the model module", although the
+  function was defined there.
+
 ## 0.2.174
 
 - **Added:** A read by position of a value that the model computes lowers
