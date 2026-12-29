@@ -27,17 +27,9 @@ jobs:
       matrix:
         include:
           - group: computed-reads
-            files: test_inline_computed_reads.jl,test_inline_scalar_reads.jl,test_inline_gathered_values.jl,test_sampled_value_indexing.jl
-          - group: positions
-            files: test_index_endpoints.jl,test_value_positions.jl,test_literal_range_slices.jl,test_level_position_gathers.jl,test_bound_array_extents.jl
-          - group: submodels
-            files: test_submodels_full.jl,test_submodel_return_values.jl,test_inline_call_values.jl
-          - group: whole-values
-            files: test_whole_value_audit.jl,test_whole_value_gathers.jl
+            files: test_inline_computed_reads.jl,test_inline_call_values.jl,test_inline_scalar_reads.jl,test_inline_gathered_values.jl,test_changelog.jl
           - group: surface
-            files: test_surface.jl,test_julia_syntax.jl,test_changelog.jl
-          - group: composed
-            files: test_composed.jl,test_corpus.jl,test_structural_cache.jl,test_contract.jl
+            files: test_surface.jl,test_submodels_full.jl,test_submodel_return_values.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.176
+## 0.2.177
 
 - **Fixed:** An index may be one number that a call computes. With
   `pick(i) = i - 1` in the model's module, `Normal.(k[pick(4)] .+ k, s)` for a
@@ -30,6 +30,18 @@ are recorded in the git history only.
   messages about a coefficient vector or an unknown function. The value may be
   written inline (`(a .* x)[pick(end)]`); one computed from data alone needs a
   name first, and the message says so.
+
+## 0.2.176
+
+- **Fixed:** A response argument may call a function on a read at `end` or
+  `begin`: `Normal.(shift.(k, k[end]), s)`, `shift.(x; by = x[end]) .* a` and
+  `max.(k, c[begin])` give the density of the same call on a named read
+  (`r = k[end]`). They stopped with "calls `shift.`, which is neither a
+  built-in value function nor defined in the model module", although the
+  function was defined there.
+- **Fixed:** In a response argument such as `flag ? f(x) : x[end]`, where one
+  arm calls a function and `end` or `begin` occurs in the branch, `f` ran also
+  when its arm was not selected, and an error it threw stopped `bind_data`.
 
 ## 0.2.175
 

@@ -5937,11 +5937,12 @@ const _DEFERRED_VALUE_HEADS = (:if, :elseif, :&&, :||, :comprehension,
 
 # Replace each module call in the value `ex` by `bind(call)`. An index
 # endpoint (`end`, `begin`) belongs to its enclosing reference, so a call
-# reading one stays there, unless `bind` puts its result in the call's place
-# (`in_place`).
+# reading the endpoint of a reference around it (`k[f(end)]`) stays there,
+# unless `bind` puts its result in the call's place (`in_place`). One that
+# holds the whole reference (`f.(k, k[end])`) is a value like any other.
 function _bind_module_calls(bind, ex; in_place::Bool = false)
     _has_module_call(ex) || return ex
-    if in_place || !_mentions_symbol(ex, :end) && !_mentions_symbol(ex, :begin)
+    if in_place || !ReactiveKernels._kernel_ref_has_endpoint(ex)
         _module_call(ex) && return bind(ex)
         _symbol_in(ex.head, _DEFERRED_VALUE_HEADS) && return bind(ex)
     end
