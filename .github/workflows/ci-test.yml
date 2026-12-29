@@ -14,26 +14,48 @@ env:
   JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
   JULIA_PKG_USE_CLI_GIT: 'true'        # a faster fetch, see `test.yml`
 jobs:
-  # Each group restores the packages `master` compiled (the cache name is the one
-  # in `test.yml`) and compiles what the commit changed. One build job for all
-  # groups, as in `test.yml`, would save about 15 minutes in each, but the groups
-  # would wait for a runner twice: 93 to 108 more minutes on 24 December 2026.
+  # Compiles the test environment once for all groups. It starts from the packages
+  # `master` compiled (the cache name is the one in `test.yml`), compiles what the
+  # commit changed and saves the result. A single group has nothing to share, so
+  # it compiles for itself.
+  build:
+    name: build the test environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - id: groups
+        name: Count the groups
+        run: echo "count=$(grep -cE '^ +- group:' .github/workflows/ci-test.yml)" | tee -a "$GITHUB_OUTPUT"
+      - uses: julia-actions/setup-julia@v3
+        if: steps.groups.outputs.count != '1'
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        if: steps.groups.outputs.count != '1'
+        with:
+          cache-name: julia-cache;tests
+          include-matrix: false
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled
+      # packages for each setting of that flag.
+      - name: Compile the test environment
+        if: steps.groups.outputs.count != '1'
+        run: julia --startup-file=no --check-bounds=yes test/environment.jl "$RUNNER_TEMP/rkppl"
   test:
     name: ${{ matrix.group }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         include:
-          - group: signed-columns
-            files: test_vector_plate_outputs.jl,test_affine_signs.jl,test_inline_scalar_reads.jl,test_value_positions.jl,test_sampled_value_indexing.jl
-          - group: whole-values
-            files: test_whole_value_audit.jl,test_whole_value_gathers.jl
-          - group: surface
-            files: test_surface.jl,test_julia_syntax.jl,test_changelog.jl
-          - group: composed
-            files: test_composed.jl,test_corpus.jl,test_structural_cache.jl,test_contract.jl
+          - group: observed-scan
+            files: test_observed_scan.jl,test_observed_scan_factors.jl,test_observed_scan_margins.jl,test_scan_bound_expressions.jl,test_cell_entry_observations.jl
+          # The same files in three processes at once.
+          - group: observed-scan-in-3-processes
+            processes: 3
+            files: test_observed_scan.jl,test_observed_scan_factors.jl,test_observed_scan_margins.jl,test_scan_bound_expressions.jl,test_cell_entry_observations.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
@@ -67,4 +89,19 @@ jobs:
       - name: Test the group
         env:
           RKPPL_TEST_FILES: ${{ matrix.files }}
-        run: julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" test/runtests.jl
+          RKPPL_TEST_LOGS: ${{ runner.temp }}/logs
+          PROCESSES: ${{ matrix.processes || 1 }}
+        run: |
+          nproc; free -m
+          while sleep 60; do free -m | awk '/^Mem:/ {print $2 - $7}'; done > "$RUNNER_TEMP/memory" 2> /dev/null &
+          tests="test/runtests.jl"
+          [ "$PROCESSES" = 1 ] || tests="test/processes.jl $PROCESSES"
+          rc=0
+          time julia --startup-file=no --check-bounds=yes --project="$RUNNER_TEMP/rkppl" $tests || rc=$?
+          kill $! || true
+          echo "Memory used, in MB, once a minute: $(tr '\n' ' ' < "$RUNNER_TEMP/memory")"
+          exit $rc
+      # What a process wrote before the job reached its time limit.
+      - name: Logs of unfinished processes
+        if: always()
+        run: find "$RUNNER_TEMP/logs" -name '*.log' -exec tail -n +1 {} + 2> /dev/null || true
