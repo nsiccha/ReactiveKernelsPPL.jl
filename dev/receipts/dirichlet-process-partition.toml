@@ -1,4 +1,4 @@
-reactivekernelsppl_version = "0.2.179"
+reactivekernelsppl_version = "0.2.180"
 page = "dirichlet-process-partition"
 source_sha256 = "44b64fd51f0e45ebe6d95113edf26fabb4a2a5482809afcc2e42609009b3a78c"
 reactivekernels_version = "0.2.417"
