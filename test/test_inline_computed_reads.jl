@@ -165,16 +165,16 @@ end
     end
 end
 
+# The model lowers and builds; the call throws, under either spelling.
 @testset "a read past the end of a computed value throws, as in Julia" begin
-    data = supplied([:(y .~ x)], rows(1))
-    outcome = try
-        bound = bind_data(lowered([:(y .~ Normal.(k[9] .* a .+ eta, s))], data), data)
+    @testset "$name" for (name, statements) in (
+            inline = [:(y .~ Normal.(k[9] .* a .+ eta, s))],
+            named = [:(r = k[9]), :(y .~ Normal.(r .* a .+ eta, s))]) |> pairs
+        data = supplied(statements, rows(1))
+        bound = bind_data(lowered(statements, data), data)
         built = build_kernel(bound)
-        Base.invokelatest(prepare_query(built, bound, :sampler),
-            zeros(built.layout.total))
-    catch error
-        error
+        query = prepare_query(built, bound, :sampler)
+        @test_throws BoundsError Base.invokelatest(query, zeros(built.layout.total))
     end
-    @test outcome isa Exception
 end
 end
