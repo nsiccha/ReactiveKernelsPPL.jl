@@ -536,6 +536,7 @@ using Test
 import DifferentiationInterface, Distributions, Enzyme
 include("constructor_checks.jl")
 include("setup_code_calls.jl")
+include("processes.jl")
 
 const _PPL_TEST_FAILURES = _run_ppl_test_files(_PPL_TEST_FILES, ENV)
 
@@ -746,6 +747,53 @@ end
         @test _PPL_SCOPE_FIXTURE == ["whole" => true, "failed" => true, "broken" => true,
             "skipped" => false, "nested" => false, "loop" => false, "earlier" => false,
             "failed and skipped" => false]
+    end
+    # Several processes at once: files that fail on a running time run alone
+    # afterwards, and a process that fails, is killed or ends without the result
+    # of a file fails the run.
+    weights = Dict("a" => 3.0, "b" => 2.0, "c" => 1.0, "d" => 1.0)
+    @test _ppl_process_parts(["a", "b", "timed", "c", "d"], 3; minutes = weights,
+        timed = ("timed",)) ==
+        ([["a"], ["b"], ["c", "d"]], ["timed"])
+    @test issubset(_PPL_TIMED_FILES, _PPL_TEST_FILES)
+    mktempdir() do dir
+        stub = joinpath(dir, "stub.jl")
+        write(stub, """
+            name = ENV["RKPPL_TEST_FILES"]
+            name == "killed" && ccall(:kill, Cint, (Cint, Cint), getpid(), 9)
+            name == "quits" || println("TEST_FILE passed test/", name, " 0.1 s")
+            exit(name == "fails" ? 3 : 0)
+            """)
+        problems = redirect_stdout(devnull) do
+            _ppl_run_processes(`$(Base.julia_cmd()) --startup-file=no $stub`,
+                ["passes", "fails", "killed", "quits"], 4; minutes = weights, timed = ())
+        end
+        @test Dict(problems) == Dict("fails" => "exit code 3", "killed" => "stopped by signal 9",
+            "quits" => "no result for quits")
+        # The script as CI starts it, beside a `runtests.jl` that fails one file.
+        for name in ("processes.jl", "sharding.jl", "shard_minutes.toml")
+            cp(joinpath(@__DIR__, name), joinpath(dir, name))
+        end
+        foreach(name -> touch(joinpath(dir, name)), ("test_a.jl", "test_b.jl"))
+        # Each process runs the script again, as this test does in every group:
+        # the inner run must leave the logs of the outer one alone.
+        write(joinpath(dir, "runtests.jl"), """
+            name = ENV["RKPPL_TEST_FILES"]
+            name == ENV["FAILS"] && exit(3)
+            haskey(ENV, "INNER") || run(addenv(`\$(Base.julia_cmd()) --startup-file=no \$(joinpath(@__DIR__, "processes.jl")) 1`,
+                "INNER" => "1", "FAILS" => ""))
+            println("TEST_FILE passed test/", name, " 0.1 s")
+            """)
+        script = `$(Base.julia_cmd()) --startup-file=no $(joinpath(dir, "processes.jl")) 2`
+        for (fails, code) in ("" => 0, "test_b.jl" => 1)
+            log = joinpath(dir, "script.log")
+            process = run(pipeline(ignorestatus(addenv(script, "FAILS" => fails,
+                "RKPPL_TEST_FILES" => "test_a.jl,test_b.jl",
+                "RKPPL_TEST_LOGS" => joinpath(dir, "logs"))); stdout = log, stderr = log))
+            @test process.exitcode == code
+            @test occursin("TEST_FILE passed test/test_a.jl", read(log, String))
+            @test occursin("in the process of test_b.jl: exit code 3", read(log, String)) == (code == 1)
+        end
     end
     @test _throw_ppl_test_failures(Pair{String,Any}[]) === nothing
     @test_throws ErrorException redirect_stdout(() -> _throw_ppl_test_failures(failures), devnull)

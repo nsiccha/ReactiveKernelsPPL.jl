@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.180
+## 0.2.181
 
 - **Fixed:** An index may be one number that a call computes. With
   `pick(i) = i - 1` in the model's module, `Normal.(k[pick(4)] .+ k, s)` for a
@@ -30,6 +30,20 @@ are recorded in the git history only.
   messages about a coefficient vector or an unknown function. The value may be
   written inline (`(a .* x)[pick(end)]`); one computed from data alone needs a
   name first, and the message says so.
+
+## 0.2.180
+
+- **Fixed:** `prepare_generated` draws an omitted response that a `@plate`
+  cell states as one entry, `z[i][k] ~ D(…)` or `z[i][k] .~ D.(…)`, as that
+  entry: each cell holds `[draw]`, one number for a scalar law or one draw per
+  margin for a vector of laws, as when the entry is observed. The index was
+  read as the length of the cell's array. A vector of laws stopped with
+  `broadcast law does not fit declared shape (1,)`, an undotted scalar law
+  with `generated event has size ()`, and `z[i][3] .~ Normal.(m, 1)` drew
+  three values. The model reads the entry at its own index, in the cell and
+  outside it: after `z[i][3] ~ …`, `z[2][3]` is the entry of cell 2, and
+  another index raises a `BoundsError`. A range, `z[i][1:K] .~ …`, still
+  declares `K` entries.
 
 ## 0.2.179
 
