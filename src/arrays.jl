@@ -1347,17 +1347,18 @@ end
 
 # `base[indices...]`. One index into an array of any rank is Julia's linear
 # index: one position reads one element (`Z[end]` of a matrix is a scalar).
-# Where the shape of `base` is unknown, the indices still give the result's
+# Where the shape of `base` is unknown, several indices still give the result's
 # axes, as in Julia: `X[g, :]` and `X[g, 1]` have one row per entry of `g`, and
 # `:` reads a whole axis of `base`. A location `P[:, 1]` of `P = X[g, :]` is
 # then known to hold one entry per row, whatever call computes `X`. An index
-# of single positions reads an element, whose shape only `base` knows.
+# of single positions reads an element, whose shape only `base` knows. One index
+# may also read a tuple or a dictionary, so it says nothing about the result.
 function _index_metadata(base::_OS.ValueInfo, indices::Vector{_OS.ValueInfo}, ex,
         throw_conflicts::Bool)
     axs = _OS.value_axes(base)
     axs === nothing || length(indices) in (1, length(axs)) || return _OS.ValueInfo()
     r = _OS.infer_call(getindex, _OS.ValueInfo[base, indices...])
-    r.status === :unknown && _OS.value_axes(r.value) === nothing ||
+    length(indices) > 1 && r.status === :unknown && _OS.value_axes(r.value) === nothing ||
         return _metadata_result(r, ex, throw_conflicts)
     out = Any[]
     for (k, i) in enumerate(indices)
