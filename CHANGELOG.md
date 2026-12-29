@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.173
+
+- **Added:** A dotted call takes keywords wherever a dotted call lowers:
+  `loc = weighted_total.(pred; weight = b)`, `f.(x, by = 0.5)`, the shorthand
+  `f.(x; by)` and `round.(x; digits = 1)`. As in Julia, only the positional
+  arguments are paired entry by entry; a keyword's value goes whole to every
+  call, so a column passed as a keyword may have any length and gives the
+  result no rows. These calls stopped with "unsupported expression head
+  parameters in a vector expression".
+
 ## 0.2.172
 
 - **Fixed:** `prepare_generated` and `prepare_prior` draw from a `@scan` that

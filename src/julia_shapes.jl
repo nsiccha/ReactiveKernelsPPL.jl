@@ -955,7 +955,10 @@ function _shape_plate_schedule(stmts, index::Symbol, cells::AbstractVector,
             return f in _SHAPE_PURE_FUNCTIONS ? cls : :value_dependent
         elseif h === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
             callee = ex.args[1]
-            args = ex.args[2].args
+            args = _broadcast_operands(ex)
+            # A keyword's value goes whole to every call.
+            all(a -> !(a isa Union{Symbol,Expr}) || analyze_expr(a; endpoints) === :invariant,
+                _broadcast_keyword_values(ex)) || return :value_dependent
             cls = :invariant
             for a in args
                 cls = _shape_join_class(cls, analyze_expr(a; endpoints))

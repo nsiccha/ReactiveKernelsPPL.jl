@@ -243,7 +243,10 @@ function _integer_cell_expr(ex, dependent, elementwise, localvalue, operand)
     elseif ex.head === :ref
         return Expr(:ref, ex.args[1], scalar(ex.args[2]))
     elseif ex.head === :.
-        return Expr(:call, ex.args[1], map(scalar, ex.args[2].args)...)
+        # A keyword's value goes whole to each call, and reads no such cell
+        # (`_gibbs_elementwise_expr`).
+        return Expr(:call, ex.args[1], filter(_is_keyword_argument, ex.args[2].args)...,
+            map(scalar, _broadcast_operands(ex))...)
     elseif _gibbs_callee(ex.args[1], :_ppl_range_values) || _gibbs_callee(ex.args[1], :_ppl_rows)
         return scalar(ex.args[2])
     end
@@ -489,8 +492,8 @@ function _integer_access_expr(ex, accesses, dependent, positions, dims)
             _gibbs_callee(ex.args[1], :_readonly_gather)
         return _integer_ref_access(ex.args[2], Any[ex.args[3]], accesses, dependent, positions, dims)
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
-        free(ex.args[1]) || return nothing
-        args = ex.args[2].args
+        free(ex.args[1]) && all(free, _broadcast_keyword_values(ex)) || return nothing
+        args = _broadcast_operands(ex)
         exact = all(a -> !free(a) || a isa Number, args)
         return _combine_integer_accesses(Any[acc_of(a) for a in args], exact)
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
