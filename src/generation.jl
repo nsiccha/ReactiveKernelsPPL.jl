@@ -989,12 +989,13 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     draws = isempty(roles.normalized) ? ast :
         _map_program(st -> get(roles.normalized, st, st), ast)
     # A plate over a range keeps its outputs at the range's indices, as a Julia
-    # loop does, so a draw reads them there (`_range_output_reads`).
+    # loop does, so a draw reads them there (`_range_output_reads`). So does a
+    # cell that draws one entry of its array (`_cell_entry_reads`).
     scalars = _scalar_parameter_names(ast.args)
-    source = _DrawSource(_range_output_reads(ast, _RangeOutputs(), scalars), mod,
+    reads(program) = _range_output_reads(_cell_entry_reads(program, site), _RangeOutputs(), scalars)
+    source = _DrawSource(reads(ast), mod,
         copy(inputs), copy(observed), scopes, names.generated, sites, readers,
-        _range_output_reads(draws, _RangeOutputs(), scalars), names.fitted, names.unreached,
-        scoped_edits, bindings)
+        reads(draws), names.fitted, names.unreached, scoped_edits, bindings)
     fitted = ast
     fitted_scopes = scopes
     # A keyed lowering keeps the generated quantities its query reads, with
@@ -1271,15 +1272,15 @@ function _draw_axis_expr(ex)
     return Expr(ex.head, (_draw_axis_expr(a) for a in ex.args)...)
 end
 
-function _draw_site(st, name, mod, names, rng, retained=nothing)
+function _draw_site(st, name, mod, names, rng, retained=nothing; cell::Bool=false)
     lhs, rhs = st.args[2], st.args[3]
     slice = Meta.isexpr(lhs, :call, 2) && lhs.args[1] in (:eachrow, :eachcol)
     target = slice ? lhs.args[2] : lhs
     target isa Symbol || Meta.isexpr(target, :ref) ||
         _sfail("generation at `$name` needs a whole event or declared array axes")
     axes = target isa Symbol ? () : target.args[2:end]
-    shape = Expr(:tuple, (Expr(:call, GlobalRef(@__MODULE__, :_draw_axis),
-        _resolve_draw_calls(_draw_axis_expr(a), mod, names, name)) for a in axes)...)
+    axes = Any[_resolve_draw_calls(_draw_axis_expr(a), mod, names, name) for a in axes]
+    shape = Expr(:tuple, (Expr(:call, GlobalRef(@__MODULE__, :_draw_axis), a) for a in axes)...)
     law = _generation_law(rhs, mod, names, name)
     if slice
         length(axes) == 2 || _sfail("generation at `$name` needs two declared matrix axes")
@@ -1288,15 +1289,100 @@ function _draw_site(st, name, mod, names, rng, retained=nothing)
         dim = lhs.args[1] === :eachrow ? 1 : 2
         return Expr(:call, GlobalRef(@__MODULE__, :_draw_slices), rng, law, shape, dim)
     end
+    cell && length(axes) == 1 && return Expr(:call, GlobalRef(@__MODULE__, :_draw_cell_array),
+        _draw_function(st), rng, law, only(axes))
     return _draw_sample(st, rng, law, shape)
+end
+
+# The array one `@plate` cell draws through its index, `z[i][k] ~ …`. An
+# integer `k` locates one entry, as in an observation of that entry
+# (`_entry_observation`): the cell holds that entry alone, and a dotted draw
+# takes the entry's shape from the laws. A range or a vector declares an axis.
+_draw_cell_array(draw, rng, laws, axis) = draw(rng, laws, (_draw_axis(axis),))
+_draw_cell_array(draw, rng, laws, ::Integer) = [draw(rng, laws, ())]
+# Where that array holds what the model reads at its index `e`.
+_cell_entry_position(axis, e) = e
+_cell_entry_position(k::Integer, e) = _ppl_range_position(k:k, e)
+
+# `z[i][k]` as the name `z` and its indices `[i, k]`, or `nothing`.
+function _entry_path(ex)
+    indices = Any[]
+    while Meta.isexpr(ex, :ref, 2)
+        pushfirst!(indices, ex.args[2])
+        ex = ex.args[1]
+    end
+    return ex isa Symbol && length(indices) > 1 ? (ex, indices) : nothing
+end
+
+# A cell holds the one entry it draws at position 1, and the model reads it at
+# its own index: after `z[i][3] ~ …`, `z[i][3]` and `z[2][3]` are the entries
+# of cells `i` and 2. `program` with each read of a generated site in `sites`
+# written that way. An entry at the literal index 1 needs no change.
+function _cell_entry_reads(program::Expr, sites)
+    entries = Dict{Symbol,Any}()
+    foreach(st -> _record_cell_entries!(entries, st, sites, Symbol[], Dict{Symbol,Any}()),
+        program.args)
+    return isempty(entries) ? program : _read_cell_entries(program, entries)
+end
+
+# Whether an index counts from the ends of the array it indexes: `end - 1`,
+# not `g[end]`.
+_reads_own_ends(e) = e === :begin || e === :end ||
+    e isa Expr && e.head !== :ref && any(_reads_own_ends, e.args)
+
+# `locals` holds the cell's own definitions, which a read outside it can't name.
+function _record_cell_entries!(entries, st, sites, indices, locals)
+    loop = _plate_loop(st)
+    loop === nothing && return entries
+    indices, locals = [indices; loop.args[1].args[1]], copy(locals)
+    for c in loop.args[2].args
+        c isa Expr || continue
+        if Meta.isexpr(c, :(=), 2) && c.args[1] isa Symbol
+            locals[c.args[1]] = _hsubst(c.args[2], locals)
+        elseif _is_sample(c) || _is_broadcast_sample(c)
+            path = _entry_path(c.args[2])
+            path === nothing && continue
+            name, at = path
+            k = last(at)
+            name in sites && at[1:end-1] == indices && k != 1 && !_is_literal_range(k) &&
+                (entries[name] = (; indices, k = _hsubst(k, locals)))
+        else
+            _record_cell_entries!(entries, c, sites, indices, locals)
+        end
+    end
+    return entries
+end
+
+_read_cell_entries(ex, entries) = ex
+function _read_cell_entries(ex::Expr, entries)
+    ex.head in (:quote, :inert) && return ex
+    if _is_sample(ex) || _is_broadcast_sample(ex)
+        return Expr(ex.head, ex.args[1:2]..., _read_cell_entries(ex.args[3], entries))
+    end
+    path = _entry_path(ex)
+    if path !== nothing && haskey(entries, first(path))
+        name, at = path
+        at = Any[_read_cell_entries(a, entries) for a in at]
+        (; indices, k) = entries[name]
+        n = length(indices)
+        # `begin` and `end` are the held entry's position already.
+        if length(at) > n && !_reads_own_ends(at[n+1])
+            k = _hsubst(k, Dict{Symbol,Any}(zip(indices, at)))
+            at[n+1] = k == at[n+1] ? 1 :
+                Expr(:call, GlobalRef(@__MODULE__, :_cell_entry_position), k, at[n+1])
+        end
+        return foldl((array, a) -> Expr(:ref, array, a), at; init = name)
+    end
+    return Expr(ex.head, (_read_cell_entries(a, entries) for a in ex.args)...)
 end
 
 # A scan's index locates an entry in the series. It declares no axes for
 # the entry itself, so a dotted draw takes its shape from the laws.
 function _draw_sample(st, rng, law, shape)
-    draw = _is_broadcast_sample(st) ? :_draw_elements : :_draw_event
-    return Expr(:call, GlobalRef(@__MODULE__, draw), rng, law, shape)
+    return Expr(:call, _draw_function(st), rng, law, shape)
 end
+_draw_function(st) =
+    GlobalRef(@__MODULE__, _is_broadcast_sample(st) ? :_draw_elements : :_draw_event)
 
 struct _NativeDrawQuery{Role,Scored,F,D,L}
     program::F
@@ -1539,8 +1625,9 @@ function _check_draw_cell_reads(cell, index, columns)
         "reads no other cell, read `$entry` in a later `@plate`")
 end
 
-_draw_rhs(st, name, mod, names, rng) = Meta.isexpr(st, :(=), 2) ?
-    _resolve_draw_calls(last(st.args), mod, names, name) : _draw_site(st, name, mod, names, rng)
+_draw_rhs(st, name, mod, names, rng; cell::Bool=false) = Meta.isexpr(st, :(=), 2) ?
+    _resolve_draw_calls(last(st.args), mod, names, name) :
+    _draw_site(st, name, mod, names, rng; cell)
 
 # Construct the needed definitions in dependency order. The same traversal
 # orders top-level draws and the declarations within one repeated call.
@@ -1658,7 +1745,7 @@ function _draw_plate_cell(plate, exports, mod, names, rng, cells; member_rng = n
             site = _draw_site_name(paths, columns_by_local[n])
             stream = Expr(:call, GlobalRef(@__MODULE__, :_member_rng), rng, member_rng, QuoteNode(site), index)
         end
-        _draw_rhs(st, n, mod, cell_names, stream)
+        _draw_rhs(st, n, mod, cell_names, stream; cell = true)
     end
     body = Expr(:block, lines..., Expr(:tuple, projected...))
     reads = _closure_reads(Expr(:->, index, body))
