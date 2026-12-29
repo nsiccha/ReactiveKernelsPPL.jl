@@ -64,3 +64,34 @@ end
         @test isequal(data, original)
     end
 end
+
+# A call whose result's shape no rule knows.
+_rgc_opaque(S, beta) = cumsum(vcat(zeros(1, 3), S); dims=1) .* beta'
+
+_rgc_model(definitions, locations) = Expr(:block,
+    :(eachcol(S[1:3, 1:3]) .~ Dirichlet([1.0, 1.0, 1.0])),
+    :(beta[1:3] .~ Normal.(0.0, 1.0)), definitions...,
+    (:($y .~ Normal.($location, 1.0)) for (y, location) in zip((:y1, :y2, :y3), locations))...)
+
+# The gather's index gives the rows of its result, whatever computes the matrix:
+# the location reads its column in place, without the run-time length test that
+# chooses between that view and a copy.
+@testset "a gather gives its rows to a column of a matrix of unknown shape" begin
+    n = 7
+    data = Dict{Symbol,Any}(:c => [mod1(i, 4) for i in 1:n],
+        :y1 => [0.2sin(i) for i in 1:n],
+        :y2 => [0.3cos(i) for i in 1:n],
+        :y3 => [0.1sin(2i) for i in 1:n])
+    reference = _rgc_prepared(_RGC_DIRECT, data)
+    X = :(X = _rgc_opaque(S, beta))
+    for (definitions, locations) in (
+            ((X, :(P = X[c, :])), (:(P[:, 1]), :(P[:, 2]), :(P[:, 3]))),
+            ((X,), (:(X[c, 1]), :(X[c, 2]), :(X[c, 3]))))
+        got = _rgc_prepared(_rgc_model(definitions, locations), data)
+        @test got.names == reference.names
+        @test got.value ≈ reference.value atol=1e-12
+        @test all(isapprox(got.grad[name], reference.grad[name]; atol=1e-9, rtol=1e-9)
+            for name in reference.names)
+        @test !occursin("_ppl_rows", string(kernel_expr(got.bound, got.built.layout)))
+    end
+end

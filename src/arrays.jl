@@ -1314,18 +1314,13 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     base = meta(ex.args[1])
     idx = ex.args[2:end]
     if all(i -> _is_slice_index(plan, i), idx)
-        # One index into an array of any rank is Julia's linear index: one
-        # position reads one element (`Z[end]` of a matrix is a scalar).
-        length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
-            return _OS.ValueInfo()
         axs = _OS.value_axes(base)
         position(k, i) = i isa Symbol && _is_integer_position(plan, i) ? meta(i) :
             _is_range_position(i) ? _range_metadata(i, axs === nothing ? nothing :
-                length(idx) == 1 ? _linear_extent(axs) : axs[k]) :
+                length(idx) == 1 ? _linear_extent(axs) : get(axs, k, nothing)) :
             _position_metadata(i)
-        return _metadata_result(_OS.infer_call(getindex,
-            _OS.ValueInfo[base, (position(k, i) for (k, i) in enumerate(idx))...]),
-            ex, throw_conflicts)
+        return _index_metadata(base,
+            _OS.ValueInfo[position(k, i) for (k, i) in enumerate(idx)], ex, throw_conflicts)
     end
     _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
@@ -1341,15 +1336,40 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     rows === nothing && idx[k] isa Symbol && _is_data_only_assignment(plan, idx[k]) &&
         (rows = (_OS.SymbolicAxis(:(axes($(idx[k]), 1))),))
     rows === nothing && return _OS.ValueInfo()
-    length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
-        return _OS.ValueInfo()
     # A definition that binding evaluates to one number (`k[f(4)]`) reads one
     # position, as in Julia.
     positions = isempty(rows) ? index :
         _OS.array_info(Int, map(_array_info_dim, rows)...)
-    return _metadata_result(_OS.infer_call(getindex, _OS.ValueInfo[base,
-        (i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx))...]),
+    return _index_metadata(base,
+        _OS.ValueInfo[i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx)],
         ex, throw_conflicts)
+end
+
+# `base[indices...]`. One index into an array of any rank is Julia's linear
+# index: one position reads one element (`Z[end]` of a matrix is a scalar).
+# Where the shape of `base` is unknown, the indices still give the result's
+# axes, as in Julia: `X[g, :]` and `X[g, 1]` have one row per entry of `g`, and
+# `:` reads a whole axis of `base`. A location `P[:, 1]` of `P = X[g, :]` is
+# then known to hold one entry per row, whatever call computes `X`. An index
+# of single positions reads an element, whose shape only `base` knows.
+function _index_metadata(base::_OS.ValueInfo, indices::Vector{_OS.ValueInfo}, ex,
+        throw_conflicts::Bool)
+    axs = _OS.value_axes(base)
+    axs === nothing || length(indices) in (1, length(axs)) || return _OS.ValueInfo()
+    r = _OS.infer_call(getindex, _OS.ValueInfo[base, indices...])
+    r.status === :unknown && _OS.value_axes(r.value) === nothing ||
+        return _metadata_result(r, ex, throw_conflicts)
+    out = Any[]
+    for (k, i) in enumerate(indices)
+        if _OS.type_bound(i) === Colon
+            push!(out, axs !== nothing && length(axs) == length(indices) ? axs[k] : nothing)
+        else
+            read = _OS.value_axes(i)
+            read === nothing && return _OS.ValueInfo()
+            append!(out, read)
+        end
+    end
+    return isempty(out) ? _OS.ValueInfo() : _OS.ValueInfo(; axes = Tuple(out))
 end
 
 # PPL reads each declared dimension as an axis of its own, never a singleton
