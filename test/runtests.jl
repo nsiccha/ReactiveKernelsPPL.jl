@@ -775,16 +775,21 @@ end
             cp(joinpath(@__DIR__, name), joinpath(dir, name))
         end
         foreach(name -> touch(joinpath(dir, name)), ("test_a.jl", "test_b.jl"))
+        # Each process runs the script again, as this test does in every group:
+        # the inner run must leave the logs of the outer one alone.
         write(joinpath(dir, "runtests.jl"), """
             name = ENV["RKPPL_TEST_FILES"]
             name == ENV["FAILS"] && exit(3)
+            haskey(ENV, "INNER") || run(addenv(`\$(Base.julia_cmd()) --startup-file=no \$(joinpath(@__DIR__, "processes.jl")) 1`,
+                "INNER" => "1", "FAILS" => ""))
             println("TEST_FILE passed test/", name, " 0.1 s")
             """)
         script = `$(Base.julia_cmd()) --startup-file=no $(joinpath(dir, "processes.jl")) 2`
         for (fails, code) in ("" => 0, "test_b.jl" => 1)
             log = joinpath(dir, "script.log")
             process = run(pipeline(ignorestatus(addenv(script, "FAILS" => fails,
-                "RKPPL_TEST_FILES" => "test_a.jl,test_b.jl")); stdout = log, stderr = log))
+                "RKPPL_TEST_FILES" => "test_a.jl,test_b.jl",
+                "RKPPL_TEST_LOGS" => joinpath(dir, "logs"))); stdout = log, stderr = log))
             @test process.exitcode == code
             @test occursin("TEST_FILE passed test/test_a.jl", read(log, String))
             @test occursin("in the process of test_b.jl: exit code 3", read(log, String)) == (code == 1)

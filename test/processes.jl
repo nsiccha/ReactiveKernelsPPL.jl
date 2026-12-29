@@ -32,7 +32,8 @@ end
 function _ppl_run_process(command, names, log; whole = false)
     output = Pipe()
     passed = String[]
-    command = addenv(command, "RKPPL_TEST_FILES" => join(names, ','))
+    # The logs are this run's: `runtests.jl` tests this script in each process.
+    command = addenv(command, "RKPPL_TEST_FILES" => join(names, ','), "RKPPL_TEST_LOGS" => nothing)
     process = run(pipeline(ignorestatus(command); stdout = output, stderr = output); wait = false)
     close(output.in)
     open(log; write = true) do io
