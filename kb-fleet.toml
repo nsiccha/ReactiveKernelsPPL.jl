@@ -1,0 +1,6 @@
+# The Docs workflow runs this lint before it builds the site, so a landing that
+# fails it would stop the site's updates.
+[[landing_check]]
+name = "docs lint"
+run = ["julia", "--startup-file=no", "docs/lint.jl"]
+timeout_s = 120

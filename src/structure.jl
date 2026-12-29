@@ -738,10 +738,15 @@ function _sr_follow(ctx::_SRContext, ex)
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         # `f.(x...)`: an elementwise call.
         f = ex.args[1]
-        args = ex.args[2].args
+        args = _broadcast_operands(ex)
+        # A keyword's value goes whole to every call: one that is no data is
+        # read at each entry of the result, which these rules do not follow.
+        all(a -> !(a isa Union{Symbol,Expr}) || _sr_isdata(_sr_expr(ctx, a)),
+            _broadcast_keyword_values(ex)) || return opaque()
+        isempty(args) && return opaque()
         vals = [_sr_expr(ctx, a) for a in args]
         all(_sr_isdata, vals) && return _sr_data(ex, foldl(_sr_rank, (v.rank for v in vals); init = 0))
-        f in (:float, :Float64) && length(vals) == 1 && return vals[1]
+        f in (:float, :Float64) && length(ex.args[2].args) == 1 && return vals[1]
         acc = vals[1]
         for v in vals[2:end]
             acc = _sr_broadcast(ctx, _sr_add, acc, v)

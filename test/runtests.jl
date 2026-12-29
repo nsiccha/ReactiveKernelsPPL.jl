@@ -437,6 +437,7 @@ const _PPL_TEST_FILES = (
     "test_base_value_names.jl",
     "test_lazy_branch_values.jl",
     "test_reduction_calls.jl",
+    "test_dotted_keywords.jl",
     "test_cell_call_index.jl",
     "test_cell_matrix_entries.jl",
     "test_rebinding_rows.jl",

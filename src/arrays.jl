@@ -920,6 +920,16 @@ _source_call_metadata(ex::Expr, args; kwargs = Pair{Symbol,_OS.ValueInfo}[]) =
     ReactiveKernels._call_metadata(_vocabulary_call(ex), _OS.ValueInfo[args...],
         @__MODULE__, (); kwargs)
 
+# A dotted call's shape comes from its operands alone. Its keywords can change
+# the type each call returns, so with keywords the function counts as one
+# without a rule: the result's axes stay known, its element type does not.
+_broadcast_call_metadata(ex::Expr, args) =
+    _source_call_metadata(_broadcast_shape_call(ex), args)
+_broadcast_shape_call(ex::Expr) = any(_is_keyword_argument, ex.args[2].args) ?
+    Expr(:., GlobalRef(@__MODULE__, :_keyworded_call),
+        Expr(:tuple, _broadcast_operands(ex)...)) : ex
+function _keyworded_call end
+
 # The value vocabulary's `logistic` is `_ppl_logistic` (`_value_math_rewrite`,
 # `_eval_callee`), which the generated scope holds, not this module.
 _vocabulary_call(ex::Expr) =
@@ -1264,8 +1274,8 @@ function _value_metadata(plan::StructuralPlan, ex, seen::Set{Symbol},
         _OS.infer_call(adjoint, _OS.ValueInfo[meta(ex.args[1])]), ex, throw_conflicts)
     if head === :.
         _is_dotted_call(ex) || return _OS.ValueInfo()
-        args = map(meta, ex.args[2].args)
-        return _declared_broadcast(_source_call_metadata(ex, args), args, ex,
+        args = _OS.ValueInfo[meta(a) for a in _broadcast_operands(ex)]
+        return _declared_broadcast(_broadcast_call_metadata(ex, args), args, ex,
             throw_conflicts; runtime_axes = symbolic_data)
     end
     head === :ref && return _ref_metadata(plan, ex, meta, throw_conflicts)
@@ -2311,10 +2321,10 @@ function _collect_array_value_refs!(refs, ex, plan::StructuralPlan, label,
             ex.args[1] === :ifelse) ||
             _fail(label, "`$(ex.args[1]).` " *
             "is not in the elementwise vocabulary")
-        for a in ex.args[2].args
+        for a in _broadcast_operands(ex)
             _collect_array_value_refs!(refs, a, plan, label, bound)
         end
-        return nothing
+        return _collect_broadcast_keywords!(refs, ex, plan, label, bound)
     end
     _fail(label, "unsupported expression head $head in an array expression")
 end
@@ -2414,7 +2424,7 @@ function _may_hold_matrix(ex, plan::StructuralPlan,
     ex isa Expr || return true
     if _is_dotted_call(ex)
         ex.args[1] isa _SourceRef && return true
-        return any(a -> _may_hold_matrix(a, plan, known), ex.args[2].args)
+        return any(a -> _may_hold_matrix(a, plan, known), _broadcast_operands(ex))
     elseif ex.head === :call && !isempty(ex.args) && ex.args[1] isa Symbol &&
             (_symbol_in(ex.args[1], ELEMENTWISE_OPS) || _symbol_in(ex.args[1], (:+, :-)))
         return any(a -> _may_hold_matrix(a, plan, known), ex.args[2:end])

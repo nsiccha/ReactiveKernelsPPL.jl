@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.171
+## 0.2.174
 
 - **Fixed:** A latent `@plate` over a value that is not data, such as
   another latent plate, a declared array or a computed vector
@@ -32,6 +32,31 @@ are recorded in the git history only.
   compiled without optimization. A new Julia process reaches the first gradient
   of a small hidden Markov model with 10% fewer instructions. Finished programs
   are compiled as before.
+
+## 0.2.173
+
+- **Added:** A dotted call takes keywords wherever a dotted call lowers:
+  `loc = weighted_total.(pred; weight = b)`, `f.(x, by = 0.5)`, the shorthand
+  `f.(x; by)` and `round.(x; digits = 1)`. As in Julia, only the positional
+  arguments are paired entry by entry; a keyword's value goes whole to every
+  call, so a column passed as a keyword may have any length and gives the
+  result no rows. These calls stopped with "unsupported expression head
+  parameters in a vector expression".
+
+## 0.2.172
+
+- **Fixed:** `prepare_generated` and `prepare_prior` draw from a `@scan` that
+  carries a latent array beside an observed one, such as a state-space model
+  with states `x` and measurements `y`. A generated quantity that read `x`
+  stopped with a `BoundsError` when `x` was seeded first and with a
+  `SurfaceLoweringError` when `y` was.
+
+## 0.2.171
+
+- **Fixed:** When a series in a `@plate` cell is omitted and no likelihood
+  reads it, `authored_roles` lists it as generated even when its `@scan`
+  uses `.~`. `prepare_generated` draws each entry in order, one number for
+  a scalar law or one draw per margin for a vector of laws.
 
 ## 0.2.170
 

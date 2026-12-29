@@ -911,6 +911,18 @@ end
     end
     fit = margins(; ns = [2, 1], m = [0.0, 1.0]) | (; z = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0]]])
     @test occursin("`z`: each of its seeds and steps must be one scalar `~`", refusal(fit))
+    # Nor is a model-level series stated with dots, whose entries are numbers.
+    dotted = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            z[1] .~ Normal.(a, 1.0)
+            for t in 2:n
+                z[t] .~ Normal.(a .+ z[t - 1], 1.0)
+            end
+        end
+    end
+    @test occursin("`z`: each of its seeds and steps must be one scalar `~`",
+        refusal(dotted(; n = 3) | (; z = [0.1, 0.2, 0.3])))
     flat = @rkppl begin
         a ~ Normal(0, 1)
         @scan begin
