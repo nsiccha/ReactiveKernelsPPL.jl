@@ -2884,6 +2884,11 @@ function _lower_rkppl_once(ast, data::Set{Symbol}, mod::Module; kwargs...)
         conditioned=get(kwargs, :conditioned, Set{Symbol}()))
     gathered_owners = Dict{Symbol,Set{Symbol}}()
     ast = _gathered_value_definitions(ast, data, mod; owners = gathered_owners)
+    # The indexed values now have names, so a read at a computed endpoint is a
+    # call of names; name it as the response calls above.
+    read = Expr(:block, Any[_endpoint_call_statement(st) for st in ast.args]...)
+    read == ast || (ast = _observation_call_definitions(read, data, mod;
+        conditioned=get(kwargs, :conditioned, Set{Symbol}())))
     # Predictor replanning reuses the expanded program. The rewritten cells
     # no longer carry the syntax that distinguishes nested dotted observations.
     return _plan_rkppl(ast, nested_broadcasts, data, mod;
@@ -5932,15 +5937,59 @@ const _DEFERRED_VALUE_HEADS = (:if, :elseif, :&&, :||, :comprehension,
 
 # Replace each module call in the value `ex` by `bind(call)`. An index
 # endpoint (`end`, `begin`) belongs to its enclosing reference, so a call
-# reading the endpoint of a reference around it (`k[f(end)]`) stays there. One
-# that holds the whole reference (`f.(k, k[end])`) is a value like any other.
-function _bind_module_calls(bind, ex)
+# reading the endpoint of a reference around it (`k[f(end)]`) stays there,
+# unless `bind` puts its result in the call's place (`in_place`). One that
+# holds the whole reference (`f.(k, k[end])`) is a value like any other.
+function _bind_module_calls(bind, ex; in_place::Bool = false)
     _has_module_call(ex) || return ex
-    if !ReactiveKernels._kernel_ref_has_endpoint(ex)
+    if in_place || !ReactiveKernels._kernel_ref_has_endpoint(ex)
         _module_call(ex) && return bind(ex)
         _symbol_in(ex.head, _DEFERRED_VALUE_HEADS) && return bind(ex)
     end
-    return _map_expr_args(a -> _bind_module_calls(bind, a), ex)
+    return _map_expr_args(a -> _bind_module_calls(bind, a; in_place), ex)
+end
+
+# An index computed from an endpoint (`k[f(end)]`, `k[min(end, 3)]`,
+# `k[[1, end]]`). Integer arithmetic and ranges of endpoints are positions
+# that lowering reads itself.
+function _computes_on_endpoint(i)
+    i isa Expr && ReactiveKernels._kernel_ref_has_endpoint(i) || return false
+    i.head === :call && (_symbol_in(i.args[1], _ENDPOINT_OPS) || _is_colon_head(i.args[1])) ||
+        return true
+    return any(_computes_on_endpoint, i.args)
+end
+
+# Such a read of a named value is the call Julia lowers it to,
+# `getindex(k, f(lastindex(k)))`, which is a value like any other call's.
+function _endpoint_call_reads(ex)
+    ex isa Expr && !_symbol_in(ex.head, (:quote, :inert)) || return ex
+    read = _map_expr_args(_endpoint_call_reads, ex)
+    read.head === :ref && read.args[1] isa Symbol &&
+        any(_computes_on_endpoint, read.args[2:end]) || return read
+    return Expr(:call, GlobalRef(Base, :getindex), read.args[1],
+        ReactiveKernels._kernel_ref_indices(read.args[1], read.args[2:end])...)
+end
+
+# Julia evaluates the indexed value once. A value that lowering did not name
+# (`_gathered_value_definitions`) is not written twice: its author names it.
+function _check_endpoint_reads(pname, ex)
+    ex isa Expr || return nothing
+    foreach(a -> _check_endpoint_reads(pname, a), ex.args)
+    ex.head === :ref && any(_computes_on_endpoint, ex.args[2:end]) || return nothing
+    # Julia 1.13 prints an endpoint outside a parsed index as `var"end"`.
+    text(e) = replace(sprint(Base.show_unquoted, e),
+        "var\"end\"" => "end", "var\"begin\"" => "begin")
+    base, indices = text(ex.args[1]), join((text(i) for i in ex.args[2:end]), ", ")
+    _sfail("predictor $pname: the index `$indices` is computed from the size of " *
+        "`$base`, which has no name. Name it first (`v = $base`) and read `v[$indices]`")
+end
+
+# The value a model statement defines, or the law it declares.
+function _endpoint_call_statement(st)
+    Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol &&
+        return Expr(:(=), st.args[1], _endpoint_call_reads(st.args[2]))
+    st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) || return st
+    return Expr(:call, st.args[1], st.args[2], _endpoint_call_reads(st.args[3]))
 end
 
 # The names a statement's left-hand side observes or declares, including
@@ -13930,7 +13979,7 @@ function _resolve_submodel_stmt(st, sm::RKPPLSubmodel, names::Set{Symbol}, calle
         # Resolve helper calls before substituting the caller's arguments.
         where = "submodel `$(sm.name)` sampling RHS `$(repr(st.args[3]))`"
         rhs = _map_rhs_values(st.args[3]) do value
-            _bind_module_calls(value) do call
+            _bind_module_calls(value; in_place = true) do call
                 _resolve_module_calls(call, sm.mod, names, where, caller;
                     values = false)
             end
@@ -18237,6 +18286,7 @@ end
 
 function _composed_scalar_leaf!(pname, node, ctx, scalars)
     _reject_unknown_calls("predictor $pname", node)
+    _check_endpoint_reads(pname, node)
     nm = get!(ctx.leaf_exprs, _untyped(node)) do
         k = length(ctx.leaf_exprs) + 1
         n = Symbol(:_rkppl_leaf_, k)
@@ -18907,6 +18957,7 @@ function _whole_value_terms(terms, ctx)
 end
 
 function _extract_column(pname, e::Expr, ctx)
+    _check_endpoint_reads(pname, e)
     while true
         ctx.synth[] += 1
         nm = Symbol(:_rkppl_synth_, ctx.synth[])
@@ -19108,6 +19159,7 @@ function _classify_ref(pname, core::Expr, sign::Int, ctx)
     # per-level column.
     (idx isa Integer || _is_one_position(idx, ctx.detmap)) &&
         return _extract_summand(pname, core, sign, ctx)
+    _check_endpoint_reads(pname, core)
     base isa Symbol || _gather_grammar_error(pname, core, ctx,
         "factor base must be a bare coefficient vector, got $(repr(base))")
     haskey(ctx.detmap, base) && _sfail("predictor $pname: $base is a " *

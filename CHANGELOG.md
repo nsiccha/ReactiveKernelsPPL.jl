@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.182
+
+- **Fixed:** An index may be one number that a call computes. With
+  `pick(i) = i - 1` in the model's module, `Normal.(k[pick(4)] .+ k, s)` for a
+  computed vector `k`, the entry under a name (`r = k[pick(4)]`) and
+  `i = pick(n); k[i]` read one entry, as in Julia. They stopped with
+  `array_info requires rank ≥ 1`. The same holds for an entry `c[pick(4)]` of
+  a declared array whose axis is declared by position (`c[1:4]`).
+- **Fixed:** An index may be computed from `end` or `begin`: `k[pick(end)]`,
+  `k[min(end, 3)]`, `k[[1, end]]` and `m[pick(end), 1]` read what Julia reads,
+  for a computed value, a declared array or data. They were refused with
+  messages about a coefficient vector or an unknown function. The value may be
+  written inline (`(a .* x)[pick(end)]`); one computed from data alone needs a
+  name first, and the message says so.
+
 ## 0.2.181
 
 - **Fixed:** `marginalize` integrates out a series `x[g][t] ~ …` of a `@plate`
