@@ -314,18 +314,30 @@ end
 
 _scan_sampled(scan) = Any[s for s in (scan.seeds..., scan.steps...) if _observed_scan_sample(s)]
 
-# How the layout names a recurrence's sampled values. At model level, a
-# recurrence that samples its one carried array at every seed and step is
-# held as that array (`_is_noncentered_scan`), and any other as one vector of
-# its sampled seeds and step values. In a `@plate` cell each sampled seed and
-# each sampled step has its own array over the cells: one seed value per
-# cell, and the cells' step values end to end (`_stochastic_cell_scan`).
-_scan_centered(scan) = length(scan.states) == 1 && all(_observed_scan_sample, scan.seeds) &&
-    length(scan.steps) == 1 && _observed_scan_sample(only(scan.steps)) &&
-    Meta.isexpr(_stmt_lhs(only(scan.steps)), :ref)
+# Whether a recurrence is a series: one step statement samples each entry of
+# its one carried array, `z[t] ~ …`, and so does every seed. Its sampled values
+# are then the array itself. Its other steps only compute locals of the loop.
+function _scan_series(scan)
+    length(scan.states) == 1 && all(_observed_scan_sample, scan.seeds) &&
+        count(_observed_scan_sample, scan.steps) == 1 || return false
+    return all(s -> Meta.isexpr(_stmt_lhs(s), :ref) == _observed_scan_sample(s), scan.steps)
+end
+
+# How the layout names a recurrence's sampled values. At model level, a series
+# whose steps compute no local is held as its array (`_is_noncentered_scan`),
+# and any other recurrence as one vector of its sampled seeds and step values.
+# A draw names a series by its array either way, as the author does. In a
+# `@plate` cell each sampled seed and each sampled step has its own array over
+# the cells: one seed value per cell, and the cells' step values end to end
+# (`_stochastic_cell_scan`).
+_scan_centered(scan) = _scan_series(scan) && length(scan.steps) == 1
 _scan_values_name(scan) = Symbol(:_ppl_scan_z_, first(scan.states))
-_scan_sites(scan) = isempty(_scan_sampled(scan)) ? Symbol[] :
-    _scan_centered(scan) ? Symbol[only(scan.states)] : Symbol[_scan_values_name(scan)]
+function _scan_sites(scan)
+    isempty(_scan_sampled(scan)) && return Symbol[]
+    _scan_centered(scan) && return Symbol[only(scan.states)]
+    return _scan_series(scan) ? Symbol[only(scan.states), _scan_values_name(scan)] :
+        Symbol[_scan_values_name(scan)]
+end
 _cell_scan_prefix(scan) = Symbol(:_rkppl_scan_, first(scan.states))
 _cell_scan_seed_sites(scan) = Symbol[
     Symbol(_cell_scan_prefix(scan), :_seed_, _stmt_lhs(s).args[1], :_, _stmt_lhs(s).args[2])
@@ -348,7 +360,7 @@ function _cell_series_scans(loop)
     series = Pair{Any,Symbol}[]
     for s in loop.args[2].args
         scan = _scan_statement(s)
-        scan !== nothing && _scan_centered(scan) && haskey(returned, only(scan.states)) &&
+        scan !== nothing && _scan_series(scan) && haskey(returned, only(scan.states)) &&
             push!(series, s => returned[only(scan.states)])
     end
     return series
@@ -1898,8 +1910,12 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
         centered = _scan_centered(scan)
         # The layout holds a centered recurrence's carried array itself:
         # nothing runs when the draw has it.
-        !prior && sampled && centered &&
-            (only(scan.states) in parameters || only(scan.states) in supplied) && continue
+        !prior && sampled && centered && only(scan.states) in parameters && continue
+        # A value supplied for a series is its sampled values too.
+        if _scan_series(scan) && only(scan.states) in supplied
+            entries[held] = only(scan.states)
+            continue
+        end
         reading = !(prior || !sampled || centered || (held in drawn && !(held in supplied)))
         reading && !(held in parameters || held in supplied) &&
             _sfail("generation reads the recurrence of `$(first(scan.states))`, whose sampled " *
@@ -2254,7 +2270,11 @@ function _generated_sampled_outputs(src, outputs)
     held = Set{Symbol}()
     for st in src.draws.args
         loop = _plate_loop(st)
-        loop === nothing && continue
+        if loop === nothing
+            scan = _scan_statement(st)
+            scan !== nothing && _scan_series(scan) && push!(held, _scan_values_name(scan))
+            continue
+        end
         foreach(p -> union!(held, _cell_scan_sites(_scan_statement(first(p)))), _cell_series_scans(loop))
     end
     paths = _scope_name_paths(src.scopes)
@@ -2272,7 +2292,8 @@ submodel draws, such as `Symbol("s.offset")`. Definitions and computed return
 values are excluded.
 
 A recurrence that samples its one array at every entry, `z[t] ~ …` or
-`z[p][t] ~ …` in a `@plate` cell, is listed as `z`. No authored name holds the
+`z[p][t] ~ …` in a `@plate` cell, is listed as `z`, also when its step first
+computes a local such as `gap = time[t] - time[t - 1]`. No authored name holds the
 sampled values of another recurrence, such as `h[t] = phi * h[t - 1] + e` with
 `e ~ …`. The list ends with the names a draw returns these values under.
 Supply all of one recurrence's values to [`prepare_generated`](@ref), or none.
