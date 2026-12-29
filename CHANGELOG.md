@@ -24,6 +24,9 @@ are recorded in the git history only.
   (`r = k[end]`). They stopped with "calls `shift.`, which is neither a
   built-in value function nor defined in the model module", although the
   function was defined there.
+- **Fixed:** In a response argument such as `flag ? f(x) : x[end]`, where one
+  arm calls a function and `end` or `begin` occurs in the branch, `f` ran also
+  when its arm was not selected, and an error it threw stopped `bind_data`.
 
 ## 0.2.174
 
