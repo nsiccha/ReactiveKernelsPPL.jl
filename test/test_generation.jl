@@ -318,12 +318,13 @@ end
             w ~ Normal(rate, 1)
         end))
     at = [1, 2, 4]
+    plan(b) = b isa ReactiveKernelsPPL.StructuralPlan ? b : bind_data(b)
     rng = Xoshiro(4)
     rate, values = rand(rng, Uniform(-1, 1)), [rand(rng, Normal(0, 1)) for _ in at]
     @testset "$name" for (name, m, g) in zip((:one_line, :with_local, :with_noise), fitted, generated)
-        layout = assign_layout(bind_data(m(; at) | (; w = 0.5)))
+        layout = assign_layout(plan(m(; at) | (; w = 0.5)))
         # Both queries draw `rate` first and then one normal per entry.
-        prior = prepare_prior(bind_data(m(; at)))(Xoshiro(4))
+        prior = prepare_prior(m(; at))(Xoshiro(4))
         u = unconstrain(layout, prior)
         back = constrain(layout, u)
         @test back.rate ≈ rate
@@ -338,7 +339,7 @@ end
         @test only(Base.values(constrain(layout, unconstrain(layout, merge((; rate), draw))).z)) == drawn
     end
     # Values that neither place holds are still missing.
-    layout = assign_layout(bind_data(last(fitted)(; at) | (; w = 0.5)))
+    layout = assign_layout(plan(last(fitted)(; at) | (; w = 0.5)))
     @test_throws "missing scan state" unconstrain(layout, (; rate = 0.1, z = [1.0, 2.0, 3.0]))
 end
 
