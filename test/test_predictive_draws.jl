@@ -498,3 +498,470 @@ _pd_cell_matrices(subject, a) = [fill(a + g, g, a > 0 ? 2 : 1) for g in subject]
     @test_throws "binding declared 1" prepare_predictive(build_kernel(wrong), wrong)(
         [0.2], Xoshiro(17))
 end
+
+# ── Observed recurrences ───────────────────────────────────────────────
+# A step's law depends on the entries drawn before it, so a new series is
+# drawn entry by entry. The oracle is that loop written by hand on the same
+# random stream.
+
+_pd_ar = @rkppl begin
+    a ~ Normal(0, 1)
+    @scan begin
+        z[1] ~ Normal(a, 1.0)
+        for t in 2:n
+            z[t] ~ Normal(a + 0.5 * (z[t - 1] - a), 1.0)
+        end
+    end
+end
+_pd_ar_cells = @rkppl begin
+    a ~ Normal(0, 1)
+    @plate for p in eachindex(ns)
+        @scan begin
+            z[p][1] ~ Normal(a, 1.0)
+            for t in 2:ns[p]
+                z[p][t] ~ Normal(a + 0.5 * (z[p][t - 1] - a), 1.0)
+            end
+        end
+    end
+end
+function _pd_ar_series(rng, a, n)
+    z = [rand(rng, Normal(a, 1.0))]
+    for t in 2:n
+        push!(z, rand(rng, Normal(a + 0.5 * (z[t - 1] - a), 1.0)))
+    end
+    return z
+end
+_pd_query(fit) = (built = build_kernel(fit); (built, prepare_predictive(built, fit)))
+
+@testset "a predictive draw of an observed recurrence is a new series" begin
+    for n in (1, 2, 40)
+        # Far from the model's own values: a draw given the observed entries
+        # would follow them.
+        fit = _pd_ar(; n) | (; z = fill(1000.0, n))
+        built, q = _pd_query(fit)
+        rng, oracle = Xoshiro(3), Xoshiro(3)
+        for a in (0.4, -1.1)
+            draw = q([a], rng)
+            @test keys(draw) == (:z,)
+            @test draw.z ≈ _pd_ar_series(oracle, a, n) rtol = 1e-12
+        end
+        # Both streams have advanced by the same amount.
+        @test rand(rng) == rand(oracle)
+        # The same model without the series generates it by the same law.
+        generated = prepare_generated(bind_data(_pd_ar(; n)))
+        generated = prepare_generated(bind_data(_pd_ar(; n)))
+        @test q([0.4], Xoshiro(8)).z == generated((; a = 0.4), Xoshiro(8)).z
+        # The data's own array is not written.
+        @test fit.columns[:z] == fill(1000.0, n)
+        out = (; z = zeros(n))
+        @test predictive_draws!(out, q, [0.4], Xoshiro(8)) === out
+        @test out.z == q([0.4], Xoshiro(8)).z
+        @test_throws DimensionMismatch predictive_draws!((; z = zeros(n + 1)), q, [0.4], Xoshiro(8))
+        @test predictive_targets(built, fit).z.kind === :series
+        err = try predictive_laws(q, [0.4]); nothing catch e; e end
+        @test err isa ArgumentError && occursin("`z` is a recurrence", sprint(showerror, err))
+    end
+end
+
+@testset "predictive draws of a recurrence per plate cell" begin
+    for ns in ([3, 1, 2], [4], Int[])
+        z = [fill(1000.0, n) for n in ns]
+        fit = _pd_ar_cells(; ns) | (; z)
+        built, q = _pd_query(fit)
+        draw = q([0.4], Xoshiro(5)).z
+        oracle = Xoshiro(5)
+        @test length.(draw) == ns
+        @test all(splat(≈), zip(draw, [_pd_ar_series(oracle, 0.4, n) for n in ns]))
+        out = (; z = [zeros(n) for n in ns])
+        predictive_draws!(out, q, [0.4], Xoshiro(5))
+        @test out.z == draw
+    end
+    # The data give the lengths and the cells where the model says so.
+    lengths = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(z)
+            @scan begin
+                z[p][1] ~ Normal(a, 1.0)
+                for t in 2:length(z[p])
+                    z[p][t] ~ Normal(a + 0.5 * (z[p][t - 1] - a), 1.0)
+                end
+            end
+        end
+    end
+    z = [[0.1, 0.2, 0.3], [0.4, 0.5]]
+    fit = lengths() | (; z)
+    _, q = _pd_query(fit)
+    oracle = Xoshiro(5)
+    @test q([0.4], Xoshiro(5)).z ≈ [_pd_ar_series(oracle, 0.4, n) for n in (3, 2)]
+end
+
+@rkppl _pd_ar_errors(mu, phi, s) = begin
+    @scan begin
+        y[1] ~ Normal(mu[1], s)
+        for t in 2:length(mu)
+            y[t] ~ Normal(mu[t] + phi * (y[t - 1] - mu[t - 1]), s)
+        end
+    end
+    return y
+end
+
+@testset "a predictive recurrence of a submodel keeps its own name" begin
+    function series(rng, mu)
+        y = [rand(rng, Normal(mu[1], 0.7))]
+        for t in 2:length(mu)
+            push!(y, rand(rng, Normal(mu[t] + 0.5 * (y[t - 1] - mu[t - 1]), 0.7)))
+        end
+        return y
+    end
+    x = [0.1, 0.5, 1.0, 2.0]
+    top = @rkppl begin
+        a ~ Normal(0, 1)
+        mu = a .+ x
+        z ~ _pd_ar_errors(mu, 0.5, 0.7)
+    end
+    fit = top(; x) | (; z = fill(9.0, 4))
+    _, q = _pd_query(fit)
+    @test only(q([0.4], Xoshiro(6))) ≈ series(Xoshiro(6), 0.4 .+ x)
+    cells = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(xs)
+            mu = a .+ xs[p]
+            z[p] ~ _pd_ar_errors(mu, 0.5, 0.7)
+        end
+    end
+    xs = [[0.1, 0.5, 1.0], [2.0]]
+    fit = cells(; xs) | (; z = [fill(9.0, 3), [9.0]])
+    _, q = _pd_query(fit)
+    oracle = Xoshiro(6)
+    @test only(q([0.4], Xoshiro(6))) ≈ [series(oracle, 0.4 .+ x) for x in xs]
+end
+
+@testset "a recurrence's latent arrays keep their values in a predictive draw" begin
+    # A state-space model: `x` is fitted, `y` drawn at it. The array carried
+    # first names the fitted values in the layout.
+    latent_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            x[1] ~ Normal(a, 1.0)
+            y[1] ~ Normal(x[1], 0.5)
+            for t in 2:n
+                x[t] ~ Normal(0.5 * x[t - 1], 1.0)
+                y[t] ~ Normal(x[t] + 0.1 * y[t - 1], 0.5)
+            end
+        end
+    end
+    observed_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Normal(a, 0.5)
+            x[1] ~ Normal(a, 1.0)
+            for t in 2:n
+                x[t] ~ Normal(0.5 * x[t - 1], 1.0)
+                y[t] ~ Normal(x[t] + 0.1 * y[t - 1], 0.5)
+            end
+        end
+    end
+    for (ssm, start) in ((latent_first, (a, x) -> x[1]), (observed_first, (a, x) -> a))
+        fit = ssm(; n = 4) | (; y = fill(50.0, 4))
+        built, q = _pd_query(fit)
+        u = _pd_u(built, 0.3)
+        a, x = Base.invokelatest(prepare_query(built, fit, (:a, :x)), u)
+        rng = Xoshiro(7)
+        y = [rand(rng, Normal(start(a, x), 0.5))]
+        for t in 2:4
+            push!(y, rand(rng, Normal(x[t] + 0.1 * y[t - 1], 0.5)))
+        end
+        @test q(u, Xoshiro(7)).y ≈ y
+    end
+    # Per cell, with the latent array as a local of the cell or as `x[p]`.
+    local_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(y)
+            @scan begin
+                h[1] ~ Normal(a, 1.0)
+                y[p][1] ~ Normal(h[1], 0.5)
+                for t in 2:length(y[p])
+                    h[t] ~ Normal(0.5 * h[t - 1], 1.0)
+                    y[p][t] ~ Normal(h[t], 0.5)
+                end
+            end
+        end
+    end
+    local_second = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(y)
+            @scan begin
+                y[p][1] ~ Normal(a, 0.5)
+                h[1] ~ Normal(a, 1.0)
+                for t in 2:length(y[p])
+                    h[t] ~ Normal(0.5 * h[t - 1], 1.0)
+                    y[p][t] ~ Normal(h[t], 0.5)
+                end
+            end
+        end
+    end
+    indexed_first = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(y)
+            @scan begin
+                x[p][1] ~ Normal(a, 1.0)
+                y[p][1] ~ Normal(x[p][1], 0.5)
+                for t in 2:length(y[p])
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1], 1.0)
+                    y[p][t] ~ Normal(x[p][t], 0.5)
+                end
+            end
+        end
+    end
+    indexed_second = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(y)
+            @scan begin
+                y[p][1] ~ Normal(a, 0.5)
+                x[p][1] ~ Normal(a, 1.0)
+                for t in 2:length(y[p])
+                    x[p][t] ~ Normal(0.5 * x[p][t - 1], 1.0)
+                    y[p][t] ~ Normal(x[p][t], 0.5)
+                end
+            end
+        end
+    end
+    ns = [3, 1, 2]
+    for (cells, start) in ((local_first, (a, h) -> h), (local_second, (a, h) -> a),
+            (indexed_first, (a, h) -> h), (indexed_second, (a, h) -> a))
+        fit = cells() | (; y = [fill(50.0, n) for n in ns])
+        built, q = _pd_query(fit)
+        u = _pd_u(built, 0.3)
+        entry(part) = only(e for e in built.layout.entries if occursin(part, string(e.name)))
+        seeds, steps = entry("_seed_"), entry("_draw_")
+        rng, at = Xoshiro(7), steps.offset - 1
+        y = map(enumerate(ns)) do (p, n)
+            h = [u[seeds.offset + p - 1]; u[at .+ (1:n-1)]]
+            at += n - 1
+            [rand(rng, Normal(t == 1 ? start(u[1], h[1]) : h[t], 0.5)) for t in 1:n]
+        end
+        @test q(u, Xoshiro(7)).y ≈ y
+    end
+end
+
+@testset "carried definitions, lags and history follow the drawn series" begin
+    # ARMA(1,1): the residuals are those of the new series.
+    arma = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Normal(a, 1.0)
+            err[1] = y[1] - a
+            for t in 2:n
+                nu = a + 0.5 * y[t - 1] + 0.3 * err[t - 1]
+                y[t] ~ Normal(nu, 1.0)
+                err[t] = y[t] - nu
+            end
+        end
+    end
+    fit = arma(; n = 6) | (; y = fill(50.0, 6))
+    _, q = _pd_query(fit)
+    rng = Xoshiro(9)
+    y = [rand(rng, Normal(0.4, 1.0))]
+    err = y[1] - 0.4
+    for t in 2:6
+        nu = 0.4 + 0.5 * y[t - 1] + 0.3 * err
+        push!(y, rand(rng, Normal(nu, 1.0)))
+        err = y[t] - nu
+    end
+    @test q([0.4], Xoshiro(9)).y ≈ y
+    counts = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            y[1] ~ Poisson(exp(a))
+            y[2] ~ Poisson(exp(a))
+            for t in 3:length(y)
+                y[t] ~ Poisson(exp(a) + 0.2 * y[t - 1] + 0.1 * y[t - 2])
+            end
+        end
+    end
+    fit = counts() | (; y = fill(50, 6))
+    _, q = _pd_query(fit)
+    rng = Xoshiro(9)
+    k = [rand(rng, Poisson(exp(0.4))) for _ in 1:2]
+    for t in 3:6
+        push!(k, rand(rng, Poisson(exp(0.4) + 0.2 * k[t - 1] + 0.1 * k[t - 2])))
+    end
+    draw = q([0.4], Xoshiro(9)).y
+    @test draw == k && eltype(draw) <: Integer
+end
+
+@testset "a predictive recurrence beside other observations" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            z[1] ~ Normal(a, 1.0)
+            for t in 2:length(z)
+                z[t] ~ Normal(a + 0.5 * (z[t - 1] - a), 1.0)
+            end
+        end
+        y .~ Normal.(a .+ x, 0.3)
+        w .~ Normal.(z, 0.1)
+    end
+    x, z = [0.1, 0.5], [5.0, 6.0, 7.0]
+    fit = m(; x) | (; z, y = [0.2, 0.3], w = [1.0, 1.0, 1.0])
+    _, q = _pd_query(fit)
+    draw = q([0.4], Xoshiro(4))
+    @test Set(keys(draw)) == Set((:y, :w, :z))
+    oracle = Xoshiro(4)
+    # The observations with laws first, in the kernel's order.
+    laws = Dict(:y => Normal.(0.4 .+ x, 0.3), :w => Normal.(z, 0.1))
+    for name in keys(q.targets)
+        name === :z || @test draw[name] ≈ [rand(oracle, l) for l in laws[name]]
+    end
+    @test draw.z ≈ _pd_ar_series(oracle, 0.4, 3)
+end
+
+@testset "a predictive design draws the series its loop states" begin
+    fit = _pd_ar(; n = 3) | (; z = [0.1, 0.2, 0.3])
+    built = build_kernel(fit)
+    design = bind_data(fit, (; n = 5))
+    q = prepare_predictive(built, design)
+    @test q([0.4], Xoshiro(2)).z ≈ _pd_ar_series(Xoshiro(2), 0.4, 5)
+end
+
+@testset "a predictive recurrence reads the data only outside its entries" begin
+    refusal(fit) = try
+        prepare_predictive(build_kernel(fit), fit); ""
+    catch err
+        err isa ContractValidationError || rethrow()
+        sprint(showerror, err)
+    end
+    # A definition of `z` is of the data, at model level and in a cell.
+    centered = @rkppl begin
+        a ~ Normal(0, 1)
+        m = sum(z) / length(z)
+        @scan begin
+            z[1] ~ Normal(m + a, 1.0)
+            for t in 2:length(z)
+                z[t] ~ Normal(m + 0.5 * z[t - 1], 1.0)
+            end
+        end
+    end
+    fit = centered() | (; z = [10.0, 20.0, 30.0])
+    rng = Xoshiro(3)
+    z = [rand(rng, Normal(20.4, 1.0))]
+    for t in 2:3
+        push!(z, rand(rng, Normal(20 + 0.5 * z[t - 1], 1.0)))
+    end
+    @test last(_pd_query(fit))([0.4], Xoshiro(3)).z ≈ z
+    # A step that reads the whole cell, or another one, would be drawn given
+    # observed entries.
+    history = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                z[p][1] ~ Normal(a, 1.0)
+                for t in 2:ns[p]
+                    z[p][t] ~ Normal(sum(view(z[p], 1:(t - 1))), 1.0)
+                end
+            end
+        end
+    end
+    other = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                z[p][1] ~ Normal(a + z[1][1], 1.0)
+                for t in 2:ns[p]
+                    z[p][t] ~ Normal(z[p][t - 1], 1.0)
+                end
+            end
+        end
+    end
+    for m in (history, other)
+        message = refusal(m(; ns = [2, 1]) | (; z = [[1.0, 2.0], [3.0]]))
+        @test occursin("recurrence `z`: a seed or step reads `z`", message)
+    end
+    # The entries' history is the new series' own.
+    slices = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                z[p][1] ~ Normal(a, 1.0)
+                for t in 2:ns[p]
+                    z[p][t] ~ Normal(sum(z[p][1:(t - 1)]) / length(z[p]), 1.0)
+                end
+            end
+        end
+    end
+    ns = [3, 2]
+    fit = slices(; ns) | (; z = [fill(1000.0, n) for n in ns])
+    rng = Xoshiro(3)
+    @test last(_pd_query(fit))([0.4], Xoshiro(3)).z ≈ map(ns) do n
+        z = [rand(rng, Normal(0.4, 1.0))]
+        foreach(_ -> push!(z, rand(rng, Normal(sum(z) / n, 1.0))), 2:n)
+        z
+    end
+    # An entry with a vector of margins is not drawn yet, nor is an improper law.
+    margins = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for p in eachindex(ns)
+            @scan begin
+                z[p][1] .~ Normal.(m, 1.0)
+                for t in 2:ns[p]
+                    z[p][t] .~ Normal.(a .+ z[p][t - 1], 1.0)
+                end
+            end
+        end
+    end
+    fit = margins(; ns = [2, 1], m = [0.0, 1.0]) | (; z = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0]]])
+    @test occursin("`z`: each of its seeds and steps must be one scalar `~`", refusal(fit))
+    flat = @rkppl begin
+        a ~ Normal(0, 1)
+        @scan begin
+            z[1] ~ Flat()
+            for t in 2:n
+                z[t] ~ Normal(a + z[t - 1], 1.0)
+            end
+        end
+    end
+    @test occursin("recurrence `z`: draw at `z`: an improper flat density",
+        refusal(flat(; n = 3) | (; z = [0.1, 0.2, 0.3])))
+end
+
+@testset "a predictive recurrence reads integer parameters it is given" begin
+    m = @rkppl begin
+        a ~ Normal(0, 1)
+        k ~ DiscreteUniform(1, 3)
+        @scan begin
+            z[1] ~ Normal(a + 10.0 * k, 1.0)
+            for t in 2:n
+                z[t] ~ Normal(a + 0.5 * z[t - 1], 1.0)
+            end
+        end
+    end
+    data = (; z = fill(1000.0, 2))
+    _, q = _pd_query(m(; n = 2) | data)
+    rng = Xoshiro(3)
+    first_entry = rand(rng, Normal(20.4, 1.0))
+    z = [first_entry, rand(rng, Normal(0.4 + 0.5 * first_entry, 1.0))]
+    @test q([0.4], (; k = 2), Xoshiro(3)).z ≈ z
+    out = (; z = zeros(2))
+    @test predictive_draws!(out, q, [0.4], (; k = 2), Xoshiro(3)).z ≈ z
+    # A summed-out integer has no value at `u` to draw the series at.
+    summed = marginalize(m, :k)(; n = 2) | data
+    err = try prepare_predictive(build_kernel(summed), summed); nothing catch e; e end
+    @test err isa ContractValidationError &&
+        occursin("recurrence `z`: it reads `k`", sprint(showerror, err))
+end
+
+@testset "predictive draws of a fit draw its recurrences per retained draw" begin
+    fit = _pd_ar_cells(; ns = [3, 1]) | (; z = [fill(1000.0, 3), [1000.0]])
+    built, q = _pd_query(fit)
+    results = [(; chain_index = i, posterior_position = U, n_samples = size(U, 2))
+        for (i, U) in ((1, [0.1 0.2 0.3]), (3, [-0.4 0.5]))]
+    warmup = ReactiveKernelsPPL.WarmupFit(fit, built, results,
+        (; n_requested = 4, n_samples = 5, completed_chain_indices = [1, 3]))
+    drawn = predictive_draws(warmup, Xoshiro(12))
+    rng = Xoshiro(12)
+    @test getproperty.(drawn, :chain_index) == [1, 3]
+    for (r, d) in zip(results, drawn)
+        @test d.values.z == stack(u -> q(u, rng).z, eachcol(r.posterior_position))
+        @test size(d.values.z) == (2, r.n_samples)
+    end
+end

@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.2.169
+## 0.2.171
 
 - **Fixed:** A latent `@plate` over a value that is not data, such as
   another latent plate, a declared array or a computed vector
@@ -32,6 +32,27 @@ are recorded in the git history only.
   compiled without optimization. A new Julia process reaches the first gradient
   of a small hidden Markov model with 10% fewer instructions. Finished programs
   are compiled as before.
+
+## 0.2.170
+
+- **Breaking:** `authored_roles(fit).observed` lists a response that a
+  submodel call observes by the name the caller conditions on, which is also
+  its name in the `:pointwise` query. For `z ~ ar1(mu, sigma, phi)` with `z`
+  supplied, it lists `z`. Before, it listed `z.y` when `ar1` returns its local
+  `y`. Code that looks for the dotted name in `observed` must look for `z`.
+  The other roles keep their dotted names, so an omitted `z` is still
+  generated as `z.y`.
+
+## 0.2.169
+
+- **Added:** `prepare_predictive` draws an observed recurrence: `z[t] ~ …` in
+  a `@scan`, or `z[p][t] ~ …` in a `@plate` cell. It used to refuse the whole
+  model. Each draw is a new series with the length the loop states, and each
+  entry is drawn given the entries drawn before it, not given the observed
+  ones. A latent array of the same `@scan` keeps its value at the parameters.
+  `predictive_draws!` and `predictive_draws(fit, rng)` draw them too.
+  `predictive_laws` refuses a recurrence by name, because an entry's law
+  depends on the draw.
 
 ## 0.2.168
 
