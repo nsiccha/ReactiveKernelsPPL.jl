@@ -16,6 +16,14 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.172
+
+- **Fixed:** `prepare_generated` and `prepare_prior` draw from a `@scan` that
+  carries a latent array beside an observed one, such as a state-space model
+  with states `x` and measurements `y`. A generated quantity that read `x`
+  stopped with a `BoundsError` when `x` was seeded first and with a
+  `SurfaceLoweringError` when `y` was.
+
 ## 0.2.171
 
 - **Fixed:** When a series in a `@plate` cell is omitted and no likelihood
