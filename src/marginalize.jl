@@ -1047,8 +1047,39 @@ function _scan_upper_bound(block)
     return nothing
 end
 
+# The analysis of what is generated writes a cell's series `x[g][t] ~ …` as a
+# cell-local carried array that the cell returns as `x[g]` (`_latent_cell_scans`).
+# The filter replaces a recurrence together with the statements that read it, so
+# one that carries a marginalized array goes back to the form the author wrote.
+function _authored_cell_series(st, marginalized)
+    loop = _plate_loop(st)
+    loop === nothing && return st
+    ivar = loop.args[1].args[1]
+    series = Dict{Symbol,Expr}()
+    for c in loop.args[2].args
+        Meta.isexpr(c, :(=), 2) && c.args[2] isa Symbol && Meta.isexpr(c.args[1], :ref, 2) || continue
+        x, i = c.args[1].args
+        x isa Symbol && i === ivar && startswith(String(c.args[2]), string(:_rkppl_scan_, x)) &&
+            (series[c.args[2]] = c.args[1])
+    end
+    restored = Set{Symbol}()
+    for c in loop.args[2].args
+        _is_cell_scan_block(c) || continue
+        carried = Symbol[a for a in keys(series) if _mentions_symbol(c, a)]
+        any(a -> _symbol_in(series[a].args[1], marginalized), carried) && union!(restored, carried)
+    end
+    isempty(restored) && return st
+    authored(ex) = ex isa Symbol && ex in restored ? copy(series[ex]) :
+        ex isa Expr ? Expr(ex.head, map(authored, ex.args)...) : ex
+    cell = Any[authored(c) for c in loop.args[2].args
+        if !(Meta.isexpr(c, :(=), 2) && c.args[2] in restored)]
+    return Expr(:macrocall, st.args[1:end-1]..., Expr(:for, loop.args[1], Expr(:block, cell...)))
+end
+
 function _marginalize_latents(ast::Expr, marginalized, values, observing,
         requests = Dict{Symbol,_MarginalValues}())
+    isempty(marginalized) ||
+        (ast = Expr(ast.head, Any[_authored_cell_series(st, marginalized) for st in ast.args]...))
     done = Set{Symbol}()
     for x in marginalized
         x in done && continue

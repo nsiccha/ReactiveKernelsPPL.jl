@@ -16,6 +16,13 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.180
+
+- **Fixed:** `marginalize` integrates out a series `x[g][t] ~ …` of a `@plate`
+  cell again, also one of a submodel that the cell calls (`y[g] ~ sm(…)`, named
+  `y.x`). Since 0.2.167 binding refused it with "its `@scan` is not a statement
+  of a `@plate` cell".
+
 ## 0.2.179
 
 - **Faster:** A query with runtime `inputs`

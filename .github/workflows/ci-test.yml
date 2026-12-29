@@ -26,14 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: signed-columns
-            files: test_vector_plate_outputs.jl,test_affine_signs.jl,test_inline_scalar_reads.jl,test_value_positions.jl,test_sampled_value_indexing.jl
-          - group: whole-values
-            files: test_whole_value_audit.jl,test_whole_value_gathers.jl
-          - group: surface
-            files: test_surface.jl,test_julia_syntax.jl,test_changelog.jl
-          - group: composed
-            files: test_composed.jl,test_corpus.jl,test_structural_cache.jl,test_contract.jl
+          - group: marginalized-scan
+            files: test_marginalized_scan.jl
+          - group: marginalize
+            files: test_marginalize_bound_plan.jl,test_predictive_draws.jl,test_integer_array_marginal.jl,test_changelog.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
