@@ -1298,7 +1298,10 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     rows === nothing && return _OS.ValueInfo()
     length(idx) == 1 || _OS.value_rank(base) === length(idx) ||
         return _OS.ValueInfo()
-    positions = _OS.array_info(Int, map(_array_info_dim, rows)...)
+    # A definition that binding evaluates to one number (`k[f(4)]`) reads one
+    # position, as in Julia.
+    positions = isempty(rows) ? index :
+        _OS.array_info(Int, map(_array_info_dim, rows)...)
     return _metadata_result(_OS.infer_call(getindex, _OS.ValueInfo[base,
         (i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx))...]),
         ex, throw_conflicts)
@@ -1831,18 +1834,30 @@ function _gather_index_column(plan::StructuralPlan, name::Symbol, label,
     # (`_is_value_position`): a plan lowered from data names alone cannot.
     plan.columns[g] isa Number && _fail(label, "`$name[$g]` reads $name " *
         "per observation of $g, but $g is the number $(repr(plan.columns[g])). " *
-        (any(a -> a.name === g, plan.assignments) ?
-            "A computed index reads one position when it is integer " *
-            "arithmetic of literals, `end` and numbers bound as data " *
-            "(`k = N - 1`)" :
+        (_defines(plan, g) ?
+            "A computed number reads one entry along an axis declared by " *
+            "position (`1:K`), not along a `levels(…)` axis" :
             "This plan was lowered from data names alone. Lower it from the " *
             "values (the model call or `lower_rkppl(ast, data)`), so " *
             "`$name[$g]` reads one position"))
     return _vector_column(plan.columns, g, label, "gather index")
 end
 
+_defines(plan::StructuralPlan, name::Symbol) =
+    any(d -> d.name === name, plan.derived) || any(a -> a.name === name, plan.assignments)
+
 function _validate_positional_gather(plan::StructuralPlan, name::Symbol,
         label, g::Symbol, K::Union{Int,Nothing})
+    # A definition that binding evaluates to one number (`c[f(4)]`) reads one
+    # position, as in Julia.
+    v = get(plan.columns, g, nothing)
+    if v isa Number && _defines(plan, g)
+        v isa Integer && !(v isa Bool) || _fail(label, "`$name[$g]` reads the " *
+            "position $g, which is $(repr(v)) and must be an integer")
+        1 <= v && (K === nothing || v <= K) || _fail(label, "`$name[$g]` is out of " *
+            "bounds: $g is $v, outside " * (K === nothing ? "the positive integers" : "1:$K"))
+        return nothing
+    end
     col = _gather_index_column(plan, name, label, g)
     eltype(col) <: Bool && _fail(label, "`$name[$g]`: $g holds `Bool`s, a " *
         "mask, which in Julia selects the entries of $name where it is `true`; " *
