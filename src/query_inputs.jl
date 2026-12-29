@@ -9,6 +9,189 @@
 # holds stays the binding's: the call checks that what it changes keeps the
 # type and size the binding gave the program.
 
+# The program of a data-only plate column. Binding evaluates such a column's
+# cell from its expression, once per row, which takes no compilation. A query
+# evaluates the column on every call, which is worth compiling: the cell as the
+# Julia function it is written as (`_PlateCell`) or, where binding runs the
+# column's kernel, that kernel, prepared once (`_PlateKernel`). The kernel is no
+# substitute for the function: it evaluates what a branch skips, and writes
+# `exp(x) - 1` as `expm1(x)`.
+struct _PlateCell
+    cell::Any
+    # The names the cell reads, then the callables it captured: the function's
+    # arguments after its row's inputs.
+    reads::Vector{Symbol}
+    captured::Vector{Any}
+end
+struct _PlateKernel
+    kernel::Any
+    # The names the column reads, then the callables its cell captured: the
+    # kernel's arguments.
+    reads::Vector{Symbol}
+    captured::Vector{Any}
+end
+
+# The code of a plate column's cell for `_PlateCell`. It takes the steps of
+# binding's evaluation, case by case (`_eval_plate_cell`, `_eval_value_expr`), so
+# every row gets the same value. Where Julia's own reading of the cell differs:
+# - a name assigned in a block of a value belongs to that block, so it is renamed;
+# - a broadcast finishes before the next one reads it: Julia fuses nested dots,
+#   which over numbers alone passes on a tuple where `broadcast` takes its entries;
+# - a function the model's module resolves, unlike one of the vocabulary, is
+#   compiled apart (`_call_apart`): `@fastmath` or `@simd` in it may round
+#   otherwise once compiled into the cell.
+# `names` maps each name the code may read to its name in the program. `count`
+# numbers the renamed ones. A form without a case here has no program. Binding's
+# evaluation refuses most of these. It accepts two of them:
+# - an anonymous function, but `sum(v -> v * x[i], w)` adds up in another order
+#   once Julia compiles that function into the loop;
+# - keywords of a dotted call, but over no entries the compiled `f.(x; k = 1)` has
+#   the element type Julia infers, and binding's has `Any`.
+_no_program(what) = throw(ArgumentError("[query] no program for $(repr(what))"))
+function _plate_cell_code(ex, names, count)
+    if Meta.isexpr(ex, :block)
+        return Expr(:block, Any[_plate_cell_code(st, names, count)
+            for st in ex.args if !(st isa LineNumberNode)]...)
+    elseif Meta.isexpr(ex, :if)
+        return Expr(:if, _value_code(ex.args[1], names, count),
+            Any[_plate_cell_code(arm, names, count) for arm in ex.args[2:end]]...)
+    elseif Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
+        value = _value_code(ex.args[2], names, count)
+        names[ex.args[1]] = ex.args[1]
+        return Expr(:(=), ex.args[1], value)
+    end
+    return _value_code(ex, names, count)
+end
+
+function _value_code(ex, names, count)
+    ex isa Union{Number,String,Char,AbstractArray,QuoteNode,_SourceRef} && return ex
+    ex === :(:) && return ex
+    ex isa Symbol && return haskey(names, ex) ? names[ex] : _no_program(ex)
+    ex isa Expr || _no_program(ex)
+    code(a) = _value_code(a, names, count)
+    h = ex.head
+    if h === :call && _literal_power(ex)
+        dotted = ex.args[1] === Symbol(".^")
+        power = Any[GlobalRef(Base, :literal_pow), _callee_code(dotted ? :^ : ex.args[1]),
+            code(ex.args[2]), Val(ex.args[3])]
+        dotted && pushfirst!(power, GlobalRef(Base, :broadcast))
+        return Expr(:call, power...)
+    elseif h === :call
+        keywords, positional = Any[], Any[]
+        keyword!(p) = push!(keywords, Meta.isexpr(p, :kw, 2) ?
+            Expr(:kw, p.args[1], code(p.args[2])) : Expr(:kw, p::Symbol, code(p)))
+        for a in ex.args[2:end]
+            Meta.isexpr(a, :parameters) ? foreach(keyword!, a.args) :
+                Meta.isexpr(a, :kw) ? keyword!(a) : push!(positional, code(a))
+        end
+        _is_dotted_operator_call(ex) ||
+            return _call_code(_callee_code(ex.args[1]), positional, keywords)
+        isempty(keywords) || _no_program(ex)
+        return _broadcast_code(_callee_code(Symbol(string(ex.args[1])[2:end])), positional)
+    elseif _is_dotted_call(ex)
+        return _broadcast_code(_callee_code(ex.args[1]), map(code, ex.args[2].args))
+    elseif h === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return Expr(:., code(ex.args[1]), ex.args[2])
+    elseif h === :ref
+        # `end` and `begin` belong to the innermost index.
+        outside = filter(p -> !(first(p) in (:end, :begin)), names)
+        inside = merge(outside, Dict(:end => :end, :begin => :begin))
+        return Expr(:ref, _value_code(ex.args[1], outside, count),
+            Any[_value_code(i, inside, count) for i in ex.args[2:end]]...)
+    elseif h === :tuple
+        fields = _named_tuple_fields(ex)
+        fields === nothing && return Expr(:tuple, map(code, ex.args)...)
+        return Expr(:tuple, Expr(:parameters,
+            Any[Expr(:kw, first(f), code(last(f))) for f in fields]...))
+    elseif h in (:if, :elseif)
+        return Expr(:if, map(code, ex.args)...)
+    elseif h in (:&&, :||, :vect, :curly)
+        return Expr(h, map(code, ex.args)...)
+    elseif h === Symbol("'") && length(ex.args) == 1
+        return Expr(:call, GlobalRef(Base, :adjoint), code(ex.args[1]))
+    elseif h === :block
+        scope, statements = copy(names), Any[]
+        for st in ex.args
+            st isa LineNumberNode && continue
+            if Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol
+                value = _value_code(st.args[2], scope, count)
+                renamed = scope[st.args[1]] = Symbol(st.args[1], "#", count[] += 1)
+                push!(statements, Expr(:(=), renamed, value))
+            else
+                push!(statements, _value_code(st, scope, count))
+            end
+        end
+        return Expr(:block, statements...)
+    elseif h in (:generator, :flatten) || _is_comprehension(ex)
+        # Julia code in binding's evaluation too, with the values it reads.
+        reads = _sorted_names(_expr_value_symbols(ex))
+        all(nm -> haskey(names, nm) && !(nm in (:end, :begin)), reads) || _no_program(ex)
+        return Expr(:let, Expr(:block, Any[Expr(:(=), nm, names[nm]) for nm in reads]...),
+            Expr(:block, _value_math_rewrite(ex)))
+    end
+    return _no_program(ex)
+end
+
+# The function `_eval_callee` gives.
+function _callee_code(fn)
+    fn isa Union{_SourceRef,ReactiveKernels.KernelSpec} && return fn
+    fn isa Symbol && isdefined(PPLGeneratedModels, fn) || _no_program(fn)
+    return GlobalRef(PPLGeneratedModels, fn === :logistic ? :_ppl_logistic : fn)
+end
+_is_model_function(f) =
+    f isa _SourceRef && !(f isa GlobalRef && f.mod === PPLGeneratedModels)
+function _call_code(f, positional, keywords)
+    # `f(x; k)` is `Core.kwcall((; k), f, x)`. A `_call_apart` with keywords of its
+    # own would be slow for every call.
+    call = isempty(keywords) ? Any[f, positional...] : Any[GlobalRef(Core, :kwcall),
+        Expr(:tuple, Expr(:parameters, keywords...)), f, positional...]
+    return Expr(:call, _apart(f)..., call...)
+end
+_broadcast_code(f, args) = Expr(:call, _apart(f)..., GlobalRef(Base, :broadcast), f, args...)
+_apart(f) = _is_model_function(f) ? (GlobalRef(@__MODULE__, :_call_apart),) : ()
+@noinline _call_apart(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+
+# The program of the column `ex`. Throws where it has none.
+function _plate_program(ex)
+    if _is_kernel_cell(ex)
+        reads = sort!(collect(Symbol, _plate_column_reads(ex)))
+        spec, captured = _plate_column_kernel(ex, reads)
+        return _PlateKernel(ReactiveKernels.prepare(spec), reads, captured)
+    end
+    lam = ex.args[2]
+    formals = _plate_formals(lam)
+    reads = sort!(collect(Symbol, _plate_column_reads(Expr(:do, Expr(:call, :plate), lam))))
+    names = Dict{Symbol,Symbol}(nm => nm for nm in Iterators.flatten((formals, reads)))
+    inputs = Dict{Symbol,Any}()
+    body = _capture_reads(_plate_cell_code(lam.args[2], names, Ref(0)); inputs)
+    ports = _sorted_names(keys(inputs))
+    source = Expr(:->, Expr(:tuple, formals..., reads..., ports...), body)
+    scope = ReactiveKernels._kernel_eval_module(PPLGeneratedModels, source)
+    return _PlateCell(ReactiveKernels._constructor_source(source, scope), reads,
+        Any[inputs[name] for name in ports])
+end
+
+function _plate_value(p::_PlateCell, ex, lookup, label)
+    lanes, n = _plate_lanes(ex, lookup, label)
+    return _plate_rows(p.cell, Tuple(lanes), (map(lookup, p.reads)..., p.captured...), n)
+end
+_plate_value(p::_PlateKernel, ex, lookup, label) =
+    p.kernel(map(lookup, p.reads)..., p.captured...)
+_plate_rows(cell::F, lanes::L, values::V, n::Int) where {F,L<:Tuple,V<:Tuple} =
+    [cell(map(lane -> _plate_lane_value(lane, k), lanes)..., values...) for k in 1:n]
+
+# A column's value by its program. Where that fails, binding's evaluation gives
+# the value or names the cause: a program first evaluates every definition the
+# cell names, also one that only a branch not taken reads.
+function _run_plate(program, ex, lookup, label)
+    try
+        return _plate_value(program, ex, lookup, label)
+    catch e
+        e isa InterruptException && rethrow()
+    end
+    return _eval_plate_column(ex, lookup, label)
+end
+
 # The per-call evaluation of what a binding computes from runtime inputs.
 struct _DerivedInputs
     plan::StructuralPlan
@@ -28,6 +211,8 @@ struct _DerivedInputs
     base::Dict{Symbol,Any}
     exprs::Dict{Symbol,Any}
     vector_defs::Set{Symbol}
+    # The plate columns among the definitions a call evaluates.
+    plates::Dict{Symbol,Union{_PlateCell,_PlateKernel}}
 end
 
 # `S` counts the call's arguments before the runtime inputs: the integer
@@ -138,7 +323,8 @@ function _derived_memo(d::_DerivedInputs, args::Tuple)
         memo[m.name] = _value_matrix(m, c -> haskey(memo, c) ? memo[c] : d.base[c])
     end
     isempty(d.names) && return memo
-    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo)
+    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo;
+        d.plates)
     for nm in d.names
         v = try
             lookup(nm)
@@ -323,7 +509,8 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     passed = Symbol[m.name for m in matrices]
     append!(passed, (nm for nm in names if nm in columns))
     derived = _DerivedInputs(plan, ports, matrices, names, columns, passed,
-        Dict{Symbol,Any}(), base, exprs, vector_defs)
+        Dict{Symbol,Any}(), base, exprs, vector_defs,
+        Dict{Symbol,Union{_PlateCell,_PlateKernel}}())
     # The binding's own values, evaluated again: the per-call evaluation must
     # reproduce what binding bound before it may replace it.
     memo = try
@@ -342,7 +529,31 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     for nm in Iterators.flatten((passed, names))
         derived.templates[nm] = memo[nm]
     end
+    _prepare_plates!(derived, memo)
     return derived
+end
+
+# Make a program of each plate column with rows that evaluating `d` read. `memo`
+# holds the values binding's evaluation gave. That evaluation stays where a
+# column has no program or one that fails or gives another value, and where it
+# skipped a definition the cell names, which a program would evaluate per call.
+function _prepare_plates!(d::_DerivedInputs, memo::Dict{Symbol,Any})
+    evaluated = sort!(collect(keys(memo)))
+    lookup = _definition_lookup(d.plan, d.base, d.exprs, d.vector_defs, memo)
+    known = Set{Symbol}(Iterators.flatten((evaluated, keys(d.base))))
+    for nm in evaluated
+        ex = get(d.exprs, nm, nothing)
+        _is_plate_column_expr(ex) && !isempty(memo[nm]) || continue
+        try
+            program = _plate_program(ex)
+            issubset(program.reads, known) &&
+                _same_derived_value(_plate_value(program, ex, lookup, nm), memo[nm]) &&
+                (d.plates[nm] = program)
+        catch e
+            e isa InterruptException && rethrow()
+        end
+    end
+    return d
 end
 
 # Prepare `want` with the `inputs` of `plan` left as call arguments, after the

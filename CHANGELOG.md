@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.179
+
+- **Faster:** A query with runtime `inputs`
+  (`prepare_query(built, plan, want; inputs = (:x,))`) compiles the data-only
+  `@plate` columns it computes from them. It evaluated their expressions row by
+  row on every call: at 2,000 rows a column took about 20 ms, and now takes
+  0.02 to 0.5 ms. Preparing the query takes longer: about 3 s for the first one
+  with such a column in a Julia process, and up to 0.1 s for each column after
+  that. Values, element types and errors are the same. A cell with an anonymous
+  function (`sum(v -> v * x[i], w)`) or a dotted call with keywords
+  (`round.(v .* x[i]; digits = 1)`) is evaluated as before.
+
 ## 0.2.178
 
 - **Fixed:** A latent `@plate` over a value that is not data, such as

@@ -245,4 +245,297 @@ end
     _changed_input_helper()
 end
 
+# Plate columns over data alone: binding interprets their cells row by row, and
+# a query runs a program of most (17844fc). It is the cell as Julia code, so it
+# skips what a branch skips, and calls a kernel as a call does.
+half(v) = v > 0 ? v / 2 : 0.0
+present(v) = v < 5 ? v : missing
+@kernel softplus_kernel(v) = begin
+    r = log(1 + exp(v))
+    return r
+end
+const QI_PLATE_BRANCH = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? half(x[i]) : exp(x[i]) - 1.0
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_SCAN = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        @scan begin
+            s[1] = x[i]
+            for t in 2:3
+                s[t] = 0.5 * s[t - 1] + x[i]
+            end
+        end
+        z[i] = s[3]
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_INDEX = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        k = trunc(Int, x[i])
+        z[i] = x[i] > 0 ? table[k] : 0.0
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_MIXED = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? 1 : x[i]
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_ACCURACY = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 0 ? log(1 + exp(x[i])) - sum(x) : log(1 - exp(x[i]))
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+
+const QI_PLATE_KERNEL = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = softplus_kernel(400 * x[i])
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+strict(v) = v > -50 ? 0.0 : error("bad row $v")
+const QI_PLATE_CHECKS = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    top = x[1]
+    @plate for i in eachindex(x)
+        z[i] = if x[i] > 0
+            unused = sqrt(x[i] - 0.5)
+            log(top)
+        else
+            strict(x[i])
+        end
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_LAZY = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    logs = log.(x)
+    @plate for i in eachindex(x)
+        z[i] = x[i] > 5 ? logs[i] : x[i]
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_LAMBDA = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = sum(a -> a * x[i], v)
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_KEYWORD = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = sum(round.(v .* x[i]; digits = 1))
+    end
+    w = cumsum(z)
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+const QI_PLATE_MISSING = @rkppl begin
+    level ~ Normal(0.0, 1.0)
+    @plate for i in eachindex(x)
+        z[i] = present(x[i])
+    end
+    w = [ismissing(v) ? -1.0 : v for v in z]
+    background = level .+ w
+    y .~ Normal.(background, 1.0)
+end
+
+@testset "a query runs a program of a data-only plate column" begin
+    n = 200
+    x0, x1 = randn(n), randn(n)
+    for model in (QI_PLATE_BRANCH, QI_PLATE_ACCURACY, QI_PLATE_SCAN)
+        design = _design(model; x = x0)
+        built = build_kernel(design)
+        q = prepare_query(built, design, (:background,); inputs = (:x,))
+        @test :z in keys(q.derived.plates)
+        programs = copy(q.derived.plates)
+        values = [q([0.25], x) for x in (x1, x0)]
+        @test values[1] == _rebound(built, _design(model; x = x1), (:background,), [0.25])
+        @test values[2] == _rebound(built, design, (:background,), [0.25])
+        # The interpreter allocates for every operation of every row.
+        compiled = @allocated q([0.25], x1)
+        empty!(q.derived.plates)
+        @test [q([0.25], x) for x in (x1, x0)] == values
+        @test compiled < (@allocated q([0.25], x1)) / 10
+        merge!(q.derived.plates, programs)
+        # One query on several tasks: a program holds no state of a call.
+        tasks = [Threads.@spawn(q([0.25], isodd(k) ? x1 : x0)) for k in 1:8]
+        @test all(k -> fetch(tasks[k]) == values[isodd(k) ? 1 : 2], 1:8)
+    end
+    # A row that fails names its cause, as at binding.
+    table = randn(5)
+    design = _design(QI_PLATE_INDEX; x = [1.0, 5.0, 2.0], table)
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [2.0, -1.0, 5.0]) == cumsum([table[2], 0.0, table[5]])
+    @test _refused(() -> q([0.0], [1.0, 9.0, 2.0]), "BoundsError")
+    # A column whose rows have several types has the type its values give it.
+    design = _design(QI_PLATE_MIXED; x = [-1.0, -2.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [-3.0, -4.0]) == [-3.0, -7.0]
+    @test _mismatch(() -> q([0.0], [3.0, -4.0]), "Vector{Real}")
+    design = _design(QI_PLATE_MISSING; x = [1.0, 2.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [9.0, 3.0]) == [-1.0, 3.0]
+    # A kernel the cell calls keeps its own accurate form: `log(1 + exp(v))`
+    # of these values overflows.
+    design = _design(QI_PLATE_KERNEL; x = [0.1, 0.2])
+    built = build_kernel(design)
+    q = prepare_query(built, design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [2.0, 3.0]) == [800.0, 2000.0]
+    @test q([0.0], [2.0, 3.0]) ==
+        _rebound(built, _design(QI_PLATE_KERNEL; x = [2.0, 3.0]), (:background,), [0.0])
+    # A value nothing reads still refuses, and the first error of a row counts.
+    design = _design(QI_PLATE_CHECKS; x = [1.0, -1.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [2.0, -2.0]) == [log(2.0), log(2.0)]
+    @test _refused(() -> q([0.0], [0.25, -2.0]), "DomainError")
+    @test _refused(() -> q([0.0], [-100.0, 2.0]), "bad row -100.0")
+    # A definition that only a branch not taken reads may fail.
+    design = _design(QI_PLATE_LAZY; x = [1.0, 8.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [1.0, 8.0]) == cumsum([1.0, log(8.0)])
+    @test q([0.0], [-1.0, 4.0]) == [-1.0, 3.0]
+    # A program would evaluate it on every call: none where no row read it.
+    design = _design(QI_PLATE_LAZY; x = [1.0, 2.0])
+    q = prepare_query(build_kernel(design), design, (:background,); inputs = (:x,))
+    @test isempty(q.derived.plates)
+    @test q([0.0], [1.0, 8.0]) == cumsum([1.0, log(8.0)])
+    # Binding's evaluation stays for these two. Compiled into the loop of `sum`,
+    # an anonymous function changes the order of the additions. A dotted call with
+    # keywords over no entries gives an array of `Any`, compiled one of numbers.
+    v = randn(100)
+    for model in (QI_PLATE_LAMBDA, QI_PLATE_KEYWORD)
+        design = _design(model; x = [1.0, 2.0], v)
+        built = build_kernel(design)
+        q = prepare_query(built, design, (:background,); inputs = (:x,))
+        @test isempty(q.derived.plates)
+        @test q([0.0], [3.0, 2.0]) ==
+            _rebound(built, _design(model; x = [3.0, 2.0], v), (:background,), [0.0])
+    end
+end
+
+# Compiled together, these round otherwise than one by one.
+fast_times(v) = @fastmath v * 3.1
+fast_over(v) = @fastmath v / 3.1
+function simd_total(a, v; n)
+    s = 0.0
+    @simd for k in 1:n
+        s += a * v[k]
+    end
+    return s
+end
+# The column `z` of a plate with the statements `cell`, bound to the data.
+const QI_CELL_DATA = (; x = [2.5, 0.5, -1.5, 1.5, -0.25], X = randn(5, 40),
+    k = [1, 2, 3, 4, 5], v = randn(40), d = 10.0, y = zeros(5))
+function _plate_column(cell)
+    model = Meta.parse("""begin
+        level ~ Normal(0.0, 1.0)
+        @plate for i in eachindex(x)
+            $cell
+        end
+        w = cumsum(z)
+        y .~ Normal.(level .+ w, 1.0)
+    end""")
+    names = filter(nm -> nm in (:x, :y) || occursin(Regex("\\b$nm\\b"), cell), keys(QI_CELL_DATA))
+    data = NamedTuple{names}(QI_CELL_DATA)
+    plan = bind_data(lower_rkppl(model, data; mod = @__MODULE__, conditioned = (:y,)), data)
+    return ReactiveKernelsPPL._definition_exprs(plan)[1][:z]
+end
+
+@testset "a plate column's program gives binding's values" begin
+    lookup(nm) = QI_CELL_DATA[nm]
+    column(cell) = (ex = _plate_column(cell); (ex, ReactiveKernelsPPL._plate_program(ex)))
+    for cell in (
+            "z[i] = x[i] > 0 ? logistic(x[i]) : 0.25",
+            "z[i] = x[i] > 0 ? k[i]^-2 + x[i]^4 : x[i]^-3 + sum(v .^ -1)",
+            "z[i] = x[i] > 0 && k[i] < 4 || x[i] < -1 ? sum(X[i, 2:end]) : X[i, end]",
+            "z[i] = x[i] > 0 ? sum(exp.(2 .* X[i, :] .+ x[i])) : 0.0",
+            # Fused, `first` would take the tuple's first entry.
+            "z[i] = sum(first.(tuple.(x[i], 1.0)))",
+            "z[i] = x[i] > -9 ? fast_over(fast_times(x[i])) : 0.0",
+            "z[i] = x[i] > -9 ? fast_over.(fast_times.(x[i])) : 0.0",
+            "z[i] = x[i] > -9 ? simd_total(x[i], v; n = 8) + simd_total(x[i], v, n = 40) : 0.0",
+            "z[i] = x[i] > 0 ? sum([a * x[i] for a in v if a > 0]) : round(x[i]; digits = 1)",
+            # The names of an arm of the cell are the cell's.
+            "z[i] = if x[i] > 0\n t = 2 * x[i]\n t + 1\n else\n t = -x[i]\n t\n end",
+            "z[i] = if x[i] > 0\n t = x[i]\n if x[i] > 1\n t = 1.0\n end\n 2 * t\n else\n 0.0\n end",
+            # Those of a block inside a value are the block's.
+            "z[i] = (x[i] > 1 ? (d = 2 * x[i]; d + 1) : 0.0) + d",
+            "z[i] = (x[i] > 0 ? (t = x[i]; x[i] > 1 ? (t = 1.0; t) : 0.0; 2 * t) : 0.0) + d",
+            "z[i] = (x[i] > 0 ? (t = 3 * x[i]; sum([a * t for a in v])) : 0.0) + d",
+            "z[i] = x[i] > 0 ? (t = 3 * x[i]; sum([a * t for a in v])) : 0.0")
+        ex, program = column(cell)
+        @test program isa ReactiveKernelsPPL._PlateCell
+        value = ReactiveKernelsPPL._plate_value(program, ex, lookup, :z)
+        bound = ReactiveKernelsPPL._eval_plate_column(ex, lookup, :z)
+        @test typeof(value) === typeof(bound) && isequal(value, bound)
+    end
+    # Compiled, the first adds up in another order and the second gives an empty
+    # array another element type. Binding's evaluation refuses the others where a
+    # row takes the branch.
+    for cell in (
+            "z[i] = sum(a -> a * x[i], v)",
+            "z[i] = sum(round.(X[i, :]; digits = 1))",
+            "z[i] = x[i] > 100 ? (u = (t = 2 * x[i]; t + 1); u * t) : x[i]",
+            "z[i] = x[i] > 100 ? (x[i] > 200 && (t = 1.0); x[i]) : x[i]",
+            "z[i] = x[i] > 100 ? .+(x[i], 1.0; k = 1) : x[i]",
+            "z[i] = x[i] > 100 ? max(X[i, 1:3]...) : x[i]",
+            "z[i] = x[i] > 100 ? sum(Vector{Float64}(X[i, :])) : x[i]")
+        @test_throws ArgumentError column(cell)
+    end
+end
+
+# A program calls the methods its running caller sees, as binding's evaluation
+# does: not one defined while that caller runs.
+function _changed_cell_helper()
+    x = [0.5, -0.5]
+    plan = _design(QI_PLATE_BRANCH; x)
+    built = build_kernel(plan)
+    @eval half(v::Float64) = 100.0
+    q = prepare_query(built, plan, (:background,); inputs = (:x,))
+    @test :z in keys(q.derived.plates)
+    @test q([0.0], [0.25, 1.0]) == cumsum([0.125, 0.5])
+    @test Base.invokelatest(half, 0.25) == 100.0
+end
+
+@testset "a plate column's program calls the methods its caller sees" begin
+    _changed_cell_helper()
+end
+
 end # module
