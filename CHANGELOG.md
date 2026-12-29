@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.185
+
+- **Fixed:** On Julia 1.13 the gradient of a model compiles again when its
+  responses read columns of a matrix gathered by row, such as `P = X[g, :]`
+  with `y1 .~ Normal.(P[:, 1], s)`, and no rule knows the shape of `X`. Enzyme
+  stopped with `IllegalTypeAnalysisException`. The index `g` gives the rows of
+  the result, as in Julia, so the location now reads its column in place
+  instead of choosing between a view and a copy when the density runs.
+
 ## 0.2.184
 
 - **Fixed:** `generated_sampled_sites` lists a series whose `@scan` step
