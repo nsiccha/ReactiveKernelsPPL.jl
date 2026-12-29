@@ -548,20 +548,22 @@ function _cell_series_reads(ex, ivar, locals)
 end
 
 # Trajectories no data gives, one per index: cell-local carried arrays returned
-# as `y[ivar]`. `nothing` for another scan.
+# as `y[ivar]`. An array of `given` stays as written. `nothing` for a scan that
+# carries no such trajectory.
 function _latent_cell_scan(c, ivar, given, taken)
-    names = _cell_series(c, ivar)
-    (isempty(names) || any(in(given), names)) && return nothing
+    names = filter(!in(given), _cell_series(c, ivar))
+    isempty(names) && return nothing
     locals = Dict(y => _cell_scan_fresh!(taken, Symbol(:_rkppl_scan_, y)) for y in names)
     return Any[Expr(:macrocall, c.args[1:end-1]..., _cell_series_reads(c.args[end], ivar, locals)),
         (Expr(:(=), Expr(:ref, y, ivar), locals[y]) for y in names)...]
 end
 
-# `ast` with those trajectories written so. Activity analysis then reads
-# `z[p][t] ~ …` as the draw of a carried array, which it is, and generates it
-# when no likelihood term reads `z`.
+# `ast` with those trajectories written so, and the statements `z[p] = …` that
+# return them. Activity analysis then reads `z[p][t] ~ …` as the draw of a
+# carried array, which it is, and generates it when no likelihood term reads `z`.
 function _latent_cell_scans(ast::Expr, given)
     taken = nothing
+    returned = Base.IdSet{Any}()
     out = Any[]
     for st in ast.args
         loop = _plate_loop(st)
@@ -573,38 +575,39 @@ function _latent_cell_scans(ast::Expr, given)
                 taken === nothing && (taken = union(given, _expr_names(ast)))
                 written = _latent_cell_scan(c, loop.args[1].args[1], given, taken)
             end
-            changed |= written !== nothing
-            written === nothing ? push!(cells, c) : append!(cells, written)
+            written === nothing && (push!(cells, c); continue)
+            changed = true
+            append!(cells, written)
+            union!(returned, written[2:end])
         end
         push!(out, changed ? Expr(:macrocall, st.args[1:end-1]...,
             Expr(:for, loop.args[1], Expr(:block, cells...))) : st)
     end
     # A program without one stays itself.
-    return all(splat(===), zip(out, ast.args)) ? ast : Expr(ast.head, out...)
+    return (all(splat(===), zip(out, ast.args)) ? ast : Expr(ast.head, out...)), returned
 end
 
 # A `@scan` block in a `@plate for ivar in …` cell whose carried arrays are
 # written as the loop index's array, `y[ivar][k]`. Observed data (`y` bound)
 # becomes the cell's observation of `y[ivar]`; otherwise `y[ivar]` is the
-# cell's per-index output of a latent trajectory.
+# cell's per-index output of a latent trajectory (`_latent_cell_scan`).
 function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
+    observed = filter(in(data), _cell_series(c, ivar))
+    written = _latent_cell_scan(c, ivar, data, taken)
+    isempty(observed) && return written
+    latent = Any[]
+    written === nothing || ((c, latent) = (first(written), written[2:end]))
     block = c.args[end]
-    names = _cell_series(c, ivar)
-    isempty(names) && return nothing
-    latent_only = _latent_cell_scan(c, ivar, data, taken)
-    latent_only === nothing || return latent_only
     fresh(base) = _cell_scan_fresh!(taken, base)
-    placeholders = Dict(y => fresh(Symbol(:_rkppl_scan_, y)) for y in names)
+    placeholders = Dict(y => fresh(Symbol(:_rkppl_scan_, y)) for y in observed)
     spelled = _cell_series_reads(block, ivar, placeholders)
     # A statement as written, for messages: `y[ivar][k]` again.
-    written = Dict(p => y for (y, p) in placeholders)
+    authored = Dict(p => y for (y, p) in placeholders)
     unspell(ex) = ex isa Expr ?
         (Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && ex.args[1] isa Symbol &&
-            haskey(written, ex.args[1]) ?
-            Expr(:ref, Expr(:ref, written[ex.args[1]], ivar), (unspell(a) for a in ex.args[2:end])...) :
+            haskey(authored, ex.args[1]) ?
+            Expr(:ref, Expr(:ref, authored[ex.args[1]], ivar), (unspell(a) for a in ex.args[2:end])...) :
             Expr(ex.head, (unspell(a) for a in ex.args)...)) : ex
-    observed = [y for y in names if y in data]
-    latent = [y for y in names if !(y in data)]
     # Validate the scan as written, with the loop index's arrays as carried
     # arrays (the cell bound may be any data expression).
     parsed = deepcopy(spelled)
@@ -616,7 +619,7 @@ function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
     range.args[3] = fresh(:_ppl_cell_scan_bound)
     spec = parse_scan_block(parsed)
     obs = Set(placeholders[y] for y in observed)
-    shown = Dict(placeholders[y] => Expr(:ref, y, ivar) for y in names)
+    shown = Dict(placeholders[y] => Expr(:ref, y, ivar) for y in observed)
     _check_observed_scan_writes(spec, obs, p -> shown[p])
     # Arrays only dotted seeds and steps observe may hold one value per
     # margin at each entry; the cell observes their margins as a nested
@@ -670,9 +673,7 @@ function _observed_cell_scan(c, ivar, data, taken, nested = Set{Symbol}())
         (a, idx) -> Expr(:ref, sources[a], idx), translate,
         ending(Expr(:ref, last(observed), ivar)), true, unspell)
     push!(out, Expr(:macrocall, c.args[1:end-1]..., rewritten))
-    for y in latent
-        push!(out, Expr(:(=), Expr(:ref, y, ivar), placeholders[y]))
-    end
+    append!(out, latent)
     for y in observed
         lp = lps[placeholders[y]]
         output = fresh(Symbol(:_rkppl_scan_density_, y))

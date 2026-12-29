@@ -111,9 +111,7 @@ generated_dependents(source, (:b, :gain))
 ```
 
 Each dependent appears once in author order, excluding the requested draws.
-Both queries accept a bound model or structural plan and use the names of
-`authored_roles`. They read the dependency analysis without running the
-generator.
+Both queries accept a bound model or structural plan and draw nothing.
 
 ## Draws
 
