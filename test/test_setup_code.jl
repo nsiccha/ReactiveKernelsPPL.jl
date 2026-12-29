@@ -4,7 +4,8 @@ module SetupCode
 using ReactiveKernelsPPL, DifferentiationInterface, Distributions
 using LinearAlgebra, Random, Test
 import Enzyme
-using ..SetupCodeCalls: compiled!, interprets, level, matching, missing_marks, unoptimized
+using ..SetupCodeCalls: Programs, compiled!, freed, interprets, level, matching, missing_marks,
+    program_type, unoptimized
 const PPL = ReactiveKernelsPPL
 
 function globals!(found, @nospecialize(x))
@@ -87,6 +88,12 @@ Core.eval(PPL, :(@noinline _prepare_test_part(x; by) = by * Setup._test_unmarked
 Core.eval(PPL, :(@noinline _test_preparing_caller(x) =
     prepare_test_query(x; by = 3) + _prepare_test_part(x; by = 3)))
 Core.eval(PPL, :(@generated _test_generated(x) = x <: Real ? :(2 * Setup._test_unmarked(x)) : :(x)))
+# A program that holds its own source, as Wren's models do.
+Programs.init(@__MODULE__)
+@noinline _test_program(k) = Programs.RuntimeGeneratedFunction(@__MODULE__, @__MODULE__,
+    :(_test_argument -> $k + $(GlobalRef(PPL, :_test_caller))(_test_argument)))
+# In a function, or the test set would hold the program.
+@noinline _use_and_drop_program(k) = (Base.invokelatest(_test_program(k), 1.0); nothing)
 @testset "a missing mark is found" begin
     function found(sig)
         roots = Core.MethodInstance[]
@@ -113,6 +120,19 @@ Core.eval(PPL, :(@generated _test_generated(x) = x <: Real ? :(2 * Setup._test_u
     abstract_call = Core.Compiler.specialize_method(only(matching(Tuple{typeof(PPL._test_generated),Any})))
     methods, unread = unoptimized([abstract_call])
     @test [m.name for m in keys(methods)] == [:_test_unmarked] && isempty(unread)
+    # A program that holds its own source is followed while something can call it.
+    # Julia frees the source with the last use.
+    held = _test_program(1)
+    @test Base.invokelatest(held, 1.0) == 5
+    _use_and_drop_program(2)
+    GC.gc()
+    programs = Core.MethodInstance[]
+    foreach(m -> compiled!(programs, m), Base.methods(Programs.generated_callfunc))
+    filter!(mi -> first(program_type(mi).parameters) === (:_test_argument,), programs)
+    @test sort!(map(freed, programs)) == [false, true]
+    methods, unread = unoptimized(programs)
+    @test [m.name for m in keys(methods)] == [:_test_unmarked] && isempty(unread)
+    @test Base.invokelatest(held, 2.0) == 7
     # A function with keywords has its body in a method of another name.
     evaluators = filter(m -> m.name !== :_eval_value_expr, [
         m for name in names(PPL; all = true) if contains(string(name), "_eval_value_expr")
