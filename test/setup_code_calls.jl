@@ -138,6 +138,19 @@ function finished_programs()
     return unique!(roots)
 end
 
+program_type(mi) = mi.def in methods(Programs.generated_callfunc) ?
+    Base.unwrap_unionall(Base.unwrap_unionall(mi.specTypes).parameters[2]) : nothing
+# Whether `mi` is a program that nothing can call any more: one that holds its
+# own source, freed with it. The Wren models that tests compare with are such
+# programs. ReactiveKernels leaves the source of its programs to the cache
+# (`drop_expr`), which never frees it.
+function freed(mi)
+    program = program_type(mi)
+    program isa DataType || return false
+    _, cache_tag, _, id, source = program.parameters
+    return source !== Nothing && Programs._lookup_body(cache_tag, id) === nothing
+end
+
 # The calls that lead from one of the roots to `mi`, the nearest caller first.
 function path(caller, mi)
     callers = Core.MethodInstance[]
@@ -180,7 +193,7 @@ function push_callees!(caller, queue, found, unread, mi)
         end
         for (ci, _) in code
             ci isa Core.CodeInfo ? foreach(statement -> callees!(callees, ci, statement), ci.code) :
-                (unread[mi.def] = ErrorException("Julia has no code for $(mi.specTypes)"))
+                freed(mi) || (unread[mi.def] = ErrorException("Julia has no code for $(mi.specTypes)"))
         end
     end
     for callee in callees
@@ -194,8 +207,8 @@ end
 place(m::Method) = string(m.name, " at ", basename(string(m.file)), ":", m.line)
 # A program has no name and no file: its arguments tell which one it is.
 function place(mi::Core.MethodInstance)
-    mi.def in methods(Programs.generated_callfunc) || return place(mi.def)
-    program = Base.unwrap_unionall(Base.unwrap_unionall(mi.specTypes).parameters[2])
+    program = program_type(mi)
+    program === nothing && return place(mi.def)
     return string("a program of ", program isa DataType ? first(program.parameters) : program)
 end
 function missing_marks()

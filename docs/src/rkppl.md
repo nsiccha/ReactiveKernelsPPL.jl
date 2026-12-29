@@ -111,6 +111,24 @@ a custom struct `T` (such as `entry = Reading(mu)`) yields an independent
 nested arrays. Check `f.completion` for omitted slots when lowering
 `min_completed`; keep bound data unchanged.
 
+`predictive_draws` and `prepare_predictive` also simulate an observed recurrence:
+
+```@example ppl
+ar = @rkppl begin
+    phi ~ Uniform(-1, 1)
+    @scan begin
+        z[1] ~ Normal(0, 1)
+        for t in 2:length(z)
+            z[t] ~ Normal(phi * z[t - 1], 1)
+        end
+    end
+end
+ar_plan = ar() | (; z = [0.2, 0.5, -0.3, 0.1])
+simulate = prepare_predictive(build_kernel(ar_plan), ar_plan)
+# A new series: each entry is drawn given the simulated ones before it, not the observed ones.
+simulate([0.4], Xoshiro(3)).z
+```
+
 ## Editing density factors
 
 `merge` edits definitions and their factors independently, leaving the original
@@ -323,7 +341,7 @@ u = zeros(built_rows.layout.total)
     x=marginalized_latent_draws(prepare_marginalized_latents(built_rows, rows), u, Xoshiro(1)).x)
 ```
 
-A `@scan` carrying several arrays, or reading one at a lag above one, has a vector state: name every array it carries, and the filter carries them as one Gaussian state, as in a local linear trend:
+A `@scan` carrying several arrays, or reading one at a lag above one, has a vector state: name every array it carries, as in a local linear trend:
 
 ```@example marginal
 trend = @rkppl begin
@@ -462,8 +480,7 @@ restarting at each index, so no index's centring reads another's states.
 `WarmupHMC.reparam_sources` lists one `(; phi, c)` per marked array, with one
 entry per state; the `markov_chains` docstring gives the count.
 
-With WarmupHMC 0.2.21 or later, RKPPL
-prepares one joint endpoint kernel, sharing common graph work
+RKPPL prepares one joint endpoint kernel, sharing common graph work
 across selected cells and their location/log-scale roles. It runs once per
 vector and level on a map or inverse, and shares results across scoring
 candidates. Within a level, cells follow packed coordinate order, not
