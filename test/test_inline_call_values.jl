@@ -32,6 +32,12 @@ offset_by(v) = v .+ 0.25
     yy .~ Normal.(offset_by(b .* xx), 1)
     return b
 end
+raised_by(v, by) = v + by
+@rkppl observe_raised(xx, yy) = begin
+    b ~ Normal(0, 1)
+    yy .~ Normal.(raised_by.(b .* xx, xx[end]), 1)
+    return b
+end
 end
 
 function differences(f, u)
@@ -212,6 +218,25 @@ end
         m ~ Elsewhere.observe_offset(x, y)
     end, data), data, (p, d) -> logpdf(Normal(0, 1), p.m.b) +
         sum(logpdf.(Normal.(p.m.b .* d.x .+ 0.25, 1), d.y)))
+    # The call reads an entry at `end` of an array it is given.
+    @test !isdefined(@__MODULE__, :raised_by)
+    check(lowered(quote
+        m ~ Elsewhere.observe_raised(x, y)
+    end, data), data, (p, d) -> logpdf(Normal(0, 1), p.m.b) +
+        sum(logpdf.(Normal.(p.m.b .* d.x .+ d.x[end], 1), d.y)))
+end
+
+unselected(v) = error("the arm not selected ran")
+
+@testset "an arm not selected stays lazy beside a read at `end`" begin
+    data = (; x, y, flag=false)
+    for index in (5, :end)
+        check(lowered(quote
+            a ~ Normal(0, 1)
+            y .~ Normal.(a .+ (flag ? unselected(x) : x[$index]), 1)
+        end, data), data, (p, d) -> logpdf(Normal(0, 1), p.a) +
+            sum(logpdf.(Normal.(p.a .+ d.x[end], 1), d.y)))
+    end
 end
 
 module Unbound end

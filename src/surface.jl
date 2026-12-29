@@ -5932,10 +5932,11 @@ const _DEFERRED_VALUE_HEADS = (:if, :elseif, :&&, :||, :comprehension,
 
 # Replace each module call in the value `ex` by `bind(call)`. An index
 # endpoint (`end`, `begin`) belongs to its enclosing reference, so a call
-# reading one stays there.
+# reading the endpoint of a reference around it (`k[f(end)]`) stays there. One
+# that holds the whole reference (`f.(k, k[end])`) is a value like any other.
 function _bind_module_calls(bind, ex)
     _has_module_call(ex) || return ex
-    if !_mentions_symbol(ex, :end) && !_mentions_symbol(ex, :begin)
+    if !ReactiveKernels._kernel_ref_has_endpoint(ex)
         _module_call(ex) && return bind(ex)
         _symbol_in(ex.head, _DEFERRED_VALUE_HEADS) && return bind(ex)
     end
@@ -18444,7 +18445,11 @@ function _inline_structure_expr(ex, ctx, visited, where, expanded)
         return Expr(:parameters, (a isa Symbol ? Expr(:kw, a, sub(a)) : sub(a)
             for a in ex.args)...)
     end
-    if ex.head === :ref && _is_model_value_def(ex.args[1], ctx)
+    # One entry of a signed column (`q = .-r; q[2]`) reads `q` by name, as an
+    # entry of `q = -1.0 .* r` does. Folded in, it would be an entry of the
+    # unnamed `.-r`, which no scalar position reads.
+    if ex.head === :ref && (_is_model_value_def(ex.args[1], ctx) ||
+            _is_signed_column(ex.args[1], ctx) && _canon_shape(ex, ctx) === :scalar)
         return Expr(:ref, ex.args[1], (sub(a) for a in ex.args[2:end])...)
     end
     return Expr(ex.head, (sub(a) for a in ex.args)...)
@@ -18528,6 +18533,11 @@ end
 _is_signed_alias(rhs) = Meta.isexpr(rhs, :call) && length(rhs.args) == 2 &&
     _symbol_in(rhs.args[1], (:-, :.-, :+, :.+)) &&
     (rhs.args[2] isa Symbol || _is_signed_alias(rhs.args[2]))
+
+# A signed alias of a per-observation value. A coefficient's (`nb = -b`) has a
+# parameter's shape, not a column's.
+_is_signed_column(name, ctx) = name isa Symbol && haskey(ctx.detmap, name) &&
+    get(ctx.detshape, name, :scalar) === :vector && _is_signed_alias(ctx.detmap[name])
 
 function _collect_signed!(out, ex, sign::Int, pname)
     if ex isa Expr && ex.head === :call && !isempty(ex.args)

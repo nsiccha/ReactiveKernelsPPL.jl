@@ -10,6 +10,9 @@ using ReactiveKernels, ReactiveKernelsPPL, Distributions, DifferentiationInterfa
 
 const BACKEND = AutoEnzyme(; mode=Enzyme.Reverse)
 
+shifted(v; by) = v + by
+raised(v, by) = v + by
+
 # `r` repetitions of four rows. The selections read rows 1 and 3 at any size.
 rows(r) = (; eta=repeat([0.3, -0.5, 1.2, 0.8], r), g=repeat([2, 1, 4, 4], r),
     w=[1.5, 0.7], y=repeat([0.1, -0.2, 0.9, 0.4], r), z=[0.2, -0.1])
@@ -62,6 +65,20 @@ const SHAPES = (
         [:(y .~ Normal.(exp.(k[2]) .+ k, s))],
         [:(r = exp(k[2])), :(y .~ Normal.(r .+ k, s))],
         (p, d) -> normal(exp(k(p, d)[2]) .+ k(p, d), p.s, d.y)),
+    # The `end` belongs to the read inside the call, so the call is a value
+    # like `raised.(k, k[2])` (snag `dotted-module-fu-1634e408`).
+    last_entry_in_module_call = (
+        [:(y .~ Normal.(raised.(k, k[end]), s))],
+        [:(r = k[end]), :(y .~ Normal.(raised.(k, r), s))],
+        (p, d) -> normal(k(p, d) .+ k(p, d)[end], p.s, d.y)),
+    last_entry_as_keyword = (
+        [:(y .~ Normal.(shifted.(eta; by=eta[end]) .* a, s))],
+        [:(r = eta[end]), :(y .~ Normal.(shifted.(eta; by=r) .* a, s))],
+        (p, d) -> normal((d.eta .+ d.eta[end]) .* p.a, p.s, d.y)),
+    first_entry_in_base_call = (
+        [:(y .~ Normal.(max.(k, c[begin]), s))],
+        [:(r = c[begin]), :(y .~ Normal.(max.(k, r), s))],
+        (p, d) -> normal(max.(k(p, d), p.c[begin]), p.s, d.y)),
     entry_in_scale = (
         [:(y .~ Normal.(k, exp.(k[2] .* eta)))],
         [:(r = k[2]), :(y .~ Normal.(k, exp.(r .* eta)))],

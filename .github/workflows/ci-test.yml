@@ -26,16 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: series
-            files: test_activity_roles.jl,test_generated_dependents.jl,test_predictive_draws.jl,test_generation.jl,test_plate_ranges.jl,test_changelog.jl
-          - group: cell-scans
-            files: test_stochastic_cell_scan.jl,test_cell_scan_tuple_carry.jl
-          - group: observed-scan
-            files: test_observed_scan.jl,test_cell_entry_observations.jl
-          - group: observed-scan-parts
-            files: test_observed_scan_factors.jl,test_observed_scan_margins.jl,test_scan_bound_expressions.jl
-          - group: lowering
-            files: test_corpus.jl,test_structural_cache.jl,test_authored_values.jl,test_merged_observations.jl,test_missing_observations.jl,test_inline_computed_reads.jl,test_dotted_keywords.jl
+          - group: signed-columns
+            files: test_vector_plate_outputs.jl,test_affine_signs.jl,test_inline_scalar_reads.jl,test_value_positions.jl,test_sampled_value_indexing.jl
+          - group: whole-values
+            files: test_whole_value_audit.jl,test_whole_value_gathers.jl
+          - group: surface
+            files: test_surface.jl,test_julia_syntax.jl,test_changelog.jl
+          - group: composed
+            files: test_composed.jl,test_corpus.jl,test_structural_cache.jl,test_contract.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
