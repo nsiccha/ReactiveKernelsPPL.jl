@@ -18,13 +18,12 @@ are recorded in the git history only.
 
 ## 0.2.183
 
-- **Fixed:** The gradient of a model compiles again when its responses read
-  columns of a matrix gathered by row, such as `P = X[g, :]` with
-  `y1 .~ Normal.(P[:, 1], s)`, and no rule knows the shape of `X`. Enzyme
-  stopped with `IllegalTypeAnalysisException` since ReactiveKernels 0.2.410.
-  The index `g` gives the rows of the result, as in Julia, so the location now
-  reads its column in place instead of choosing between a view and a copy when
-  the density runs.
+- **Fixed:** On Julia 1.13 the gradient of a model compiles again when its
+  responses read columns of a matrix gathered by row, such as `P = X[g, :]`
+  with `y1 .~ Normal.(P[:, 1], s)`, and no rule knows the shape of `X`. Enzyme
+  stopped with `IllegalTypeAnalysisException`. The index `g` gives the rows of
+  the result, as in Julia, so the location now reads its column in place
+  instead of choosing between a view and a copy when the density runs.
 
 ## 0.2.182
 
