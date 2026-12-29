@@ -511,37 +511,29 @@ function _coef_position_key(rows::Dict{Symbol,PopulationPrior}, addr::Symbol)
     return (:identity, NaN, NaN)
 end
 
-# Legacy constructs own generated parameter blocks. Derive their displayed
-# names from the same naming helpers, using the authored local id, so private
-# identifiers cannot escape through scan innovations.
-function _scope_layout_paths(plan::StructuralPlan)
-    paths = _scope_name_paths(plan.submodel_scopes)
+# The author path of each name a submodel call holds, and of the sampled values
+# of each recurrence in one. Those values have no name of the author's, so their
+# name derives from the recurrence's first carried array, by its local name.
+_scope_layout_paths(plan::StructuralPlan) =
+    _scan_value_paths!(_scope_name_paths(plan.submodel_scopes), plan.submodel_scopes,
+        (first(scan.states) for scan in plan.scans if _is_noncentered_scan(scan)))
+
+function _scan_value_paths!(paths, scopes, states)
     isempty(paths) && return paths
     occupied = Set(values(paths))
-    union!(occupied, (scope.path for scope in plan.submodel_scopes))
-    function generated!(owner, internal, authored)
-        path = get(paths, owner, nothing)
-        path === nothing && return nothing
-        for (name, shown) in zip(internal, authored)
-            candidate = (Base.front(path)..., shown)
-            get(paths, name, nothing) == candidate && continue
-            suffix = 0
-            while candidate in occupied
-                suffix += 1
-                candidate = (Base.front(path)..., Symbol(shown, :_, suffix))
-            end
-            paths[name] = candidate
-            push!(occupied, candidate)
-        end
-        return nothing
-    end
-    for scan in plan.scans
-        _is_noncentered_scan(scan) || continue
-        state = first(scan.states)
+    union!(occupied, (scope.path for scope in scopes))
+    for state in states
         path = get(paths, state, nothing)
         path === nothing && continue
-        generated!(state, [_scan_innovation_name(scan)],
-            [Symbol(:_ppl_scan_z_, last(path))])
+        shown = Symbol(:_ppl_scan_z_, last(path))
+        candidate = (Base.front(path)..., shown)
+        suffix = 0
+        while candidate in occupied
+            suffix += 1
+            candidate = (Base.front(path)..., Symbol(shown, :_, suffix))
+        end
+        paths[Symbol(:_ppl_scan_z_, state)] = candidate
+        push!(occupied, candidate)
     end
     return paths
 end
@@ -1329,6 +1321,12 @@ function _flat_draw_values(layout::LayoutTable, nt::NamedTuple)
         name in seen && continue
         push!(seen, name)
         value = _scope_lookup(nt, get(layout.name_paths, name, (name,)))
+        # The sampled values of a recurrence in a submodel call have no name of
+        # the author's. `constrain` returns them in the call's record. A draw
+        # returns them beside it, under the layout's own name, because a
+        # generated call's name holds the value the call returns.
+        value === _MISSING_SCOPED_VALUE && _internal_name(name) &&
+            (value = get(nt, name, _MISSING_SCOPED_VALUE))
         value === _MISSING_SCOPED_VALUE && continue
         haskey(layout.cell_latents, name) &&
             (value = _cell_latent_flat(layout, name, value))

@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.183
+
+- **Fixed:** `unconstrain` packs a prior or generated draw of a submodel call
+  `z ~ sub(…)` whose `@scan` step computes a local or draws its own noise
+  (`e ~ …; y[t] = rate * y[t - 1] + e`). It stopped with "missing scan state
+  _ppl_scan_z_z.y". The names in a draw and in the result of `constrain` stay
+  as they are.
+- **Fixed:** `prepare_generated` reads the values of such a `z` from the result
+  of `constrain`. It ignored them without a message and drew a new `z`.
+
 ## 0.2.182
 
 - **Fixed:** An index may be one number that a call computes. With
