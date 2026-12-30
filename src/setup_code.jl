@@ -108,9 +108,10 @@ function _move_setup_docs!(origin::NamedTuple)
     return nothing
 end
 
+# A QuoteNode holds data. In `ReactiveKernels.valtype`, only `ReactiveKernels`
+# needs a binding here. A bare lookup of `valtype` warns because Base exports it too.
 _names!(names, @nospecialize(x)) = names
 _names!(names, x::Symbol) = push!(names, x)
-_names!(names, x::QuoteNode) = _names!(names, x.value)
 _names!(names, x::Expr) = (foreach(a -> _names!(names, a), x.args); names)
 
 # Names that mean in `Setup` what they mean here, and those that a definition
