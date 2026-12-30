@@ -7,5 +7,5 @@ julia_version = "1.13.6"
 [checks]
 largest_difference = 0.042603685176379996
 log_evidence = -150.31512861894834
-gibbs_mean_alpha = 1.4821462800489598
+gibbs_mean_alpha = 1.4821462800489587
 smc_mean_alpha = 1.4064669338746882
