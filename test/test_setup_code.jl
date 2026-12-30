@@ -51,6 +51,9 @@ function own_programs()
         value, _ = Base.invokelatest(sampler_value_and_gradient!, query, similar(u), u)
         @test isfinite(value)
         Base.invokelatest(constrain, built.layout, u)
+        # Include the path through _flat_draw_values and _internal_name even
+        # when this file runs without the generation and prediction tests.
+        @test isfinite(Base.invokelatest(logjac, built.layout, u))
     end
 end
 

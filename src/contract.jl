@@ -8568,7 +8568,7 @@ end
 
 # Lowering's own names: `_rkppl_…`, and the generated `##_rkppl_selected#…`
 # columns of a cell's arguments (`ReactiveKernels._kernel_gensym`).
-_generated_value_name(name::Symbol) = startswith(String(name), "_rkppl_") ||
+@optimized _generated_value_name(name::Symbol) = startswith(String(name), "_rkppl_") ||
     Base.isgensym(name) && occursin("_rkppl_", String(name))
 
 # The data column a selected argument column reads at each authored index, or
