@@ -8,6 +8,16 @@ using ..SetupCodeCalls: Programs, compiled!, freed, interprets, level, matching,
     program_type, unoptimized
 const PPL = ReactiveKernelsPPL
 
+@testset "setup imports skip quoted names" begin
+    names_in(ex) = PPL._names!(Set{Symbol}(), ex)
+    found = names_in(:(ReactiveKernels.valtype(v) for v in inputs(f)))
+    @test :ReactiveKernels in found && :inputs in found
+    @test :valtype ∉ found
+    @test PPL.Setup.inputs === PPL.inputs
+    @test :valtype in names_in(:(valtype(v)))
+    @test :name ∉ names_in(:(getfield(v, :name)))
+end
+
 function globals!(found, @nospecialize(x))
     if x isa GlobalRef
         push!(found, x)
