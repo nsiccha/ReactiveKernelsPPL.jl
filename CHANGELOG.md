@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.186
+
+- **Fixed:** `jax_source` exports models with a multivariate normal or Student-t
+  prior on the slices of an array, such as
+  `eachcol(B[1:3, 1:J]) .~ MvNormalCholesky(mu, F)`, with ReactiveKernels newer
+  than `6aa63fa90` too. There the export was refused, because it follows the
+  method Julia calls, which for `Float64` loops over single entries. The module
+  keeps the form that handles all slices at once, as with the pinned
+  ReactiveKernels. A package that moves to a newer ReactiveKernels and exports
+  such models needs this version.
+
 ## 0.2.185
 
 - **Fixed:** On Julia 1.13 the gradient of a model compiles again when its

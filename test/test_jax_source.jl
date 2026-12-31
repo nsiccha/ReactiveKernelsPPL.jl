@@ -855,6 +855,25 @@ end
     @test !any(d -> occursin(r"while_loop|fori_loop|_rk_prefix_fori", d), defs)
 end
 
+# A loop over the slices is many times slower in JAX than the same arithmetic on
+# whole arrays (todo 0wlyvtm: with 1,000 slices of length 3, 10 ms and 0.16 ms for a
+# gradient). Julia runs such loops for `Float64`, and the module takes the array
+# forms instead (`src/mv_slices.jl`): the solve loops only over the entries of a
+# slice, and the densities have no loop.
+@testset "jax_source: multivariate slice densities run no loop over the slices" begin
+    loops(def) = count(r"\b(?:while_loop|fori_loop|_rk_prefix_fori|_rk_chain_fori|scan|map)\(", def)
+    for (name, density) in pairs((lkj = "_solved_rows_logpdf", mvt_slices = "_solved_rows_mvt_logpdf"))
+        plan = _JAX_CASES[name]()
+        text = string(jax_source(build_kernel(plan), plan))
+        defs = [m.match for m in eachmatch(r"^def _(?:lower_solve|solved)_rows\w*\(.*?(?=^\S)"ms, text)]
+        solves = filter(startswith("def _lower_solve_rows_arrays"), defs)
+        @test !isempty(solves)
+        @test all(def -> loops(def) == 1, solves)
+        @test any(startswith("def $(density)_arrays"), defs)
+        @test all(def -> loops(def) == 0, setdiff(defs, solves))
+    end
+end
+
 # The module does not depend on what the caller imported (snag
 # jax-source-stand-a5129478). A stochastic cell scan's step counts are a data
 # definition `plate(...) do g ... end`, which `jax_source` resolved in `Main`:

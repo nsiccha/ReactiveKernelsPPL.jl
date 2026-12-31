@@ -275,6 +275,18 @@ function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
         ReactiveKernelsJAX.Operand(code, fieldtype(chart.T, i), chart.static))
 end
 
+# The multivariate normal and Student-t slice densities have a method for `Float64`
+# storage that loops over single entries, the fast form in Julia. JAX takes the
+# form that handles all slices at once, whichever method Julia would call
+# (`src/mv_slices.jl`).
+for (f, arrays) in ((:_lower_solve_rows, :_lower_solve_rows_arrays),
+                    (:_solved_rows_logpdf, :_solved_rows_logpdf_arrays),
+                    (:_solved_rows_mvt_logpdf, :_solved_rows_mvt_logpdf_arrays))
+    @eval ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
+            ::typeof($f), args::Vector{ReactiveKernelsJAX.Operand}) =
+        ReactiveKernelsJAX.call(ctx, $arrays, args)
+end
+
 _integer_namedtuple_type(T::Type) = T
 _integer_namedtuple_type(fields::NamedTuple) =
     NamedTuple{keys(fields),Tuple{map(_integer_namedtuple_type, Tuple(fields))...}}
