@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.187
+
+- **Fixed:** A `@plate` cell that assigns one name twice, such as `k = 1` and
+  later `k = 2`, is refused with both statements as the model writes them, and
+  their lines. When the second value read only data, the message showed
+  `k = var"_ppl_pv_##_rkppl_selected_local#…"`, a name that is nowhere in the
+  model. A cell that assigns its loop variable is refused by its own statement
+  too. `lower_rkppl` refuses both with a `SurfaceLoweringError`, as it does for
+  a name defined twice at model level. Before, `build_kernel` refused them with
+  an `ArgumentError`.
+  **Breaking:** the cell is refused also where nothing reads the second value,
+  as at model level. `(u, j) = f(x[i])` followed by `(v, j) = g(x[i])` evaluated
+  before. Give the second value its own name, or write `_` for a value that the
+  cell does not use.
+
 ## 0.2.186
 
 - **Fixed:** `jax_source` exports models with a multivariate normal or Student-t

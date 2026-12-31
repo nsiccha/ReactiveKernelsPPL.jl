@@ -1143,6 +1143,79 @@ end
     @test lower_rkppl(ordered, data; conditioned = (:y,), mod = @__MODULE__) isa Any
 end
 
+@testset "a `@plate` cell assigns each of its names once" begin
+    # User decision `1c6l3c5` (feedback 3): RKPPL allows no reassignment. The
+    # refusal shows both statements as the author wrote them (snag
+    # `refusal-of-a-sec-47b80d79`: it showed a generated column name).
+    data = (; g = [1, 2, 3, 1], hx = [0.1, 0.2, 0.3, 0.4], y = [0.0, 0.5, 1.0, 1.5])
+    refusal(model) = try
+        lower_rkppl(model, data; conditioned = (:y,), mod = @__MODULE__)
+        ""
+    catch e
+        e isa SurfaceLoweringError || rethrow()
+        e.message
+    end
+    for (first, second) in (
+            :(k = 1) => :(k = 2),                           # reads nothing
+            :(k = g[i]) => :(k = g[i] + 1),                 # reads data
+            :(k = b) => :(k = b + 2),                       # reads a parameter
+            :(k = 1) => :(k = k + 1),                       # reads its first value
+            :((k, j) = (1, 3)) => :((l, k) = (4, 2)))       # destructures
+        observed = Expr(:block, LineNumberNode(4), first, LineNumberNode(5), :(a = hx[1] * k),
+            LineNumberNode(6), second, LineNumberNode(7), :(y[i] ~ Normal(a + k + b, 1)))
+        column = Expr(:block, LineNumberNode(4), first, LineNumberNode(5), :(a = hx[1] * k),
+            LineNumberNode(6), second, LineNumberNode(7), :(loc[i] = a + k + b))
+        for model in (
+                quote
+                    b ~ Normal(0, 1)
+                    @plate for i in eachindex(y)
+                        $observed
+                    end
+                end,
+                quote
+                    b ~ Normal(0, 1)
+                    @plate for i in eachindex(y)
+                        $column
+                    end
+                    y .~ Normal.(loc, 1)
+                end)
+            # refused: single assignment (1c6l3c5).
+            message = refusal(model)
+            @test occursin("in a `@plate` cell, `k` is assigned twice, as " *
+                "`$(string(first))` (line 4) and then as `$(string(second))` (line 6)", message)
+            @test !occursin("_rkppl", message) && !occursin("_ppl_", message)
+        end
+    end
+    cell(statements) = quote
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            $statements
+        end
+    end
+    # refused: also where nothing reads the second value, as at model level (1c6l3c5).
+    @test occursin("`k` is assigned twice", refusal(cell(quote
+        (u, k) = (hx[i], 1)
+        (v, k) = (2u, 2)
+        y[i] ~ Normal(u + v + b, 1)
+    end)))
+    # refused: the loop has already given `i` its value (1c6l3c5).
+    message = refusal(cell(Expr(:block, LineNumberNode(4), :(a = hx[i]),
+        LineNumberNode(5), :(i = 2), LineNumberNode(6), :(y[i] ~ Normal(a + b, 1)))))
+    @test occursin("in a `@plate` cell, `i = 2` (line 5) assigns the loop variable `i`", message)
+    # Julia keeps no value of `_`, so it can stand in several statements.
+    unnamed = quote
+        b ~ Normal(0, 1)
+        @plate for i in eachindex(y)
+            (_, u) = (g[i], hx[i])
+            (_, v) = (u, 2u)
+            y[i] ~ Normal(u + v + b, 1)
+        end
+    end
+    bound = bind_data(lower_rkppl(unnamed, data; conditioned = (:y,), mod = @__MODULE__), data)
+    @test prepare_query(build_kernel(bound), bound, :likelihood)([0.3]) ≈
+        sum(nl(data.y[i], 3 * data.hx[i] + 0.3, 1) for i in eachindex(data.y))
+end
+
 # ── Plate shape-check scaling and soundness ───────────────────────────
 _plate_val_shaped(x) = x > 0 ? [1.0, 2.0] : [1.0]
 const _plate_row_calls = Ref(0)

@@ -2218,6 +2218,40 @@ function _definition_order!(stmts::Vector{Any}, defined::Set{Symbol},
     return nothing
 end
 
+# A cell assigns each of its names once, and its loop variables never, as a
+# model defines each name once (`_claim!`; user decision `1c6l3c5`).
+# ReactiveKernels refuses such an assignment too where something reads it, but
+# only after the cell's statements hold generated names (`_emit_cell_values!`),
+# so it is refused here, where they are the author's. Julia keeps no value of a
+# name spelled only with underscores, so `(_, a) = f(x)` can stand twice.
+function _check_cell_assigned_once(stmts, vars::Set{Symbol}, where::String)
+    earlier = Dict{Symbol,Any}()
+    line = nothing
+    for st in _statement_sequence!(Any[], stmts)
+        st isa LineNumberNode && (line = st; continue)
+        Meta.isexpr(st, :(=), 2) || continue
+        lhs = st.args[1]
+        names = lhs isa Symbol ? (lhs,) :
+            Meta.isexpr(lhs, :tuple) ? _collect_lhs_binders!(Set{Symbol}(), lhs) : ()
+        for name in names
+            all(==('_'), String(name)) && continue
+            name in vars && _sfail("single assignment: $where" *
+                "$(_shown_assignment(st, line)) assigns the loop variable `$name`. In " *
+                "Julia this rebinds `$name`; a model defines each name once: give the " *
+                "value its own name")
+            haskey(earlier, name) && _sfail("single assignment: $(where)`$name` is assigned " *
+                "twice, as $(_shown_assignment(earlier[name]...)) and then as " *
+                "$(_shown_assignment(st, line)). In Julia the second assignment rebinds " *
+                "`$name`; a model defines each name once: give the second value its own name")
+            earlier[name] = (st, line)
+        end
+    end
+    return nothing
+end
+
+_shown_assignment(st, line) = string("`", _shown_statement(st), "`",
+    line === nothing ? "" : " (line $(line.line))")
+
 function _rebound_read_failure(r, st, line, at, where)
     here = line === nothing ? "`$(repr(st))`" : "the statement at line $(line.line)"
     _sfail("$where$here reads `$r` after the `@plate` cell at $(_order_where(at)) " *
@@ -2428,6 +2462,7 @@ function _plate_order_reads!(reads, forx, assigned, defined)
     vars = Set{Symbol}(_for_variables(forx.args[1]))
     body = forx.args[2]
     stmts = Meta.isexpr(body, :block) ? Any[a for a in body.args] : Any[body]
+    _check_cell_assigned_once(stmts, vars, "in a `@plate` cell, ")
     # Only the model's names that this plate spells matter to it: a copy of all
     # of them for each plate would grow with the square of the model's length.
     spelled = _symbols_in(forx)
