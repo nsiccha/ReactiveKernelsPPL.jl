@@ -16,6 +16,16 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.188
+
+- **Changed:** A generated kernel names each distribution together with its
+  module, `ReactiveKernelsPPL.PPLGeneratedModels.beta(a, b).logpdf(y)`. Some
+  places wrote the bare name. ReactiveKernels is about to follow Julia where a
+  value of a kernel has the name of a kernel object: the name then means the
+  value. A Beta regression with coefficients `beta` would have stopped with
+  "objects of type Float64 are not callable". Values and gradients are
+  unchanged.
+
 ## 0.2.187
 
 - **Fixed:** A `@plate` cell that assigns one name twice, such as `k = 1` and
