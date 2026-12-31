@@ -47,35 +47,35 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_270248358393000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_160671738732000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_763183448400000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_160671738732000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_160671738732000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_763183448400000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_763183448400000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_160671738732000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_160671738732000045 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_763183448400000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_763183448400000045 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_160671738732000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_160671738732000052 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_763183448400000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_763183448400000052 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_160671738732000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_763183448400000052;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_offsets rk__rkppl_latent_theta_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_theta_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_shapes rk__rkppl_latent_theta_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_270248358393000004 rk____rkppl_local_270248358393000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_160671738732000029 rk___plate_argument_160671738732000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_160671738732000038 rk___plate_argument_160671738732000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_160671738732000045 rk___plate_argument_160671738732000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_160671738732000052 rk___plate_argument_160671738732000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_763183448400000029 rk___plate_argument_763183448400000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_763183448400000038 rk___plate_argument_763183448400000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_763183448400000045 rk___plate_argument_763183448400000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_763183448400000052 rk___plate_argument_763183448400000052;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
@@ -119,22 +119,22 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk____rkppl_local_270248358393000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_160671738732000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_763183448400000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_160671738732000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_160671738732000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_763183448400000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_763183448400000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_160671738732000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_160671738732000045 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_763183448400000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_763183448400000045 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_160671738732000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_160671738732000052 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_763183448400000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_763183448400000052 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_160671738732000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_763183448400000052;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_unconstrained rk_unconstrained;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_a;</span></span>
@@ -144,10 +144,10 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_theta_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_theta_shapes rk__rkppl_latent_theta_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk____rkppl_local_270248358393000004 rk____rkppl_local_270248358393000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_160671738732000029 rk___plate_argument_160671738732000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_160671738732000038 rk___plate_argument_160671738732000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_160671738732000045 rk___plate_argument_160671738732000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_160671738732000052 rk___plate_argument_160671738732000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_763183448400000029 rk___plate_argument_763183448400000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_763183448400000038 rk___plate_argument_763183448400000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_763183448400000045 rk___plate_argument_763183448400000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_763183448400000052 rk___plate_argument_763183448400000052;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_sampler;</span></span>
@@ -220,24 +220,24 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_664883273542000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_078304755271000031 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_166529375111000031 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_078304755271000031;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_078304755271000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_166529375111000031;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_166529375111000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_078304755271000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_166529375111000038;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_v_arg1 rk__rkppl_latent_v_arg1;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_v_offsets rk__rkppl_latent_v_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_v_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_v_dims rk__rkppl_latent_v_dims;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_664883273542000003 rk____rkppl_local_664883273542000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_078304755271000031 rk___plate_argument_078304755271000031;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_078304755271000038 rk___plate_argument_078304755271000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_166529375111000031 rk___plate_argument_166529375111000031;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_166529375111000038 rk___plate_argument_166529375111000038;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
@@ -293,14 +293,14 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk____rkppl_local_664883273542000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_078304755271000031 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_166529375111000031 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_078304755271000031;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_078304755271000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_166529375111000031;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_166529375111000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_078304755271000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_166529375111000038;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_unconstrained rk_unconstrained;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_mu rk_mu;</span></span>
@@ -310,8 +310,8 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_v_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_v_dims rk__rkppl_latent_v_dims;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk____rkppl_local_664883273542000003 rk____rkppl_local_664883273542000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_078304755271000031 rk___plate_argument_078304755271000031;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_078304755271000038 rk___plate_argument_078304755271000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_166529375111000031 rk___plate_argument_166529375111000031;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_166529375111000038 rk___plate_argument_166529375111000038;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_sampler;</span></span>
@@ -372,35 +372,35 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_087377269949000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_906422979745000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000036 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_906422979745000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_906422979745000036 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000036;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000047 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_906422979745000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_906422979745000047 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000047;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_777955178101000057 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_906422979745000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_906422979745000057 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_906422979745000057;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_offsets rk__rkppl_latent_L_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_L_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_L_shapes rk__rkppl_latent_L_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_087377269949000004 rk____rkppl_local_087377269949000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000029 rk___plate_argument_777955178101000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000036 rk___plate_argument_777955178101000036;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000047 rk___plate_argument_777955178101000047;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_777955178101000057 rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_906422979745000029 rk___plate_argument_906422979745000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_906422979745000036 rk___plate_argument_906422979745000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_906422979745000047 rk___plate_argument_906422979745000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_906422979745000057 rk___plate_argument_906422979745000057;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
@@ -445,22 +445,22 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk____rkppl_local_087377269949000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_906422979745000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000036 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_906422979745000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_906422979745000036 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000036;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000047 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_906422979745000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_906422979745000047 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000047;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_777955178101000057 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_906422979745000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_906422979745000057 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_906422979745000057;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_unconstrained rk_unconstrained;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk_K;</span></span>
@@ -470,10 +470,10 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_L_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_L_shapes rk__rkppl_latent_L_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk____rkppl_local_087377269949000004 rk____rkppl_local_087377269949000004;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000029 rk___plate_argument_777955178101000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000036 rk___plate_argument_777955178101000036;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000047 rk___plate_argument_777955178101000047;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_777955178101000057 rk___plate_argument_777955178101000057;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_906422979745000029 rk___plate_argument_906422979745000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_906422979745000036 rk___plate_argument_906422979745000036;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_906422979745000047 rk___plate_argument_906422979745000047;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_906422979745000057 rk___plate_argument_906422979745000057;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_sampler;</span></span>
@@ -552,29 +552,29 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_298097121281000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_589211101264000023 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_341759890760000023 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_589211101264000023;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_589211101264000030 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_341759890760000023;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_341759890760000030 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_589211101264000030;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_589211101264000037 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_341759890760000030;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_341759890760000037 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_589211101264000037;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_341759890760000037;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_v_offsets rk__rkppl_latent_v_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_v_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_v_dims rk__rkppl_latent_v_dims;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_298097121281000003 rk____rkppl_local_298097121281000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_589211101264000023 rk___plate_argument_589211101264000023;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_589211101264000030 rk___plate_argument_589211101264000030;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_589211101264000037 rk___plate_argument_589211101264000037;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_341759890760000023 rk___plate_argument_341759890760000023;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_341759890760000030 rk___plate_argument_341759890760000030;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_341759890760000037 rk___plate_argument_341759890760000037;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
@@ -632,18 +632,18 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk____rkppl_local_298097121281000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_589211101264000023 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_341759890760000023 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_589211101264000023;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_589211101264000030 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_341759890760000023;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_341759890760000030 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_589211101264000030;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_589211101264000037 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_341759890760000030;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs_rk___plate_argument_341759890760000037 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  const int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_589211101264000037;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs_rk___plate_argument_341759890760000037;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_inputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk_unconstrained rk_unconstrained;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk_K;</span></span>
@@ -655,9 +655,9 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_v_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk__rkppl_latent_v_dims rk__rkppl_latent_v_dims;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk____rkppl_local_298097121281000003 rk____rkppl_local_298097121281000003;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_589211101264000023 rk___plate_argument_589211101264000023;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_589211101264000030 rk___plate_argument_589211101264000030;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_589211101264000037 rk___plate_argument_589211101264000037;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_341759890760000023 rk___plate_argument_341759890760000023;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_341759890760000030 rk___plate_argument_341759890760000030;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  log_density_inputs_rk___plate_argument_341759890760000037 rk___plate_argument_341759890760000037;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} log_density_inputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct log_density_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  double rk_sampler;</span></span>
@@ -720,42 +720,42 @@ import{at as e,it as t,n,yt as r}from"./chunks/framework.YUSe1rls.js";var i=JSON
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk____rkppl_local_725444243368000002;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_430023258914000029 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_048971244944000029 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_430023258914000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_430023258914000038 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_048971244944000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_048971244944000038 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_430023258914000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_430023258914000045 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_048971244944000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_048971244944000045 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_430023258914000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_430023258914000052 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_048971244944000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_048971244944000052 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_430023258914000052;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_430023258914000059 {</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_048971244944000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs_rk___plate_argument_048971244944000059 {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t* data;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t capacity;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t length;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_430023258914000059;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs_rk___plate_argument_048971244944000059;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">typedef struct prepare_outputs {</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_offsets rk__rkppl_latent_theta_offsets;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  int64_t rk__rkppl_latent_theta_size;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_range_y_resp rk__rkppl_range_y_resp;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk__rkppl_latent_theta_shapes rk__rkppl_latent_theta_shapes;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk____rkppl_local_725444243368000002 rk____rkppl_local_725444243368000002;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_430023258914000029 rk___plate_argument_430023258914000029;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_430023258914000038 rk___plate_argument_430023258914000038;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_430023258914000045 rk___plate_argument_430023258914000045;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_430023258914000052 rk___plate_argument_430023258914000052;</span></span>
-<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_430023258914000059 rk___plate_argument_430023258914000059;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_048971244944000029 rk___plate_argument_048971244944000029;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_048971244944000038 rk___plate_argument_048971244944000038;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_048971244944000045 rk___plate_argument_048971244944000045;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_048971244944000052 rk___plate_argument_048971244944000052;</span></span>
+<span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">  prepare_outputs_rk___plate_argument_048971244944000059 rk___plate_argument_048971244944000059;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">} prepare_outputs;</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">#ifdef __cplusplus</span></span>
 <span class="line"><span style="--shiki-light:#24292e;--shiki-dark:#e1e4e8;">extern &quot;C&quot; {</span></span>
