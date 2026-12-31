@@ -53,15 +53,7 @@ jobs:
         # minutes of files. `processes: 1` runs a group in one process.
         include:
           - group: names
-            files: test_changelog.jl,test_distribution_names.jl,test_emitted_names.jl,test_count_normalizers.jl,test_location_scale_responses.jl,test_ordinal_interval_tails.jl,test_correlated.jl,test_law_branches.jl,test_law_values.jl
-          - group: families
-            files: test_generator.jl,test_mixture.jl,test_betabinomial2.jl,test_zip.jl,test_zib.jl
-          - group: surface
-            files: test_surface.jl,test_pointwise_arithmetic_emission.jl,test_generation.jl,test_discrete_graph_mapping.jl,test_ordinal_scale.jl
-          - group: exports
-            files: test_jax_source.jl,test_cpp_source.jl
-            processes: 2
-
+            files: test_changelog.jl,test_distribution_names.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

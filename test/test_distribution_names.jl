@@ -37,7 +37,7 @@ function density(program, response)
     plan = lower_rkppl(program, Tuple(keys(data)); conditioned = (response,), mod = @__MODULE__)
     bound = bind_data(plan, data)
     built = build_kernel(bound)
-    u = collect(range(0.1, 0.3; length = length(coordinate_names(built.layout))))
+    u = [0.05 + 0.05j for j in eachindex(coordinate_names(built.layout))]
     return (; bound, u, code = kernel_expr(bound, assign_layout(bound)),
         query = prepare_query(built, bound, :sampler))
 end
@@ -58,7 +58,7 @@ const MODELS = (
     end),
     (:student_t, :p, quote
         coef ~ Normal(0, 1); s ~ Exponential(1.0)
-        p .~ LocationScale.(coef .* x, s, TDist.(4.0))
+        p .~ StudentT.(4.0, coef .* x, s)
     end),
     (:beta, :p, quote
         a ~ Normal(0, 1); coef[1:2] .~ Normal.(0, 1); kappa ~ Gamma(2.0, 10.0)
