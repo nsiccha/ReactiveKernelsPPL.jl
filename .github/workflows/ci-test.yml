@@ -54,6 +54,13 @@ jobs:
         include:
           - group: names
             files: test_changelog.jl,test_distribution_names.jl
+          - group: surface
+            files: test_surface.jl,test_functions_as_values.jl,test_submodel_broadcasts.jl
+          - group: wren
+            files: test_wren_export_coverage.jl,test_wren_translation.jl
+          - group: jax
+            files: test_jax_source.jl
+            processes: 2
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

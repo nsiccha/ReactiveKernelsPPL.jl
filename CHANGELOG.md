@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.189
+
+- **Fixed:** A submodel that keeps an index in a local, `k = s` and then
+  `hx[k]`, can be called in a `@plate` cell (`m[c] ~ sm(hx, start[c], b)`). It
+  was refused with "cell gather indexes through `m.k`, which is not bound
+  data", although the same statements worked when written in the cell. A cell
+  can now read `hx[k[c]]` for any `k[c]` that the cell or an earlier `@plate`
+  computes, as the Julia loop does.
+
 ## 0.2.188
 
 - **Changed:** A generated kernel names each distribution together with its
