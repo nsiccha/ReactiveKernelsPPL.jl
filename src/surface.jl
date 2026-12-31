@@ -8774,7 +8774,8 @@ function _desugar_plate(st::Expr, line::Int, data::Set{Symbol}; mod::Module = Ma
     arraycells = !(selected || scanned) &&
         (rkind[1] === :levels || _plate_has_array_cells(cells))
     if selected || scanned || arraycells || reads_arrays ||
-            _plate_needs_retained_cells(cells, ivar)
+            _plate_needs_retained_cells(cells, ivar) ||
+            any(c -> _gathers_through_output(c, ivar, plate_defs, prior_defs), cells)
         cells = _name_measured_arrays!(cells, ivar, data, plate_defs)
         arraycells && return _desugar_array_plate(cells, ivar, rkind, line, data,
             plate_defs; scalars, prior_defs, data_locals)
@@ -9200,7 +9201,10 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
     # Gathers from data and declared arrays index at `i`, through an
     # integer data column, or through this plate's own latent (`mu[z[i]]`
     # after `z[i] ~ Categorical(w)`): its value at `i` is a runtime
-    # position, as in Julia. Indexing into a per-index value or a cell local
+    # position, as in Julia. So is an indexed output that an earlier statement
+    # or plate defined (`hx[k[i]]` after `k[i] = start[i]`); a local `k` of a
+    # submodel called per cell is one (`_expand_cell_submodel`).
+    # Indexing into a per-index value or a cell local
     # (`t[i][k[i]]`, `p[sel]`) is ordinary Julia inside the retained cell.
     cell_latents = Set{Symbol}(c.args[2].args[1]::Symbol for c in cells
         if c isa Expr && _is_sample(c) && Meta.isexpr(c.args[2], :ref, 2) &&
@@ -9250,6 +9254,8 @@ function _desugar_selected_plate(cells, ivar, rkind, line, data, plate_defs; mod
                 index === ivar && continue
                 if Meta.isexpr(index, :ref, 2) && index.args[2] === ivar
                     _symbol_in(index.args[1], data) || _symbol_in(index.args[1], cell_latents) ||
+                        _symbol_in(index.args[1], indexedlocals) ||
+                        _symbol_in(index.args[1], prior_defs) ||
                         _sfail("cell gather indexes through `$(index.args[1])`, which is not bound data")
                 elseif _expr_has_sym(index, ivar)
                     _cell_read_error(ex, ivar, own; scanned)
@@ -9555,6 +9561,18 @@ function _plate_needs_retained_cells(cells, ivar::Symbol)
         _retained_cell_expr(rhs, ivar, perlocals) && return true
     end
     return false
+end
+
+# A cell reads a value at an index that this plate or an earlier one computes
+# per cell: `hx[k[i]]` after `k[i] = start[i]`. Whole columns gather through
+# data columns only (`_cell_bares!`), so the plate retains its cells, as it
+# does for the same read through a cell local (`k = start[i]`, then `hx[k]`).
+_gathers_through_output(ex, ivar::Symbol, plate_defs, prior_defs) = false
+function _gathers_through_output(ex::Expr, ivar::Symbol, plate_defs, prior_defs)
+    ex.head === :ref && any(a -> Meta.isexpr(a, :ref, 2) && a.args[2] === ivar &&
+        (_symbol_in(a.args[1], plate_defs) || _symbol_in(a.args[1], prior_defs)),
+        @view ex.args[2:end]) && return true
+    return any(a -> _gathers_through_output(a, ivar, plate_defs, prior_defs), ex.args)
 end
 
 # Values that hold one array per index: data bound that way
