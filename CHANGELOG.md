@@ -24,12 +24,12 @@ are recorded in the git history only.
   returned a number, because the one count broadcast over all four rows, and
   other lengths failed with a `DimensionMismatch`. Each now throws the
   `ArgumentError` the `@plate` form throws: ``integer parameter `(:c,)` requires
-  an integer array of size (4,)``. This also holds for `prepare_generated`, for
-  a `@plate` over such an array, and in a JAX module. One program still serves
-  every number of observations. A design without `y` checks the size when its
-  other data give it, and otherwise takes any length as before. The JAX module
-  of such a model no longer states `DIMENSION` and `PARAMETERS`, whose sizes
-  were those of the data it was written from: use `m.dimension(prepared)` and
+  an integer array of size (4,)``. This also holds for a `@plate` over such an
+  array and in a JAX module. One program still serves every number of
+  observations. A design without `y` checks the size when its other data give
+  it, and otherwise takes any length as before. The JAX module of such a model
+  no longer states `DIMENSION` and `PARAMETERS`, whose sizes were those of the
+  data it was written from: use `m.dimension(prepared)` and
   `m.parameters(prepared)`.
 
 ## 0.2.185
