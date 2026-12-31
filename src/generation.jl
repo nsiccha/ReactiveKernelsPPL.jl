@@ -829,8 +829,7 @@ function _refuse_undefined_reads(roles, mod::Module, scopes)
         site = output isa Symbol ? output : last(output)
         site = Symbol(join(get(paths, site, (site,)), '.'))
         read = join(("`$r`" for r in free), ", ", " and ")
-        shown = sprint(Base.show_unquoted, _applied_form(st isa Expr ? Base.remove_linenums!(deepcopy(st)) : st))
-        _sfail("generated quantity `$site`: `$shown` reads $read, " *
+        _sfail("generated quantity `$site`: `$(_shown_statement(st))` reads $read, " *
             "which neither the model, its inputs nor module `$(nameof(mod))` " *
             (length(free) == 1 ? "defines" : "define") * ": in Julia this is an " *
             "`UndefVarError`. Define " * (length(free) == 1 ? "it" : "them") *
@@ -838,6 +837,10 @@ function _refuse_undefined_reads(roles, mod::Module, scopes)
     end
     return nothing
 end
+
+# A statement as a message shows it.
+_shown_statement(st) = sprint(Base.show_unquoted, st isa Expr ?
+    Base.remove_linenums!(_applied_form(st)) : st)
 
 # `ex` with each call `_julia_scope_form` made of a `let` or an applied
 # anonymous function written as that function's call, for a message.
