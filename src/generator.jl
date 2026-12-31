@@ -4592,8 +4592,13 @@ function _scale_coordinate!(pre, r, plan, law, parameter, s=r.scale, label=r.lab
     return parameter, _scale_use_plate_arg(r, plan, pre, s, label)
 end
 
+# A kernel names a distribution together with its module. A value of the model
+# may have the distribution's name (coefficients `beta` under a Beta
+# observation), and the bare name then means that value, as in Julia.
+_law_ref(law::Symbol) = GlobalRef(PPLGeneratedModels, law)
+_law_ref(law) = law
 _law_object(law, bindings::Pair...) =
-    Expr(:call, law, Expr(:parameters, (Expr(:kw, name, value) for (name, value) in bindings)...))
+    Expr(:call, _law_ref(law), Expr(:parameters, (Expr(:kw, name, value) for (name, value) in bindings)...))
 
 # A parameter of the unit interval that reaches a cell as a value has rounded
 # away its complement before the cell reads it: from a logit of about 37 a
@@ -5339,7 +5344,7 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         values = merge(values, NamedTuple{(port,)}((port => thread_shape(port, name),)))
     end
     ctor = isdefined(PPLGeneratedModels, ref.name) &&
-        getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? ref.name : ref
+        getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? _law_ref(ref.name) : ref
     # The owned distribution kernels expose Float64 numerical ports. Adapt
     # their arguments at the same boundary as scalar priors; the source
     # values (including integer state) and other readers keep their types.
@@ -5469,7 +5474,7 @@ function _poisson_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Sym
     dist = _law_object(:poisson, port => value)
     law = m -> port === :rate ? :($value >= 0 ? $dist.$m($yv) : -Inf) : :($dist.$m($yv))
     # The keyword form binds no owner port: the normalizer reads none.
-    normalizer = :(poisson(; ).lognormalizer($(_dovar(1))))
+    normalizer = :($(_law_ref(:poisson))(; ).lognormalizer($(_dovar(1))))
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer)
     return Expr[pre..., stmts...]
 end
@@ -5608,7 +5613,7 @@ end
 function _binomial_normalizer(yin, trials, family::Symbol)
     ninputs = Any[yin]
     nn = _thread_ref!(ninputs, trials, true)
-    return ninputs, :($family(; n = $nn).lognormalizer($(_dovar(1))))
+    return ninputs, :($(_law_ref(family))(; n = $nn).lognormalizer($(_dovar(1))))
 end
 
 # Zero-inflated-Binomial plate (the ZIB head): the Binomial slots plus the
@@ -5669,7 +5674,7 @@ function _nb2_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan, node::Symbol,
         alternative === nothing || (converted[phi_port] = alternative)
     end
     law = m -> _with_converted_arm(:($dist.$m($yv)), :negative_binomial2, bindings, converted)
-    normalizer = :(negative_binomial2(;).lognormalizer($(_dovar(1))))
+    normalizer = :($(_law_ref(:negative_binomial2))(;).lognormalizer($(_dovar(1))))
     lower = port === :mu ? 0.0 : -Inf
     stmts = _additive_plate_stmts!(pre, r, plan, node, pw, inputs, law, Any[y], normalizer;
         evidence_support = :($phi > 0 && $value >= $lower))
@@ -5755,8 +5760,8 @@ function _beta_shape_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     density = :(($alpha - 1) * log($y) +
         ($beta_arg - 1) * log1p(-$y) - logbeta($alpha, $beta_arg))
     density = _wrap_evidence!(r, plan, pre, inputs, density;
-        cdf = b -> :(beta($alpha, $beta_arg).cdf($b)),
-        ccdf = b -> :(beta($alpha, $beta_arg).ccdf($b)))
+        cdf = b -> :($(_law_ref(:beta))($alpha, $beta_arg).cdf($b)),
+        ccdf = b -> :($(_law_ref(:beta))($alpha, $beta_arg).ccdf($b)))
     cell = :($valid ? $density : -Inf)
     return _response_plate_stmts(pre, r, pw, node, inputs, cell)
 end
@@ -5866,12 +5871,12 @@ _log_inv_logit(z) = :(-log1pexp(-$z))
 # distribution's stable log tails with ordinary Normal evidence.
 function _ordinal_logF(link::LinkFunction, z)
     link === LogitLink && return _log_inv_logit(z)
-    link === ProbitLink && return :(normal(0.0, 1.0).logcdf($z))
+    link === ProbitLink && return :($(_law_ref(:normal))(0.0, 1.0).logcdf($z))
     return :(log(-expm1(-exp($z))))
 end
 function _ordinal_logCC(link::LinkFunction, z)
     link === LogitLink && return _log_inv_logit(:(-$z))
-    link === ProbitLink && return :(normal(0.0, 1.0).logccdf($z))
+    link === ProbitLink && return :($(_law_ref(:normal))(0.0, 1.0).logccdf($z))
     return :(-exp($z))
 end
 
@@ -6751,7 +6756,7 @@ function _prior_statements(plan::StructuralPlan, layout::LayoutTable;
                 independent = true
                 # This legacy pack's width is the authored joint-outcome
                 # dimension; its scalar edges already belong to those margins.
-                pw = Expr(:vect, [:(exponential($(p.args.arg1)).logpdf(
+                pw = Expr(:vect, [:($(_law_ref(:exponential))($(p.args.arg1)).logpdf(
                     $(_vector_elt_name(p.name, i)))) for i in 1:p.size]...)
             end
             _record_density!(density_sites, stmts, :prior, p.name, Symbol(:_ppl_prior_, p.name);
@@ -6984,7 +6989,7 @@ function _prior_endpoint_expr(family::Symbol, a, method::Symbol, x;
     # These endpoints also enter authored cell expressions before module
     # resolution. Keep their library binding explicit there, independently
     # of similarly named functions in the model's module.
-    endpoint = GlobalRef(PPLGeneratedModels, ep)
+    endpoint = _law_ref(ep)
     return Expr(:call, Expr(:., Expr(:call, endpoint, args...), QuoteNode(method)),
         float64_variate ? x : _float64_port(x))
 end
@@ -7003,14 +7008,14 @@ function _family_logpdf_expr(family::Symbol, a, x; float64_variate::Bool = false
     family === :binomial && return :((isfinite($x) && floor($x) == $x &&
         isfinite($(a[1])) && isinteger($(a[1])) && $(a[1]) >= 0 &&
         isfinite($(a[2])) && 0 <= $(a[2]) && $(a[2]) <= 1) ?
-        binomial(Int($(a[1])), $(_symbol_in(a[2], float64_args) ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
+        $(_law_ref(:binomial))(Int($(a[1])), $(_symbol_in(a[2], float64_args) ? a[2] : _float64_port(a[2]))).logpdf(Int($x)) : -Inf)
     # The counts of unbounded support use the observation families' kernels,
     # which hold the support check: a negative or fractional count has mass zero.
     port(v) = _symbol_in(v, float64_args) ? v : _float64_port(v)
     family === :poisson && return :(
-        $(GlobalRef(PPLGeneratedModels, :poisson))($(port(only(a)))).logpdf($x))
+        $(_law_ref(:poisson))($(port(only(a)))).logpdf($x))
     family === :negative_binomial && return :((isfinite($x) && floor($x) == $x) ?
-        $(GlobalRef(PPLGeneratedModels, :negative_binomial))($(port(a[1])), $(port(a[2]))).logpdf(Int($x)) :
+        $(_law_ref(:negative_binomial))($(port(a[1])), $(port(a[2]))).logpdf(Int($x)) :
         -Inf)
     return _prior_endpoint_expr(family, a, :logpdf, x; float64_variate, float64_args)
 end
@@ -7227,7 +7232,7 @@ function _vector_parameter_prior_stmts!(stmts::Vector{Expr}, terms::Vector{Any},
     elseif p.family === :positive_exponential
         th = p.args.arg1
         theta = th isa Symbol ? th : Float64(th)
-        _sum_terms(Any[:(exponential($theta).logpdf($(_vector_elt_name(p.name, i))))
+        _sum_terms(Any[:($(_law_ref(:exponential))($theta).logpdf($(_vector_elt_name(p.name, i))))
             for i in 1:m])
     else
         throw(ContractValidationError(

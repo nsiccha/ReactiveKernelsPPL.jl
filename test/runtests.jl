@@ -163,6 +163,7 @@ const _PPL_TEST_FILES = (
     "test_model_view.jl",
     "test_model_text.jl",
     "test_emitted_names.jl",
+    "test_distribution_names.jl",
     "test_native_generator_capture.jl",
     "test_native_matrix_cell_reverse.jl",
     "test_owned_density_rules.jl",
