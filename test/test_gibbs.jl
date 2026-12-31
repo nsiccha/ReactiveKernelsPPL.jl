@@ -378,7 +378,7 @@ end
 # program may not read, since a design binding may lack `y`. Its programs keep
 # no binding size: one type serves every number of observations, so a new N
 # compiles nothing (the Gen-home-turf mixture recompiled about 12 s per N).
-# The host still checks the size wherever an integer state enters.
+# The program checks the size against the count the binding holds.
 @testset "integer arrays sized by an observation: one program for every size" begin
     model = @rkppl begin
         mu[1:3] .~ Normal.(0, 5)

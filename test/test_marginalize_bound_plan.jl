@@ -58,6 +58,9 @@ end
     plan = marginalize(MIXTURE(; K = 3) | (; y = Y), :z)
     reference = marginalize(MIXTURE(; K = 3), :z) | (; y = Y)
     @test plan.marginalized_integers == [:z]
+    # Nothing that binding held for the state of `z` stays.
+    @test keys(bound_inputs(plan)) == keys(bound_inputs(reference))
+    @test build_kernel(plan).program == build_kernel(reference).program
     built = same_marginal(plan, reference, POINT)
     @test coordinate_names(built.layout) ==
         [Symbol("w.1"), Symbol("w.2"), Symbol("mu.1"), Symbol("mu.2"), Symbol("mu.3")]

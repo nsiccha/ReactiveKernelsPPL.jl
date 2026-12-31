@@ -680,8 +680,9 @@ function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context,
     ReactiveKernelsJAX.emit!(ctx, "if not (jnp.issubdtype(" * dtype *
         ", jnp.integer) or jnp.issubdtype(" * dtype *
         ", jnp.bool_)): raise TypeError('integer parameters require an integer dtype')")
-    if ReactiveKernelsJAX.is_array(value.T) && dims.T <: Tuple && Nothing in fieldtypes(dims.T)
-        # An extent the program does not read (`_entry_reads!`): the rank only.
+    if ReactiveKernelsJAX.is_array(value.T) && dims.T <: Tuple &&
+            any(T -> T <: _AbsentNumber, fieldtypes(dims.T))
+        # An extent only an absent observation gives: the rank only.
         ReactiveKernelsJAX.emit!(ctx, "if jnp.ndim(" * value.code * ") != " *
             string(fieldcount(dims.T)) *
             ": raise ValueError('integer parameter has a different rank than its declaration')")
@@ -792,10 +793,7 @@ function _jax_with_layout(src::ReactiveKernels.JAXSource, layout::LayoutTable, a
         e.positions[1] isa Int ? string(e.positions[1] - 1) : read(e.positions[1]) * " - 1"
     stop(e) = e.positions === nothing ? string(e.offset - 1 + e.size) : read(e.positions[2])
     tuple(xs) = isempty(xs) ? "()" : "(" * join(xs, ", ") * (length(xs) == 1 ? ",)" : ")")
-    # An integer axis the program does not read (`nothing`) has this binding's
-    # extent.
-    dims(e) = e.axes === nothing ? tuple(string.(e.dims)) :
-        tuple(map((x, n) -> x === nothing ? string(n) : read(x), e.axes, e.dims))
+    dims(e) = tuple(e.axes === nothing ? string.(e.dims) : read.(e.axes))
     entries = ["\"" * String(get(aliases, e.name, e.name)) * "\": {\"start\": " * start(e) * ", \"stop\": " * stop(e) *
                ", \"transform\": \"" * String(e.transform) * "\", \"dims\": " * dims(e) * "}"
                for e in layout.entries]
@@ -859,6 +857,25 @@ function _jax_data_definitions(plan::StructuralPlan, names, callees)
         iterator.args[2] in available || continue
         read = _value_extent_read(plan, iterator)
         read === nothing || (found[input] = read)
+    end
+    # So does an axis of an integer array that an observation gives
+    # (`_bind_integer_extents!`): its authored extent over the raw data.
+    given = Dict{Symbol,Bool}(last(alias) => true for alias in b.aliases)
+    isgiven(nm) = nm in available || get!(given, nm) do
+        given[nm] = false # a cyclic definition gives nothing
+        haskey(exprs, nm) && all(isgiven, _value_symbols(exprs[nm]))
+    end
+    for p in plan.array_parameters, (d, dim) in enumerate(p.dims)
+        input = _axis_extent_input(p.name, d)
+        input in available || continue
+        read = _array_axis_read(dim)
+        all(isgiven, _value_symbols(read)) && (found[input] = read)
+    end
+    for p in plan.plate_parameters
+        input = _plate_extent_input(p.name)
+        input in available && _integer_plate_count(plan, p) || continue
+        read = _plate_count_read(plan, p)
+        read !== nothing && all(isgiven, _value_symbols(read)) && (found[input] = read)
     end
     # Binding holds a response's own indices so native queries can reuse the
     # selected range. A Python caller supplies the raw response; reconstruct

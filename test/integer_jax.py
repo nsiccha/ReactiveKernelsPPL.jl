@@ -167,20 +167,28 @@ assert inventories[(4, 6)] < 2*inventories[(2, 3)], inventories
 print("Categorical matrix JAX: shape, empty axes, ordinary gradients and restoration passed;",
       "trace equation counts", inventories)
 
-m = model("observed")
-for n in (2, 5):
-    y_obs, k = np.linspace(1.0, 2.0, n), np.arange(n) % 2
-    data = m.prepare_data(p=0.4, y=y_obs)
-    u = np.array([0.3])
-    value = jax.jit(m.log_density)(u, {"k": k}, **data)
-    expected = (-0.5 * (0.3 ** 2 + np.log(2 * np.pi))
-                + np.sum(k * np.log(0.4) + (1 - k) * np.log(0.6))
-                - 0.5 * np.sum((y_obs - 0.3 - k) ** 2 + np.log(2 * np.pi)))
-    np.testing.assert_allclose(value, expected, rtol=1e-12)
-try:
-    m.log_density(np.array([0.3]), {"k": np.zeros((5, 1), dtype=int)}, **data)
-except (TypeError, ValueError):
-    pass
-else:
-    raise AssertionError("an integer state of another rank was accepted")
-print("Integer JAX: an observation-sized integer array serves every number of observations")
+for name in ("observed", "plated"):
+    m = model(name)
+    for n in (2, 5):
+        y_obs, k = np.linspace(1.0, 2.0, n), np.arange(n) % 2
+        data = m.prepare_data(p=0.4, y=y_obs)
+        u = np.array([0.3])
+        # `plated` adds an array of its own, all zero here.
+        z = {"z": np.zeros(n, dtype=int)} if name == "plated" else {}
+        value = jax.jit(m.log_density)(u, {"k": k, **z}, **data)
+        expected = (-0.5 * (0.3 ** 2 + np.log(2 * np.pi))
+                    + np.sum(k * np.log(0.4) + (1 - k) * np.log(0.6)) + len(z) * n * np.log(0.6)
+                    - 0.5 * np.sum((y_obs - 0.3 - k) ** 2 + np.log(2 * np.pi)))
+        np.testing.assert_allclose(value, expected, rtol=1e-12)
+        assert m.parameters(data)["k"]["dims"] == (n,)
+        # One length would broadcast against every observation.
+        for wrong in ((0,), (1,), (n + 1,), (n, 1)):
+            for density in (m.log_density, jax.jit(m.log_density)):
+                try:
+                    density(u, {"k": np.zeros(wrong, dtype=int), **z}, **data)
+                except ValueError as error:
+                    assert "different shape than its declaration" in str(error), error
+                else:
+                    raise AssertionError(f"{name}: an integer state of shape {wrong} was accepted for {n} rows")
+print("Integer JAX: an observation-sized integer array serves every number of observations",
+      "and refuses a state of another size")

@@ -22,7 +22,7 @@ jobs:
   # the commit changed.
   build:
     name: build the test environment
-    if: false
+    if: true
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -52,8 +52,18 @@ jobs:
         # 16 GB in use at the end and rising. So give a group at most about 45
         # minutes of files. `processes: 1` runs a group in one process.
         include:
-          - group: changed
-            files: test_changelog.jl,test_setup_code.jl,test_julia_syntax.jl,test_corpus.jl
+          - group: integers
+            files: test_count_parameters.jl,test_integer_parameters.jl,test_integer_outputs.jl,test_integer_structure.jl,test_integer_gathers.jl,test_integer_normal_compatibility.jl,test_latent_trials.jl
+          - group: plates
+            files: test_integer_plates.jl,test_runtime_latent_plates.jl,test_cell_latent_extent.jl
+          - group: gibbs
+            files: test_gibbs.jl,test_gibbs_coordinates.jl,test_gibbs_slice.jl
+          - group: marginals
+            files: test_marginalize_bound_plan.jl,test_integer_array_marginal.jl,test_integer_shared_marginal.jl,test_integer_jax.jl,test_integer_marginal_jax.jl,test_integer_shared_marginal_jax.jl,test_discrete_latents.jl
+          - group: designs
+            files: test_changelog.jl,test_setup_code.jl,test_julia_syntax.jl,test_corpus.jl,test_layout.jl,test_contract.jl,test_absent_observations.jl,test_absent_plate_shapes.jl,test_observation_shapes.jl,test_keyed_generation.jl,test_keyed_jax.jl
+          - group: jax-source
+            files: test_jax_source.jl,test_jax_structure.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

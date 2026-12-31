@@ -129,8 +129,8 @@ end
 
 _integer_value(values::NamedTuple, name::Symbol, dims::Tuple) =
     _integer_value(values, (name,), dims)
-# `dims` holds an extent per axis, or `nothing` for one the program does not
-# read (`_entry_reads!`): only the rank is checked there.
+# `dims` holds an extent per axis. One that only an absent observation gives is
+# unknown (`_unsized_integer_extents`): only the rank is checked there.
 function _integer_value(values::NamedTuple, name::Tuple, dims::Tuple)
     value = _scope_lookup(values, name)
     value === _MISSING_SCOPED_VALUE && throw(ArgumentError("missing integer parameter `$name`"))
@@ -138,11 +138,11 @@ function _integer_value(values::NamedTuple, name::Tuple, dims::Tuple)
         value isa AbstractArray{<:Integer} && _integer_dims_match(size(value), dims)
     valid || throw(ArgumentError("integer parameter `$name` requires " *
         (isempty(dims) ? "an integer" : "an integer array of size " *
-            (all(!isnothing, dims) ? "$dims" : "$(length(dims)) dimension(s)"))))
+            (any(d -> d isa _AbsentNumber, dims) ? "$(length(dims)) dimension(s)" : "$dims"))))
     return value
 end
 _integer_dims_match(shape::Tuple, dims::Tuple) = length(shape) == length(dims) &&
-    all(i -> dims[i] === nothing || shape[i] == dims[i], eachindex(dims))
+    all(i -> dims[i] isa _AbsentNumber || shape[i] == dims[i], eachindex(dims))
 
 _discrete_args(::Nothing) = ()
 _discrete_args(d::NamedTuple) = (d,)
