@@ -26,7 +26,8 @@ using ReactiveKernelsPPL:
     _integer_score_matrix, _integer_shared_logmass, _integer_shared_pointwise,
     _integer_shared_probabilities, _integer_support_hi, _integer_support_lo,
     _integer_used_support, _integer_value, _is_bound_value_call, _is_presence_read,
-    _jax_partition_ownership, _jax_with_structure, _keyed_have, _observation_rows,
+    _jax_partition_ownership, _jax_with_structure, _keyed_have, _lower_solve_rows,
+    _lower_solve_rows_arrays, _observation_rows,
     _observed_mask_name, _observed_scan_cell_bound, _observed_scan_cell_end,
     _observed_scan_margins,
     _observed_scan_values, _one_distribution_argument, _partition_events,
@@ -60,6 +61,8 @@ using ReactiveKernelsPPL:
     _rkppl_marginal_event_steps, _rkppl_marginal_row_events, _rkppl_marginal_step_ends,
     _rkppl_merged_identity, _rkppl_merged_rest_parts, _rkppl_merged_rest_rows,
     _rkppl_merged_rows, _rkppl_presence, _sampling_read_literal, _scope_namedtuple,
+    _solved_rows_logpdf, _solved_rows_logpdf_arrays, _solved_rows_mvt_logpdf,
+    _solved_rows_mvt_logpdf_arrays,
     _splice_capture, _structure_readout, _unit_bucket, _value_extent_read, _value_symbols,
     logsumexp
 

@@ -52,8 +52,11 @@ jobs:
         # 16 GB in use at the end and rising. So give a group at most about 45
         # minutes of files. `processes: 1` runs a group in one process.
         include:
-          - group: changed
-            files: test_changelog.jl,test_setup_code.jl,test_julia_syntax.jl,test_corpus.jl
+          - group: exports
+            files: test_jax_source.jl,test_keyed_jax.jl,test_cpp_cell_latents.jl,test_covariance_cholesky.jl,test_correlated.jl
+            processes: 2
+          - group: slices
+            files: test_changelog.jl,test_array_slices.jl,test_mvt_slices.jl,test_mv_slices_reverse.jl,test_multivariate_prior_values.jl,test_varying_centered.jl,test_cell_slice_latents.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

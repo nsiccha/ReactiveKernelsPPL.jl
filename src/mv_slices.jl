@@ -868,12 +868,22 @@ end
 
 # ── multivariate normal slices ───────────────────────────────────────
 
+# The solve and the two densities below (normal here, Student-t further down)
+# each have two forms with the same values:
+# - `_arrays`: whole-array operations over all slices at once, for any element
+#   type. `jax_source` always exports this form (`ext/jax_models.jl`): a loop
+#   over the slices is many times slower in JAX (todo `0wlyvtm`).
+# - for `Float64` storage, a loop over single entries without temporaries,
+#   which Julia runs and `cpp_source` translates.
+# The names without a suffix choose between them by Julia's dispatch.
+
 # Forward substitution across every slice at once, with the margin axis
 # leading: `Z[:, g]` solves `F z = x_g`. Unsolved rows of Z are zero; the full
 # row product therefore sums exactly the already solved margins. No body is
 # duplicated for either data axis. X and F remain read-only; Z is fresh and
 # local until construction finishes.
-@traceable function _lower_solve_rows(X, F)
+@traceable _lower_solve_rows(X, F) = _lower_solve_rows_arrays(X, F)
+@traceable function _lower_solve_rows_arrays(X, F)
     input = permutedims(X)
     Z = zero(input)
     for i in 1:size(X, 2)
@@ -884,7 +894,8 @@ end
 end
 
 # The density of the slices from their solved margins `Z`.
-@traceable function _solved_rows_logpdf(Z, logdet)
+@traceable _solved_rows_logpdf(Z, logdet) = _solved_rows_logpdf_arrays(Z, logdet)
+@traceable function _solved_rows_logpdf_arrays(Z, logdet)
     k, groups = size(Z)
     if groups == 0
         0.0
@@ -896,7 +907,7 @@ end
 @traceable _lower_solve_rows_logpdf(X, F, logdet) =
     _solved_rows_logpdf(_lower_solve_rows(X, F), logdet)
 
-# Forward substitution over `Float64` storage. The generic row form above
+# Forward substitution over `Float64` storage. The array form above
 # allocates five temporaries per margin. Here every slice solves into one
 # buffer of its own, `Z[i, g] = (X[g, i] - Σ_{j<i} F[i, j] Z[j, g]) / F[i, i]`,
 # each entry written once, so native reverse records no overwritten storage.
@@ -932,8 +943,7 @@ end
 end
 
 # Σ z² in the order the solve writes the margins. The loop has a name of its
-# own: `jax_source` reads the recorded source of `_solved_rows_logpdf`, the
-# array form above, and `cpp_source` this loop.
+# own, so that its source is recorded: `cpp_source` translates it.
 _solved_rows_logpdf(Z::AbstractMatrix{Float64}, logdet::Float64) =
     _solved_rows_logpdf_entries(Z, logdet)
 @traceable function _solved_rows_logpdf_entries(Z, logdet)
@@ -1091,7 +1101,9 @@ end
 # - (nu + k)/2 log1p(z'z / nu)`, `logdet` the factor's `Σ log F[i, i]`
 # (Stan's `multi_student_t_cholesky`). One squared norm per slice, the
 # normalizing terms once for all slices.
-@traceable function _solved_rows_mvt_logpdf(Z, nu, logdet)
+@traceable _solved_rows_mvt_logpdf(Z, nu, logdet) =
+    _solved_rows_mvt_logpdf_arrays(Z, nu, logdet)
+@traceable function _solved_rows_mvt_logpdf_arrays(Z, nu, logdet)
     k, groups = size(Z)
     if groups == 0
         0.0
