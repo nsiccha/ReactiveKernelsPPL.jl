@@ -8,6 +8,7 @@ DocsFits = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterInterLinks = "d12716ef-a0f6-4df4-a9f1-a5a34e75c656"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
@@ -65,6 +66,10 @@ WrenDists = "0.1"
 # HTMXObjects is named only to fix its commit: AlgebraOfVega follows its branch
 # `devibe`, which since 0.1.337 needs Treebars 0.1.18. ReactiveKernels and this
 # package pin Treebars 0.1.14, so drop this pin when they raise that one.
+# DynamicObjects is named only to fix its commit too, at 0.5.90: HTMXObjects at
+# that commit passes `fetch` to a property call, which 0.5.91 no longer takes as
+# an option, so HTMXObjects failed to precompile ("service workload answered
+# (500, 200, 404)"). Drop this pin together with the HTMXObjects one.
 [sources]
 ReactiveKernelsPPL = {path = ".."}
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
@@ -76,6 +81,7 @@ ReactiveKernelsDistributionKernels = {url = "https://github.com/nsiccha/Reactive
 WarmupHMC = {url = "https://github.com/nsiccha/WarmupHMC.jl.git", rev = "f86f57ba0de2017b9411d390be0b9c5688a2c464"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
+DynamicObjects = {url = "https://github.com/nsiccha/DynamicObjects.jl", rev = "7c61da64aa75fe3fd7561e42a6af559ba4f35cc3"}
 HTMXObjects = {url = "https://github.com/nsiccha/HTMXObjects.jl", rev = "390f35c43e19666cd460bfd4b182c4816a6f6080"}
 AlgebraOfVega = {url = "https://github.com/nsiccha/AlgebraOfVega.jl.git", rev = "07ece98abb24e401ac9950fd1dd8517a640ca0f3"}
 DocsFits = {url = "https://github.com/nsiccha/DocsFits.jl.git", rev = "764cc2b6f0de4674fa518ec750e400be3248d474"}
