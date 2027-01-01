@@ -91,7 +91,6 @@ source = forecast()
 sites = generated_sampled_sites(source)
 ```
 
-The list contains only `b`, `ynew` and `gain`, in author order.
 To reuse these draws, call `prepare_generated(source, sites)((;), rng)`
 and pass the result to later queries. Each query recomputes only the
 definitions it needs.
@@ -111,7 +110,7 @@ generated_dependents(source, (:b, :gain))
 ```
 
 Each dependent appears once in author order, excluding the requested draws.
-Both queries accept a bound model or structural plan and draw nothing.
+Neither query draws anything.
 
 ## Draws
 
@@ -119,17 +118,40 @@ Both queries accept a bound model or structural plan and draw nothing.
 coordinates, `q(u, rng)`, or with their constrained values, `q(draw, rng)`.
 It returns every generated quantity under its authored name: each sampled
 site drawn once from the values it reads, in statement order and once per
-`@plate` cell, and each definition recomputed from them. The random stream is
-a copy of `rng`.
+`@plate` cell, and each definition recomputed from them.
 
 `prepare_generated(bound, names)` prepares only the quantities `names`, each
-an entry of `authored_roles(bound).generated` or the binding of a submodel
-call. It returns those and draws only what they read.
+an entry of `authored_roles(bound).generated`. It returns those and draws only
+what they read.
 
 Sampled sites are named as a layout names them. A submodel call is the record
 of its sampled locals, and a recurrence's sampled values stand under the
 layout's array names. A draw therefore packs into the layout of the same
 model with its response observed.
+
+A value that the call computes joins the record when you name it.
+
+```@example station
+using ReactiveKernelsPPL, Random, Distributions
+@rkppl station(x) = begin
+    offset ~ Normal(0, 1)
+    shifted = x .+ offset
+    return sum(shifted)
+end
+stations = @rkppl begin
+    s ~ station(x)
+end
+bound = stations(; x = [1.0, 2.0])
+whole = prepare_generated(bound)(Float64[], Xoshiro(1))
+part = prepare_generated(bound, (:s, Symbol("s.shifted")))(Float64[], Xoshiro(1))
+@assert keys(whole.s) == (:offset,)
+@assert part.s.shifted == [1.0, 2.0] .+ whole.s.offset
+part
+```
+
+A call that samples nothing is its returned value instead. Ask for that value
+and for a local of the call in two queries. To get what a sampling call
+returns, assign it in the model: `total = s`.
 
 A `draw` that also names generated sampled sites supplies them. The query
 reads those values, draws the others and recomputes the definitions. This

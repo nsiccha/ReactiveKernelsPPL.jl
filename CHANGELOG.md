@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.195
+
+- **Fixed:** `prepare_generated(bound, names)` returns a value that a submodel
+  call computes when `names` asks for it. With `shifted = x .+ offset` in the
+  call `s ~ station(x)`, `(Symbol("s.shifted"),)` was accepted, as an entry of
+  `authored_roles(bound).generated`, and its value was missing from the result
+  without a message. It now stands in the call's record,
+  `(s = (shifted = …,),)`, beside the sampled locals asked for. This holds for
+  nested calls, calls in a `@plate` and the keyed form too. The binding of a
+  nested call, `Symbol("s.w")`, selects what the binding of a call at model
+  scope does: the record of its sampled locals, or the value it returns if it
+  samples nothing. Without `names` the draw is unchanged. **Breaking:** two
+  selections that lost a value without a message are refused. One asks for the
+  returned value of a call that samples nothing and for a local of that call,
+  `(:s, Symbol("s.shifted"))`: a result cannot hold both under `s`, so ask for
+  them in two queries. The other names a call for which a draw holds nothing.
+
 ## 0.2.194
 
 - **Fixed:** A query from `prepare_generated` refuses an array parameter of the

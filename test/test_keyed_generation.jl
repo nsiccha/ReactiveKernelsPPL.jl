@@ -62,6 +62,17 @@ const SCOPED = @rkppl begin
     g ~ effect(mu, 1.5)
 end
 
+@rkppl halved(location) = begin
+    e ~ Normal(location, 1)
+    half = e / 2
+    return half + 1
+end
+const SCOPED_LOCAL = @rkppl begin
+    mu ~ Normal(0, 5)
+    y .~ Normal.(mu, 1)
+    g ~ halved(mu)
+end
+
 const STANDARD = @rkppl begin
     z[1:n, 1:2] .~ Normal.(0, 1)
 end
@@ -309,6 +320,20 @@ function keyed_effects(q)
         b = z * transpose(factor)
         return b
     end); mod = @__MODULE__, bindings = (; draw))
+end
+
+# The keyed form selects by the same rule, and its entry lists the computed
+# value by its author path (snag `ReactiveKernelsPPL/snags/prepare-generate-9f8d58d8`).
+@testset "a keyed selection returns the values a submodel call computes" begin
+    fit = KeyedFixtures.SCOPED_LOCAL() | (; y = [0.1, 0.4])
+    e, half = Symbol("g.e"), Symbol("g.half")
+    q = prepare_generated(fit, (e, half); keyed = true)
+    @test keyed_sites(q) == [e => :site]
+    draw = q([0.3], Dict(e => 5), 2)
+    @test draw.g.half == draw.g.e / 2
+    @test prepare_generated(fit, (half,); keyed = true)([0.3], Dict(e => 5), 2) ==
+        (; g = (; draw.g.half))
+    @test keys(entry_signature(q).outputs) == (e, half)
 end
 
 @testset "one composed keyed entry for changing row counts, keys and positions" begin
