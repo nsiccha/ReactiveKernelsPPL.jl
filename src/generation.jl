@@ -1416,6 +1416,49 @@ struct _NativeDrawQuery{Role,Scored,F,D,L}
     lock::ReentrantLock
     # The generated quantities a caller asked for, or `nothing` for all.
     selection::Union{Nothing,Vector{Symbol}}
+    # The array parameters the program reads, with their sizes in this binding.
+    sizes::Vector{Pair{LayoutEntry,Tuple}}
+end
+
+# The sizes of the array parameters named in `read`. An axis that only an
+# absent observation gives has no size in this binding: the layout holds one
+# row in its place, which is not one to check against.
+function _drawn_sizes(plan::StructuralPlan, layout::LayoutTable, read)
+    absent = any(v -> v isa Union{_AbsentArray,_AbsentCells} && v.rows === :one,
+        values(plan.columns))
+    sizes = Pair{LayoutEntry,Tuple}[]
+    for e in layout.entries
+        # A cell latent's value has a shape of its own, one array per cell.
+        e.name in read && !haskey(layout.cell_latents, e.name) &&
+            !haskey(layout.cell_geometries, e.name) || continue
+        dims = _constrained_size(e)
+        dims === nothing && continue
+        absent && (dims = _present_dims(plan, e, dims))
+        dims === nothing || isempty(dims) || push!(sizes, e => dims)
+    end
+    return sizes
+end
+function _present_dims(plan::StructuralPlan, e::LayoutEntry, dims::Tuple)
+    axis(source, n) = source === nothing ? n : _AbsentNumber{Int}(source)
+    for p in plan.plate_parameters
+        p.name === e.name && return (axis(_absent_plate_source(plan, p), only(dims)),)
+    end
+    _is_array_param(plan, e.name) || return nothing
+    return Tuple(axis(d isa Int ? nothing :
+        _unsized_observation(plan, plan.columns, _array_axis_read(d)), n)
+        for (d, n) in zip(_array_param(plan, e.name).dims, dims))
+end
+# Values a caller supplies enter the program as they are. One of another size
+# would broadcast over the rows, or give a result of its own size.
+function _check_drawn_sizes(q::_NativeDrawQuery, draw::NamedTuple, values::NamedTuple)
+    for (e, dims) in q.sizes
+        if e.kind === :integer
+            _integer_value(draw, get(q.layout.name_paths, e.name, (e.name,)), dims)
+        elseif haskey(values, e.name)
+            _check_entry_size(e, values[e.name], _draw_name(q.layout, e.name), dims)
+        end
+    end
+    return nothing
 end
 
 # Read one physical site or an axis from the current binding, including the
@@ -2018,6 +2061,8 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     lines = _draw_lines(outputs, union(names, keys(plates), keys(scans))) do n
         valueof(n, inputs, n -> error("internal: plate column `$n` has no cell"))
     end
+    sizes = prior ? Pair{LayoutEntry,Tuple}[] :
+        _drawn_sizes(plan, layout, Set{Symbol}(first(line.args) for line in lines))
     isempty(labels) || (lines = Expr[_draw_named(line, labels) for line in lines])
     result = Expr(:tuple, Expr(:parameters, (Expr(:kw, n, n) for n in outputs)...))
     values = NamedTuple{Tuple(inputs)}(Tuple(_draw_input(plan, n) for n in inputs))
@@ -2051,7 +2096,7 @@ function _prepare_draw(plan::StructuralPlan, ::Val{R}; given = (), partial = (),
     return _NativeDrawQuery{R,with_logdensity,typeof(program),typeof(values),typeof(layout)}(
         program, values, layout, paths, copy(src.generated_sites), _generated_scan_records(src), plan,
         Dict{NTuple{2,Tuple{Vararg{Symbol}}},Any}(), ReentrantLock(),
-        selection === nothing ? nothing : collect(Symbol, selection))
+        selection === nothing ? nothing : collect(Symbol, selection), sizes)
 end
 
 function _generated_scan_records(src::_DrawSource)
@@ -2100,6 +2145,10 @@ their constrained NamedTuple. It returns every generated quantity under its
 authored name, drawn in dependency order and once per `@plate` cell, using a
 copy of the RNG. A model with nothing observed has no coordinates: call
 `q(Float64[], rng)`, or use [`prepare_prior`](@ref).
+
+An array parameter that the query reads from `draw` must have its size in this
+binding, as for [`unconstrain`](@ref); another size throws. One that the query
+does not read may have any size or be left out.
 
 Pass `member_rng = choose` to either call to give each member of a plate
 its own stream. For each required `~` or `.~` site directly inside a single
@@ -2234,6 +2283,7 @@ _generated_result(q::_NativeDrawQuery{:generated,true}, result) =
     (; values = _draw_values(q, result.values), result.logdensity)
 function _generated_draw(q, draw, given, rng, member_rng)
     values = merge(_flat_draw_values(q.layout, draw), given)
+    _check_drawn_sizes(q, draw, values)
     return _generated_result(q, q.program(copy(rng), q.inputs, values, member_rng))
 end
 
