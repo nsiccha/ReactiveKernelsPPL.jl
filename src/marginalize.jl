@@ -106,10 +106,10 @@ return each array under its name. In a plate, each cell has its own window
 and observes its own vector `y[g]`.
 
 A step's innovation scale may be 0 (`s * sqrt(1 - r * r)` at `r = 1`, the
-state carried over unchanged): the filter is exact there, and native
-gradients are finite. In emitted JAX (`jax_source`) a scale that reaches 0
-through `sqrt` has a NaN gradient, because JAX's derivative of `sqrt` at 0
-is infinite.
+state carried over unchanged): the filter is exact there, and gradients are
+finite, in native Julia and in emitted JAX (`jax_source`). Modules exported
+with ReactiveKernelsJAX before 0.1.66 have a NaN gradient there; export them
+again.
 
 A recurrence a submodel holds is named by its author path:
 `marginalize(model, Symbol("z.x"))` for the array `x` of `z ~ sm(…)` (a
