@@ -50,6 +50,27 @@ end
     return group
 end
 
+@rkppl shifted(x, b) = begin
+    moved = x .+ b
+    return 2 .* moved
+end
+@rkppl scaled(x) = begin
+    z ~ Normal(0, 1)
+    loc = z .* x
+    return sum(loc)
+end
+@rkppl station(x) = begin
+    offset ~ Normal(0, 1)
+    plain ~ shifted(x, offset)
+    w ~ scaled(x)
+    total = sum(plain) + w
+    return total
+end
+@rkppl located(x, b) = begin
+    loc = x .+ b
+    return x
+end
+
 end
 
 @testset "score only the choices made in this generated draw" begin
@@ -976,6 +997,70 @@ end
     first_draw = effects([zeros(4), ones(3)], [1, 2], 7)
     @test effects([ones(3), zeros(0)], [2, 1], 7)[1] == first_draw[2]
     @test effects([zeros(1), ones(3)], [1, 2], 8)[2] != first_draw[2]
+end
+
+# A value that a generated call computes has a name `authored_roles` lists, so a
+# selection returns it, in the call's record. It was accepted and left out
+# without a message (snag `ReactiveKernelsPPL/snags/prepare-generate-9f8d58d8`).
+@testset "a selection returns the values a submodel call computes" begin
+    x = [1.0, 2.0]
+    model = @rkppl begin
+        s ~ DrawFixtures.station(x)
+        top = 2 .* s.plain.moved
+    end
+    bound = model(; x)
+    draw(names...; given = (;)) = prepare_generated(bound, names)(given, Xoshiro(1))
+    offset, z = let oracle = Xoshiro(1)
+        rand(oracle, Normal(0, 1)), rand(oracle, Normal(0, 1))
+    end
+    moved, loc = x .+ offset, z .* x
+    total = sum(2 .* moved) + sum(loc)
+    whole = prepare_generated(bound)(Float64[], Xoshiro(1))
+    @test whole == (; s = (; offset, w = (; z)), top = 2 .* moved)
+    @test draw(:s) == (; whole.s)
+    @test draw(Symbol("s.plain.moved")) == (; s = (; plain = (; moved)))
+    @test draw(:s, Symbol("s.plain.moved"), Symbol("s.total")) ==
+        (; s = (; offset, plain = (; moved), w = (; z), total))
+    # A nested call's name is its record if it samples, else what it returns.
+    given = (; s = (; offset, w = (; z)))
+    @test draw(Symbol("s.w"); given) == (; s = (; w = (; z)))
+    @test draw(Symbol("s.w"), Symbol("s.w.loc"); given) == (; s = (; w = (; z, loc)))
+    @test draw(Symbol("s.plain"); given) == (; s = (; plain = 2 .* moved))
+    # Every listed name selects something, and the result holds its value.
+    for name in authored_roles(bound).generated
+        path = Symbol.(split(String(name), '.'))
+        value = foldl((v, k) -> v[k], path; init = draw(name; given))
+        @test value isa Union{Number,AbstractArray,NamedTuple}
+    end
+    scored = prepare_generated(bound, (Symbol("s.plain.moved"),); with_logdensity = true)
+    r = scored(Float64[], Xoshiro(1))
+    @test r.values == (; s = (; plain = (; moved)))
+    @test r.logdensity ≈ logpdf(Normal(0, 1), offset)
+
+    # A returned value and a local of its call do not fit under one name.
+    @test_throws "`s.plain` is the value its submodel call returns and `s.plain.moved`" draw(
+        Symbol("s.plain"), Symbol("s.plain.moved"))
+    # A name that holds nothing in a draw is refused, here the call itself.
+    unread = @rkppl begin
+        b ~ Normal(0, 1)
+        c ~ DrawFixtures.located(x, b)
+    end
+    b = offset
+    @test prepare_generated(unread(; x), (Symbol("c.loc"),))((;), Xoshiro(1)) == (; c = (; loc = x .+ b))
+    @test_throws "`c` is not a generated quantity of this model; it has `b`, `c.loc`" prepare_generated(
+        unread(; x), (:c,))
+
+    # One entry per cell of a plate, ragged and empty ones included.
+    cells = @rkppl begin
+        @plate for i in eachindex(xs)
+            k[i] ~ DrawFixtures.station(xs[i])
+        end
+    end
+    xs = [[1.0, 2.0], Float64[], [3.0]]
+    name = Symbol("k.plain.moved")
+    got = prepare_generated(cells(; xs), (:k, name))((;), Xoshiro(3)).k
+    @test got.plain.moved == [xs[i] .+ got.offset[i] for i in eachindex(xs)]
+    @test prepare_generated(cells(; xs = xs[2:2]), (name,))((;), Xoshiro(3)).k.plain.moved == [Float64[]]
 end
 
 # `@generate` was removed: generated quantities are what activity analysis

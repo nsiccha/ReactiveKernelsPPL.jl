@@ -1734,7 +1734,8 @@ end
 _member_stream(rng, stream) = copy(stream)
 _member_stream(draw::_ScoredDraw, stream) = _ScoredDraw(copy(stream), draw.logdensity)
 
-_draw_site_name(paths, n) = haskey(paths, n) ? Symbol(join(paths[n], '.')) : n
+_dotted_path(path) = Symbol(join(path, '.'))
+_draw_site_name(paths, n) = haskey(paths, n) ? _dotted_path(paths[n]) : n
 
 # Draw a record in one invocation of the cell. Only columns read outside
 # this plate leave the cell. Selecting another local projects that same row.
@@ -1847,33 +1848,50 @@ end
 # call's name holds their record. A generated call that samples is returned
 # as that record, and a definition names its returned value where one is
 # wanted. With a `selection`, a name is one `authored_roles` lists as
-# generated, or the binding of a submodel call for everything generated in
-# it; `plan` lists them when a name is neither.
+# generated, or the binding of a submodel call for what the whole draw holds
+# under it. A value that a call computes is returned where its own name is
+# asked for. `plan` lists the names when one selects nothing.
 function _generated_outputs(src::_DrawSource, selection, plan = nothing)
     drawn = Set(src.generated_sites)
     paths = _scope_name_paths(src.scopes)
     roots = Set(s.binding for s in src.scopes if length(s.path) == 1)
-    records = Set{Symbol}(first(paths[n]) for n in drawn if haskey(paths, n))
-    outputs = [n for n in src.generated
-        if (haskey(paths, n) ? n in roots || n in drawn : !(n in records))]
-    selection === nothing && return outputs
+    author = n -> get(paths, n, (n,))
+    # The calls that hold an entry of `path`, outermost first.
+    calls = path -> (path[1:k] for k in 1:length(path)-1)
+    records = Set{Tuple{Vararg{Symbol}}}(c for n in drawn for c in calls(author(n)))
+    whole(n) = haskey(paths, n) ? n in roots || n in drawn : !((n,) in records)
+    selection === nothing && return filter(whole, src.generated)
     # The program holds what the outputs read, so a quantity that is not
     # asked for, and that none asked for reads, is neither drawn nor computed.
-    author = n -> get(paths, n, (n,))
-    dotted = n -> _draw_site_name(paths, n)
-    listed = Set{Symbol}(outputs)
+    wanted = Set{Symbol}(selection)
+    found = Set{Symbol}()
+    outputs = Symbol[]
     for n in src.generated
-        haskey(paths, n) || !_internal_name(n) || continue
-        push!(listed, dotted(n), first(author(n)))
+        path = author(n)
+        # The names that select `n`. The name of a call that samples selects
+        # its record, not the value it returns.
+        names = whole(n) ? Symbol[n, _dotted_path(path), (_dotted_path(c) for c in calls(path))...] :
+            path in records ? Symbol[] : Symbol[_dotted_path(path)]
+        intersect!(names, wanted)
+        isempty(names) && continue
+        union!(found, names)
+        push!(outputs, n)
     end
     for name in selection
-        name in listed && continue
+        name in found && continue
         known = plan === nothing ? Symbol[] : authored_roles(plan).generated
         throw(ArgumentError("`$name` is not a generated quantity of this model" *
             (isempty(known) ? ", which has none" : "; it has `$(join(known, "`, `"))`")))
     end
-    wanted = Set{Symbol}(selection)
-    return [n for n in outputs if n in wanted || first(author(n)) in wanted || dotted(n) in wanted]
+    # One name of the result holds a value or a record, not both.
+    values = Set{Tuple{Vararg{Symbol}}}(author(n) for n in outputs)
+    for n in outputs, c in calls(author(n))
+        c in values || continue
+        call, name = _dotted_path(c), _dotted_path(author(n))
+        throw(ArgumentError("`$call` is the value its submodel call returns and `$name` one " *
+            "the call computes: one draw cannot hold both under `$call`. Ask for them in two queries"))
+    end
+    return outputs
 end
 
 # A native draw of the authored program. `:prior` draws every unobserved
@@ -2179,12 +2197,18 @@ retained part. A caller-owned law supplies [`sampling_logdensity`](@ref).
 
     prepare_generated(bound, names; with_logdensity=false)
 
-Prepare only the generated quantities `names`: entries of
-`authored_roles(bound).generated`, or the binding of a submodel call for
-everything generated in it. `q(u, rng)` returns those, and draws and computes
-only what they read. A site whose law has no draw, such as one with an
-improper `Flat()` density, fails the draw that asks for it; a query that
+Prepare only the generated quantities `names`, each an entry of
+`authored_roles(bound).generated`. `q(u, rng)` returns those, and draws and
+computes only what they read. A site whose law has no draw, such as one with
+an improper `Flat()` density, fails the draw that asks for it; a query that
 names neither it nor a quantity reading it does not ask.
+
+A local of a submodel call stands in the call's record, whether the call
+samples or computes it: `(Symbol("s.loc"),)` gives `(s = (loc = …,),)`. The
+binding `s` of a call selects what a draw without `names` holds under `s`:
+the record of the sampled locals, or the value the call returns if it samples
+nothing. Such a value and a local of the same call do not fit under one name:
+ask for them in two queries.
 
     prepare_generated(bound[, names]; keyed = true, retained = ())
 
