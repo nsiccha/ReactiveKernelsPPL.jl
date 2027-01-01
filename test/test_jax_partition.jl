@@ -466,6 +466,11 @@ end
     @test occursin("from jax.experimental import checkify", blank_debug.source.text)
     @test !occursin("has_error", blank_debug.source.text)
 
+    jax_ext = Base.get_extension(ReactiveKernelsPPL, :ReactiveKernelsPPLJAXExt)
+    @test occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_strict_batch(fn): pass"))
+    @test !occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(c): pass"))
+    @test occursin("def _rk_checked_unit(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(c): pass"))
+
     if rk_jax_available()
         u_base = collect(range(-0.2, 0.3; length = built.layout.total))
         mktempdir() do dir

@@ -58,12 +58,14 @@ function _jax_partition_module(built, plan, observations; by, partitioned,
     (; source, partition_data)
 end
 
-function _jax_partition_checks(base_text::AbstractString, runtime_checks::Symbol)
+function _jax_partition_checks(base_text::AbstractString, runtime_checks::Symbol,
+        indexed::AbstractString = ReactiveKernelsJAX.INDEXED)
     runtime_checks === :raise && return _JAX_PARTITION_CHECKS_RAISE
     import_line = occursin("from jax.experimental import checkify", base_text) ? "" :
         "\nfrom jax.experimental import checkify\n"
     if runtime_checks === :checkify
-        return import_line * _JAX_PARTITION_CHECKS_CHECKIFY
+        strict_fallback = occursin("_rk_checks", indexed) ? "" : _JAX_PARTITION_STRICT_BATCH_FALLBACK
+        return import_line * strict_fallback * _JAX_PARTITION_CHECKS_CHECKIFY
     end
     import_line * _JAX_PARTITION_CHECKS_DEBUG
 end
@@ -91,14 +93,16 @@ def _rk_checked_unit(valid, evaluate, message):
     return jax.lax.cond(_rk_valid_labels(valid), evaluate, missing)
 """
 
-# Temporary compatibility for ReactiveKernelsJAX.INDEXED's `_rk_strict_batch`
-# under `runtime_checks = :checkify` (ReactiveKernels snag rk-indexed-stric-08084022):
-# JAX's `checkify` does not discharge `check` inside `sequential_vmap`'s
+# Temporary compatibility for ReactiveKernelsJAX < 0.1.74, whose INDEXED
+# `_rk_strict_batch` lacks `_rk_checks` (fixed upstream in ReactiveKernels
+# snag rk-indexed-stric-08084022, commit 6566f0bbf208 / ReactiveKernelsJAX
+# 0.1.74): JAX's `checkify` does not discharge `check` inside `sequential_vmap`'s
 # `custom_vmap_call`. Functionalize inside and re-emit outside `custom_vjp`,
 # flattening the Error pytree so `run` and `forward` match treedefs despite
-# distinct call-site tracebacks. Remove once ReactiveKernels lands the upstream
-# fix and ReactiveKernelsPPL raises its ReactiveKernelsJAX compat floor.
-const _JAX_PARTITION_CHECKS_CHECKIFY = """
+# distinct call-site tracebacks. Skipped automatically when `INDEXED` carries
+# `_rk_checks`; delete once ReactiveKernelsPPL raises its ReactiveKernelsJAX
+# compat floor to 0.1.74.
+const _JAX_PARTITION_STRICT_BATCH_FALLBACK = """
 
 def _rk_strict_batch(fn):
     sequential = jax.custom_batching.sequential_vmap
@@ -123,7 +127,9 @@ def _rk_strict_batch(fn):
         checkify.check_error(meta[0].unflatten(leaves))
         return val
     return batched
+"""
 
+const _JAX_PARTITION_CHECKS_CHECKIFY = """
 
 def _rk_checked_unit(valid, evaluate, message):
     checkify.check(valid, message.replace("{", "{{").replace("}", "}}"))
