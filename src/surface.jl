@@ -3944,14 +3944,28 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             nm
         end
     end
+    # A read of several axes of a data array (`M[2:3, j]`, `M[rows, 1]`) by
+    # indices that read only data is the value Julia reads, known at binding.
+    # An entry at literal positions (`M[2, 1]`) is read in place, and so is a
+    # literal slice of a definition (`P[:, 1]`).
     function data_slice(ex)
-        Meta.isexpr(ex, :ref) && length(ex.args) > 2 && _symbol_in(ex.args[1], data) ||
+        Meta.isexpr(ex, :ref) && length(ex.args) > 2 && ex.args[1] isa Symbol ||
             return false
+        position(i) = i isa Int || _is_endpoint_position(i)
         indices = ex.args[2:end]
-        return any(_is_slice_position, indices) &&
-            all(i -> i isa Int || _is_endpoint_position(i) || _is_slice_position(i), indices)
+        all(position, indices) && return false
+        return (_symbol_in(ex.args[1], data) ||
+            !all(i -> position(i) || _is_slice_position(i), indices)) &&
+            _data_only(ex, data, detmap)
     end
+    # The rows of a product `M[g, :] * b` are gathered in the program: as a
+    # value they would be a matrix with one row per observation.
+    row_gather(ex) = data_slice(ex) && !_is_slice_position(ex.args[2]) &&
+        all(i -> i === :(:), ex.args[3:end])
     has_slice(ex) = ex isa Expr && (data_slice(ex) || any(has_slice, ex.args))
+    walk_ref(ex) = Expr(:ref, walk(ex.args[1]),
+        (index_name(Meta.isexpr(a, :call) && _is_colon_head(a.args[1]) ?
+            a : walk(a)) for a in ex.args[2:end])...)
     function walk(ex)
         ex isa Expr || return ex
         _is_plate_column_expr(ex) && return ex
@@ -3961,10 +3975,7 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
                 _data_only(ex, data, detmap))
             return name_value(resolve(Expr(:call, GlobalRef(Base, :identity), ex)))
         elseif ex.head === :ref
-            base, indices = ex.args[1], ex.args[2:end]
-            return Expr(:ref, walk(base),
-                (index_name(Meta.isexpr(a, :call) && _is_colon_head(a.args[1]) ?
-                    a : walk(a)) for a in indices)...)
+            return walk_ref(ex)
         elseif ex.head === :call
             # A range used as a value broadcasts just like its named
             # definition. An index range above belongs to its reference.
@@ -3976,7 +3987,10 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             # plate's indices, not a value: a named definition would bind as
             # a vector. It stays a range, so the position stays one number.
             kept = _stepped_range_operands(ex) === nothing ? 1 : 2
-            return Expr(:call, ex.args[1:kept]..., Any[walk(a) for a in ex.args[(kept + 1):end]]...)
+            factor = ex.args[1] === :* ? length(ex.args) - 1 : 0
+            return Expr(:call, ex.args[1:kept]...,
+                Any[k <= factor && row_gather(ex.args[k]) ? walk_ref(ex.args[k]) :
+                    walk(ex.args[k]) for k in (kept + 1):length(ex.args)]...)
         elseif ex.head === :. && length(ex.args) == 2 &&
                 Meta.isexpr(ex.args[2], :tuple)
             return Expr(:., ex.args[1],
@@ -19132,8 +19146,8 @@ function _data_read_in_definition(pname, core)
     slice = any(i -> _is_slice_position(i) || Meta.isexpr(i, :call) && i.args[1] === :(:),
         core.args[2:end])
     slice && _sfail("predictor $pname reads an unsupported data slice `$read`. " *
-        "A matrix slice in a law takes literal positions, ranges or entire axes, " *
-        "as in `$base[2:end, 1]` or `$base[1, :]`")
+        "Each index of a matrix slice in a law is a literal, an entire axis or " *
+        "computed from data alone, as in `$base[2:end, 1]` or `$base[lo:hi, :]`")
     _sfail("predictor $pname reads `$read`, an entry of data `$base`, which " *
         "RKPPL does not read in a law argument yet (Julia's value is that " *
         "entry); define it first, as `r = $read`, and read `r`")

@@ -361,3 +361,93 @@ end
         @test allequal(programs)
     end
 end
+
+# Snag sum-a-part-of-a-81d664f0: an index that reads only data is as good as a
+# literal, since Julia knows its value when the data are bound.
+@testset "parts of a data matrix at positions given by data" begin
+    M = reshape(sin.(1:12), 4, 3)
+    data = (; M, A = reshape(cos.(1:24), 4, 3, 2), eta = [1.0, 2.0, 0.5, -1.0],
+        y = [0.3, -0.1, 0.2, 0.7], j = 2, lo = 2, hi = 3, rows = [1, 4],
+        keep = [true, false, true, true], g = [2, 1, 2, 3])
+    prior(nt) = logpdf(Normal(), nt.a)
+    reduced(read) = quote
+        a ~ Normal(0, 1)
+        w = a .* $read
+        out = w .+ eta
+        y .~ Normal.(out, 1.0)
+    end
+    inline(read) = quote
+        a ~ Normal(0, 1)
+        y .~ Normal.(a .* $read .+ eta, 1.0)
+    end
+    oracle(r) = (nt, d) -> prior(nt) + sum(logpdf.(Normal.(nt.a .* r .+ d.eta, 1), d.y))
+
+    for (read, r) in ((:(sum(M[2:3, j])), sum(M[2:3, 2])),
+            (:(sum(M[j:3, 1])), sum(M[2:3, 1])),
+            (:(sum(M[2:size(M, 1), 2])), sum(M[2:4, 2])),
+            (:(sum(M[2:3, [1, 2]])), sum(M[2:3, 1:2])),
+            (:(sum(M[:, j])), sum(M[:, 2])),
+            (:(maximum(M[lo:end, j])), maximum(M[2:4, 2])),
+            (:(sum(M[rows, 1])), sum(M[[1, 4], 1])),
+            (:(sum(M[keep, j + 1])), sum(M[[1, 3, 4], 3])),
+            (:(sum(M[lo:hi, g[1]])), sum(M[2:3, 2])),
+            (:(sum(A[2:3, j, 1])), sum(data.A[2:3, 2, 1])))
+        _lr_check(reduced(read), nothing, oracle(r); data)
+        @test _lr_value(_lr_build(inline(read), data), :posterior, [0.4]) ≈
+            oracle(r)((; a = 0.4), data) rtol = 1e-12
+    end
+
+    # One value per observation, from names alone.
+    for (read, r) in ((:(M[:, j]), M[:, 2]), (:(M[g, 1]), M[data.g, 1]))
+        _lr_check(inline(read), nothing, oracle(r); data)
+    end
+
+    # A matrix computed from data reads as the data do.
+    computed = quote
+        a ~ Normal(0, 1)
+        N = M .* 2
+        y .~ Normal.(a .* sum(N[2:3, j]) .+ eta, 1.0)
+    end
+    _lr_check(computed, nothing, oracle(2 * sum(M[2:3, 2])); data)
+
+    # In a prior, and in the arm of a conditional that is not taken, whose
+    # positions Julia never reads.
+    located = quote
+        a ~ Normal(sum(M[2:3, j]), 1)
+        y .~ Normal.(a .+ eta, 1.0)
+    end
+    _lr_check(located, nothing, (nt, d) -> logpdf(Normal(sum(M[2:3, 2]), 1), nt.a) +
+        sum(logpdf.(Normal.(nt.a .+ d.eta, 1), d.y)); data)
+    chosen = :(lo > 1 ? sum(M[2:3, j]) : sum(M[2:9, j]))
+    _lr_check(reduced(chosen), nothing, oracle(sum(M[2:3, 2])); data)
+    plan = lower_rkppl(reduced(chosen), keys(data); mod = LiteralRangeModels,
+        conditioned = (:y,))
+    @test_throws "BoundsError" bind_data(plan, (; data..., lo = 1))
+
+    # Positions outside the matrix are Julia's `BoundsError`, and a part
+    # shorter than the observations does not broadcast with them.
+    for read in (:(sum(M[2:9, j])), :(sum(M[2:3, j + 5])))
+        @test_throws "BoundsError" _lr_build(reduced(read), data)
+    end
+    @test_throws ContractValidationError _lr_build(inline(:(M[rows, 1])), data)
+
+    # The rows of a product are gathered in the program: no matrix with one
+    # row per observation is bound.
+    product = quote
+        b[1:3] .~ Normal.(0, 1)
+        y .~ Normal.(M[g, :] * b .+ eta, 1.0)
+    end
+    m = _lr_check(product, nothing, (nt, d) -> sum(logpdf.(Normal(), nt.b)) +
+        sum(logpdf.(Normal.(M[d.g, :] * nt.b .+ d.eta, 1), d.y)); data)
+    @test !any(==(M[data.g, :]), values(m.plan.columns))
+
+    # One program serves every size of the data and every position.
+    programs = map(((4, 2), (40, 3))) do (n, j)
+        m = _lr_build(reduced(:(sum(M[2:size(M, 1), j]))),
+            (; M = ones(n, 3), j, eta = zeros(n), y = zeros(n)))
+        @test _lr_value(m, :likelihood, [0.2]) ≈
+            sum(logpdf.(Normal.(0.2 * (n - 1), 1), zeros(n)))
+        string(kernel_expr(m.plan, m.built.layout))
+    end
+    @test allequal(programs)
+end
