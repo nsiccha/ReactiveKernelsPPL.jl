@@ -118,16 +118,22 @@ end
 
 """
     predictive_draws(f::WarmupFit, rng)
+    predictive_draws(f::WarmupFit, rng, names)
 
-Simulate all responses once per retained draw, in `f.results` order and
-then column order, consuming one continuous stream from `rng`. Return one
-`(; chain_index, values)` per retained chain. For a response `y`,
-`values.y` has the response shape followed by a draw axis. The laws and
-restrictions are those of [`prepare_predictive`](@ref), which also draws an
-observed recurrence as a new series.
+Simulate all responses (or the selected `names`, a `Symbol` or tuple/vector of
+`Symbol`s) once per retained draw, in `f.results` order and then column order,
+consuming one continuous stream from `rng`. Return one `(; chain_index, values)`
+per retained chain. For a response `y`, `values.y` has the response shape
+followed by a draw axis. The laws and restrictions are those of
+[`prepare_predictive`](@ref), which also draws an observed recurrence as a new
+series.
 """
-function predictive_draws(f::WarmupFit, rng)
-    q = prepare_predictive(f.built, f.plan)
+predictive_draws(f::WarmupFit, rng) =
+    _predictive_fit_draws(f, prepare_predictive(f.built, f.plan), rng)
+predictive_draws(f::WarmupFit, rng, names) =
+    _predictive_fit_draws(f, prepare_predictive(f.built, f.plan, names), rng)
+
+function _predictive_fit_draws(f::WarmupFit, q::PredictiveQuery, rng)
     if !isempty(q.series)
         # A recurrence is drawn entry by entry at one draw's parameters.
         return map(f.results) do chain
@@ -138,7 +144,8 @@ function predictive_draws(f::WarmupFit, rng)
         end
     end
     return _chain_values(f, q.kernel) do batch, n
-        draws = [predictive_draws(batch, q.targets, rng; position = k) for k in 1:n]
+        value = _predictive_query_value(q.law_names, batch)
+        draws = [predictive_draws(value, q.targets, rng; position = k) for k in 1:n]
         names = keys(q.targets)
         NamedTuple{names}(map(name -> stack(draw -> draw[name], draws), names))
     end

@@ -2820,10 +2820,13 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
                 columns[nm] = _AbsentArray{eltype(old),2}(nm, (first(dims), w), nothing,
                     true, rows)
             else
+                prev = get(plan.columns, nm, nothing)
+                cell_type = cells === nothing ? Nothing :
+                    _absent_response_cell_type(axis_plan, plan, columns, r, nm, old, prev, cells)
                 columns[nm] = cells === nothing ?
                     _AbsentArray{eltype(old),length(dims)}(nm, dims, nothing,
-                        _is_array_storage(get(plan.columns, nm, nothing)), rows) :
-                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells,
+                        _is_array_storage(prev), rows) :
+                    _absent_cells(nm, cell_type, cells,
                         shapes === nothing ? rows : :known)
             end
         end
@@ -2967,6 +2970,41 @@ function _ranked_absent_cells(plan::StructuralPlan, name::Symbol, cells, n::Int,
 end
 
 _absent_cell_rank(cells) = isempty(cells) ? fieldcount(eltype(cells)) : length(first(cells))
+
+function _nested_absent_cell_type(::Type{S}, ::Type{<:AbstractArray{E,N}}) where {S,E,N}
+    if E <: AbstractArray
+        inner = _nested_absent_cell_type(S, E)
+        return inner === nothing ? nothing : Array{inner,N}
+    end
+    return Array{S,N}
+end
+_nested_absent_cell_type(::Type, ::Type) = nothing
+
+function _absent_response_cell_type(axis_plan::StructuralPlan, plan::StructuralPlan,
+        columns::AbstractDict, r::LikelihoodSpec, nm::Symbol, old, prev, cells)
+    if nm === r.response && r.response in plan.nested_broadcasts
+        if _holds_arrays(prev) && eltype(prev) <: AbstractArray && _nested_array_entries(prev)
+            T = _nested_absent_cell_type(eltype(old), eltype(prev))
+            T === nothing || return T
+        end
+        if haskey(plan.cell_broadcasts, nm)
+            for c in sort!(collect(plan.cell_broadcasts[nm]))
+                c === nm && continue
+                v = get(columns, c, nothing)
+                _supplied(v) && _holds_arrays(v) && eltype(v) <: AbstractArray &&
+                    _nested_array_entries(v) || continue
+                T = _nested_absent_cell_type(eltype(old), eltype(v))
+                T === nothing || return T
+            end
+        end
+        inferred = _computed_nested_cell_type(axis_plan, r)
+        if inferred !== nothing
+            T = _nested_absent_cell_type(eltype(old), inferred)
+            T === nothing || return T
+        end
+    end
+    return Array{eltype(old),_absent_cell_rank(cells)}
+end
 
 # The rank of the arrays a dotted cell's response held per index in the
 # binding being rebound, or `nothing` when it held none there.
@@ -7885,7 +7923,7 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
             end
             columns[name] = _cell_validation_value(columns[name])
         end
-        cell = y isa _AbsentArray ? _AbsentArray{eltype(y),1}(y.name, (1,)) : y[position]
+        cell = y isa _AbsentArray ? _absent_cell_step(y) : y[position]
         columns[r.response] = _cell_validation_value(cell)
         present === nothing || (columns[_observed_mask_name(r.response)] = trues(size(columns[r.response])))
         checked = _with(r; range = nothing)
@@ -7909,6 +7947,16 @@ function _validate_cell_broadcast_data(plan::StructuralPlan, r::LikelihoodSpec)
 end
 
 # One index of a response holding arrays, on the plan narrowed to it.
+function _absent_cell_step(y::_AbsentArray)
+    E = eltype(y)
+    return E <: AbstractArray ? _absent_cell_of_type(y.name, E) :
+        _AbsentArray{E,1}(y.name, (1,))
+end
+_absent_cell_of_type(name::Symbol, ::Type{<:AbstractArray{T,N}}) where {T,N} =
+    _AbsentArray{T,N}(name, ntuple(_ -> 1, N))
+_absent_cell_of_type(name::Symbol, ::Type{A}) where {A<:AbstractArray} =
+    _AbsentArray{eltype(A),1}(name, (1,))
+
 function _validate_response_cell(plan::StructuralPlan, r::LikelihoodSpec,
         checked::LikelihoodSpec, current::StructuralPlan, cell)
     r.response in plan.nested_broadcasts && _holds_arrays(current.columns[r.response]) &&

@@ -78,7 +78,7 @@ function _integer_marginal_program(plan, def)
         # Recover these outputs separately, conditional on one joint state.
         # In particular an existing mixture/HMM posterior must not be lost or
         # leave a second definition of the public latents port behind.
-        name in (:_ppl_predictive, :_ppl_latents) && continue
+        (name in (:_ppl_predictive, :_ppl_latents) || _is_predictive_response_node(name)) && continue
         # Element posteriors of summed-out arrays that read these integers
         # are recovered the same way, one record per joint state.
         name === :_ppl_integer_elements && name in dependent && continue
@@ -150,9 +150,27 @@ function _integer_marginal_program(plan, def)
         push!(outer, :($conditional = $conditional_loop))
         return Expr(:call, GlobalRef(@__MODULE__, :_integer_conditional_columns), conditional)
     end
+    # Independent per-response predictive ports stay outside the state loop so
+    # both whole-model `:_ppl_predictive` and selective cuts read them directly.
+    predictive_nodes = [st for st in statements if _is_predictive_response_node(_assigned_name(st))]
+    for st in predictive_nodes
+        _assigned_name(st) in dependent || push!(outer, st)
+    end
     if assigned(:_ppl_predictive)
-        recovered = conditional_columns(:_ppl_predictive)
-        push!(outer, :(_ppl_predictive = (;
+        if :_ppl_predictive in dependent
+            recovered = conditional_columns(:_ppl_predictive)
+            push!(outer, :(_ppl_predictive = (;
+                _integer_mixture = (; probabilities = vec(_ppl_integer_probabilities),
+                    conditional = $recovered))))
+        else
+            push!(outer, _named_statement(statements, :_ppl_predictive))
+        end
+    end
+    for st in predictive_nodes
+        target = _assigned_name(st)
+        target in dependent || continue
+        recovered = conditional_columns(target)
+        push!(outer, :($target = (;
             _integer_mixture = (; probabilities = vec(_ppl_integer_probabilities),
                 conditional = $recovered))))
     end
@@ -902,7 +920,7 @@ function _integer_array_marginal_program(plan, p, def)
     out = Expr[st for st in statements if !_assigns_any(st, dependent) &&
         _assigned_name(st) ∉ aggregates]
     append!(out, added)
-    if :_ppl_predictive in dependent
+    if :_ppl_predictive in dependent || any(_is_predictive_response_node, dependent)
         _integer_array_predictive!(out, statements, dependent, roots, candidate, value,
             values, probabilities, dims, accesses, owner_vars, owner_by_expr)
     end
@@ -1069,29 +1087,18 @@ function _integer_array_predictive!(out, statements, dependent, roots, candidate
         values, probabilities, dims, accesses = Dict{Symbol,_IntegerAccess}(),
         owner_vars = Dict{Symbol,Any}(), owner_by_expr = Dict{Any,Any}())
     x = first(roots)
-    fields = _named_statement(statements, :_ppl_predictive).args[2].args
-    selected = filter(field -> _gibbs_reads(field.args[2], dependent), fields)
-    needed = Set{Symbol}()
-    foreach(f -> _statement_value_reads!(needed, f.args[2]), selected)
-    _gibbs_ancestors!(needed, statements; stop = Set{Symbol}(roots))
-    cells = [st for st in statements if _assigns_any(st, needed) &&
-        _assigns_any(st, dependent) && !_assigns_any(st, roots)]
-    conditional = Symbol(:_ppl_array_laws_, x)
-    body = Expr(:block, LineNumberNode(0, :generator), candidate..., cells...,
-        Expr(:tuple, selected...))
-    loop = Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), body))
+    response_stmts = [st for st in statements
+        if _is_predictive_response_node(_assigned_name(st)) && _assigned_name(st) in dependent]
     columns = GlobalRef(@__MODULE__, :_integer_array_law_columns)
-    push!(out, :($conditional = $columns($loop, $dims)))
-    # Find the element access of each selected predictive field so shared
+    # Find the element access of each selected predictive response so shared
     # observations reuse one drawn element per row/group in `predictive_laws`
     # and `predictive_draws`.
-    function field_owner(f)
-        rhs = f.args[2]
+    function field_owner(name::Symbol, rhs)
         law_sym = Meta.isexpr(rhs, :call) && length(rhs.args) >= 2 && rhs.args[2] isa Symbol ?
             rhs.args[2] : nothing
         acc = law_sym === nothing ? nothing : get(accesses, law_sym, nothing)
         if acc === nothing
-            pw_sym = Symbol(:_ppl_pw_, f.args[1], :_resp)
+            pw_sym = Symbol(:_ppl_pw_, name, :_resp)
             acc = get(accesses, pw_sym, nothing)
             if acc !== nothing && haskey(owner_vars, pw_sym)
                 return owner_vars[pw_sym]
@@ -1103,17 +1110,28 @@ function _integer_array_predictive!(out, statements, dependent, roots, candidate
         raw = get(owner_by_expr, acc.owner, acc.owner)
         return :($(GlobalRef(@__MODULE__, :_integer_predictive_owners))($raw))
     end
-    entries = map(fields) do f
-        f in selected || return f
-        name = f.args[1]
-        owner = field_owner(f)
+    for st in response_stmts
+        node = _assigned_name(st)
+        name = _predictive_response_name(node)
+        rhs = st.args[2]
+        needed = _statement_value_reads!(Set{Symbol}(), rhs)
+        _gibbs_ancestors!(needed, statements; stop = Set{Symbol}(roots))
+        cells = [s for s in statements if _assigns_any(s, needed) &&
+            _assigns_any(s, dependent) && !_assigns_any(s, roots)]
+        conditional = Symbol(:_ppl_array_laws_, x, :_, name)
+        body = Expr(:block, LineNumberNode(0, :generator), candidate..., cells..., rhs)
+        loop = Expr(:do, Expr(:call, :plate, values), Expr(:->, Expr(:tuple, value), body))
+        push!(out, :($conditional = $columns($loop, $dims)))
+        owner = field_owner(name, rhs)
         record = owner === nothing ?
-            :((; probabilities = $probabilities, conditional = $conditional.$name)) :
-            :((; probabilities = $probabilities, conditional = $conditional.$name,
+            :((; probabilities = $probabilities, conditional = $conditional)) :
+            :((; probabilities = $probabilities, conditional = $conditional,
                 owners = $owner))
-        Expr(:(=), name, :((; _integer_element = (; $x = $record))))
+        push!(out, Expr(:(=), node, :((; _integer_element = (; $x = $record)))))
     end
-    push!(out, Expr(:(=), :_ppl_predictive, Expr(:tuple, entries...)))
+    if :_ppl_predictive in dependent
+        push!(out, _named_statement(statements, :_ppl_predictive))
+    end
 end
 
 _integer_predictive_owners(x::AbstractArray{<:Integer}) = x

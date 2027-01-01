@@ -3144,7 +3144,7 @@ function _likelihood_statements(plan::StructuralPlan, layout; gathers,
         Expr(:tuple, (Expr(:(=), name, value) for (name, value) in points)...)
     push!(stmts, Expr(:(=), :pointwise, values))
     push!(stmts, _observations_statement(points, arguments))
-    push!(stmts, _predictive_statement(points, laws, series))
+    append!(stmts, _predictive_statements(points, laws, series))
     _latents_statement!(stmts, latents, uncovered_latents)
     return stmts
 end

@@ -16,6 +16,29 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.194
+
+- **Added:** `prepare_predictive(built, plan, names)`,
+  `predictive_targets(built, plan, names)`, `predictive_draws(fit, rng, names)`,
+  `predictive_node(built, name)`, and `predictive_node(built, names)` select a
+  subset of draw-capable responses (a `Symbol`, tuple, or vector of `Symbol`s)
+  through per-response graph ports. One response without a sampling law (such as
+  raw `LogDensity`, `weighted`, `interval_censored`, or `MixtureModel`) no
+  longer blocks drawing other draw-capable responses in the same model, while
+  whole-model `prepare_predictive(built, plan)` still refuses loudly if any
+  observation lacks a sampling law. `predictive_laws`, `predictive_draws`, and
+  `predictive_draws!` also accept a single-response cut value with a single
+  target record or a tuple cut value from `predictive_node(built, names)`, and
+  2-argument `predictive_targets(built, plan)` now consistently lists every
+  draw-capable response.
+- **Fixed:** Posterior-predictive draws (`prepare_predictive`,
+  `predictive_targets`, `predictive_laws`, `predictive_draws`,
+  `predictive_draws!`, and vectorized `predictive_node` cuts) now work for
+  nested-plate responses of arbitrary nesting depth, including empty subjects,
+  empty members, zero-length outer containers, and matrix leaves. Rebinding or
+  matching a nested-plate prediction design that omits the response no longer
+  hits a `StackOverflowError` during cell-broadcast validation.
+
 ## 0.2.193
 
 - **Fixed:** One entry of a data vector whose position the model computes can

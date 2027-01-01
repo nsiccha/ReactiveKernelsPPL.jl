@@ -141,19 +141,23 @@ function _series_refused(prepare, names)
     end
 end
 
-function _prepare_series(plan::StructuralPlan)
+function _prepare_series(plan::StructuralPlan, selected = nothing)
     observed = [p.name for p in plan.external_observations if _observes_series(p)]
-    isempty(observed) && return ()
+    wanted = selected === nothing ? Set{Symbol}(observed) :
+        Set{Symbol}(n for n in observed if _observation_name(plan, n) in selected)
+    isempty(wanted) && return ()
     shown(names) = join(("`$(_observation_name(plan, n))`" for n in names), ", ")
     src = plan.draw_source
     src === nothing && throw(ContractValidationError("[query] predictive draws of the " *
-        "recurrence $(shown(observed)) run the `@scan` of an authored `@rkppl` program, " *
-        "and this plan has none"))
+        "recurrence $(shown(n for n in observed if n in wanted)) run the `@scan` of an " *
+        "authored `@rkppl` program, and this plan has none"))
     draws = Any[]
     left = Set{Symbol}(observed)
     for (k, st) in enumerate(src.draws.args)
+        st_series = _series_of(st, left)
+        any(in(wanted), st_series) || continue
         taken = union(src.inputs, src.observed, _expr_names(src.draws))
-        found = _series_refused(shown(_series_of(st, left))) do
+        found = _series_refused(shown(st_series)) do
             _series_statement(st, left, taken)
         end
         found === nothing && continue
@@ -173,8 +177,9 @@ function _prepare_series(plan::StructuralPlan)
         end
         push!(draws, _SeriesDraw(query, Tuple(_observation_name(plan, n) for n in names)))
     end
-    isempty(left) || throw(ContractValidationError("[query] no predictive draw of the " *
-        "recurrence $(shown(n for n in observed if n in left)): each of its seeds and steps " *
+    missing = [n for n in observed if n in wanted && n in left]
+    isempty(missing) || throw(ContractValidationError("[query] no predictive draw of the " *
+        "recurrence $(shown(missing)): each of its seeds and steps " *
         "must be one scalar `~` statement of a `@scan`, at model level or directly in one `@plate`"))
     return Tuple(draws)
 end
@@ -182,13 +187,16 @@ end
 # New series at the parameter draw `values`, checked against the data's lengths.
 function _draw_series(s::_SeriesDraw, targets, values, rng)
     drawn = Base.values(s.query.program(rng, s.query.inputs, values, nothing))
+    out = Pair{Symbol,Any}[]
     foreach(s.names, drawn) do name, series
+        haskey(targets, name) || return
         dims = targets[name].dims
         dims === nothing || _series_size(series) == dims || throw(DimensionMismatch(
             "[query] the recurrence of `$name` draws a series of size " *
             "$(_series_size(series)), the data has $dims"))
+        push!(out, name => series)
     end
-    return NamedTuple{s.names}(drawn)
+    return NamedTuple(out)
 end
 _series_size(x::AbstractArray) = size(x)
 _series_size(x::AbstractVector{<:AbstractArray}) = Tuple{Vararg{Int}}[size(c) for c in x]
