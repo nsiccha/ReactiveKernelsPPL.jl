@@ -16,6 +16,18 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.191
+
+- **Fixed:** Part of a data matrix can be read at positions that data give.
+  `sum(M[2:3, j])`, `sum(M[j:3, 1])`, `sum(M[2:size(M, 1), 2])`,
+  `sum(M[2:3, [1, 2]])`, `sum(M[:, j])` and `sum(M[rows, 1])` stopped with
+  "indexing changes length", although the same reads with literal positions
+  worked. Every such read of a data array, or of a matrix computed from data, is
+  now the value Julia reads, computed when the data are bound. That includes one
+  column for the observations, `a .* M[:, j]`, when the model is lowered from
+  the names of its data. Positions outside the array fail at binding with
+  Julia's `BoundsError`. `M[g, :] * b` still gathers its rows in the program.
+
 ## 0.2.190
 
 - **Fixed:** A query refuses an integer array of the wrong size on every call
