@@ -150,6 +150,18 @@ end
     result = check_binding(built, plan, data, expected)
     @test length.(result.pointwise) == [4, 0]
     @test length.(first(result.pointwise)) == [1, 2, 1, 0]
+    bound = bind_data(plan, data)
+    targets = predictive_targets(built, bound)
+    @test targets.y.dims == [Tuple{Vararg{Int}}[(1,), (2,), (1,), (0,)], Tuple{Vararg{Int}}[]]
+    prediction = prepare_predictive(built, bound)
+    laws = predictive_laws(prediction, [0.23])
+    @test length.(laws.y) == [4, 0]
+    @test length.(first(laws.y)) == [1, 2, 1, 0]
+    actual_draw = Base.invokelatest(prediction, [0.23], MersenneTwister(17))
+    rng = MersenneTwister(17)
+    expected_draw = [[rand.(rng, Normal.(0.23 .+ data.x[e][j], 1))
+        for j in data.picks[e]] for e in eachindex(data.y)]
+    @test actual_draw.y == expected_draw
     tail = merge(data, (; y = [[[0.2, 0.3], Float64[], [0.7], [Inf, NaN]], [[Inf, NaN], [99.0]]],
         x = [[[0.1, -0.2], Float64[], [-0.4], [NaN, Inf]], [[NaN, Inf], [-99.0]]]))
     changed = check_binding(built, plan, tail, expected)

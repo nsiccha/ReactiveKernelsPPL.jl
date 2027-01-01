@@ -977,3 +977,521 @@ end
         @test size(d.values.z) == (2, r.n_samples)
     end
 end
+
+@testset "nested-plate predictive draws, empty containers, absent designs and vectorization" begin
+    nested_model = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        s ~ Exponential(1)
+        nu ~ Exponential(0.25)
+        @plate for m in eachindex(loc)
+            @plate for i in eachindex(loc[m])
+                y_norm[m][i] .~ Normal.(a .+ b .* loc[m][i], s)
+                y_t[m][i] .~ StudentT.(nu + 2.0, a .+ loc[m][i], s)
+            end
+        end
+    end
+
+    # Member 1 has an empty subject; member 2 has one subject; member 3 has zero subjects.
+    loc = [
+        [[0.1, 0.4], [-0.2], Float64[]],
+        [[0.3, -0.5]],
+        Vector{Float64}[],
+    ]
+    y_norm = [
+        [[0.2, 0.8], [-0.1], Float64[]],
+        [[0.4, -0.3]],
+        Vector{Float64}[],
+    ]
+    y_t = [
+        [[0.0, 0.6], [-0.4], Float64[]],
+        [[0.1, -0.6]],
+        Vector{Float64}[],
+    ]
+
+    fit = nested_model(; loc) | (; y_norm, y_t)
+    built = build_kernel(fit)
+    targets = predictive_targets(built, fit)
+    @test keys(targets) == (:y_norm, :y_t)
+    @test targets.y_norm.kind === :cells
+    @test targets.y_norm.eltype === Float64
+    @test targets.y_norm.dims == [
+        Tuple{Vararg{Int}}[(2,), (1,), (0,)],
+        Tuple{Vararg{Int}}[(2,)],
+        Tuple{Vararg{Int}}[],
+    ]
+    @test targets.y_t == targets.y_norm
+
+    q = prepare_predictive(built, fit)
+    pw_q = prepare_query(built, fit, :pointwise)
+    u = _pd_u(built, 0.15)
+    laws = predictive_laws(q, u)
+    pw = Base.invokelatest(pw_q, u)
+    for (name, obs) in ((:y_norm, y_norm), (:y_t, y_t))
+        L = laws[name]
+        P = pw[name]
+        @test length(L) == 3
+        @test length.(L) == [3, 1, 0]
+        @test length.(L[1]) == [2, 1, 0]
+        @test length.(L[2]) == [2]
+        for m in eachindex(obs), i in eachindex(obs[m]), k in eachindex(obs[m][i])
+            @test logpdf(L[m][i][k], obs[m][i][k]) ≈ P[m][i][k] rtol = 1e-10 atol = 1e-12
+        end
+    end
+
+    draw1 = q(u, Xoshiro(31))
+    draw2 = q(u, Xoshiro(31))
+    @test draw1 == draw2
+    @test draw1.y_norm isa Vector{Vector{Vector{Float64}}}
+    @test draw1.y_t isa Vector{Vector{Vector{Float64}}}
+    @test [length.(m) for m in draw1.y_norm] == [[2, 1, 0], [2], Int[]]
+    @test [length.(m) for m in draw1.y_t] == [[2, 1, 0], [2], Int[]]
+
+    # In-place draws reuse nested containers and reject mismatched outer/inner lengths.
+    out = deepcopy(draw1)
+    predictive_draws!(out, q, u, Xoshiro(31))
+    @test out == draw1
+    bad_out = (; y_norm = out.y_norm[1:2], y_t = out.y_t)
+    @test_throws DimensionMismatch predictive_draws!(bad_out, q, u, Xoshiro(31))
+
+    # Absent nested responses: rebinding and matching the same build without StackOverflowError.
+    design = bind_data(fit, (; loc))
+    @test program_matches(built, design)
+    dtargets = predictive_targets(built, design)
+    @test dtargets.y_norm.kind === :cells && dtargets.y_norm.dims === nothing
+    @test dtargets.y_norm.eltype === Float64
+    q_design = prepare_predictive(built, design)
+    @test q_design(u, Xoshiro(31)) == draw1
+
+    # Fresh lowering and binding without responses works without StackOverflowError too.
+    nested_src = quote
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        s ~ Exponential(1)
+        nu ~ Exponential(0.25)
+        @plate for m in eachindex(loc)
+            @plate for i in eachindex(loc[m])
+                y_norm[m][i] .~ Normal.(a .+ b .* loc[m][i], s)
+                y_t[m][i] .~ StudentT.(nu + 2.0, a .+ loc[m][i], s)
+            end
+        end
+    end
+    fresh_plan = lower_rkppl(nested_src, (; loc);
+        conditioned = (:y_norm, :y_t), mod = @__MODULE__)
+    fresh_design = bind_data(fresh_plan, (; loc))
+    fresh_built = build_kernel(fresh_design)
+    @test program_matches(fresh_built, fresh_design)
+    @test prepare_predictive(fresh_built, fresh_design)(u, Xoshiro(31)) == draw1
+
+    # Changing member/subject counts keeps the generated program AST identical (no unrolling).
+    bigger_loc = [
+        [[0.1], [0.2, 0.3], Float64[]],
+        [[0.4, 0.5, 0.6]],
+        [[0.7]],
+        Vector{Float64}[],
+    ]
+    bigger_design = bind_data(fit, (; loc = bigger_loc))
+    @test program_matches(built, bigger_design)
+    @test build_kernel(bigger_design).program == built.program
+    bigger_draw = prepare_predictive(built, bigger_design)(u, Xoshiro(7))
+    @test [length.(m) for m in bigger_draw.y_norm] == [[1, 2, 0], [3], [1], Int[]]
+
+    # All-empty members and zero members preserve concrete nested array types.
+    all_empty = bind_data(fit, (;
+        loc = [Vector{Float64}[], Vector{Float64}[]],
+        y_norm = [Vector{Float64}[], Vector{Float64}[]],
+        y_t = [Vector{Float64}[], Vector{Float64}[]],
+    ))
+    @test program_matches(built, all_empty)
+    ae_draw = prepare_predictive(built, all_empty)(u, Xoshiro(5))
+    @test ae_draw.y_norm isa Vector{Vector{Vector{Float64}}}
+    @test ae_draw.y_norm == [Vector{Float64}[], Vector{Float64}[]]
+
+    zero_members = bind_data(fit, (;
+        loc = Vector{Vector{Float64}}[],
+        y_norm = Vector{Vector{Float64}}[],
+        y_t = Vector{Vector{Float64}}[],
+    ))
+    @test program_matches(built, zero_members)
+    zm_draw = prepare_predictive(built, zero_members)(u, Xoshiro(5))
+    @test zm_draw.y_norm isa Vector{Vector{Vector{Float64}}}
+    @test isempty(zm_draw.y_norm)
+
+    # Vectorized predictive_node cut and WarmupFit predictive_draws over nested plates.
+    U = hcat(_pd_u(built, -0.1), _pd_u(built, 0.15), _pd_u(built, 0.35))
+    bi = bound_inputs(fit)
+    cut = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+        have = (:unconstrained, keys(bi)...), want = predictive_node(built), bound = bi)
+    reader = Base.invokelatest(ReactiveKernels.vectorize, cut;
+        batched = :unconstrained, reuse = true,
+        schedule = ReactiveKernels.NativeScheduling(; chunk_size = 2))
+    batch = Base.invokelatest(reader, U)
+    @test_throws DimensionMismatch predictive_laws(batch, targets)
+    for k in axes(U, 2)
+        @test predictive_draws(batch, targets, Xoshiro(10 + k); position = k) ==
+            q(U[:, k], Xoshiro(10 + k))
+    end
+
+    warmup = ReactiveKernelsPPL.WarmupFit(fit, built,
+        [(; chain_index = 1, posterior_position = U, n_samples = size(U, 2))],
+        (; n_requested = 1, n_samples = size(U, 2), completed_chain_indices = [1]))
+    fit_draws = predictive_draws(warmup, Xoshiro(42))
+    rng = Xoshiro(42)
+    @test size(fit_draws[1].values.y_norm) == (3, 3)
+    for k in 1:3
+        ref = q(U[:, k], rng)
+        @test fit_draws[1].values.y_norm[:, k] == ref.y_norm
+        @test fit_draws[1].values.y_t[:, k] == ref.y_t
+    end
+
+    # Censored nested-plate response clamps draws and matches pointwise logpdf.
+    lloq = 0.0
+    cens_model = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for m in eachindex(loc)
+            @plate for i in eachindex(loc[m])
+                y[m][i] .~ censored.(Normal.(a .+ loc[m][i], s), lloq, Inf)
+            end
+        end
+    end
+    yc = [
+        [[0.0, 0.7], [0.2], Float64[]],
+        [[0.0, 0.9]],
+        Vector{Float64}[],
+    ]
+    cfit = cens_model(; loc, lloq) | (; y = yc)
+    cbuilt = build_kernel(cfit)
+    cq = prepare_predictive(cbuilt, cfit)
+    cu = _pd_u(cbuilt, 0.05)
+    claws = predictive_laws(cq, cu).y
+    cpw = Base.invokelatest(prepare_query(cbuilt, cfit, :pointwise), cu).y
+    for m in eachindex(yc), i in eachindex(yc[m]), k in eachindex(yc[m][i])
+        @test logpdf(claws[m][i][k], yc[m][i][k]) ≈ cpw[m][i][k] rtol = 1e-10 atol = 1e-12
+    end
+    cdraw = cq(cu, Xoshiro(9)).y
+    @test all(all(all(>=(lloq), subj) for subj in mem) for mem in cdraw)
+
+    # Scalar per-subject location broadcasting over nested reading vectors.
+    scalar_loc_model = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        @plate for m in eachindex(mu)
+            @plate for i in eachindex(mu[m])
+                y[m][i] .~ Normal.(a + mu[m][i], s)
+            end
+        end
+    end
+    mu_s = [[0.2, -0.5, 0.8], [0.1]]
+    y_s = [[[0.1, 0.3], [0.0], Float64[]], [[0.2, -0.1, 0.4]]]
+    sfit = scalar_loc_model(; mu = mu_s) | (; y = y_s)
+    sbuilt = build_kernel(sfit)
+    sq = prepare_predictive(sbuilt, sfit)
+    su = _pd_u(sbuilt, 0.1)
+    slaws = predictive_laws(sq, su).y
+    spw = Base.invokelatest(prepare_query(sbuilt, sfit, :pointwise), su).y
+    for m in eachindex(y_s), i in eachindex(y_s[m]), k in eachindex(y_s[m][i])
+        @test logpdf(slaws[m][i][k], y_s[m][i][k]) ≈ spw[m][i][k] rtol = 1e-10 atol = 1e-12
+    end
+    @test [length.(m) for m in sq(su, Xoshiro(3)).y] == [[2, 1, 0], [3]]
+
+    # Direct column-packing checks for 3-level nesting, matrix leaves, and invalid leaves.
+    mkcell(m, s) = (law = Val{:normal}(), _1 = m, _2 = s)
+    deep = [
+        [[[mkcell(0.1, 0.5), mkcell(0.2, 0.5)], typeof(mkcell(0.0, 1.0))[]], Vector{typeof(mkcell(0.0, 1.0))}[]],
+        [[[mkcell(-0.3, 0.8)]]],
+    ]
+    deep_cols = ReactiveKernelsPPL._ppl_law_columns(deep, :deep)
+    @test deep_cols.counts == ([2, 1], [2, 0, 1])
+    @test deep_cols.sizes == [2 0 1]
+    deep_target = (kind = :cells, dims = [[[(2,), (0,)], Tuple{Vararg{Int}}[]], [[(1,)]]], eltype = Float64)
+    deep_laws = predictive_laws(deep_cols, deep_target)
+    @test length(deep_laws) == 2 && length.(deep_laws) == [2, 1]
+    @test mean(deep_laws[1][1][1][2]) ≈ 0.2
+    @test isempty(deep_laws[1][1][2]) && isempty(deep_laws[1][2])
+    deep_draw = predictive_draws(deep_cols, deep_target, Xoshiro(11))
+    @test deep_draw isa Vector{Vector{Vector{Vector{Float64}}}}
+    @test length(deep_draw[1][1][1]) == 2 && isempty(deep_draw[1][1][2]) && isempty(deep_draw[1][2])
+    @test length(deep_draw[2][1][1]) == 1
+
+    mat_leaf = Matrix{typeof(mkcell(0.0, 1.0))}[
+        [mkcell(1.0, 0.5) mkcell(2.0, 0.5); mkcell(3.0, 0.5) mkcell(4.0, 0.5)],
+        Matrix{typeof(mkcell(0.0, 1.0))}(undef, 0, 2),
+    ]
+    mat_nested = [mat_leaf, Matrix{typeof(mkcell(0.0, 1.0))}[]]
+    mat_cols = ReactiveKernelsPPL._ppl_law_columns(mat_nested, :mat)
+    @test mat_cols.counts == ([2, 0],)
+    @test mat_cols.sizes == [2 0; 2 2]
+    mat_target = (kind = :cells, dims = nothing, eltype = Float64)
+    mat_draw = predictive_draws(mat_cols, mat_target, Xoshiro(12))
+    @test mat_draw isa Vector{Vector{Matrix{Float64}}}
+    @test size.(mat_draw[1]) == [(2, 2), (0, 2)] && isempty(mat_draw[2])
+
+    @test_throws ContractValidationError ReactiveKernelsPPL._ppl_law_columns([[[1.0]]], :bad)
+end
+
+@testset "selective predictive draws and per-response predictive_node on mixed models" begin
+    mixed = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        s ~ Exponential(1)
+        conc .~ Normal.(a .+ x, s)
+        @plate for m in eachindex(loc)
+            @plate for i in eachindex(loc[m])
+                resp[m][i] .~ StudentT.(4.0, b .+ loc[m][i], s)
+            end
+        end
+        custom_obs .~ LogDensity.(_pd_nl, a .+ x)
+    end
+
+    x = [0.2, 0.5, 1.0, 1.5]
+    conc = [0.3, 0.7, 1.1, 1.4]
+    loc = [[[0.1, -0.2], Float64[]], [[0.4]]]
+    resp = [[[0.2, -0.1], Float64[]], [[0.5]]]
+    custom_obs = [0.1, 0.6, 0.9, 1.6]
+    fit = mixed(; x, loc) | (; conc, resp, custom_obs)
+    built = build_kernel(fit)
+
+    # 2-arg predictive_targets lists only draw-capable responses; whole-model refuses loudly.
+    avail = predictive_targets(built, fit)
+    @test keys(avail) == (:conc, :resp)
+    err_all = try
+        prepare_predictive(built, fit); nothing
+    catch e
+        e
+    end
+    @test err_all isa ContractValidationError && occursin("custom_obs", sprint(showerror, err_all))
+
+    # Selective preparation works for single Symbol, Tuple, and Vector of Symbols in caller order.
+    q_conc = prepare_predictive(built, fit, :conc)
+    q_both = prepare_predictive(built, fit, (:conc, :resp))
+    q_rev = prepare_predictive(built, fit, [:resp, :conc])
+    @test keys(predictive_targets(built, fit, :conc)) == (:conc,)
+    @test keys(predictive_targets(built, fit, (:resp, :conc))) == (:resp, :conc)
+
+    u = _pd_u(built, 0.1)
+    pw = Base.invokelatest(prepare_query(built, fit, :pointwise), u)
+    laws_both = predictive_laws(q_both, u)
+    @test keys(laws_both) == (:conc, :resp)
+    @test logpdf.(laws_both.conc, conc) ≈ pw.conc rtol = 1e-10 atol = 1e-12
+    @test logpdf(laws_both.resp[1][1][2], resp[1][1][2]) ≈ pw.resp[1][1][2] rtol = 1e-10 atol = 1e-12
+    @test isempty(laws_both.resp[1][2])
+
+    d_conc = q_conc(u, Xoshiro(7))
+    d_both = q_both(u, Xoshiro(7))
+    d_rev = q_rev(u, Xoshiro(7))
+    @test keys(d_conc) == (:conc,)
+    @test keys(d_both) == (:conc, :resp)
+    @test keys(d_rev) == (:resp, :conc)
+    @test d_conc.conc == d_both.conc
+    @test d_both.resp isa Vector{Vector{Vector{Float64}}}
+
+    out_both = deepcopy(d_both)
+    predictive_draws!(out_both, q_both, u, Xoshiro(7))
+    @test out_both == d_both
+
+    # Absent prediction design works with selective prepare_predictive too.
+    design = bind_data(fit, (; x, loc))
+    @test program_matches(built, design)
+    @test prepare_predictive(built, design, (:conc, :resp))(u, Xoshiro(7)) == d_both
+
+    # Requesting unsupported, unknown, empty, or duplicate names fails loudly.
+    err_unsup = try prepare_predictive(built, fit, :custom_obs); nothing catch e; e end
+    @test err_unsup isa ContractValidationError && occursin("custom_obs", sprint(showerror, err_unsup))
+    err_unsup2 = try predictive_targets(built, fit, (:conc, :custom_obs)); nothing catch e; e end
+    @test err_unsup2 isa ContractValidationError && occursin("custom_obs", sprint(showerror, err_unsup2))
+    @test_throws ArgumentError prepare_predictive(built, fit, :nonexistent)
+    @test_throws ArgumentError predictive_targets(built, fit, (:conc, :nonexistent))
+    @test_throws ArgumentError prepare_predictive(built, fit, ())
+    @test_throws ArgumentError prepare_predictive(built, fit, (:conc, :conc))
+
+    # Direct per-response predictive_node cuts: single target and tuple target, vectorized.
+    n_conc = predictive_node(built, :conc)
+    n_pair = predictive_node(built, (:conc, :resp))
+    @test n_conc isa Symbol && n_pair == (n_conc, predictive_node(built, :resp))
+    @test_throws ContractValidationError predictive_node(built, :custom_obs)
+    @test_throws ArgumentError predictive_node(built, :nonexistent)
+    @test_throws ArgumentError predictive_node(built, ())
+    @test_throws ArgumentError predictive_node(built, (:conc, :conc))
+
+    U = hcat(_pd_u(built, -0.1), _pd_u(built, 0.1), _pd_u(built, 0.3))
+    bi = bound_inputs(fit)
+    cut1 = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+        have = (:unconstrained, keys(bi)...), want = n_conc, bound = bi)
+    val1 = Base.invokelatest(cut1, u)
+    @test predictive_laws(val1, avail.conc) == predictive_laws(q_conc, u).conc
+    @test predictive_draws(val1, avail.conc, Xoshiro(7)) == d_conc.conc
+    buf1 = similar(conc)
+    @test predictive_draws!(buf1, val1, avail.conc, Xoshiro(7)) == d_conc.conc
+
+    vec1 = Base.invokelatest(ReactiveKernels.vectorize, cut1; batched = :unconstrained)
+    batch1 = Base.invokelatest(vec1, U)
+    for k in axes(U, 2)
+        @test predictive_draws(batch1, avail.conc, Xoshiro(20 + k); position = k) ==
+            q_conc(U[:, k], Xoshiro(20 + k)).conc
+    end
+
+    cut2 = Base.invokelatest(ReactiveKernels.prepare, built.spec;
+        have = (:unconstrained, keys(bi)...), want = n_pair, bound = bi)
+    val2 = Base.invokelatest(cut2, u)
+    t_pair = predictive_targets(built, fit, (:conc, :resp))
+    @test predictive_draws(val2, t_pair, Xoshiro(7)) == d_both
+    buf2 = deepcopy(d_both)
+    @test predictive_draws!(buf2, val2, t_pair, Xoshiro(7)) == d_both
+
+    vec2 = Base.invokelatest(ReactiveKernels.vectorize, cut2; batched = :unconstrained)
+    batch2 = Base.invokelatest(vec2, U)
+    for k in axes(U, 2)
+        @test predictive_draws(batch2, t_pair, Xoshiro(30 + k); position = k) ==
+            q_both(U[:, k], Xoshiro(30 + k))
+    end
+
+    # WarmupFit selective predictive_draws (single and multiple names).
+    warmup = ReactiveKernelsPPL.WarmupFit(fit, built,
+        [(; chain_index = 2, posterior_position = U, n_samples = size(U, 2))],
+        (; n_requested = 1, n_samples = size(U, 2), completed_chain_indices = [2]))
+    fd_conc = predictive_draws(warmup, Xoshiro(55), :conc)
+    rng = Xoshiro(55)
+    @test keys(fd_conc[1].values) == (:conc,)
+    @test fd_conc[1].values.conc == stack(u_k -> q_conc(u_k, rng).conc, eachcol(U))
+    fd_both = predictive_draws(warmup, Xoshiro(56), (:conc, :resp))
+    rng2 = Xoshiro(56)
+    @test keys(fd_both[1].values) == (:conc, :resp)
+    for k in 1:3
+        ref = q_both(U[:, k], rng2)
+        @test fd_both[1].values.conc[:, k] == ref.conc
+        @test fd_both[1].values.resp[:, k] == ref.resp
+    end
+
+    # Refused built-in responses (weighted, interval_censored, MixtureModel) do not block sibling responses.
+    w = [1.0, 2.0, 0.5, 1.5]
+    for (bad_model, extra_data, bad_name) in (
+            (@rkppl(begin a ~ Normal(0, 1); s ~ Exponential(1)
+                y_ok .~ Normal.(a .+ x, s)
+                y_w .~ weighted.(Normal.(a .+ x, s), w) end), (; x, w), :y_w),
+            (@rkppl(begin a ~ Normal(0, 1); s ~ Exponential(1)
+                y_ok .~ Normal.(a .+ x, s)
+                y_ic .~ interval_censored.(Normal.(a .+ x, s), y_ic .+ 1.0) end), (; x), :y_ic),
+            (@rkppl(begin a ~ Normal(0, 1); s ~ Exponential(1)
+                y_ok .~ Normal.(a .+ x, s)
+                y_mix .~ MixtureModel.(vcat.(Normal.(a .+ x, s), Normal.(a .- x, s)),
+                    Ref([0.4, 0.6])) end), (; x), :y_mix))
+        bfit = bad_model(; extra_data...) | NamedTuple{(:y_ok, bad_name)}((conc, conc))
+        bbuilt = build_kernel(bfit)
+        @test keys(predictive_targets(bbuilt, bfit)) == (:y_ok,)
+        @test_throws ContractValidationError prepare_predictive(bbuilt, bfit)
+        @test_throws ContractValidationError prepare_predictive(bbuilt, bfit, bad_name)
+        q_ok = prepare_predictive(bbuilt, bfit, :y_ok)
+        @test length(q_ok(_pd_u(bbuilt, 0.0), Xoshiro(3)).y_ok) == length(conc)
+    end
+
+    # Mixed model with an observed recurrence + law response + unsupported LogDensity.
+    rec_mixed = @rkppl begin
+        a ~ Normal(0, 1)
+        s ~ Exponential(1)
+        y_ok .~ Normal.(a .+ x, s)
+        @scan begin
+            z[1] ~ Normal(a, 1.0)
+            for t in 2:n
+                z[t] ~ Normal(a + 0.5 * (z[t - 1] - a), 1.0)
+            end
+        end
+        custom_obs .~ LogDensity.(_pd_nl, a .+ x)
+    end
+    rfit = rec_mixed(; x, n = 4) | (; y_ok = conc, z = fill(100.0, 4), custom_obs)
+    rbuilt = build_kernel(rfit)
+    @test keys(predictive_targets(rbuilt, rfit)) == (:y_ok, :z)
+    @test_throws ContractValidationError prepare_predictive(rbuilt, rfit)
+    @test_throws ContractValidationError predictive_node(rbuilt, :z)
+    qz = prepare_predictive(rbuilt, rfit, :z)
+    ru = _pd_u(rbuilt, 0.2)
+    @test qz(ru, Xoshiro(11)).z ≈ _pd_ar_series(Xoshiro(11), ru[1], 4)
+    @test_throws ArgumentError predictive_laws(qz, ru)
+    out_z = (; z = zeros(4))
+    @test predictive_draws!(out_z, qz, ru, Xoshiro(11)).z ≈ _pd_ar_series(Xoshiro(11), ru[1], 4)
+    qzy = prepare_predictive(rbuilt, rfit, (:z, :y_ok))
+    dzy = qzy(ru, Xoshiro(13))
+    @test keys(dzy) == (:z, :y_ok) && length(dzy.z) == 4 && length(dzy.y_ok) == 4
+
+    # Marginalized scalar discrete model: selected responses share ONE joint state draw.
+    disc_mixed = @rkppl begin
+        a ~ Normal(0, 1)
+        k ~ Categorical(p)
+        mu = 20.0 * k - 30.0
+        y1 .~ Normal.(mu .+ 0.0 .* x, 0.1)
+        y2 .~ Normal.(mu .+ 0.0 .* x, 0.1)
+        y3 .~ Normal.(a .+ x, 0.5)
+        custom_obs .~ LogDensity.(_pd_nl, a .+ x)
+    end
+    # Symmetric observations keep P(k=1 | y1, y2) = P(k=2 | y1, y2) = 0.5.
+    dfit = marginalize(disc_mixed, :k)(; x, p = [0.5, 0.5]) |
+        (; y1 = [0.0, 0.0, 0.0, 0.0], y2 = [0.0, 0.0, 0.0, 0.0], y3 = conc, custom_obs)
+    dbuilt = build_kernel(dfit)
+    @test keys(predictive_targets(dbuilt, dfit)) == (:y1, :y2, :y3)
+    @test_throws ContractValidationError prepare_predictive(dbuilt, dfit)
+    qd12 = prepare_predictive(dbuilt, dfit, (:y1, :y2))
+    qd13 = prepare_predictive(dbuilt, dfit, (:y1, :y3))
+    du = [0.1]
+    seen_pos = false
+    seen_neg = false
+    rng = Xoshiro(77)
+    for _ in 1:60
+        d = qd12(du, rng)
+        @test sign(d.y1[1]) == sign(d.y2[1])
+        @test all(sign.(d.y1) .== sign(d.y1[1]))
+        @test all(sign.(d.y2) .== sign(d.y1[1]))
+        d.y1[1] > 0 ? (seen_pos = true) : (seen_neg = true)
+    end
+    @test seen_pos && seen_neg
+    # Marginal laws for selected dependent + independent responses.
+    dlaws = predictive_laws(qd13, du)
+    @test dlaws.y1[1] isa MixtureModel
+    @test dlaws.y3[1] isa Normal
+    # Single-response cut on marginalized scalar discrete port works directly.
+    dbi = bound_inputs(dfit)
+    dcut1 = Base.invokelatest(ReactiveKernels.prepare, dbuilt.spec;
+        have = (:unconstrained, keys(dbi)...), want = predictive_node(dbuilt, :y1), bound = dbi)
+    dval1 = Base.invokelatest(dcut1, du)
+    @test predictive_laws(dval1, predictive_targets(dbuilt, dfit).y1)[1] isa MixtureModel
+    @test length(predictive_draws(dval1, predictive_targets(dbuilt, dfit).y1, Xoshiro(8))) == 4
+
+    # Non-mixed marginalized scalar model: selective (:y1, :y2) matches whole-model bit-for-bit.
+    disc_full = @rkppl begin
+        k ~ Categorical(p)
+        mu = 20.0 * k - 30.0
+        y1 .~ Normal.(mu .+ 0.0 .* x, 0.1)
+        y2 .~ Normal.(mu .+ 0.0 .* x, 0.1)
+    end
+    dffit = marginalize(disc_full, :k)(; x, p = [0.5, 0.5]) | (; y1 = zeros(4), y2 = zeros(4))
+    dfbuilt = build_kernel(dffit)
+    @test prepare_predictive(dfbuilt, dffit, (:y1, :y2))(Float64[], Xoshiro(99)) ==
+        prepare_predictive(dfbuilt, dffit)(Float64[], Xoshiro(99))
+
+    # Marginalized integer array model: selected responses share element draws even beside LogDensity.
+    arr_mixed = @rkppl begin
+        a ~ Normal(0, 1)
+        z[1:4] .~ Bernoulli(0.5)
+        mu = 20.0 .* z .- 10.0
+        y1 .~ Normal.(mu, 0.1)
+        y2 .~ Normal.(mu, 0.1)
+        custom_obs .~ LogDensity.(_pd_nl, a .+ x)
+    end
+    afit = marginalize(arr_mixed, :z)(; x) |
+        (; y1 = zeros(4), y2 = zeros(4), custom_obs)
+    abuilt = build_kernel(afit)
+    @test keys(predictive_targets(abuilt, afit)) == (:y1, :y2)
+    @test_throws ContractValidationError prepare_predictive(abuilt, afit)
+    qa12 = prepare_predictive(abuilt, afit, (:y1, :y2))
+    qa1 = prepare_predictive(abuilt, afit, :y1)
+    rng_a = Xoshiro(88)
+    arr_pos = false
+    arr_neg = false
+    for _ in 1:25
+        d = qa12([0.1], rng_a)
+        @test sign.(d.y1) == sign.(d.y2)
+        any(>(0), d.y1) && (arr_pos = true)
+        any(<(0), d.y1) && (arr_neg = true)
+    end
+    @test arr_pos && arr_neg
+    @test qa1([0.1], Xoshiro(88)).y1 == qa12([0.1], Xoshiro(88)).y1
+end

@@ -1036,6 +1036,25 @@ function _cell_argument_rank(plan::StructuralPlan, name::Symbol)
     return _array_type_rank(eltype(T))
 end
 
+# For a nested-plate broadcast response left absent on a fresh lowering, infer
+# the nested cell array type from its per-index argument plate when it collects
+# nested arrays (e.g. `Vector{Vector{Vector{Float64}}}` -> `Vector{Vector{Float64}}`).
+function _computed_nested_cell_type(plan::StructuralPlan, r::LikelihoodSpec)
+    _is_simplex_family(r.family) && return nothing
+    reads = get(plan.cell_broadcasts, r.response, nothing)
+    reads === nothing && return nothing
+    whole = _whole_cell_arguments(r)
+    for name in reads
+        (name === r.response || name in whole) && continue
+        ex = _cell_argument_plate(plan, name)
+        ex === nothing && continue
+        T = _inferred_plate_type(plan, ex, name, Set{Symbol}([name]))
+        T !== Union{} && T <: AbstractVector && eltype(T) <: AbstractArray &&
+            eltype(eltype(T)) <: AbstractArray && return eltype(T)
+    end
+    return nothing
+end
+
 # The type Julia infers for the column a native plate collects, from the
 # types at its input ports.
 function _inferred_plate_type(plan::StructuralPlan, ex, name::Symbol, seen::Set{Symbol})
