@@ -64,7 +64,7 @@ function _jax_partition_checks(base_text::AbstractString, runtime_checks::Symbol
     import_line = occursin("from jax.experimental import checkify", base_text) ? "" :
         "\nfrom jax.experimental import checkify\n"
     if runtime_checks === :checkify
-        strict_fallback = occursin("_rk_checks", indexed) ? "" : _JAX_PARTITION_STRICT_BATCH_FALLBACK
+        strict_fallback = occursin("def _rk_checks(", indexed) ? "" : _JAX_PARTITION_STRICT_BATCH_FALLBACK
         return import_line * strict_fallback * _JAX_PARTITION_CHECKS_CHECKIFY
     end
     import_line * _JAX_PARTITION_CHECKS_DEBUG

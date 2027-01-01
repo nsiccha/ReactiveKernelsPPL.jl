@@ -394,9 +394,8 @@ end
 
 const model = @rkppl begin
     location ~ Normal(0.3, 1.7)
-    gate ~ Normal(0.0, 1.0)
     shift = checked_shift(location)
-    anchor ~ Normal(shift, 1.0)
+    gate ~ Normal(shift, 1.0)
     z[1:K] .~ Normal.(shift, 0.9)
     mu = z[group] .+ guarded_term.(location, gate, scale)
     y .~ Normal.(mu, 0.7)
@@ -410,7 +409,7 @@ function fixture(n)
     plan = model(; raw.K, raw.group, raw.scale) | (; raw.y)
     built = build_kernel(plan)
     catalogue = density_factors(built, plan)
-    shared = select_factors(catalogue, [f for f in catalogue if f.site in (:location, :gate, :anchor)])
+    shared = select_factors(catalogue, [f for f in catalogue if f.site in (:location, :gate)])
     units = Dict(k => select_factors(catalogue; site = :z, entries = i)
         for (i, k) in enumerate([10, 21, 42]))
     empty = select_factors(catalogue, [])
@@ -467,9 +466,9 @@ end
     @test !occursin("has_error", blank_debug.source.text)
 
     jax_ext = Base.get_extension(ReactiveKernelsPPL, :ReactiveKernelsPPLJAXExt)
-    @test occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_strict_batch(fn): pass"))
-    @test !occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(c): pass"))
-    @test occursin("def _rk_checked_unit(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(c): pass"))
+    @test occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "_rk_checks_all_lanes"))
+    @test !occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(closed): pass"))
+    @test occursin("def _rk_checked_unit(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(closed): pass"))
 
     if rk_jax_available()
         u_base = collect(range(-0.2, 0.3; length = built.layout.total))

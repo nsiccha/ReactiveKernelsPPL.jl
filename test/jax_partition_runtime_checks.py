@@ -249,7 +249,7 @@ for call, expected_msg in [
 
 # 5. Batch-by-reference memory invariant: _rk_checked_unit must not broadcast
 # the full reference point across the vmap batch axis in unit_log_density_parts.
-# Here reference has size 6 and batch size is 7 (coprime so shape (7, 6) is unambiguous).
+# Here reference has size 5 and batch size is 7 (coprime so shape (7, 5) is unambiguous).
 s7 = np.tile(u_good[shared_idx], (7, 1))
 z7 = np.tile(np.array([u_good[z0]]), (7, 1))
 l7 = np.full(7, 10)
@@ -337,9 +337,14 @@ err_dp, _ = dbg_parts_chk(
 assert jax.tree.map(lambda x: x[0], err_dp).get() is None
 assert "incorrect local coordinate count" in jax.tree.map(lambda x: x[1], err_dp).get()
 
-dbg_global_chk = jax.jit(checkify.checkify(lambda u: dbg_mod.global_log_density(u, **q_dbg)))
-assert dbg_global_chk(u_good)[0].get() is None
-assert "location must be below two" in dbg_global_chk(u_bad_loc)[0].get()
+dbg_full_chk = jax.jit(checkify.checkify(lambda u: dbg_mod.log_density(u, **p_dbg)))
+assert dbg_full_chk(u_good)[0].get() is None
+assert "location must be below two" in dbg_full_chk(u_bad_loc)[0].get()
+
+if hasattr(dbg_mod, "_rk_checks"):
+    dbg_global_chk = jax.jit(checkify.checkify(lambda u: dbg_mod.global_log_density(u, **q_dbg)))
+    assert dbg_global_chk(u_good)[0].get() is None
+    assert "location must be below two" in dbg_global_chk(u_bad_loc)[0].get()
 
 q_dbg_blank = dbg_blank.prepare_partition(prepare(dbg_blank, inputs.raw), inputs.ownership_blank)
 assert float(jax.jit(lambda u, l: dbg_blank.unit_log_density(u, l, **q_dbg_blank))(u_good, 99)) == 0.0
