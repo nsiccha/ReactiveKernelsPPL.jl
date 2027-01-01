@@ -483,6 +483,20 @@ end
         end
     end
 
+    # Classify named gathers independently. G and H are read only as the
+    # matrix of a product, in a definition and in the law respectively.
+    # K is also read inside the coefficients, so it needs its bound value.
+    let P = ReactiveKernelsPPL
+        det = Pair{Symbol,Any}[:G => :(M[g, :]), :H => :(M[h, :]), :K => :(M[k, :]),
+            :r => :(G * b .+ K * (sum(K) .* b))]
+        sample = [P.SampleStmt(:y, :(Normal.(H * b .+ r, 1.0)), true)]
+        defs = Dict(P._hoist_data_gather_indices!(sample, det, Set([:M, :g, :h, :k]),
+            Set(first.(det))))
+        @test defs[:G] == :(M[g, :])
+        @test defs[:H] == :(M[h, :])
+        @test defs[:K] isa Symbol && defs[defs[:K]].args[end] == :(M[k, :])
+    end
+
     # The coefficients may be an expression, for a declared array's rows too.
     # Its data (`s`) have one value per column, not per observation.
     scaled = (; data..., s = [0.5, 2.0])
@@ -496,13 +510,17 @@ end
                 d.y)); data = scaled)
     end
 
-    # One program serves every number of groups and observations.
+    # One program serves every number of groups and observations. Preparation
+    # generates fresh local names, so check that the emitted body stays the same size.
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
     named = model(:(r = M[g, :] * b), observed)
     programs = map(((2, 5), (7, 40))) do (J, n)
         m = _lr_build(named, (; M = ones(J, 2), g = mod1.(1:n, J), eta = zeros(n), y = zeros(n)))
-        string(kernel_expr(m.plan, m.built.layout))
+        (source = string(kernel_expr(m.plan, m.built.layout)),
+            emitted_size = nodes(ReactiveKernels.code_expr(_lr_kernel(m, :posterior))))
     end
-    @test allequal(programs)
+    @test allequal(map(p -> p.source, programs))
+    @test allequal(map(p -> p.emitted_size, programs))
 
     # The index selects rows as in Julia, so a mask does too.
     kept = (; data..., M = [1.0 2.0; 3.0 4.0; 5.0 6.0], g = [true, false, true],

@@ -4002,15 +4002,22 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
         end
         return ex
     end
+    # Keep G = M[g, :] in the program when G is read only as the matrix
+    # of a product. Check all candidate names in one pass over the uses.
+    product_rows = Set{Symbol}(nm for (nm, rhs) in det if row_gather(rhs))
+    if !isempty(product_rows)
+        for (_, rhs) in det
+            _exclude_nonproduct_reads!(product_rows, rhs)
+        end
+        for s in sample
+            _exclude_nonproduct_reads!(product_rows, (s.rhs, s.dims, s.range, s.matrix, s.slices))
+        end
+    end
     # Keep the append! destination concrete even when inference cannot see
     # the shape of det. A typed comprehension fixes only the element type.
     out = Pair{Symbol,Any}[]
     for (nm, rhs) in det
-        # So are rows with a name that only products read (`G = M[g, :]`,
-        # `G * b`).
-        gathered = row_gather(rhs) && !any(d -> _reads_outside_product(last(d), nm), det) &&
-            !any(s -> _reads_outside_product((s.rhs, s.dims, s.range, s.matrix, s.slices), nm), sample)
-        push!(out, nm => gathered ? walk_ref(rhs) : walk(rhs))
+        push!(out, nm => nm in product_rows ? walk_ref(rhs) : walk(rhs))
     end
     for (i, s) in enumerate(sample)
         rhs = walk(s.rhs)
@@ -4020,14 +4027,21 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
     return append!(out, extra)
 end
 
-# Whether `ex` reads `name` other than as the matrix of a product (`G * b`).
-_reads_outside_product(ex, name::Symbol) = ex === name
-_reads_outside_product(ex::Union{Tuple,AbstractVector}, name::Symbol) =
-    any(a -> _reads_outside_product(a, name), ex)
-function _reads_outside_product(ex::Expr, name::Symbol)
-    args = Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && ex.args[2] === name ?
-        ex.args[3:end] : ex.args
-    return any(a -> _reads_outside_product(a, name), args)
+# In G * b only the bare matrix name is exempt. The coefficients can
+# themselves read G, and (G .+ H) * b reads both matrices as values.
+function _exclude_nonproduct_reads!(rows::Set{Symbol}, ex)
+    if ex isa Symbol
+        delete!(rows, ex)
+    elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && ex.args[2] isa Symbol
+        _exclude_nonproduct_reads!(rows, ex.args[3])
+    elseif ex isa Expr
+        _exclude_nonproduct_reads!(rows, ex.args)
+    elseif ex isa Tuple || ex isa AbstractVector && !(ex isa AbstractRange{<:Integer})
+        for a in ex
+            _exclude_nonproduct_reads!(rows, a)
+        end
+    end
+    return rows
 end
 
 # Record the data-only module values `ex` needs as observation columns.
