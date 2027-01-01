@@ -16,6 +16,15 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.193
+
+- **Fixed:** One entry of a data vector whose position the model computes can
+  scale a term with dots: `a .* x[k[3]] .+ eta`, `a .* x[length(x) - 1] .+ eta`
+  or `a .* exp.(x[k[3]]) .+ eta`. `bind_data` refused these with "term
+  references missing column _rkppl_leaf_1", although `a * x[k[3]] .+ eta` and a
+  product on its own line worked. Values and gradients are those of the Julia
+  expression.
+
 ## 0.2.192
 
 - **Fixed:** A product with the rows of a data matrix that each observation

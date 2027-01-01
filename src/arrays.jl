@@ -1309,25 +1309,29 @@ end
 # `A[...]` reads positions (literal, or a bound number's) or `:` (one per
 # axis), or gathers per observation (`a[g]`, `A[g, :]`, `A[:, g]`): the bound
 # index column holds one position per row, whatever its values (a level
-# gather reads labels), and a single index is linear.
+# gather reads labels), and a single index is linear. Any other index is a value
+# whose own shape decides what it reads: lowering folds a number's definition
+# into the expression reading it, so an entry at a computed position arrives
+# here as `x[k[3]]` or `x[length(x) - 1]`. Two index columns (`A[g, g]`) are no
+# supported read, so they have no shape.
 function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bool)
     base = meta(ex.args[1])
     idx = ex.args[2:end]
-    if all(i -> _is_slice_index(plan, i), idx)
+    if all(i -> _is_slice_index(plan, i), idx) || _array_index_kind(plan, ex) !== :gather
         axs = _OS.value_axes(base)
-        position(k, i) = i isa Symbol && _is_integer_position(plan, i) ? meta(i) :
+        position(k, i) = !_is_slice_index(plan, i) ||
+                i isa Symbol && _is_integer_position(plan, i) ? meta(i) :
             _is_range_position(i) ? _range_metadata(i, axs === nothing ? nothing :
                 length(idx) == 1 ? _linear_extent(axs) : get(axs, k, nothing)) :
             _position_metadata(i)
-        return _index_metadata(base,
-            _OS.ValueInfo[position(k, i) for (k, i) in enumerate(idx)], ex, throw_conflicts)
+        indices = _OS.ValueInfo[position(k, i) for (k, i) in enumerate(idx)]
+        (any(_may_be_mask, indices) || count(i -> _is_row_index(plan, i), idx) > 1) &&
+            return _OS.ValueInfo()
+        return _index_metadata(base, indices, ex, throw_conflicts)
     end
-    _array_index_kind(plan, ex) === :gather || return _OS.ValueInfo()
     k = _gather_index_axis(plan, ex)
     index = meta(idx[k])
-    # A mask (`y[y .> 1]`) selects the entries where it is `true`: its own
-    # length is not the selection's, which only its values decide.
-    _OS.type_bound(index) <: AbstractArray{Bool} && return _OS.ValueInfo()
+    _is_mask(index) && return _OS.ValueInfo()
     rows = _OS.value_axes(index)
     # A data-only definition gathers by one label or position per entry
     # (`sg = s[indexin(levels(g), g)]` in `tau[sg, 1]`): the gathered axis is
@@ -1343,6 +1347,16 @@ function _ref_metadata(plan::StructuralPlan, ex::Expr, meta, throw_conflicts::Bo
     return _index_metadata(base,
         _OS.ValueInfo[i == k ? positions : _position_metadata(idx[i]) for i in eachindex(idx)],
         ex, throw_conflicts)
+end
+
+# A mask (`y[y .> 1]`) selects the entries where it is `true`: its own length is
+# not the selection's, which only its values decide. An array whose element type
+# is not known may be one.
+_is_mask(index::_OS.ValueInfo) = _OS.type_bound(index) <: AbstractArray{Bool}
+function _may_be_mask(index::_OS.ValueInfo)
+    _is_mask(index) && return true
+    axs = _OS.value_axes(index)
+    return axs !== nothing && !isempty(axs) && Bool <: _OS.element_type(index)
 end
 
 # `base[indices...]`. One index into an array of any rank is Julia's linear

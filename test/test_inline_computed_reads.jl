@@ -28,8 +28,9 @@ shifted(v; by) = v + by
 raised(v, by) = v + by
 
 # `r` repetitions of four rows. The selections read rows 1 and 3 at any size.
-rows(r) = (; eta=repeat([0.3, -0.5, 1.2, 0.8], r), g=repeat([2, 1, 4, 4], r),
-    j=4, w=[1.5, 0.7], y=repeat([0.1, -0.2, 0.9, 0.4], r), z=[0.2, -0.1])
+rows(r) = (; M=[0.5 -1.1; 2.0 1.5], eta=repeat([0.3, -0.5, 1.2, 0.8], r),
+    g=repeat([2, 1, 4, 4], r), j=4, w=[1.5, 0.7],
+    y=repeat([0.1, -0.2, 0.9, 0.4], r), z=[0.2, -0.1])
 
 # The law on `total`, a value the model defines, reads every declared site, so
 # each is a parameter with its prior whichever sites a shape reads.
@@ -134,6 +135,28 @@ const SHAPES = (
         [:(m = c .* w'), :(y .~ Normal.(m[pick(end), min(end, 9)] .+ k, s))],
         [:(m = c .* w'), :(r = m[pick(end), min(end, 9)]), :(y .~ Normal.(r .+ k, s))],
         (p, d) -> normal(p.c[3] * d.w[2] .+ k(p, d), p.s, d.y)),
+    # One entry of data, at a position that other data give, is one number
+    # (snag `bind-a-model-who-a7967e63`).
+    data_entry_at_data_position = (
+        [:(m = a .* w[g[2]] .+ eta), :(y .~ Normal.(m, s))],
+        [:(r = w[g[2]]), :(m = a .* r .+ eta), :(y .~ Normal.(m, s))],
+        (p, d) -> normal(p.a .* d.w[d.g[2]] .+ d.eta, p.s, d.y)),
+    data_entry_at_nested_position = (
+        [:(y .~ Normal.(eta .- w[g[g[1]]] .* a, s))],
+        [:(r = w[g[g[1]]]), :(y .~ Normal.(eta .- r .* a, s))],
+        (p, d) -> normal(d.eta .- d.w[d.g[d.g[1]]] .* p.a, p.s, d.y)),
+    data_entry_at_computed_position = (
+        [:(y .~ Normal.(a ./ w[length(w) - 1] .+ eta, s))],
+        [:(r = w[length(w) - 1]), :(y .~ Normal.(a ./ r .+ eta, s))],
+        (p, d) -> normal(p.a ./ d.w[length(d.w) - 1] .+ d.eta, p.s, d.y)),
+    data_entry_in_dotted_call = (
+        [:(y .~ Normal.(a .* exp.(w[g[2]]) .+ b .* eta, s))],
+        [:(r = exp(w[g[2]])), :(y .~ Normal.(a .* r .+ b .* eta, s))],
+        (p, d) -> normal(p.a .* exp(d.w[d.g[2]]) .+ p.b .* d.eta, p.s, d.y)),
+    matrix_data_entry = (
+        [:(y .~ Normal.(a .* M[g[2], g[1]] .+ eta, s))],
+        [:(r = M[g[2], g[1]]), :(y .~ Normal.(a .* r .+ eta, s))],
+        (p, d) -> normal(p.a .* d.M[d.g[2], d.g[1]] .+ d.eta, p.s, d.y)),
     gather = (
         [:(y .~ Normal.(k[g] .* k, s))],
         [:(r = k[g]), :(y .~ Normal.(r .* k, s))],
@@ -223,7 +246,8 @@ end
 
 @testset "an inline read keeps its structure as rows grow" begin
     @testset "$name" for name in (:one_entry, :entry_at_call, :entry_at_call_of_end,
-            :gather, :plate_selection)
+            :data_entry_at_data_position, :data_entry_at_computed_position,
+            :matrix_data_entry, :gather, :plate_selection)
         inline, _, likelihood = SHAPES[name]
         plan = lowered(inline, supplied(inline, rows(1)))
         specs = map((1, 3)) do r
@@ -246,6 +270,18 @@ end
         built = build_kernel(bound)
         query = prepare_query(built, bound, :sampler)
         @test_throws BoundsError Base.invokelatest(query, zeros(built.layout.total))
+    end
+end
+
+# An entry of data is the same for every parameter value, so it is read once,
+# when the query is prepared.
+@testset "a read past the end of data throws, as in Julia" begin
+    @testset "$name" for (name, statements) in (
+            inline = [:(y .~ Normal.(w[g[3]] .* a .+ eta, s))],
+            named = [:(r = w[g[3]]), :(y .~ Normal.(r .* a .+ eta, s))]) |> pairs
+        data = supplied(statements, rows(1))
+        bound = bind_data(lowered(statements, data), data)
+        @test_throws BoundsError prepare_query(build_kernel(bound), bound, :sampler)
     end
 end
 
