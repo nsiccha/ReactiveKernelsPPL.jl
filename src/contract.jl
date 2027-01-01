@@ -72,6 +72,10 @@ _bound_value_name(input::Symbol) = Symbol(chopprefix(String(input), "_rkppl_valu
 # inputs at `1:n`, where `n` is the latent's own cell count. Binding
 # supplies `n` under this internal input (`_bind_plate_extents!`).
 _plate_extent_input(name::Symbol) = Symbol("_rkppl_cells_", name)
+# The same count for axis `d` of a declared integer array whose extent the
+# program may not read, such as one an observation gives
+# (`_bind_integer_extents!`).
+_axis_extent_input(name::Symbol, d::Int) = Symbol("_rkppl_axis", d, "_", name)
 # A latent plate over `1:N` whose count is read from data keeps the authored
 # range: binding evaluates it (`_plate_rows`) and the program reads it
 # (`_plate_rows_read`). The count is never written into the program.
@@ -11343,6 +11347,7 @@ Base.@nospecializeinfer function _bind_data_latest(input_plan::StructuralPlan,
         n_obs = n, roles = merged, levelmaps = maps,
         vector_parameters = vectors2, frozen = frozen)
     _size_absent_conditioned_arrays!(bound)
+    _bind_integer_extents!(bound)
     try
         _validate_conditioned_values(bound)
         validate_data(bound)
@@ -11422,6 +11427,58 @@ function _bind_plate_extents!(plan::StructuralPlan, columns)
     return inputs
 end
 
+# An axis of an integer array whose extent the program may not read, such as
+# `c[axes(y, 1)]` for an observation `y` that a replay can lack (`_read_tests`),
+# is bound as a count, like a latent plate's above. The program checks the
+# integer state against it on every call and holds no binding's number
+# (`_entry_reads!`). A plate over a value that an observation sizes needs one too.
+function _bind_integer_extents!(plan::StructuralPlan)
+    state(p) = _integer_parameter(p) && !_symbol_in(p.name, plan.conditioned) &&
+        !_symbol_in(p.name, plan.marginalized_integers)
+    arrays, plates = filter(state, plan.array_parameters), filter(state, plan.plate_parameters)
+    isempty(arrays) && isempty(plates) && return plan
+    tests = _read_tests(plan)
+    function count!(input, n, read)
+        source = read === nothing ? nothing : _unsized_observation(plan, plan.columns, read)
+        plan.columns[input] = source === nothing ? n : _AbsentNumber{Int}(source)
+    end
+    for p in arrays, (d, (dim, n)) in enumerate(zip(p.dims, _array_dims(plan, p)))
+        dim isa Int && continue
+        _array_dim_read(plan, tests, dim, n) isa Int || continue
+        input = _axis_extent_input(p.name, d)
+        haskey(plan.columns, input) && _fail(p.label, "internal input $input " *
+            "is the length of an axis of $(p.name) — drop it from bind_data")
+        count!(input, n, _array_axis_read(dim))
+    end
+    for p in plates
+        input = _plate_extent_input(p.name)
+        (p.range isa UnitRange || haskey(plan.columns, input)) && continue
+        n = _plate_rows(plan, p)
+        _plate_rows_read(plan, tests, p, n) isa Int || continue
+        count!(input, n, _plate_count_read(plan, p))
+    end
+    return plan
+end
+
+# The count of a plate as a read of the values that give it, or `nothing`.
+function _plate_count_read(plan::StructuralPlan, p::PlateParameter)
+    p.range === nothing && return nothing
+    _plate_count_range(p.range) && return _iterator_size_read(p.range)
+    return _value_extent_read(plan,
+        p.range isa Symbol ? Expr(:call, :eachindex, p.range) : p.range)
+end
+# The inputs that hold these counts, by the array each belongs to.
+_integer_extent_inputs(plan::StructuralPlan) = Pair{Symbol,Symbol}[
+    (p.name => _axis_extent_input(p.name, d) for p in plan.array_parameters
+        if _integer_parameter(p) for d in eachindex(p.dims))...,
+    (p.name => _plate_extent_input(p.name) for p in plan.plate_parameters
+        if _integer_plate_count(plan, p))...]
+# Whether `_bind_integer_extents!` alone binds the count of plate `p`: no
+# definition reads it and the plate runs over no observation itself.
+_integer_plate_count(plan::StructuralPlan, p::PlateParameter) =
+    _integer_parameter(p) && !_plate_observation_extent(plan, p) &&
+    !(_plate_extent_input(p.name) in _definition_value_reads(plan))
+
 # The absent observation whose number of rows latent plate `p`'s size needs and
 # nothing this binding holds gives; else `nothing`.
 _absent_plate_source(plan::StructuralPlan, p::PlateParameter) =
@@ -11477,6 +11534,7 @@ function _binding_added_inputs(plan::StructuralPlan)
     inputs = Set{Symbol}(_response_range_input(r.label) for r in plan.responses
         if _response_indexed_range(r))
     union!(inputs, (_plate_extent_input(p.name) for p in plan.plate_parameters))
+    union!(inputs, last.(_integer_extent_inputs(plan)))
     return union!(inputs, (_value_extent_input(it) for (_, it) in _value_plate_iterators(plan)))
 end
 

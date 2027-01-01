@@ -208,7 +208,10 @@ function marginalize(plan::StructuralPlan, names::Symbol...; predictive = (;), f
             "`marginalize(model(; inputs...), :$x) | (; y)`")
         push!(out, name)
     end
-    return _with(plan; marginalized_integers = out)
+    # The counts that binding holds to check the state of these arrays go with it.
+    counts = Set{Symbol}(input for (name, input) in _integer_extent_inputs(plan) if name in out)
+    return _with(plan; marginalized_integers = out,
+        columns = filter(c -> first(c) ∉ counts, plan.columns))
 end
 
 # ── Named filter values ───────────────────────────────────────────────────

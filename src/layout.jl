@@ -2011,7 +2011,18 @@ function _absent_sizes(plan::StructuralPlan)
         known[name] = _eval_value_expr(size, lookup, :layout_read)
         size == read || push!(found, name => known[name])
     end
-    return NamedTuple{Tuple(first.(found))}(Tuple(last.(found)))
+    return merge(NamedTuple{Tuple(first.(found))}(Tuple(last.(found))),
+        _unsized_integer_extents(plan))
+end
+
+# The counts of integer arrays (`_bind_integer_extents!`) that only an absent
+# observation gives. A query that reads no observation still takes the integer
+# state, of any length because this binding knows none, so it is given the
+# absent number itself and the check skips that axis (`_integer_dims_match`).
+function _unsized_integer_extents(plan::StructuralPlan)
+    names = filter!(k -> get(plan.columns, k, nothing) isa _AbsentNumber,
+        last.(_integer_extent_inputs(plan)))
+    return NamedTuple{Tuple(names)}(Tuple(plan.columns[k] for k in names))
 end
 
 # What a binding that holds `columns` can evaluate around the values it leaves
@@ -2066,9 +2077,16 @@ _readable_definition(reads::_AbsentReads, name::Symbol, ex) =
 
 # Whether an extent needs the rows or the entries of an absent value. While the
 # rows of an absent response are being worked out such an extent is unknown to
-# the shape rules, as `axes(M, 1)` is; the layout refuses it if it stays so.
+# the shape rules, as `axes(M, 1)` is; the layout refuses it if it stays so. So
+# is `axes(y, 1)` of that response itself, for which one row stands in: an array
+# it sizes is no evidence of its rows.
 function _unknown_extent(plan::StructuralPlan, ex)
-    ex isa Union{Symbol,Expr} && _is_bound_extent_dim(ex) || return false
+    ex isa Union{Symbol,Expr} || return false
+    if _is_axis_dim(ex)
+        v = get(plan.columns, ex.args[2], nothing)
+        return ex.args[3] == 1 && v isa _AbsentArray && v.rows === :unknown
+    end
+    _is_bound_extent_dim(ex) || return false
     reads = _absent_reads(plan, plan.columns)
     return reads !== nothing && _known_size_read(reads, ex) === nothing
 end
@@ -2391,13 +2409,14 @@ function _entry_reads!(reads, plan, tests, e::LayoutEntry, at, scan, bound_reads
         # An extent the program cannot read, such as one taken from an
         # observation (which a design binding may lack, `_read_tests`), would
         # be this binding's number in the program, and every data size would
-        # compile its own program. Its axis is `nothing` instead: the program
-        # checks the integer state's rank there, and the host checks the
-        # binding's size wherever a state enters (`_check_integer_parameters`).
-        # An authored literal extent (`z[1:3]`) stays.
+        # compile its own program. The program reads the count that binding
+        # holds for it instead (`_bind_integer_extents!`) and checks the
+        # integer state's size against it on every call. An authored literal
+        # extent (`z[1:3]`) stays.
         authored = isempty(e.dims) ? Any[] : p === nothing ?
             Any[_array_param(plan, e.name).dims...] : Any[plan.plate_parameters[p].range]
-        axes = Any[a isa Int && !(d isa Union{Int,UnitRange}) ? nothing :
+        axes = Any[a isa Int && !(d isa Union{Int,UnitRange}) ?
+                   (p === nothing ? _axis_extent_input(e.name, k) : _plate_extent_input(e.name)) :
                    _named_read!(reads, Symbol(:_ppl_axis, k, :_, e.name), a)
             for (k, (a, d)) in enumerate(zip(dims, authored))]
         # Even an empty packed block has runtime positions when a preceding

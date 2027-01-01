@@ -9,9 +9,9 @@ import ReactiveKernels
 import ReactiveKernelsJAX
 using ReactiveKernelsPPL
 using ReactiveKernelsPPL:
-    FactorizationFailure, PPLGeneratedModels, _Absent, _CapturedRef, _IndexedValueQuery,
+    FactorizationFailure, PPLGeneratedModels, _Absent, _AbsentNumber, _CapturedRef, _IndexedValueQuery,
     _KeyedDrawQuery, _PlanSource, _absent_refusal, _argument_value_calls,
-    _binding_build, _binding_value, _binomial_support,
+    _array_axis_read, _axis_extent_input, _binding_build, _binding_value, _binomial_support,
     _bound_array_value, _bound_extent_indices, _bound_plan, _bound_value,
     _callee_kernel_def, _callee_model_spec, _capture_callees, _categorical_support,
     _chart_pack_cells, _chart_program, _chart_value, _check_built_program,
@@ -22,7 +22,7 @@ using ReactiveKernelsPPL:
     _indexed_input_names, _indexed_source_plan, _integer_array_values,
     _integer_bounds_mask, _integer_candidate_from_bounds, _integer_checked_support,
     _integer_conditional_columns, _integer_flat_operand, _integer_linear_index,
-    _integer_pw_stack, _integer_reduce_broadcast, _integer_reduce_indexed,
+    _integer_plate_count, _integer_pw_stack, _integer_reduce_broadcast, _integer_reduce_indexed,
     _integer_score_matrix, _integer_shared_logmass, _integer_shared_pointwise,
     _integer_shared_probabilities, _integer_support_hi, _integer_support_lo,
     _integer_used_support, _integer_value, _is_bound_value_call, _is_presence_read,
@@ -31,7 +31,7 @@ using ReactiveKernelsPPL:
     _observed_mask_name, _observed_scan_cell_bound, _observed_scan_cell_end,
     _observed_scan_margins,
     _observed_scan_values, _one_distribution_argument, _partition_events,
-    _plate_count_range, _plate_extent_input, _plate_observation_extent,
+    _plate_count_range, _plate_count_read, _plate_extent_input, _plate_observation_extent,
     _ppl_broadcast_present_info, _ppl_broadcast_shape_and_width, _ppl_cell_blocks,
     _ppl_cell_declared_axes, _ppl_cell_hcat_axes, _ppl_cell_index_axes,
     _ppl_cell_joint_checked, _ppl_cell_joint_constrain, _ppl_cell_joint_endpoints,

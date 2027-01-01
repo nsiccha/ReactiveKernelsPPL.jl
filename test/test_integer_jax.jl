@@ -41,11 +41,20 @@ include("jax_python.jl")
         y .~ Normal.(mu .+ k,1)
     end
     # Sized by the observation, which the program may not read: the module
-    # holds no binding size for `k` and checks its rank.
+    # holds no binding size for `k` and checks the count `prepare_data` gives.
     observed = @rkppl begin
         mu ~ Normal(0, 1)
         k[axes(y, 1)] .~ Bernoulli(p)
         y .~ Normal.(mu .+ k, 1)
+    end
+    # A plate over such an array takes its count from it.
+    plated = @rkppl begin
+        mu ~ Normal(0, 1)
+        z[axes(y, 1)] .~ Bernoulli(p)
+        @plate for i in eachindex(z)
+            k[i] ~ Bernoulli(p)
+        end
+        y .~ Normal.(mu .+ k .+ z, 1)
     end
     mktempdir() do dir
         for (name, plan) in (("scalar", scalar() | (; y=[1.2, 2.1])),
@@ -55,7 +64,8 @@ include("jax_python.jl")
                 ("binomial",binomial(;n=5) | (;y=[1.2,2.1])),
                 ("rag",bind_data(rag(;n=10,h=8,a=2.0,b=3.0))),
                 ("matrix",matrix(;x=zeros(2,3),p=[0.2,0.3,0.5]) | (;y=fill(0.4,2,3))),
-                ("observed", observed(; p=0.4) | (; y=[1.2, 2.1])))
+                ("observed", observed(; p=0.4) | (; y=[1.2, 2.1])),
+                ("plated", plated(; p=0.4) | (; y=[1.2, 2.1])))
             source = jax_source(build_kernel(plan), plan)
             @test occursin("def log_density", source.text)
             write(joinpath(dir, name * ".py"), source)

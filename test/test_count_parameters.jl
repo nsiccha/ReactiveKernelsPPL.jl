@@ -101,6 +101,120 @@ end
     @test_throws ArgumentError q(u, (; c = [1, 2]))
 end
 
+# The length comes from the observation `y`. A design binding can lack `y`, so
+# the program reads the count that binding holds instead of `y` itself. Every
+# call checks the state against it, as for a plate, and one length broadcasts
+# over no other.
+@testset "counts sized by an observation refuse another length on every call" begin
+    declared = @rkppl begin
+        lam ~ Gamma(2, 2)
+        c[axes(y, 1)] .~ Poisson.(lam)
+        y .~ Normal.(c, 1.0)
+    end
+    counted = @rkppl begin
+        lam ~ Gamma(2, 2)
+        c[1:length(y)] .~ Poisson.(lam)
+        y .~ Normal.(c, 1.0)
+    end
+    looped = @rkppl begin
+        lam ~ Gamma(2, 2)
+        @plate for i in eachindex(y)
+            c[i] ~ Poisson(lam)
+            y[i] ~ Normal(c[i], 1.0)
+        end
+    end
+    over = @rkppl begin
+        lam ~ Gamma(2, 2)
+        z[axes(y, 1)] .~ Bernoulli.(0.5)
+        @plate for i in eachindex(z)
+            c[i] ~ Poisson(lam)
+        end
+        y .~ Normal.(c .+ z, 1.0)
+    end
+    reference(c, y) = logpdf(Gamma(2, 2), 6.0) + log(6.0) +
+        sum(logpdf.(Poisson(6.0), c); init = 0.0) + sum(logpdf.(Normal.(c, 1.0), y); init = 0.0)
+    u = [log(6.0)]
+    for (model, coins) in ((declared, false), (counted, false), (looped, false), (over, true))
+        state(c) = coins ? (; c, z = zeros(Int, length(c))) : (; c)
+        plan = model() | (; y = [1.0, 2.0, 3.0, 4.0])
+        built = build_kernel(plan)
+        # The same program serves every number of observations.
+        for n in (4, 0, 1, 7)
+            y = collect(1.0:n)
+            rebound = model() | (; y)
+            @test build_kernel(rebound).program == built.program
+            q = prepare_query(built, rebound, :sampler)
+            c = [mod(i, 3) for i in 1:n]
+            @test q(u, state(c)) ≈ reference(c, y) + (coins ? n * log(0.5) : 0.0)
+            for wrong in setdiff((0, 1, 2, 5), n)
+                refused = coins ? (; c = fill(3, wrong), z = zeros(Int, n)) : (; c = fill(3, wrong))
+                @test_throws "integer parameter `(:c,)` requires an integer array of size ($n,)" q(u, refused)
+            end
+        end
+    end
+    matrix = @rkppl begin
+        z[axes(y, 1), axes(y, 2)] .~ Bernoulli(0.3)
+        y .~ Normal.(z, 1.0)
+    end
+    plan = matrix() | (; y = [0.1 0.9 1.1; -0.2 0.3 0.8])
+    q = prepare_query(build_kernel(plan), plan, :sampler)
+    z = [0 1 1; 0 0 1]
+    @test q(Float64[], (; z)) ≈ sum(logpdf.(Bernoulli(0.3), z)) +
+        sum(logpdf.(Normal.(z, 1.0), plan.columns[:y]))
+    for wrong in (z[1:1, :], z[:, 1:1], permutedims(z), fill(1, 1, 1))
+        @test_throws "requires an integer array of size (2, 3)" q(Float64[], (; z = wrong))
+    end
+end
+
+# A design lacks `y`. Its other data can still give the number of counts, and
+# the fit's program checks it. With nothing to give it, the number is unknown:
+# a query that reads no observation takes counts of any length.
+@testset "counts sized by an observation the binding lacks" begin
+    prior(c) = logpdf(Gamma(2, 2), 6.0) + sum(logpdf.(Poisson(6.0), c); init = 0.0)
+    u = [log(6.0)]
+    located = :(begin
+        lam ~ Gamma(2, 2)
+        c[axes(y, 1)] .~ Poisson.(lam)
+        y .~ Normal.(c .+ x, 1.0)
+    end)
+    lowered = lower_rkppl(located, (:x, :y); mod = @__MODULE__, conditioned = (:y,))
+    built = build_kernel(bind_data(lowered, (; x = zeros(4), y = [1.0, 2.0, 3.0, 4.0])))
+    for n in (4, 1, 3)
+        q = prepare_query(built, bind_data(lowered, (; x = zeros(n))), :prior)
+        c = [5, 4, 3, 2][1:n]
+        @test q(u, (; c)) ≈ prior(c)
+        for wrong in setdiff((0, 1, 2, 5), n)
+            @test_throws "requires an integer array of size ($n,)" q(u, (; c = fill(3, wrong)))
+        end
+    end
+    alone = :(begin
+        lam ~ Gamma(2, 2)
+        c[axes(y, 1)] .~ Poisson.(lam)
+        y .~ Normal.(c, 1.0)
+    end)
+    over = :(begin
+        lam ~ Gamma(2, 2)
+        z[axes(y, 1)] .~ Bernoulli.(0.5)
+        @plate for i in eachindex(z)
+            c[i] ~ Poisson(lam)
+        end
+        y .~ Normal.(c .+ z, 1.0)
+    end)
+    for (model, coins) in ((alone, false), (over, true))
+        lowered = lower_rkppl(model, (:y,); mod = @__MODULE__, conditioned = (:y,))
+        built = build_kernel(bind_data(lowered, (; y = [1.0, 2.0, 3.0, 4.0])))
+        design = bind_data(lowered, (;))
+        q = prepare_query(built, design, :prior)
+        for c in ([5, 4, 3, 2], [5], Int[])
+            state = coins ? (; c, z = zero(c)) : (; c)
+            @test q(u, state) ≈ prior(c) + (coins ? length(c) * log(0.5) : 0.0)
+        end
+        @test_throws "integer array of size 1 dimension(s)" q(u,
+            coins ? (; c = [5 4], z = [0]) : (; c = [5 4]))
+        @test_throws "leaves `y` absent" prepare_query(built, design, :sampler)
+    end
+end
+
 @testset "counts in a plate are the same parameter" begin
     looped = @rkppl begin
         lam ~ Gamma(2, 1)

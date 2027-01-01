@@ -16,6 +16,22 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.190
+
+- **Fixed:** A query refuses an integer array of the wrong size on every call
+  when an observation gives its size, such as `c[axes(y, 1)] .~ Poisson.(lam)`
+  with `y .~ Normal.(c, 1.0)`. `q(u, (; c = [5]))` for four observations
+  returned a number, because the one count broadcast over all four rows, and
+  other lengths failed with a `DimensionMismatch`. Each now throws the
+  `ArgumentError` the `@plate` form throws: ``integer parameter `(:c,)` requires
+  an integer array of size (4,)``. This also holds for a `@plate` over such an
+  array and in a JAX module. One program still serves every number of
+  observations. A design without `y` checks the size when its other data give
+  it, and otherwise takes any length as before. The JAX module of such a model
+  no longer states `DIMENSION` and `PARAMETERS`, whose sizes were those of the
+  data it was written from: use `m.dimension(prepared)` and
+  `m.parameters(prepared)`.
+
 ## 0.2.189
 
 - **Fixed:** A submodel that keeps an index in a local, `k = s` and then
