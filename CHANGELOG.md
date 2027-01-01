@@ -16,6 +16,23 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.192
+
+- **Fixed:** A product with the rows of a data matrix that each observation
+  reads may stand on its own line. `r = M[g, :] * b` and
+  `r = M[g, :] * b .+ eta` stopped with "derived column is scalar-valued",
+  although the same product in the law worked. `M2[g, :] * b` with `M2` computed
+  from data stopped everywhere, with "row-varying column g outside a reduction"
+  or, when `M2` has another number of rows than the observations, with "does not
+  broadcast". `g` selects rows as in Julia, so it may be a mask. The rows stay
+  gathered in the program, also under a name that only products read
+  (`G = M[g, :]`, then `G * b`): binding stores no matrix with one row per
+  observation.
+- **Fixed:** Such a product on its own line takes an expression as its
+  coefficients, over a data matrix and a declared array: `r = z[g, :] * (s .* b)`
+  stopped with "derived column is scalar-valued", or with "column length 2 ≠ the
+  5 rows of y" when `s` is data with one value per column.
+
 ## 0.2.191
 
 - **Fixed:** Part of a data matrix can be read at positions that data give.

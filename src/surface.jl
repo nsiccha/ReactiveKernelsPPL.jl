@@ -4006,7 +4006,11 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
     # the shape of det. A typed comprehension fixes only the element type.
     out = Pair{Symbol,Any}[]
     for (nm, rhs) in det
-        push!(out, nm => walk(rhs))
+        # So are rows with a name that only products read (`G = M[g, :]`,
+        # `G * b`).
+        gathered = row_gather(rhs) && !any(d -> _reads_outside_product(last(d), nm), det) &&
+            !any(s -> _reads_outside_product((s.rhs, s.dims, s.range, s.matrix, s.slices), nm), sample)
+        push!(out, nm => gathered ? walk_ref(rhs) : walk(rhs))
     end
     for (i, s) in enumerate(sample)
         rhs = walk(s.rhs)
@@ -4014,6 +4018,16 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             s.matrix, s.dims, s.slices, s.count_columns)
     end
     return append!(out, extra)
+end
+
+# Whether `ex` reads `name` other than as the matrix of a product (`G * b`).
+_reads_outside_product(ex, name::Symbol) = ex === name
+_reads_outside_product(ex::Union{Tuple,AbstractVector}, name::Symbol) =
+    any(a -> _reads_outside_product(a, name), ex)
+function _reads_outside_product(ex::Expr, name::Symbol)
+    args = Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && ex.args[2] === name ?
+        ex.args[3:end] : ex.args
+    return any(a -> _reads_outside_product(a, name), args)
 end
 
 # Record the data-only module values `ex` needs as observation columns.
@@ -15810,7 +15824,9 @@ end
 # `detmap`, by an index `g` that is data or a definition of data only.
 # Their product `X[g, :] * v` is the matrix-vector product of the read rules
 # (`_is_data_matvec`), which check `g` against the gathered axis at binding;
-# under Base's `*` it would be read as one model-level call instead.
+# under Base's `*` it would be read as one model-level call instead. That call
+# is the product over a data matrix, an input or computed from data: its rows
+# are values, which `g` may select as Julia allows (a mask, `M[keep, :] * v`).
 struct _RowGatherOperands
     arrays::Set{Symbol}
     data::Set{Symbol}
@@ -15859,7 +15875,8 @@ function _is_row_gather_operand(ex, rows::_RowGatherOperands)
         Meta.isexpr(ex, :ref, 3) && ex.args[3] === :(:) || return false
         X, g = ex.args[1], ex.args[2]
     end
-    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X)) &&
+    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X) &&
+        !_data_only(rows.detmap[X], rows.data, rows.detmap)) &&
         g isa Symbol || return false
     _symbol_in(g, rows.data) && return true
     return _symbol_haskey(rows.detmap, g) &&
