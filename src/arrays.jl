@@ -2493,6 +2493,18 @@ end
 _is_row_gather(plan::StructuralPlan, ex) =
     _row_gather_ref(plan, ex) !== nothing
 
+# `M[g, :]` or `M[:, g]'` over a data matrix: an input, or a definition that
+# reads only data (`M2 = M .* 2`).
+function _is_data_row_gather(plan::StructuralPlan, ex)
+    adjoint = Meta.isexpr(ex, Symbol("'"), 1)
+    ref = adjoint ? ex.args[1] : ex
+    Meta.isexpr(ref, :ref, 3) && ref.args[adjoint ? 2 : 3] === :(:) || return false
+    M = ref.args[1]
+    return M isa Symbol && !_is_array_param(plan, M) && !_is_array_assignment(plan, M) &&
+        _reads_data_only(plan, M, _all_name_set(plan), Set{Symbol}()) &&
+        _array_index_kind(plan, ref) === :gather
+end
+
 function _collect_data_matvec!(refs, ex::Expr, plan::StructuralPlan, label,
         bound::Bool)
     B, w = ex.args[2], ex.args[3]

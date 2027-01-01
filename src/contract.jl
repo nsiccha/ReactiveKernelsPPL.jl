@@ -5060,6 +5060,11 @@ function _is_vector_valued(ex, plan::StructuralPlan)
         _is_matrix_math(ex, plan) && return true
         fn = ex.args[1]
         fn === GlobalRef(Base, :hcat) && return length(ex.args) > 1
+        # The rows each observation reads of a data matrix, times a vector or
+        # matrix: one value or row per observation, which Julia computes whole.
+        fn === GlobalRef(Base, :*) && length(ex.args) == 3 &&
+            _is_data_row_gather(plan, ex.args[2]) &&
+            _model_array_operand(ex.args[3], plan) && return true
         fn isa _SourceRef && return false  # undotted module call: model-level
         if fn === :* && length(ex.args) == 3 &&
                 _observation_matrix_gather(ex.args[2], plan) &&
@@ -5150,10 +5155,12 @@ function _observation_matrix_gather(ex, plan)
     return _is_row_gather(plan, ex)
 end
 
-# A model-level array the gathered rows multiply: a vector as above, or a
-# declared or computed matrix (`M = (sd .* L)'`).
+# A model-level array the gathered rows multiply: a vector as above, a
+# declared or computed matrix (`M = (sd .* L)'`), or an expression over such
+# arrays (`tau .* v`) that is not one number (`v[1]`, `sum(v)`).
 _model_array_operand(ex, plan) = _model_vector_value(ex, plan) ||
-    ex isa Symbol && (_is_array_param(plan, ex) || _is_array_assignment(plan, ex))
+    ex isa Symbol && (_is_array_param(plan, ex) || _is_array_assignment(plan, ex)) ||
+    ex isa Expr && _mentions_array(ex, plan) && _value_axes(plan, ex) != Any[]
 
 function _model_vector_value(ex, plan)
     if ex isa Symbol
@@ -10119,7 +10126,8 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
             # original axis must not also be aligned with the rows of Y.
             visit(ex.args[1], true)
         elseif ex.head === :call && length(ex.args) == 3 &&
-                ex.args[1] === :* && _matrix_product_operand(ex.args[2], matrices)
+                ex.args[1] === :* && (_matrix_product_operand(ex.args[2], matrices) ||
+                    _is_row_selection(ex.args[2]))
             # As in Julia, `M * v` contracts `v` with the columns of the
             # matrix `M`: `v` has their length, never the observation axis
             # (`X * (spd .* z)` with `spd` read from one value per column).
@@ -10159,6 +10167,10 @@ function _classify_reads!(whole::Set{Symbol}, per_obs::Set{Symbol}, ex,
     end
     return nothing
 end
+
+# `z[g, :]`: the rows a named index picks.
+_is_row_selection(ex) = Meta.isexpr(ex, :ref, 3) && ex.args[2] isa Symbol &&
+    ex.args[2] !== :(:) && !_is_endpoint(ex.args[2]) && ex.args[3] === :(:)
 
 # The matrix of a product `M * v`: a name that can hold a matrix (bound
 # data, a data matrix the model computes, an `hcat` value) or an inline

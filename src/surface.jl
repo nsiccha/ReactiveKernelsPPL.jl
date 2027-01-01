@@ -4002,11 +4002,22 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
         end
         return ex
     end
+    # Keep G = M[g, :] in the program when G is read only as the matrix
+    # of a product. Check all candidate names in one pass over the uses.
+    product_rows = Set{Symbol}(nm for (nm, rhs) in det if row_gather(rhs))
+    if !isempty(product_rows)
+        for (_, rhs) in det
+            _exclude_nonproduct_reads!(product_rows, rhs)
+        end
+        for s in sample
+            _exclude_nonproduct_reads!(product_rows, (s.rhs, s.dims, s.range, s.matrix, s.slices))
+        end
+    end
     # Keep the append! destination concrete even when inference cannot see
     # the shape of det. A typed comprehension fixes only the element type.
     out = Pair{Symbol,Any}[]
     for (nm, rhs) in det
-        push!(out, nm => walk(rhs))
+        push!(out, nm => nm in product_rows ? walk_ref(rhs) : walk(rhs))
     end
     for (i, s) in enumerate(sample)
         rhs = walk(s.rhs)
@@ -4014,6 +4025,23 @@ function _hoist_data_gather_indices!(sample, det, data, taken; resolve = identit
             s.matrix, s.dims, s.slices, s.count_columns)
     end
     return append!(out, extra)
+end
+
+# In G * b only the bare matrix name is exempt. The coefficients can
+# themselves read G, and (G .+ H) * b reads both matrices as values.
+function _exclude_nonproduct_reads!(rows::Set{Symbol}, ex)
+    if ex isa Symbol
+        delete!(rows, ex)
+    elseif Meta.isexpr(ex, :call, 3) && ex.args[1] === :* && ex.args[2] isa Symbol
+        _exclude_nonproduct_reads!(rows, ex.args[3])
+    elseif ex isa Expr
+        _exclude_nonproduct_reads!(rows, ex.args)
+    elseif ex isa Tuple || ex isa AbstractVector && !(ex isa AbstractRange{<:Integer})
+        for a in ex
+            _exclude_nonproduct_reads!(rows, a)
+        end
+    end
+    return rows
 end
 
 # Record the data-only module values `ex` needs as observation columns.
@@ -15810,7 +15838,9 @@ end
 # `detmap`, by an index `g` that is data or a definition of data only.
 # Their product `X[g, :] * v` is the matrix-vector product of the read rules
 # (`_is_data_matvec`), which check `g` against the gathered axis at binding;
-# under Base's `*` it would be read as one model-level call instead.
+# under Base's `*` it would be read as one model-level call instead. That call
+# is the product over a data matrix, an input or computed from data: its rows
+# are values, which `g` may select as Julia allows (a mask, `M[keep, :] * v`).
 struct _RowGatherOperands
     arrays::Set{Symbol}
     data::Set{Symbol}
@@ -15859,7 +15889,8 @@ function _is_row_gather_operand(ex, rows::_RowGatherOperands)
         Meta.isexpr(ex, :ref, 3) && ex.args[3] === :(:) || return false
         X, g = ex.args[1], ex.args[2]
     end
-    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X)) &&
+    (_symbol_in(X, rows.arrays) || _symbol_haskey(rows.detmap, X) &&
+        !_data_only(rows.detmap[X], rows.data, rows.detmap)) &&
         g isa Symbol || return false
     _symbol_in(g, rows.data) && return true
     return _symbol_haskey(rows.detmap, g) &&

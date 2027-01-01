@@ -451,3 +451,89 @@ end
     end
     @test allequal(programs)
 end
+
+# The rows of a data matrix that each observation reads, `M[g, :] * b`: one
+# value per observation, wherever the product is written. `M` has one row per
+# group, so its rows are not the observations.
+@testset "rows of a data matrix gathered per observation" begin
+    M = [1.0 2.0; 3.0 4.0]
+    data = (; M, g = [2, 1, 2, 2, 1], eta = [1.0, 2.0, 0.5, 0.0, -1.0],
+        y = [0.3, -0.1, 0.2, 0.4, 0.6])
+    model(lines...) = Expr(:block, :(b[1:2] .~ Normal.(0, 1)), lines...)
+    oracle(scale) = (nt, d) -> sum(logpdf.(Normal(), nt.b)) +
+        sum(logpdf.(Normal.(scale .* (d.M[d.g, :] * nt.b) .+ d.eta, 1), d.y))
+    observed = :(y .~ Normal.(r .+ eta, 1.0))
+    doubled = :(M2 = M .* 2)
+    for (name, scale, ast) in (
+            ("in the law", 1, model(:(y .~ Normal.(M[g, :] * b .+ eta, 1.0)))),
+            ("on its own line", 1, model(:(r = M[g, :] * b), observed)),
+            ("with an offset", 1, model(:(r = M[g, :] * b .+ eta), :(y .~ Normal.(r, 1.0)))),
+            ("as columns", 1, model(:(r = Mt[:, g]' * b), observed)),
+            ("named rows", 1, model(:(G = M[g, :]), :(y .~ Normal.(G * b .+ eta, 1.0)))),
+            ("computed matrix in the law", 2,
+                model(doubled, :(y .~ Normal.(M2[g, :] * b .+ eta, 1.0)))),
+            ("computed matrix on its own line", 2,
+                model(doubled, :(r = M2[g, :] * b), observed)))
+        @testset "$name" begin
+            d = name == "as columns" ? (; data..., Mt = permutedims(M)) : data
+            m = _lr_check(ast, nothing, oracle(scale); data = d)
+            # No matrix with one row per observation is bound.
+            @test !any(v -> v isa AbstractMatrix && size(v, 1) == length(d.y),
+                values(m.plan.columns))
+        end
+    end
+
+    # Classify named gathers independently. G and H are read only as the
+    # matrix of a product, in a definition and in the law respectively.
+    # K is also read inside the coefficients, so it needs its bound value.
+    let P = ReactiveKernelsPPL
+        det = Pair{Symbol,Any}[:G => :(M[g, :]), :H => :(M[h, :]), :K => :(M[k, :]),
+            :r => :(G * b .+ K * (sum(K) .* b))]
+        sample = [P.SampleStmt(:y, :(Normal.(H * b .+ r, 1.0)), true)]
+        defs = Dict(P._hoist_data_gather_indices!(sample, det, Set([:M, :g, :h, :k]),
+            Set(first.(det))))
+        @test defs[:G] == :(M[g, :])
+        @test defs[:H] == :(M[h, :])
+        @test defs[:K] isa Symbol && defs[defs[:K]].args[end] == :(M[k, :])
+    end
+
+    # The coefficients may be an expression, for a declared array's rows too.
+    # Its data (`s`) have one value per column, not per observation.
+    scaled = (; data..., s = [0.5, 2.0])
+    for (w, value) in ((:(0.5 .* b), nt -> 0.5 .* nt.b), (:(s .* b), nt -> scaled.s .* nt.b),
+            (:(exp.(b)), nt -> exp.(nt.b)), (:(B * b), nt -> nt.B * nt.b))
+        declared = model(:(B[1:2, 1:2] .~ Normal.(0, 1)), :(z[1:2, 1:2] .~ Normal.(0, 1)),
+            :(r = M[g, :] * $w .+ z[g, :] * $w), :(y .~ Normal.(r .+ sum(B) .+ eta, 1.0)))
+        _lr_check(declared, nothing, (nt, d) -> sum(logpdf.(Normal(), nt.b)) +
+            sum(logpdf.(Normal(), nt.B)) + sum(logpdf.(Normal(), nt.z)) +
+            sum(logpdf.(Normal.((d.M .+ nt.z)[d.g, :] * value(nt) .+ sum(nt.B) .+ d.eta, 1),
+                d.y)); data = scaled)
+    end
+
+    # One program serves every number of groups and observations. Preparation
+    # generates fresh local names, so check that the emitted body stays the same size.
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    named = model(:(r = M[g, :] * b), observed)
+    programs = map(((2, 5), (7, 40))) do (J, n)
+        m = _lr_build(named, (; M = ones(J, 2), g = mod1.(1:n, J), eta = zeros(n), y = zeros(n)))
+        (source = string(kernel_expr(m.plan, m.built.layout)),
+            emitted_size = nodes(ReactiveKernels.code_expr(_lr_kernel(m, :posterior))))
+    end
+    @test allequal(map(p -> p.source, programs))
+    @test allequal(map(p -> p.emitted_size, programs))
+
+    # The index selects rows as in Julia, so a mask does too.
+    kept = (; data..., M = [1.0 2.0; 3.0 4.0; 5.0 6.0], g = [true, false, true],
+        eta = [1.0, 2.0], y = [0.3, -0.1])
+    for ast in (named, model(:(y .~ Normal.(M[g, :] * b .+ eta, 1.0))),
+            model(:(M2 = M .* 1), :(r = M2[g, :] * b), observed))
+        _lr_check(ast, nothing, oracle(1); data = kept)
+    end
+
+    # A row outside the matrix, a matrix whose columns are not `b`'s, and rows
+    # that are not one per observation.
+    outside = _lr_build(named, (; data..., g = [2, 1, 3, 2, 1]))
+    @test_throws BoundsError _lr_value(outside, :posterior, [0.3, -0.2])
+    @test_throws "DimensionMismatch" _lr_build(named, (; data..., M = ones(2, 3)))
+    @test_throws "DimensionMismatch" _lr_build(named, (; data..., g = [2, 1, 2]))
+end
