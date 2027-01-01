@@ -1032,3 +1032,138 @@ end
         u[i] = sum(x)
     end))
 end
+
+# `q(draw, rng)` takes the values a caller supplies. One value for four rows
+# broadcast over all of them, and a quantity that only reads the array took
+# whatever length it had. The layout states the size, as for `unconstrain`.
+@testset "a supplied array parameter must have its size" begin
+    x, y = [0.0, 10.0, 20.0, 30.0], [5.0, 6.0, 7.0, 8.0]
+    observed = @rkppl begin
+        lam ~ Gamma(2, 2)
+        c[axes(y, 1)] .~ Poisson.(lam)
+        y .~ Normal.(c, 1.0)
+        yrep .~ Normal.(c .+ x, 1e-9)
+    end
+    bound = @rkppl begin
+        lam ~ Gamma(2, 2)
+        c[axes(x, 1)] .~ Poisson.(lam)
+        y .~ Normal.(c, 1.0)
+        yrep .~ Normal.(c .+ x, 1e-9)
+    end
+    looped = @rkppl begin
+        lam ~ Gamma(2, 2)
+        @plate for i in eachindex(y)
+            c[i] ~ Poisson(lam)
+            y[i] ~ Normal(c[i], 1.0)
+        end
+        yrep .~ Normal.(c .+ x, 1e-9)
+    end
+    for model in (observed, bound, looped)
+        q = prepare_generated(model(; x) | (; y))
+        @test q((; lam = 6.0, c = [1, 2, 3, 4]), Xoshiro(1)).yrep ≈ [1, 12, 23, 34]
+        for c in (Int[], [5], [1, 2, 3], [1, 2, 3, 4, 5], [1 2; 3 4])
+            @test_throws "integer parameter `(:c,)` requires an integer array of size (4,)" q(
+                (; lam = 6.0, c), Xoshiro(1))
+        end
+    end
+    declared = @rkppl begin
+        c[axes(x, 1)] .~ Normal.(0.0, 1.0)
+        y .~ Normal.(c, 1.0)
+        yrep .~ Normal.(c, 1e-9)
+    end
+    celled = @rkppl begin
+        @plate for i in eachindex(y)
+            c[i] ~ Normal(0.0, 1.0)
+            y[i] ~ Normal(c[i], 1.0)
+        end
+        yrep .~ Normal.(c, 1e-9)
+    end
+    for (model, data) in ((declared, (; x)), (celled, (;)))
+        q = prepare_generated(model(; data...) | (; y))
+        @test q((; c = [1.0, 2.0, 3.0, 4.0]), Xoshiro(1)).yrep ≈ 1:4
+        for c in (Float64[], [5.0], [1.0, 2.0, 3.0], collect(1.0:5.0))
+            @test_throws "parameter c has size ($(length(c)),), want (4,)" q((; c), Xoshiro(1))
+        end
+    end
+    matrix = @rkppl begin
+        B[1:2, axes(x, 1)] .~ Normal.(0.0, 1.0)
+        y .~ Normal.(B[1, :], 1.0)
+        total = sum(B)
+        yrep ~ Normal(total, 1e-9)
+    end
+    q = prepare_generated(matrix(; x) | (; y))
+    @test q((; B = ones(2, 4)), Xoshiro(1)).yrep ≈ 8
+    @test_throws "array parameter B has size (4, 2), want (2, 4)" q((; B = ones(4, 2)), Xoshiro(1))
+end
+
+# A draw of a fit may hold arrays of another size, or lack them, on a design
+# where the requested quantities do not read them.
+@testset "a supplied array parameter nothing reads may have any size" begin
+    model = @rkppl begin
+        a[1:J] .~ Normal.(0.0, 1.0)
+        e[axes(x, 1)] .~ Normal.(0.0, 1.0)
+        y .~ Normal.(a[g] .+ e, 1.0)
+        yrep .~ Normal.(a[g] .+ e, 1e-9)
+        ynew .~ Normal.(a[g], 1e-9)
+    end
+    plan = model(; x = zeros(4), g = [1, 2, 2, 1], J = 2) | (; y = ones(4))
+    a = [1.0, 2.0]
+    q = prepare_generated(plan, (:ynew,))
+    for draw in ((; a, e = [7.0]), (; a, e = zeros(9)), (; a))
+        @test q(draw, Xoshiro(1)).ynew ≈ [1, 2, 2, 1]
+    end
+    @test_throws "array parameter a has size (3,), want (2,)" q((; a = [1.0, 2.0, 3.0]), Xoshiro(1))
+    @test_throws "array parameter e has size (1,), want (4,)" prepare_generated(plan)(
+        (; a, e = [7.0]), Xoshiro(1))
+end
+
+# Without `y` the binding has no number of rows for `c`: the layout's one row
+# stands in for it and is no size to check.
+@testset "a supplied array parameter only an absent observation sizes" begin
+    counted = @rkppl begin
+        c[axes(y, 1)] .~ Poisson.(2.0)
+        y .~ Normal.(c, 1.0)
+        yrep ~ Normal(sum(c), 1e-9)
+    end
+    declared = @rkppl begin
+        c[axes(y, 1)] .~ Normal.(0.0, 1.0)
+        y .~ Normal.(c, 1.0)
+        yrep ~ Normal(sum(c), 1e-9)
+    end
+    looped = @rkppl begin
+        @plate for i in eachindex(y)
+            c[i] ~ Normal(0.0, 1.0)
+            y[i] ~ Normal(c[i], 1.0)
+        end
+        yrep ~ Normal(sum(c), 1e-9)
+    end
+    for (model, one) in ((counted, 1), (declared, 1.0), (looped, 1.0))
+        fitted = model() | (; y = ones(4))
+        q = prepare_generated(bind_data(fitted, (;)), (:yrep,))
+        for n in (1, 4, 6)
+            @test q((; c = fill(one, n)), Xoshiro(1)).yrep ≈ n
+        end
+        @test_throws Exception prepare_generated(fitted, (:yrep,))((; c = [one]), Xoshiro(1))
+    end
+end
+
+module _SizedSubmodels
+using ReactiveKernelsPPL, Distributions
+@rkppl effects(n) = begin
+    c[1:n] .~ Normal.(0.0, 1.0)
+    return c
+end
+outer = @rkppl begin
+    s ~ effects(4)
+    y .~ Normal.(s, 1.0)
+    yrep .~ Normal.(s .+ x, 1e-9)
+end
+end
+@testset "a supplied submodel array names its author path" begin
+    plan = _SizedSubmodels.outer(; x = zeros(4)) | (; y = ones(4))
+    q = prepare_generated(plan)
+    draw = constrain(assign_layout(plan), [1.0, 2.0, 3.0, 4.0])
+    @test q(draw, Xoshiro(1)).yrep ≈ 1:4
+    short = draw.s isa NamedTuple ? (; s = (; c = [5.0])) : (; s = [5.0])
+    @test_throws r"array parameter s(\.c)? has size \(1,\), want \(4,\)" q(short, Xoshiro(1))
+end

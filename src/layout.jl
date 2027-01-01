@@ -1517,6 +1517,23 @@ function constrain(layout::LayoutTable, u::AbstractVector{<:Real}, discrete::Nam
     return _scoped_draw_values(layout, pairs)
 end
 
+# The size of an array entry's constrained value, or `nothing` for a number and
+# for a value whose own transform checks it.
+_constrained_size(e::LayoutEntry) =
+    e.kind === :array || e.kind === :integer ? Tuple(e.dims) :
+    e.kind === :plate || e.kind === :scan ? (e.size,) :
+    e.kind === :vector ? (_vector_constrained_size(e),) : nothing
+# The one check of it, for `unconstrain` and for a draw a caller supplies
+# (`_check_drawn_sizes`). `dims` may hold an axis that only an absent
+# observation gives, as for an integer array (`_integer_value`).
+function _check_entry_size(e::LayoutEntry, v, shown = e.name, dims = _constrained_size(e))
+    _integer_dims_match(e.kind === :array ? size(v) : (length(v),), dims) && return nothing
+    what = e.kind === :array ? "array parameter" : e.kind === :plate ? "plate parameter" :
+        e.kind === :scan ? "scan state" : "vector parameter"
+    want = any(d -> d isa _AbsentNumber, dims) ? "$(length(dims)) dimension(s)" : "$dims"
+    throw(ContractValidationError("[layout] $what $shown has size $(size(v)), want $want"))
+end
+
 """
     unconstrain(layout, constrained) -> Vector
 
@@ -1582,9 +1599,7 @@ function unconstrain(layout::LayoutTable, nt::NamedTuple)
                 ContractValidationError("[layout] missing plate parameter $(e.name)"),
             )
             v = nt[e.name]
-            length(v) == e.size || throw(
-                ContractValidationError("[layout] plate parameter $(e.name) length mismatch"),
-            )
+            _check_entry_size(e, v)
             for (k, x) in enumerate(v)
                 u[e.offset + k - 1] = _unconstrain_elt(e, convert(T, x), k)
             end
@@ -1593,9 +1608,7 @@ function unconstrain(layout::LayoutTable, nt::NamedTuple)
                 ContractValidationError("[layout] missing scan state $(e.name)"),
             )
             v = nt[e.name]
-            length(v) == e.size || throw(
-                ContractValidationError("[layout] scan state $(e.name) length mismatch"),
-            )
+            _check_entry_size(e, v)
             if isempty(e.scan_blocks)
                 u[e.offset:(e.offset + e.size - 1)] .= convert.(T, v)
             else
@@ -1608,9 +1621,7 @@ function unconstrain(layout::LayoutTable, nt::NamedTuple)
                 ContractValidationError("[layout] missing array parameter $(e.name)"),
             )
             v = nt[e.name]
-            size(v) == Tuple(e.dims) || throw(ContractValidationError(
-                "[layout] array parameter $(e.name) has size $(size(v)), " *
-                "want $(Tuple(e.dims))"))
+            _check_entry_size(e, v)
             if _is_lkj_stack(e.transform)
                 u[e.offset:(e.offset + e.size - 1)] .=
                     _lkj_stack_unconstrain(e, v)
@@ -1629,10 +1640,7 @@ function unconstrain(layout::LayoutTable, nt::NamedTuple)
                 ContractValidationError("[layout] missing vector parameter $(e.name)"),
             )
             v = nt[e.name]
-            want = _vector_constrained_size(e)
-            length(v) == want || throw(
-                ContractValidationError("[layout] vector parameter $(e.name) length mismatch"),
-            )
+            _check_entry_size(e, v)
             u[e.offset:(e.offset + e.size - 1)] .= _vector_unconstrain(e, v)
         elseif e.kind === :cholesky_corr
             haskey(nt, e.name) || throw(

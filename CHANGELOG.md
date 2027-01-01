@@ -16,6 +16,21 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.194
+
+- **Fixed:** A query from `prepare_generated` refuses an array parameter of the
+  wrong size in a draw the caller supplies, `q(draw, rng)`. One value for four
+  rows, `(; lam, c = [5])` with `yrep .~ Normal.(c .+ x, 1.0)`, broadcast over
+  all of them, and `yrep .~ Normal.(c, 1.0)` returned as many entries as `c`
+  had, both without an error. An integer array now throws the `ArgumentError`
+  of the density queries, and any other the `ContractValidationError` of
+  `unconstrain`. Only the arrays that the requested quantities read are
+  checked. A design without the observation that sizes an array takes any
+  length as before. **Breaking:** a longer array that the model reads by index,
+  such as `a` of three groups with `a[1:J]`, `J = 2` and `a[g]`, gave the right
+  values and is now refused. Pass the design's own groups, `a[1:2]`.
+  `unconstrain` now states both sizes in every such error.
+
 ## 0.2.193
 
 - **Fixed:** One entry of a data vector whose position the model computes can
