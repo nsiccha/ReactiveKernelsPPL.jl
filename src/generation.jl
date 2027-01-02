@@ -714,8 +714,10 @@ end
 # The statements of `ast` and, for each, whether it is generated. `inputs` are
 # the names the caller supplies and `observed` those it conditions on.
 # `returned` are the statements `z[p] = …` that return a trajectory the author
-# samples as `z[p][t] ~ …` (`_latent_cell_scans`).
-function _activity_roles(ast::Expr, inputs, observed; mod = nothing, returned = ())
+# samples as `z[p][t] ~ …` (`_latent_cell_scans`). `kept` are the indices of
+# statements the fitted program holds although no likelihood term reads them
+# (`_kept_statements`).
+function _activity_roles(ast::Expr, inputs, observed; mod = nothing, returned = (), kept = ())
     model = union!(Set{Symbol}(inputs), observed)
     foreach(st -> _activity_model_names!(model, st, false), ast.args)
     ctx = (; inputs, observed, model, mod, writers = Dict{_ActivityKey,Int}(), plates = Ref(0),
@@ -743,11 +745,11 @@ function _activity_roles(ast::Expr, inputs, observed; mod = nothing, returned = 
         foreach(o -> push!(get!(() -> Int[], writers, o), k), s.outputs)
         foreach(r -> push!(get!(() -> Int[], readers, r), k), s.reads)
     end
-    # Every statement a likelihood term reads, through any chain of values.
-    # Each name is followed once.
+    # Every statement a likelihood term or a kept statement reads, through any
+    # chain of values. Each name is followed once.
     fitted = falses(length(statements))
     followed = Set{_ActivityKey}()
-    queue = Int[k for (k, s) in enumerate(statements) if s.kind === :term]
+    queue = Int[k for (k, s) in enumerate(statements) if s.kind === :term || k in kept]
     while !isempty(queue)
         k = pop!(queue)
         fitted[k] && continue
@@ -928,18 +930,10 @@ function _map_program(f, ast::Expr)
     return out
 end
 
-# The authored program a draw reads, as lowering expanded it, and the program
-# the sampler fits: the authored one without its generated quantities.
-# `omitted` are the responses a model call leaves without a value. Such a
-# response is no observation. One that is generated is neither an input nor
-# an observation afterwards, and is removed from both sets.
-function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(),
-        response_args = (), scoped_edits = Union{Symbol,Expr}[],
-        bindings = Dict{Symbol,Any}())
-    _check_program_writes(ast, mod, union(inputs, observed))
-    ast, returned = _latent_cell_scans(ast, union(inputs, observed))
-    roles = _activity_roles(ast, setdiff(inputs, omitted), setdiff(observed, omitted); mod, returned)
-    isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
+# What `_draw_source` records of `roles`: the statements to remove from the
+# fitted program, the model's names by role, what reads each generated name,
+# and the sampled sites, listed by statement in `held`.
+function _role_record(ast::Expr, roles, inputs, observed, omitted)
     removed = Base.IdSet{Any}()
     # Each model name in statement order, under the first role a statement
     # gives it: one written by a fitted statement is fitted.
@@ -948,6 +942,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     readers = _GeneratedReaders()
     sites = Symbol[]
     site = Set{Symbol}()
+    held_sites = Dict{Int,Vector{Symbol}}()
     series = IdDict{Any,Symbol}()
     for st in ast.args
         loop = _plate_loop(st)
@@ -976,6 +971,8 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
         end
         append!(sites, held)
         union!(site, held)
+        kind === :generated && s.kind === :sample && (held_sites[k] =
+            scan === nothing ? Symbol[o for o in s.outputs if o isa Symbol] : collect(Symbol, held))
         for out in (s.outputs..., held...)
             out isa Symbol || continue
             kind === :generated && s.kind === :sample && scan === nothing &&
@@ -986,6 +983,56 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
             push!(getfield(names, kind), out)
         end
     end
+    return (; removed, names, readers, sites, site, held = held_sites)
+end
+
+# The sites `keep` names and the statements that give them their values, as
+# indices into `roles.statements`. A name is one `generated_sampled_sites`
+# lists, so a submodel's site is named by its author path. One statement can
+# sample several sites (a recurrence) and several statements one array.
+function _kept_statements(keep::Vector{Symbol}, ast::Expr, roles, record, scopes, omitted)
+    listed = _generated_sampled_outputs(record.sites, ast, scopes, _authored_outputs(ast, scopes))
+    lookup = Dict{Symbol,Symbol}(name => n for (n, name) in listed)
+    sites = Symbol[]
+    for name in keep
+        haskey(lookup, name) || _sfail("`keep` names `$name`, which is not a generated " *
+            "sampled site of this model; " * (isempty(listed) ? "it has none" :
+            "its sites are " * join(("`$(last(p))`" for p in listed), ", ")))
+        lookup[name] in omitted && _sfail("`keep` names `$name`, a response the data omit: " *
+            "only its value gives its size. Name it in `conditioned` to hold it as an " *
+            "input without a value")
+        push!(sites, lookup[name])
+    end
+    written = Set{_ActivityKey}()
+    for (k, held) in record.held
+        any(in(sites), held) && union!(written, roles.statements[k].outputs)
+    end
+    return sites, Set{Int}(k for (k, s) in enumerate(roles.statements)
+        if any(in(written), s.outputs))
+end
+
+# The authored program a draw reads, as lowering expanded it, and the program
+# the sampler fits: the authored one without its generated quantities.
+# `omitted` are the responses a model call leaves without a value. Such a
+# response is no observation. One that is generated is neither an input nor
+# an observation afterwards, and is removed from both sets. `keep` names
+# generated sites that stay in the fitted program, with what they read.
+function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(),
+        response_args = (), scoped_edits = Union{Symbol,Expr}[],
+        bindings = Dict{Symbol,Any}(), keep::Vector{Symbol} = Symbol[])
+    _check_program_writes(ast, mod, union(inputs, observed))
+    ast, returned = _latent_cell_scans(ast, union(inputs, observed))
+    given, responses = setdiff(inputs, omitted), setdiff(observed, omitted)
+    roles = _activity_roles(ast, given, responses; mod, returned)
+    isempty(roles.unknown) || _refuse_undefined_reads(roles, mod, scopes)
+    record = _role_record(ast, roles, inputs, observed, omitted)
+    kept_sites = Symbol[]
+    if !isempty(keep)
+        kept_sites, kept = _kept_statements(keep, ast, roles, record, scopes, omitted)
+        roles = _activity_roles(ast, given, responses; mod, returned, kept)
+        record = _role_record(ast, roles, inputs, observed, omitted)
+    end
+    (; removed, names, readers, sites, site) = record
     # These responses were hidden inside calls when lowering first looked
     # for conditioned names without values. Otherwise only a generated site
     # can bind an omitted argument: a fitted parameter needs its own local.
@@ -1010,7 +1057,7 @@ function _draw_source(ast, mod, inputs, observed, scopes; omitted = Set{Symbol}(
     reads(program) = _range_output_reads(_cell_entry_reads(program, site), _RangeOutputs(), scalars)
     source = _DrawSource(reads(ast), mod,
         copy(inputs), copy(observed), scopes, names.generated, sites, readers,
-        reads(draws), names.fitted, names.unreached, scoped_edits, bindings)
+        reads(draws), names.fitted, names.unreached, scoped_edits, bindings, kept_sites)
     fitted = ast
     fitted_scopes = scopes
     # A keyed lowering keeps the generated quantities its query reads, with
@@ -2316,9 +2363,12 @@ function _authored_outputs(plan::StructuralPlan, query)
     src === nothing && throw(ContractValidationError(
         "[$query] the plan has no authored `@rkppl` program to read " *
         "(it was not lowered by `lower_rkppl`)"))
-    paths = _scope_name_paths(src.scopes)
-    order = _authored_names!(Symbol[], Dict{Symbol,Any}(), src.model.args)
-    return src, [n => _draw_site_name(paths, n) for n in order
+    return src, _authored_outputs(src.model, src.scopes)
+end
+function _authored_outputs(program::Expr, scopes)
+    paths = _scope_name_paths(scopes)
+    order = _authored_names!(Symbol[], Dict{Symbol,Any}(), program.args)
+    return [n => _draw_site_name(paths, n) for n in order
         if haskey(paths, n) || !_internal_name(n)]
 end
 
@@ -2331,6 +2381,8 @@ model's activity analysis found it when the model lowered:
 - `observed`: the sampled sites the caller conditioned on.
 - `fitted`: the names a likelihood term reaches through any chain of values:
   the sampler's parameters and the definitions between them and the terms.
+  A site that `lower_rkppl(…; keep)` names and what it reads are listed here
+  too.
 - `generated`: the generated quantities, which [`prepare_generated`](@ref)
   draws: the sampled sites that reach no likelihood term and the definitions
   that read one of them.
@@ -2359,11 +2411,13 @@ authored_roles(bound::RKPPLBoundModel) = authored_roles(bind_data(bound))
 # The generated sampled sites by the names a draw holds them under: the
 # authored ones in author order, then the values of each recurrence that no
 # authored name holds.
-function _generated_sampled_outputs(src, outputs)
-    sampled = Set(src.generated_sites)
+_generated_sampled_outputs(src::_DrawSource, outputs) =
+    _generated_sampled_outputs(src.generated_sites, src.draws, src.scopes, outputs)
+function _generated_sampled_outputs(sites, program::Expr, scopes, outputs)
+    sampled = Set(sites)
     named = Pair{Symbol,Symbol}[pair for pair in outputs if first(pair) in sampled]
     held = Set{Symbol}()
-    for st in src.draws.args
+    for st in program.args
         loop = _plate_loop(st)
         if loop === nothing
             scan = _scan_statement(st)
@@ -2372,8 +2426,8 @@ function _generated_sampled_outputs(src, outputs)
         end
         foreach(p -> union!(held, _cell_scan_sites(_scan_statement(first(p)))), _cell_series_scans(loop))
     end
-    paths = _scope_name_paths(src.scopes)
-    append!(named, (n => _draw_site_name(paths, n) for n in src.generated_sites
+    paths = _scope_name_paths(scopes)
+    append!(named, (n => _draw_site_name(paths, n) for n in sites
         if _internal_name(n) && !(n in held) && !any(p -> first(p) === n, named)))
     return named
 end

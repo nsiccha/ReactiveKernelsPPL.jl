@@ -52,12 +52,8 @@ jobs:
         # 16 GB in use at the end and rising. So give a group at most about 45
         # minutes of files. `processes: 1` runs a group in one process.
         include:
-          - group: generation
-            files: test_generation.jl,test_generated_dependents.jl,test_keyed_generation.jl,test_keyed_jax.jl,test_plate_ranges.jl
-          - group: draws
-            files: test_predictive_draws.jl,test_omitted_submodel_responses.jl,test_submodel_broadcasts.jl,test_runtime_observation_ranges.jl,test_auxiliary_data.jl
-          - group: layout
-            files: test_layout.jl,test_count_parameters.jl,test_host_transform_numbers.jl,test_absent_observations.jl,test_activity_roles.jl,test_runtime_capture.jl,test_definition_writes.jl,test_changelog.jl
+          - group: kept
+            files: test_kept_sites.jl,test_gibbs_coordinates.jl,test_gibbs_slice.jl,test_bound_model_entry_points.jl,test_changelog.jl
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3

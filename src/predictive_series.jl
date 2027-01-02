@@ -171,7 +171,7 @@ function _prepare_series(plan::StructuralPlan, selected = nothing)
             union(src.inputs, (_series_data_name(n) for n in names)),
             setdiff(src.observed, names), src.scopes, names, unique(sites),
             src.generated_readers, program, src.fitted, src.unreached, src.scoped_edits,
-            src.bindings)
+            src.bindings, src.kept)
         query = _series_refused(shown(names)) do
             _prepare_draw(_with(plan; draw_source = source), Val(:generated); redraw = names)
         end

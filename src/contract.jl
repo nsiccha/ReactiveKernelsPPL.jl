@@ -1245,22 +1245,25 @@ struct _DrawSource
     # not in the original call definitions used to reconstruct Wren code.
     scoped_edits::Vector{Union{Symbol,Expr}}
     bindings::Dict{Symbol,Any}
+    # The sampled sites no likelihood term reaches that `lower_rkppl(…; keep)`
+    # holds in the graph. They and what they read are among `fitted`.
+    kept::Vector{Symbol}
     # Lowers the same model again as the call that made this plan did, or
     # `nothing`: a keyed generated query lowers its draws into the graph
     # (`_with_keyed_lowering`).
     relower::Any
     _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
-            generated_readers, draws, fitted, unreached, scoped_edits, bindings, relower) =
+            generated_readers, draws, fitted, unreached, scoped_edits, bindings, kept, relower) =
         new(model, mod, inputs, observed, @_as_field(_DrawSource, scopes),
             @_as_field(_DrawSource, generated), @_as_field(_DrawSource, generated_sites),
             generated_readers, draws, @_as_field(_DrawSource, fitted),
             @_as_field(_DrawSource, unreached), @_as_field(_DrawSource, scoped_edits),
-            bindings, relower)
+            bindings, @_as_field(_DrawSource, kept), relower)
 end
 _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
-        generated_readers, draws, fitted, unreached, scoped_edits, bindings) =
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings, kept) =
     _DrawSource(model, mod, inputs, observed, scopes, generated, generated_sites,
-        generated_readers, draws, fitted, unreached, scoped_edits, bindings, nothing)
+        generated_readers, draws, fitted, unreached, scoped_edits, bindings, kept, nothing)
 
 """
     StructuralPlan(responses, predictors, population_priors, parameters,

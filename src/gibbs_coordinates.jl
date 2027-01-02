@@ -348,6 +348,7 @@ Models with free integer parameters are not supported yet.
 """
 function prepare_coordinate_conditional(built, plan::StructuralPlan, u0::AbstractVector;
         on_error=nothing)
+    _refuse_kept_sampling(:prepare_coordinate_conditional, plan)
     built = _binding_build(built, plan)
     _check_built_program(built, plan)
     _has_integer_parameters(plan) && throw(ArgumentError(

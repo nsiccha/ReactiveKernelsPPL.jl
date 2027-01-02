@@ -2,6 +2,7 @@
 # constants and modules that earlier files define at top level.
 const _PPL_TEST_FILES = (
     "test_generated_dependents.jl",
+    "test_kept_sites.jl",
     "test_object_draws.jl",
     "test_mixed_hcat.jl",
     "test_plate_law_shapes.jl",

@@ -99,6 +99,26 @@ W.DifferentiationInterface.gradient(f::F, ::OwnNumbers, x::AbstractVector) where
     end
 end
 
+# No observation reads `next`: its graph is for reading values, never for sampling
+# (user rule `cv-prediction-only`, brief 1yl7d97).
+@testset "A particle sampler refuses a graph that keeps a parameter for reading" begin
+    source = quote
+        mu ~ Normal(0,1)
+        y .~ Normal.(mu,1)
+        next ~ Normal(mu,1)
+    end
+    data = (; y=[1.0,2.0])
+    plan = bind_data(lower_rkppl(source,data;conditioned=(:y,),keep=(:next,)),data)
+    built = build_kernel(plan)
+    previous = SMCCarriedReference(SMCReference(zeros(2),ones(2)),(;),"old")
+    ids = (; backend=W.BACKEND,model_id="kept",binding_id="new")
+    @test_throws "prepare_sampler: this plan keeps `next`" prepare_smc(built,plan,zeros(2);ids...)
+    for coordinates in (:all,:auto)
+        @test_throws "prepare_smc_window: this plan keeps `next`" prepare_smc_window(built,
+            plan,zeros(2);previous,coordinates,ids...)
+    end
+end
+
 @testset "Window likelihood transforms coordinates without adding another Jacobian" begin
     source = quote
         sigma ~ LogNormal(3,0.2)
