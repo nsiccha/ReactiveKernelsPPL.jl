@@ -375,3 +375,125 @@ end
         @test_skip "set RK_JAX_PYTHON to run partition-only parity"
     end
 end
+
+module PartitionRuntimeChecksTest
+using ReactiveKernels, ReactiveKernelsPPL
+
+@traceable function checked_shift(x)
+    x < 2.0 || throw(ArgumentError("location must be below two"))
+    return x
+end
+
+@traceable function guarded_term(a, b, s)
+    if b > 0.0
+        a > -10.0 || throw(ArgumentError("guarded parameter below -10"))
+        return log(abs(a) + s)
+    end
+    return s * b
+end
+
+const model = @rkppl begin
+    location ~ Normal(0.3, 1.7)
+    shift = checked_shift(location)
+    gate ~ Normal(shift, 1.0)
+    z[1:K] .~ Normal.(shift, 0.9)
+    mu = z[group] .+ guarded_term.(location, gate, scale)
+    y .~ Normal.(mu, 0.7)
+end
+
+function fixture(n)
+    raw = (; K = 3,
+        group = repeat([1, 2, 1], n),
+        scale = repeat([1.0, 2.0, 3.0], n),
+        y = repeat([0.4, -0.1, 0.7], n))
+    plan = model(; raw.K, raw.group, raw.scale) | (; raw.y)
+    built = build_kernel(plan)
+    catalogue = density_factors(built, plan)
+    shared = select_factors(catalogue, [f for f in catalogue if f.site in (:location, :gate)])
+    units = Dict(k => select_factors(catalogue; site = :z, entries = i)
+        for (i, k) in enumerate([10, 21, 42]))
+    empty = select_factors(catalogue, [])
+    units[99] = empty
+    kwargs = (; by = :y => repeat([10, 21, 10], n), global_factors = shared,
+        unit_factors = units, expected_layout = built.layout)
+    (; raw, plan, built, catalogue, shared, units, empty, kwargs)
+end
+end
+
+@testset "partitioned JAX export supports runtime_checks modes" begin
+    fx = PartitionRuntimeChecksTest.fixture(1)
+    more = PartitionRuntimeChecksTest.fixture(4)
+    (; built, plan, kwargs, empty) = fx
+
+    default_out = jax_source(built, plan, :y; kwargs...)
+    raise_out = jax_source(built, plan, :y; kwargs..., runtime_checks = :raise)
+    @test default_out.source.text == raise_out.source.text
+    @test_throws ArgumentError jax_source(built, plan, :y; kwargs..., runtime_checks = :nan)
+    @test_throws ArgumentError jax_source(built, plan, :y; kwargs..., runtime_checks = :quiet)
+
+    checkify_out = jax_source(built, plan, :y; kwargs..., runtime_checks = :checkify)
+    checkify_more = jax_source(more.built, more.plan, :y; more.kwargs..., runtime_checks = :checkify)
+    @test checkify_more.source.text == checkify_out.source.text
+    @test !occursin("jax.debug.callback", checkify_out.source.text)
+    @test occursin("checkify.check(", checkify_out.source.text)
+
+    checkify_only = jax_source(built, plan, :y; kwargs...,
+        partition_only = true, values = (:mu,), runtime_checks = :checkify)
+    @test !occursin("jax.debug.callback", checkify_only.source.text)
+    @test "constrain" in [f.name for f in checkify_only.source.functions]
+
+    checkify_f32 = jax_source(built, plan, :y; kwargs...,
+        partition_only = true, float_type = Float32, runtime_checks = :checkify)
+    @test !occursin("jax.debug.callback", checkify_f32.source.text)
+
+    blank_checkify = jax_source(built, plan, (); by = (), global_factors = empty,
+        unit_factors = Dict(99 => empty), expected_layout = built.layout,
+        partition_only = true, runtime_checks = :checkify)
+    @test occursin("from jax.experimental import checkify", blank_checkify.source.text)
+    @test !occursin("jax.debug.callback", blank_checkify.source.text)
+
+    debug_out = jax_source(built, plan, :y; kwargs..., runtime_checks = :debug_check)
+    debug_more = jax_source(more.built, more.plan, :y; more.kwargs..., runtime_checks = :debug_check)
+    @test debug_more.source.text == debug_out.source.text
+    @test !occursin("has_error", debug_out.source.text)
+    @test !occursin("jax.debug.callback", debug_out.source.text)
+    @test occursin("checkify.debug_check(", debug_out.source.text)
+
+    blank_debug = jax_source(built, plan, (); by = (), global_factors = empty,
+        unit_factors = Dict(99 => empty), expected_layout = built.layout,
+        partition_only = true, runtime_checks = :debug_check)
+    @test occursin("from jax.experimental import checkify", blank_debug.source.text)
+    @test !occursin("has_error", blank_debug.source.text)
+
+    jax_ext = Base.get_extension(ReactiveKernelsPPL, :ReactiveKernelsPPLJAXExt)
+    @test occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "_rk_checks_all_lanes"))
+    @test !occursin("def _rk_strict_batch(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(closed): pass"))
+    @test occursin("def _rk_checked_unit(", jax_ext._jax_partition_checks("", :checkify, "def _rk_checks(closed): pass"))
+
+    if rk_jax_available()
+        u_base = collect(range(-0.2, 0.3; length = built.layout.total))
+        mktempdir() do dir
+            write(joinpath(dir, "ref_mod.py"), default_out.source)
+            write(joinpath(dir, "chk_mod.py"), checkify_out.source)
+            write(joinpath(dir, "chk_only.py"), checkify_only.source)
+            write(joinpath(dir, "chk_f32.py"), checkify_f32.source)
+            write(joinpath(dir, "chk_blank.py"), blank_checkify.source)
+            write(joinpath(dir, "dbg_mod.py"), debug_out.source)
+            write(joinpath(dir, "dbg_blank.py"), blank_debug.source)
+            write(joinpath(dir, "inputs.py"), """
+                import numpy as np
+                raw = $(_rk_py_input(fx.raw))
+                ownership = $(_rk_py_input(checkify_out.partition_data))
+                ownership_only = $(_rk_py_input(checkify_only.partition_data))
+                ownership_f32 = $(_rk_py_input(checkify_f32.partition_data))
+                ownership_blank = $(_rk_py_input(blank_checkify.partition_data))
+                u_base = np.array($(_rk_py(u_base)))
+                """)
+            cp(joinpath(@__DIR__, "jax_partition_runtime_checks.py"), joinpath(dir, "run.py"))
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "run.py"))`;
+                stdout = stdout, stderr = stderr))
+        end
+    else
+        @test_skip "set RK_JAX_PYTHON to run partitioned runtime_checks parity"
+    end
+end

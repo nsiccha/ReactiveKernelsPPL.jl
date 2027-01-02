@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.197
+
+- **Added:** Partitioned `jax_source(built, plan, observations; ...)` accepts
+  `runtime_checks = :raise` (default), `:checkify`, or `:debug_check` (refusing
+  `:nan` and unknown modes with `ArgumentError`), forwarding the mode to the
+  exported model kernels and emitting `_rk_checked_unit` accordingly. Under
+  `:checkify`, both kernel checks and partition label / local-coordinate-count
+  checks travel as `jax.experimental.checkify` values with no host callbacks in
+  the compiled program, including across ragged partition tails and
+  point-conditioned events. Under `:debug_check`, both kinds of check use
+  `checkify.debug_check` so the module runs on released JAX without host
+  callbacks and surfaces checks only under `checkify.checkify`.
+
 ## 0.2.196
 
 - **Fixed:** `prepare_generated(bound, names)` returns a value that a submodel

@@ -105,18 +105,6 @@ def global_log_density(unconstrained, *, prepared, labels, sites, read_plans=())
     return result
 
 
-@jax.custom_batching.custom_vmap
-def _rk_valid_labels(valid):
-    return valid
-
-
-@_rk_valid_labels.def_vmap
-def _rk_valid_label_batch(size, mapped, valid):
-    # One invalid label rejects the batch. The shared predicate keeps the
-    # numerical arm lazy under vmap, including when the labels are traced.
-    return _rk_valid_labels(jnp.all(valid)), False
-
-
 def _rk_label_bucket(label, labels):
     if not labels.size:
         raise ValueError("unknown partition label (empty partition)")
@@ -126,15 +114,6 @@ def _rk_label_bucket(label, labels):
     labels = jnp.asarray(labels)
     bucket = jnp.minimum(jnp.searchsorted(labels, label), labels.size - 1)
     return bucket, labels[bucket] == label
-
-
-def _rk_checked_unit(valid, evaluate, message):
-    def missing():
-        def invalid():
-            raise ValueError(message)
-        jax.debug.callback(invalid)
-        return jnp.zeros((), dtype=_RK_DENSITY_TYPE)
-    return jax.lax.cond(_rk_valid_labels(valid), evaluate, missing)
 
 
 def unit_log_density(unconstrained, label, *, prepared, labels, sites, read_plans=()):

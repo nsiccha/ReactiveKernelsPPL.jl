@@ -179,7 +179,8 @@ ReactiveKernels.jax_source(built::NamedTuple, plan::StructuralPlan; options...) 
 """
     jax_source(built, plan, observations; by, partitioned = (), global_factors,
                unit_factors, expected_layout, partition_only = false,
-               values = (), doc = nothing, float_type = Float64)
+               values = (), doc = nothing, float_type = Float64,
+               runtime_checks = :raise)
 
 Export one model module and the numeric ownership data for this binding.
 `global_factors` and each integer label's selection in `unit_factors` must
@@ -194,6 +195,20 @@ keeps its packed coordinates and can still be read by any selected event.
 Each retained site must translate as a whole. Re-export if the set of
 retained sites changes. In this mode a nonempty `values` also requests
 `constrain` with all parameters and those values.
+
+`runtime_checks` controls how runtime checks in both the model kernels and
+partition label / coordinate lookups are reported:
+
+- `:raise` (the default): failed checks raise through a host callback.
+- `:checkify`: failed checks become `jax.experimental.checkify` checks with
+  no host callbacks in the compiled program. Wrap compiled calls with
+  `checkify.checkify` (inside `jax.vmap` when lanes branch) and check the
+  returned error on the host.
+- `:debug_check`: checks become `checkify.debug_check` so the module runs on
+  released JAX without our fork and compiles away checks unless wrapped in
+  `checkify.checkify`.
+
+`:nan` is not supported on partitioned modules and raises an `ArgumentError`.
 
 Write `out.source` as usual. Pass `out.partition_data` alongside the matching
 model data. In Python, `q = prepare_partition(prepare_data(**raw), partition_data)`
