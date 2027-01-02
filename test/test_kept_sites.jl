@@ -285,6 +285,8 @@ end
     @test_throws refusal prepare_compact_cell_sampler(r.built, r.bound, :y, u, [1]; backend = nothing)
     @test_throws refusal prepare_partition_sampler(r.built, r.bound, :y, u; by = :x, backend = nothing)
     @test_throws refusal prepare_gibbs(r.built, r.bound, u; discrete = (;))
+    @test_throws refusal prepare_slices(r.built, r.bound, :y, u; by = :x, backend = nothing)
+    @test_throws refusal prepare_coordinate_conditional(r.built, r.bound, u)
     err = try
         prepare_sampler(r.bound, [0.3, 2.0]; backend = nothing)
     catch e

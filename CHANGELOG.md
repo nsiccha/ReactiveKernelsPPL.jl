@@ -23,8 +23,8 @@ are recorded in the git history only.
   draws. Each named site is a coordinate with its prior, together with the
   parameters it is drawn from. A whole-number site is integer state, passed
   beside the coordinates as `q(u, (; n = 2))`. Names are those `generated_sampled_sites` lists. `authored_roles`
-  lists a kept site as `fitted`. Such a graph is only read: `prepare_sampler`,
-  `prepare_gibbs` and the cell and partition sampler preparations refuse it.
+  lists a kept site as `fitted`. Such a graph is only read: every
+  sampler preparation refuses it, also those for Gibbs, slices and SMC.
   Without `keep` nothing changes.
 
 ## 0.2.197

@@ -41,7 +41,7 @@ its value beside them, `q(u, (; count = 2))`, as for any
 The plan binds new data like any other. To read many draws at once, batch a
 reader over the coordinates.
 
-The graph is for reading. `prepare_sampler` refuses it, because no
+The graph is for reading. Sampler preparations refuse it, because no
 observation informs a kept parameter. Sample the plan without `keep`.
 
 ## Passing the values as inputs

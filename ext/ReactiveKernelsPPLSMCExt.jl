@@ -194,6 +194,7 @@ function PPL.prepare_smc_window(built, binding::StructuralPlan, u0::AbstractVect
         previous::SMCCarriedReference, backend, model_id::AbstractString,
         binding_id::AbstractString, warm::Bool=false, coordinates=:all, discrete=nothing)
     PPL._check_gradient_backend(:prepare_smc_window, backend)
+    PPL._refuse_kept_sampling(:prepare_smc_window, binding)
     binding = PPL._fixed_integer_query(binding, PPL.assign_layout(binding), discrete)
     coordinates === :auto && return _prepare_smc_selective(built, binding, u0;
         previous, backend, model_id, binding_id, warm)
