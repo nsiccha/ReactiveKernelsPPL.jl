@@ -16,6 +16,28 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.198
+
+- **Fixed:** `partition_smc` and `partition_gibbs` evaluate what an observation's
+  law reads of the partition at the labels it is weighed for. With
+  `y .~ Normal.(mu[z], sd[z])`, every cluster had the scale of cluster 1, without
+  an error, so the evidence and the partitions were those of another model. This
+  held for any read beside the index of a cluster array, in a broadcast or a
+  `@plate`, and for conjugate and carried clusters. Data read by
+  label (`sd[z]`, `N[z]`) and a `Normal` scale that reads `nclusters(z)` need no
+  change to the call.
+- **Added:** `proposal = :joint` in both samplers draws complete partitions from
+  their prior and weighs each by all observations together. It samples laws whose
+  value for an earlier observation a later label can change, such as
+  `Normal.(mu[z] .- sum(mu), s)`.
+- **Breaking:** the default `proposal = :sequential` refuses such a law, which it
+  sampled wrongly, with an error that names the expression and the keyword. Pass
+  `proposal = :joint`. The law of a cluster array that combines other clusters
+  (`Normal(0, sum(tau))`) is refused too: clusters are drawn independently.
+- **Fixed:** a partition law written with its module,
+  `z ~ ReactiveKernelsPPL.ChineseRestaurantProcess(alpha, n)`, binds and samples
+  as the bare name does.
+
 ## 0.2.197
 
 - **Added:** Partitioned `jax_source(built, plan, observations; ...)` accepts
