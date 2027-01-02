@@ -1,6 +1,6 @@
-reactivekernelsppl_version = "0.2.197"
+reactivekernelsppl_version = "0.2.198"
 page = "dirichlet-process-partition"
-source_sha256 = "44b64fd51f0e45ebe6d95113edf26fabb4a2a5482809afcc2e42609009b3a78c"
+source_sha256 = "fa29d6332d210ccd0d843077cd78bab8ee09575147539e1cf11c3dc429ba2cb4"
 reactivekernels_version = "0.2.417"
 julia_version = "1.13.6"
 
