@@ -1,4 +1,4 @@
-reactivekernelsppl_version = "0.2.198"
+reactivekernelsppl_version = "0.2.199"
 page = "dirichlet-process-partition"
 source_sha256 = "fa29d6332d210ccd0d843077cd78bab8ee09575147539e1cf11c3dc429ba2cb4"
 reactivekernels_version = "0.2.417"
@@ -6,6 +6,6 @@ julia_version = "1.13.6"
 
 [checks]
 largest_difference = 0.042603685176379996
-log_evidence = -150.3151286189483
+log_evidence = -150.31512861894834
 gibbs_mean_alpha = 1.4821462800489598
 smc_mean_alpha = 1.4064669338746882
