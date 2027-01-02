@@ -118,15 +118,36 @@ end
 _holds_partition(constructor) = false
 _holds_partition(::Type{<:ChineseRestaurantProcess}) = true
 
-# The value a law's constructor names in `mod`, or `nothing`.
-function _head_value(head, mod::Module)
-    head isa GlobalRef && return isdefined(head.mod, head.name) ?
-        getglobal(head.mod, head.name) : nothing
-    head isa Symbol && isdefined(mod, head) && return getglobal(mod, head)
-    return nothing
+# The value a law's constructor names in `mod`, or `nothing`: a name or an
+# alias, a path through modules (`ReactiveKernelsPPL.ChineseRestaurantProcess`)
+# or a captured binding. A name in `names` is the model's own value.
+function _head_value(head, mod::Module, names = ())
+    if head isa Symbol
+        head in names && return nothing
+    elseif Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode &&
+            head.args[2].value isa Symbol
+        parent = _value_path_module(head.args[1], mod, names)
+        parent === nothing && return nothing
+        head = GlobalRef(parent, head.args[2].value)
+    end
+    return _callee_binding(head, mod)
 end
-_law_constructor(rhs, mod::Module) =
-    Meta.isexpr(rhs, :call) && !isempty(rhs.args) ? _head_value(rhs.args[1], mod) : nothing
+_law_constructor(rhs, mod::Module, names = ()) =
+    Meta.isexpr(rhs, :call) && !isempty(rhs.args) ? _head_value(rhs.args[1], mod, names) : nothing
+
+# The names a model's statements declare, which shadow the module's.
+function _statement_names(ast::Expr)
+    names = Set{Symbol}()
+    for raw in ast.args
+        st = raw isa Expr && !_is_block_macro(raw) ? _unwrap_trivia(raw) : raw
+        st isa Expr || continue
+        lhs = Meta.isexpr(st, :(=), 2) ? st.args[1] :
+            _is_sample(st) || _is_broadcast_sample(st) ? st.args[2] : nothing
+        Meta.isexpr(lhs, :ref) && (lhs = lhs.args[1])
+        lhs isa Symbol && push!(names, lhs)
+    end
+    return names
+end
 
 # The rewrite of each observed partition: `ast` with the definitions appended,
 # `data` reading their inputs, and the names rewritten. `values`, when given,
@@ -135,13 +156,14 @@ function _observed_partition_definitions(ast::Expr, data::Set{Symbol}, observing
         mod::Module; values = nothing)
     defs = Any[]
     names = Symbol[]
+    declared = union(_statement_names(ast), data)
     for raw in ast.args
         raw isa Expr && !_is_block_macro(raw) || continue
         st = _unwrap_trivia(raw)
         _is_sample(st) && st.args[2] isa Symbol || continue
         z = st.args[2]
         _symbol_in(z, observing) || continue
-        _holds_partition(_law_constructor(st.args[3], mod)) || continue
+        _holds_partition(_law_constructor(st.args[3], mod, declared)) || continue
         v = values === nothing ? nothing : get(values, z, nothing)
         v === nothing || v isa AbstractVector || _sfail("partition $z is observed " *
             "as a $(typeof(v)); observe its labels as a vector, one per element")

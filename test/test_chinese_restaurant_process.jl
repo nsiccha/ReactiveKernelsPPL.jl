@@ -164,6 +164,100 @@ end
     @test occursin("partition_smc", sprint(showerror, err))
 end
 
+const CRP = ChineseRestaurantProcess
+
+@testset "the law by its bare, aliased and qualified name" begin
+    y, z = [0.3, -0.2], [1, 2]
+    bare = @rkppl begin
+        z ~ ChineseRestaurantProcess(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], 1.0)
+    end
+    renamed = @rkppl begin
+        z ~ CRP(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], 1.0)
+    end
+    qualified = @rkppl begin
+        z ~ ReactiveKernelsPPL.ChineseRestaurantProcess(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], 1.0)
+    end
+    through_alias = @rkppl begin
+        z ~ PPL.ChineseRestaurantProcess(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], 1.0)
+    end
+    u, reference = [0.4, -0.6], logjoint(1.0, [0.4, -0.6], z, y; s0 = 1.0, s = 1.0) -
+        logpdf(Gamma(1, 1), 1.0)
+    for model in (bare, renamed, qualified, through_alias)
+        plan = model() | (; y, z)
+        @test PPL._partition_name(model) === :z
+        @test prepare_query(build_kernel(plan), plan, :sampler)(u) ≈ reference
+    end
+    # The constructor decides, in the scope the model reads it in.
+    @test PPL._head_value(:(PPL.ChineseRestaurantProcess), @__MODULE__) === ChineseRestaurantProcess
+    @test PPL._head_value(:(PPL.ChineseRestaurantProcess), @__MODULE__, (:PPL,)) === nothing
+    @test PPL._head_value(:CRP, @__MODULE__, (:CRP,)) === nothing
+    @test PPL._head_value(:(Distributions.Normal), @__MODULE__) === Normal
+    @test PPL._head_value(:(PPL.NoSuchLaw), @__MODULE__) === nothing
+end
+
+module LawScope
+    using ReactiveKernelsPPL
+    const z, sd, w, s = [1, 2, 1, 3, 2], [1.0, 2.0, 3.0, 4.0, 5.0], [0.5, 1.0, 1.5, 2.0, 2.5], 2.0
+end
+
+# What the partition samplers may evaluate at one row's label. A form they do
+# not know is `coupled`, which costs the sequential weights and is never wrong.
+@testset "what an observation's law reads of the partition" begin
+    plan = DPMM(; s0 = S0, s = S) | (; y = Y, z = Z)
+    structure = PPL._partition_structure(plan, :z, Set((:y,)))
+    merge!(structure.definitions, Dict(:g => :z, :scale => :(sd[z]), :K => :(nclusters(z))))
+    union!(structure.dependent, (:g, :scale, :K))
+    scope(ex) = ex isa Expr ? Expr(ex.head, map(scope, ex.args)...) :
+        ex === :g ? :z : ex === :scale ? :(sd[z]) : ex === :K ? :(nclusters(z)) : ex
+    reader = PPL._PartitionReader(structure, ex -> Core.eval(LawScope, scope(ex)) isa Number)
+    flags(r) = Tuple(f for f in (:cluster, :label, :count, :rows) if getfield(r, f))
+    vector(code) = PPL._argument_read(reader, Meta.parse(code), nothing)
+    cell(code) = PPL._argument_read(reader, Meta.parse(code), :i)
+    for (code, expected) in (
+            "s" => (), "w" => (:rows,), "log.(w) .+ s" => (:rows,),
+            "mu[z]" => (:cluster,), "mu[g]" => (:cluster,), "exp.(mu)[z]" => (:cluster,),
+            "sqrt.(mu ./ s)[z]" => (:cluster,), "[mu[k] for k in z]" => (:cluster,),
+            "getindex.(Ref(mu), z)" => (:cluster,), "map(k -> mu[k], z)" => (:cluster,),
+            "(mu ./ nclusters(z))[z]" => (:cluster, :count),
+            "sd[z]" => (:label,), "scale" => (:label,), "z .+ 1" => (:label,),
+            "2 * sd[z]" => (:label,), "sd[w[z]]" => (:label,), "float(sd[z])" => (:label,),
+            "getindex.(Ref(sd), z)" => (:label,), "map(k -> sd[k], z)" => (:label,),
+            "[sd[z[i]] for i in eachindex(y)]" => (:label,),
+            "sd[z] .* w" => (:label, :rows), "[sd[z[i]] * w[i] for i in 1:5]" => (:label, :rows),
+            "nclusters(z)^3" => (:count,), "K" => (:count,), "sd[nclusters(z)]" => (:count,),
+            "K > 2 ? s : 2s" => (:count,), "w ./ nclusters(z)" => (:count, :rows),
+            "sd[z] .* K" => (:label, :count))
+        read = vector(code)
+        @test (code, flags(read), read.coupled) == (code, expected, nothing)
+    end
+    for code in ("z[i]", "sd[z[i]]", "scale[i]", "sd[g[i]] + s", "z[i] == 1 ? s : 2s")
+        @test (code, flags(cell(code)), cell(code).coupled) == (code, (:label,), nothing)
+    end
+    for (code, expected) in (
+            "w[i] * s" => (:rows,), "mu[z[i]]" => (:cluster,), "exp(mu[z[i]])" => (:cluster,),
+            "sum(mu[z[i]] * v for v in w)" => (:cluster,), "getindex(mu, z[i])" => (:cluster,),
+            "sd[z[i]] * w[i]" => (:label, :rows), "K + 1" => (:count,))
+        @test (code, flags(cell(code)), cell(code).coupled) == (code, expected, nothing)
+    end
+    for code in ("sum(z)", "length(z)", "reverse(sd[z])", "sd[z][w]", "cumsum(z)", "mu",
+            "mu[z] .- sum(mu)", "mu[reverse(z)]", "mu[z .- 1]", "mu[1]", "z[1]", "z .- z[1]",
+            "[sd[z[i]] for i in 5:-1:1]", "sd[z] .* Ref(z)", "map(k -> mu[1], z)")
+        @test vector(code).coupled !== nothing
+    end
+    for code in ("z", "sum(z)", "z[i - 1]", "mu[i]", "mu[z[i] - 1]", "mu[1]",
+            "sd[z[i]] + sd[z[1]]", "sum(sd[z[i]] for i in 1:3)", "sum(mu)")
+        @test cell(code).coupled !== nothing
+    end
+end
+
 # Core constraint "Data-dependent iteration": more clusters and more
 # observations run the same loops; they do not add statements. One build
 # serves every partition.

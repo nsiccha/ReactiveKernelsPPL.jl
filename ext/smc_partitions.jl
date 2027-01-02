@@ -25,6 +25,14 @@
 #   parameters of each particle given its partition, on the model's own
 #   conditional binding at that partition (conjugate cluster parameters are
 #   drawn from their exact conditional first and dropped after).
+# - What an observation's law reads of the partition beside its cluster's
+#   parameters is evaluated at the option it is weighed for: its row's label
+#   (`sd[z]`) and the number of clusters. Opening a cluster then also changes
+#   the density of the observations already in, when a Normal scale reads the
+#   number of clusters (`_NormalMeanByCount`).
+# - A law that reads the partition in another way has no such increments.
+#   `proposal = :joint` draws complete partitions from their prior instead and
+#   weighs each by the density of all observations at its labels.
 #
 # SequentialMonteCarlo draws from the default RNG of the running task, so each
 # run happens in a task of its own, seeded from the caller's RNG.
@@ -45,6 +53,14 @@ abstract type _ConjugatePair end
 
 # mu ~ Normal(m0, s0), y ~ Normal(mu[z], s): statistics Σ y/s², Σ 1/s².
 struct _NormalMean <: _ConjugatePair
+    cluster::Symbol
+    observation::Symbol
+    hyper::Vector{Any}      # m0, s0, s
+end
+# The same with one scale `s` per cluster that reads the number of clusters: a
+# new cluster rescales the observations already in, so the statistics hold no
+# scale: n, mean, Σ (y - mean)².
+struct _NormalMeanByCount <: _ConjugatePair
     cluster::Symbol
     observation::Symbol
     hyper::Vector{Any}      # m0, s0, s
@@ -85,7 +101,17 @@ struct _DirichletCategorical <: _ConjugatePair
     ncategories::Int
     hyper::Vector{Any}      # [a] or [L, a0]
 end
+# An observation-side hyperparameter that reads the partition: `ex` of the
+# observation's law, in a `@plate` cell at `index`.
+struct _LawArgument
+    ex::Any
+    index::Union{Nothing,Symbol}
+    read::PPL._PartitionRead
+end
+_reads_partition(p::_ConjugatePair) = any(a -> a isa _LawArgument, p.hyper)
+
 _nstats(::_ConjugatePair) = 2
+_nstats(::_NormalMeanByCount) = 3
 _nstats(::_NormalInverseGamma) = 3
 _nstats(p::_DirichletCategorical) = p.ncategories + 1
 
@@ -166,6 +192,17 @@ function _obs_hyper(ex, cell_index)
     return nothing
 end
 
+# A law's argument beside the cluster's parameter as a hyperparameter, or
+# `nothing` when the pair cannot integrate it out: weighing one observation at
+# a time (`joint = false`) needs a value per label, or, where `bycount` can
+# rescale a cluster, one per label and number of clusters.
+function _law_hyper(reader, ex, cell_index, joint; bycount = false)
+    read = PPL._argument_read(reader, ex, cell_index)
+    PPL._reads_partition(read) || return _obs_hyper(ex, cell_index)
+    joint || !read.count || (bycount && !read.rows) || return nothing
+    return _LawArgument(ex, cell_index, read)
+end
+
 function _slice_length(layout::PPL.LayoutTable, c::PPL._ClusterArray)
     i = findfirst(e -> e.name === c.name, layout.entries)
     i === nothing && error("cluster array `$(c.name)` missing from layout")
@@ -175,9 +212,13 @@ function _slice_length(layout::PPL.LayoutTable, c::PPL._ClusterArray)
 end
 
 # The conjugate pairs covering every cluster array and observation, or `nothing`.
-function _conjugate_pairs(s::PPL._PartitionStructure, layout::PPL.LayoutTable)
+function _conjugate_pairs(reader::PPL._PartitionReader, layout::PPL.LayoutTable, joint::Bool)
+    s = reader.structure
     pairs = _ConjugatePair[]
     cluster_names = Set(c.name for c in s.clusters)
+    any(a -> any(in(s.from_clusters), PPL._value_symbols(a)),
+        Iterators.flatten((x.args for x in Iterators.flatten((s.clusters, s.observations))))) &&
+        return nothing
     cluster_readers = Dict(c.name => Symbol[c2.name for c2 in s.clusters
         if any(a -> c.name in PPL._value_symbols(a), c2.args)] for c in s.clusters)
     obs_readers = Dict(c.name => Symbol[o.name for o in s.observations
@@ -199,14 +240,16 @@ function _conjugate_pairs(s::PPL._PartitionStructure, layout::PPL.LayoutTable)
                     _cluster_index(o.args[position], c.name, s.partition, o.cell_index)
                 if c.head === :Normal && length(c.args) == 2 &&
                         o.head === :Normal && length(o.args) == 2 && position == 1
-                    s_arg = _obs_hyper(o.args[2], o.cell_index)
-                    s_arg === nothing ? nothing : _NormalMean(c.name, o.name, Any[c.args..., s_arg])
+                    s_arg = _law_hyper(reader, o.args[2], o.cell_index, joint; bycount = true)
+                    s_arg === nothing ? nothing :
+                        (!joint && s_arg isa _LawArgument && s_arg.read.count ?
+                            _NormalMeanByCount : _NormalMean)(c.name, o.name, Any[c.args..., s_arg])
                 elseif c.head === :Beta && length(c.args) == 2 &&
                         o.head === :Bernoulli && length(o.args) == 1
                     _BetaBernoulli(c.name, o.name, Any[c.args...])
                 elseif c.head === :Beta && length(c.args) == 2 &&
                         o.head === :Binomial && length(o.args) == 2 && position == 2
-                    N_arg = _obs_hyper(o.args[1], o.cell_index)
+                    N_arg = _law_hyper(reader, o.args[1], o.cell_index, joint)
                     N_arg === nothing ? nothing :
                         _BetaBinomial(c.name, o.name, Any[c.args..., N_arg])
                 elseif c.head === :Gamma && length(c.args) == 2 &&
@@ -265,9 +308,35 @@ end
 _at(v::Real, i) = v
 _at(v::AbstractVector, i) = v[i]
 
-_eval_hyper(problem, pair::_ConjugatePair, theta) =
-    Any[_model_value(problem, a, theta) for a in pair.hyper]
-function _eval_hyper(problem, pair::_NormalInverseGamma, theta)
+# The hyperparameters at the shared values `theta` and, where a law reads the
+# partition, the labels `z`.
+_eval_hyper(problem, pair::_ConjugatePair, theta, z) =
+    Any[_hyper_value(problem, a, theta, z) for a in pair.hyper]
+_hyper_value(problem, a, theta, z) = _model_value(problem, a, theta)
+function _hyper_value(problem, a::_LawArgument, theta, z)
+    at(i) = _model_value(problem, a.ex, theta; labels = z, index = a.index => i)
+    value = a.index === nothing ? _model_value(problem, a.ex, theta; labels = z) :
+        a.read.rows || z isa Vector ? map(at, 1:problem.n) : at(problem.n)
+    # Without rows of data, every row of a cluster has the last row's value.
+    return z isa _ClusterLabels && !a.read.rows && value isa AbstractVector ? last(value) : value
+end
+# A pair whose law reads the partition, at the labels `z`.
+function _eval_labeled(problem, pair, theta, z)
+    h = try
+        _eval_hyper(problem, pair, theta, z)
+    catch err
+        err isa BoundsError || rethrow()
+        throw(ArgumentError("the law of observation `$(pair.observation)` has no value at " *
+            "cluster $(maximum(z)) of $(PPL.nclusters(z)): $(sprint(showerror, err)). A " *
+            "partition of $(problem.n) observations has up to $(problem.n) clusters, so a " *
+            "value read by label needs that many entries"))
+    end
+    pair isa Union{_NormalMean,_NormalMeanByCount} && !all(s -> isfinite(s) && s > 0, h[3]) &&
+        throw(DomainError(h[3], "the scale of observation `$(pair.observation)` at cluster " *
+            "$(maximum(z)) of $(PPL.nclusters(z)) must be finite and positive"))
+    return h
+end
+function _eval_hyper(problem, pair::_NormalInverseGamma, theta, z)
     m0 = Float64(_model_value(problem, pair.hyper[1], theta))
     k0 = Float64(_model_value(problem, pair.hyper[2], theta))
     a0 = Float64(_model_value(problem, pair.hyper[3], theta))
@@ -277,7 +346,7 @@ function _eval_hyper(problem, pair::_NormalInverseGamma, theta)
         "Normal–inverse-gamma needs finite m0 and positive kappa0, a0, b0"))
     return Any[m0, k0, a0, b0]
 end
-function _eval_hyper(problem, pair::_DirichletCategorical, theta)
+function _eval_hyper(problem, pair::_DirichletCategorical, theta, z)
     raw = Any[_model_value(problem, a, theta) for a in pair.hyper]
     alpha = length(raw) == 1 ? Float64.(collect(raw[1])) :
         fill(Float64(raw[2]), Int(raw[1]))
@@ -288,10 +357,50 @@ function _eval_hyper(problem, pair::_DirichletCategorical, theta)
     return Any[alpha, sum(alpha)]
 end
 
+# Labels at which a law has its value for cluster `k` of `K`: row `i` holds `k`,
+# or the largest label it can hold, its own index.
+struct _ClusterLabels <: AbstractVector{Int}
+    k::Int
+    K::Int
+    n::Int
+end
+Base.size(z::_ClusterLabels) = (z.n,)
+Base.@propagate_inbounds function Base.getindex(z::_ClusterLabels, i::Int)
+    @boundscheck checkbounds(z, i)
+    return min(i, z.k)
+end
+PPL.nclusters(z::_ClusterLabels) = z.K
+
+# Hyperparameters that read the partition, evaluated once per cluster `k` (and
+# number of clusters `K`, when they read it) at fixed shared values.
+struct _ClusterHyper{F}
+    evaluate::F                            # (k, K) -> the hyperparameters
+    bycount::Bool
+    values::Dict{Tuple{Int,Int},Vector{Any}}
+end
+_at_cluster(h::Vector{Any}, k, K) = h
+_at_cluster(h::_ClusterHyper, k, K) =
+    get!(() -> h.evaluate(k, h.bycount ? K : k), h.values, (k, h.bycount ? K : k))
+
+_cluster_hyper(problem, pair, theta) = _ClusterHyper(
+    (k, K) -> _eval_labeled(problem, pair, theta, _ClusterLabels(k, K, problem.n)),
+    pair isa _NormalMeanByCount, Dict{Tuple{Int,Int},Vector{Any}}())
+
 function _add!(stats, at, ::_NormalMean, h, y, i, sign)
     w = 1 / abs2(_at(h[3], i))
     stats[at + 1] += sign * w * y
     stats[at + 2] += sign * w
+end
+function _add!(stats, at, ::_NormalMeanByCount, h, y, i, sign)
+    n, mean = stats[at + 1] + sign, stats[at + 2]
+    if n == 0
+        fill!(view(stats, (at + 1):(at + 3)), 0.0)
+        return nothing
+    end
+    moved = mean + sign * (y - mean) / n
+    stats[at + 1] = n
+    stats[at + 2] = moved
+    stats[at + 3] = max(0.0, stats[at + 3] + sign * (y - mean) * (y - moved))
 end
 function _add!(stats, at, ::_NormalInverseGamma, h, y, i, sign)
     d = y - h[1]
@@ -326,6 +435,24 @@ function _predictive(::_NormalMean, h, stats, at, y, i)
     mean = (h[1] / abs2(h[2]) + _stat(stats, at, 1)) / precision
     sd = sqrt(1 / precision + abs2(_at(h[3], i)))
     return -abs2((y - mean) / sd) / 2 - log(sd) - log(2π) / 2
+end
+# The mean's conditional given the cluster's observations: mean and precision.
+function _mean_posterior(h, stats, at)
+    weight = _stat(stats, at, 1) / abs2(h[3])
+    precision = 1 / abs2(h[2]) + weight
+    return (h[1] / abs2(h[2]) + weight * _stat(stats, at, 2)) / precision, precision
+end
+function _predictive(::_NormalMeanByCount, h, stats, at, y, i)
+    mean, precision = _mean_posterior(h, stats, at)
+    sd = sqrt(1 / precision + abs2(h[3]))
+    return -abs2((y - mean) / sd) / 2 - log(sd) - log(2π) / 2
+end
+# log p(a cluster's observations), its mean integrated out.
+function _log_marginal(::_NormalMeanByCount, h, stats, at)
+    n, mean, scatter = stats[at + 1], stats[at + 2], stats[at + 3]
+    v, v0 = abs2(h[3]), abs2(h[2])
+    return -(n * log(2π * v) + log1p(n * v0 / v) + scatter / v +
+        n * abs2(mean - h[1]) / (v + n * v0)) / 2
 end
 function _nig_posterior(h, stats, at)
     m0, k0, a0, b0 = h[1], h[2], h[3], h[4]
@@ -378,13 +505,17 @@ function _conditional_draw(rng, ::_NormalMean, h, stats, at)
     precision = 1 / abs2(h[2]) + stats[at + 2]
     return (h[1] / abs2(h[2]) + stats[at + 1]) / precision + randn(rng) / sqrt(precision)
 end
+function _conditional_draw(rng, ::_NormalMeanByCount, h, stats, at)
+    mean, precision = _mean_posterior(h, stats, at)
+    return mean + randn(rng) / sqrt(precision)
+end
 _conditional_draw(rng, ::Union{_BetaBernoulli,_BetaBinomial}, h, stats, at) =
     PPL.sampling_draw(rng, _law(:Beta, h[1] + stats[at + 1], h[2] + stats[at + 2]))
 _conditional_draw(rng, ::_GammaPoisson, h, stats, at) =
     PPL.sampling_draw(rng, _law(:Gamma, h[1] + stats[at + 1], h[2] / (1 + stats[at + 2] * h[2])))
 
 function _draw_pair!(values, rng, pair::_ConjugatePair, h, stats, offset, nstats, K)
-    values[pair.cluster] = Float64[_conditional_draw(rng, pair, h, stats,
+    values[pair.cluster] = Float64[_conditional_draw(rng, pair, _at_cluster(h, k, K), stats,
         (k - 1) * nstats + offset) for k in 1:K]
     return values
 end
@@ -425,13 +556,22 @@ end
 
 # ── The problem ────────────────────────────────────────────────────────────
 
+# The pointwise query of the model bound at one partition. `Any` fields hold
+# references: a concrete one would be copied, several KB, at each read.
+struct _TermsQuery
+    layout::Any
+    pointwise::Any
+end
+
 mutable struct _PartitionProblem
-    const plan::PPL.StructuralPlan        # every observation, z = ones(n)
+    const plan::PPL.StructuralPlan        # every observation, one cluster
     const inputs::Dict{Symbol,Any}        # the binding's inputs
     const observations::NamedTuple
     const sliced::Vector{Symbol}          # per-observation names a prefix slices
     const n::Int
     const structure::PPL._PartitionStructure
+    const joint::Bool                     # weights of complete partitions
+    const labeled::Bool                   # a carried cluster's terms read its label
     const pairs::Union{Nothing,Vector{_ConjugatePair}}
     const offsets::Vector{Int}            # each pair's first statistic in a cluster
     const nstats::Int
@@ -442,14 +582,14 @@ mutable struct _PartitionProblem
     const max_tree_depth::Int
     const shared_prior::Any               # generation law of the shared parameters
     const cluster_prior::Any              # generation law of one cluster, shared given
-    const pointwise::Any                  # one cluster's terms of every observation
-    const layout::PPL.LayoutTable         # of `plan`
+    const queries::Dict{Vector{Int},_TermsQuery} # the observations' terms at a partition
     conditional::Bool                     # Particle Gibbs: shared values fixed
     theta::NamedTuple                     # the fixed shared values when conditional
     stepsize::Float64
     acceptance::Vector{Float64}           # NUTS acceptance since the last adaptation
     targets::Dict{Vector{Int},Any}        # move targets of the current step
     targets_step::Int
+    hyper::Any                            # the last shared values' hyperparameters
 end
 
 _cluster_names(problem) = Tuple(c.name for c in problem.structure.clusters)
@@ -468,21 +608,28 @@ function _prefix_plan(problem, q, z)
 end
 
 # A value of the model's names (data, definitions and shared parameters) at the
-# shared values `theta`.
-function _model_value(problem, ex, theta::NamedTuple)
-    s = problem.structure
-    plan = problem.plan
+# shared values `theta`. A value that reads the partition needs its `labels`,
+# and one of a `@plate` cell the `index => row`. `model` holds the plan, the
+# structure and the observations.
+function _model_value(model, ex, theta::NamedTuple; labels = nothing, index = nothing => 0)
+    (; plan, structure, observations) = model
+    evaluate(e, lookup) = PPL._eval_value_expr(PPL._resolve_module_calls(e, structure.mod,
+        Set{Symbol}(), "partition model value"), lookup, :partition)
     function lookup(n::Symbol)
+        n === structure.partition && labels !== nothing && return labels
+        n in structure.dependent && haskey(structure.definitions, n) &&
+            return evaluate(structure.definitions[n], lookup)
+        n in structure.dependent &&
+            throw(ArgumentError("the partition samplers have no value for `$n` in `$ex`"))
         haskey(theta, n) && return getproperty(theta, n)
-        haskey(problem.observations, n) && return getproperty(problem.observations, n)
+        haskey(observations, n) && return getproperty(observations, n)
         PPL._holds_bound_value(plan, plan.columns, n) &&
             return PPL._bound_value(plan, plan.columns, n)
-        haskey(s.definitions, n) && return evaluate(s.definitions[n])
+        haskey(structure.definitions, n) && return evaluate(structure.definitions[n], lookup)
         throw(ArgumentError("the partition samplers have no value for `$n`"))
     end
-    evaluate(e) = PPL._eval_value_expr(PPL._resolve_module_calls(e, s.mod, Set{Symbol}(),
-        "partition model value"), lookup, :partition)
-    return evaluate(ex)
+    # The cell's index shadows a model name in the cell alone.
+    return evaluate(ex, n -> n === first(index) ? last(index) : lookup(n))
 end
 
 # ── Particles ──────────────────────────────────────────────────────────────
@@ -496,12 +643,12 @@ mutable struct _CRPParticle
     terms::Vector{Vector{Float64}}   # each carried cluster's observation terms
     theta::NamedTuple                # shared parameters
     alpha::Float64                   # the concentration at theta
-    hyper::Vector{Vector{Any}}       # conjugate hyperparameters at theta
+    hyper::Vector{Any}               # conjugate hyperparameters at theta
     logweight::Float64
     fresh::Bool                      # logweight is this step's own, not a copy's
 end
 _CRPParticle() = _CRPParticle(0, Int[], Int[], Float64[], NamedTuple[],
-    Vector{Float64}[], (;), 1.0, Vector{Any}[], 0.0, false)
+    Vector{Float64}[], (;), 1.0, Any[], 0.0, false)
 
 # Cluster parameters and their observation terms are never written in place,
 # so copies share them.
@@ -514,7 +661,7 @@ function particleCopy!(dest::_CRPParticle, src::_CRPParticle)
     end
     dest.theta, dest.alpha, dest.hyper = src.theta, src.alpha, src.hyper
     dest.logweight, dest.fresh = src.logweight, src.fresh
-    return nothing
+    return dest
 end
 
 mutable struct _CRPScratch
@@ -527,64 +674,125 @@ _CRPScratch() = _CRPScratch(Float64[], NamedTuple[], Vector{Float64}[])
 function _set_shared!(particle, problem, theta)
     particle.theta = theta
     particle.alpha = Float64(_model_value(problem, problem.structure.concentration, theta))
-    particle.hyper = problem.pairs === nothing ? Vector{Any}[] :
-        [_eval_hyper(problem, pair, theta) for pair in problem.pairs]
+    particle.hyper = _shared_hyper(problem, theta)
     return particle
+end
+
+# The hyperparameters that read a complete partition, at its labels.
+function _label_hyper!(particle, problem)
+    problem.joint && any(_reads_partition, problem.pairs) || return particle
+    particle.hyper = Any[_reads_partition(pair) ?
+        _eval_labeled(problem, pair, particle.theta, particle.z) : h
+        for (pair, h) in zip(problem.pairs, particle.hyper)]
+    return particle
+end
+
+# Every pair's hyperparameters at theta. The particles that share these values
+# share the result, which no particle writes.
+function _shared_hyper(problem, theta)
+    problem.pairs === nothing && return Any[]
+    last_theta, hyper = problem.hyper
+    isequal(last_theta, theta) && return hyper
+    hyper = Any[!_reads_partition(pair) ? _eval_hyper(problem, pair, theta, nothing) :
+        problem.joint ? nothing : _cluster_hyper(problem, pair, theta) for pair in problem.pairs]
+    problem.hyper = (theta, hyper)
+    return hyper
 end
 
 _extract_cluster(c::PPL._ClusterArray, arr, k::Int) =
     c.orientation === :vector ? arr[k] :
     c.orientation === :rows ? Float64.(vec(arr[k, :])) :
     Float64.(vec(arr[:, k]))
-_pack_one_cluster(c::PPL._ClusterArray, val) =
-    c.orientation === :vector ? [val] :
-    c.orientation === :rows ? reshape(Float64.(val), 1, :) :
-    reshape(Float64.(val), :, 1)
 _pack_clusters(c::PPL._ClusterArray, phis::Vector{NamedTuple}) =
     c.orientation === :vector ? Float64[getproperty(phi, c.name) for phi in phis] :
     c.orientation === :rows ?
         permutedims(reduce(hcat, [Float64.(getproperty(phi, c.name)) for phi in phis])) :
         reduce(hcat, [Float64.(getproperty(phi, c.name)) for phi in phis])
 
+# The first `K` clusters' parameters from the cluster arrays.
+function _split_clusters(problem, clusters, K)
+    cs = problem.structure.clusters
+    names = _cluster_names(problem)
+    return NamedTuple[NamedTuple{names}(Tuple(_extract_cluster(c, getproperty(clusters, c.name), k)
+        for c in cs)) for k in 1:K]
+end
+
 function _shared_draw(problem, rng)
     shared = problem.structure.shared
     isempty(shared) && return (;)
-    draw = Base.invokelatest(problem.shared_prior.program, rng, problem.shared_prior.inputs, (;))
+    draw = problem.shared_prior.program(rng, problem.shared_prior.inputs, (;))
     return NamedTuple{Tuple(shared)}(Tuple(getproperty(draw, n) for n in shared))
 end
 
 # One cluster's parameters from the base law at theta.
 function _cluster_draw(problem, rng, theta)
     q = problem.cluster_prior
-    draw = Base.invokelatest(q.program, rng, merge(q.inputs, theta), (;))
+    draw = q.program(rng, merge(q.inputs, theta), (;))
     cs = problem.structure.clusters
     return NamedTuple{Tuple(c.name for c in cs)}(Tuple(
         _extract_cluster(c, getproperty(draw, c.name), 1) for c in cs))
 end
 
-# Every observation's log density given one cluster's parameters `phi`.
-function _cluster_terms(problem, theta, phi)
+# The observations' log densities on the model bound at the labels `z`. Bounded:
+# complete partitions rarely repeat in a large problem.
+function _terms_query(problem, z::Vector{Int})
+    haskey(problem.queries, z) && return problem.queries[z]
+    length(problem.queries) >= 1024 && empty!(problem.queries)
+    plan = _prefix_plan(problem, problem.n, z)
+    return problem.queries[z] = _TermsQuery(PPL.assign_layout(plan),
+        PPL.prepare_query(problem.built, plan, :pointwise))
+end
+
+# Every observation's log density at the labels `z` and its clusters' `phis`.
+function _observation_terms(problem, z, theta, phis::Vector{NamedTuple})
     cs = problem.structure.clusters
-    one_cluster = NamedTuple{Tuple(c.name for c in cs)}(Tuple(
-        _pack_one_cluster(c, getproperty(phi, c.name)) for c in cs))
-    values = merge(theta, one_cluster)
-    pointwise = Base.invokelatest(problem.pointwise, PPL.unconstrain(problem.layout, values))
+    (; layout, pointwise) = _terms_query(problem, z)
+    values = merge(theta, NamedTuple{Tuple(c.name for c in cs)}(Tuple(
+        _pack_clusters(c, phis) for c in cs)))
+    densities = pointwise(PPL.unconstrain(layout, values))
     terms = zeros(problem.n)
     for o in problem.structure.observations
-        terms .+= vec(getproperty(pointwise, o.name))
+        terms .+= vec(getproperty(densities, o.name))
     end
     return terms
 end
 
+# Every observation's log density in cluster `k` with parameters `phi`, on a
+# binding with that one cluster, or, when the laws read the label, with `k`
+# clusters alike. Row `i < k` cannot hold label `k`, and its term is never read.
+function _cluster_terms(problem, theta, phi, k)
+    labels = problem.labeled ? collect(_ClusterLabels(k, k, problem.n)) : ones(Int, problem.n)
+    return _observation_terms(problem, labels, theta, fill!(Vector{NamedTuple}(undef, maximum(labels)), phi))
+end
+
 _observed(problem, name, i) = getproperty(problem.observations, name)[i]
 
+# The predictive of observation `i` in cluster `k`, which it may open.
 function _conjugate_term(problem, particle, k, i)
-    stats = k > length(particle.counts) ? nothing : particle.stats
+    K = length(particle.counts)
+    stats = k > K ? nothing : particle.stats
     total = 0.0
     for (j, pair) in enumerate(problem.pairs)
         at = (k - 1) * problem.nstats + problem.offsets[j]
-        total += _predictive(pair, particle.hyper[j], stats, at,
+        total += _predictive(pair, _at_cluster(particle.hyper[j], k, max(k, K)), stats, at,
             _observed(problem, pair.observation, i), i)
+    end
+    return total
+end
+
+# The change in the log density of the observations already in when one more
+# cluster opens: nonzero where a scale reads the number of clusters.
+function _opening_term(problem, particle)
+    K = length(particle.counts)
+    total = 0.0
+    for (j, pair) in enumerate(problem.pairs)
+        pair isa _NormalMeanByCount || continue
+        h = particle.hyper[j]
+        for k in 1:K
+            at = (k - 1) * problem.nstats + problem.offsets[j]
+            total += _log_marginal(pair, _at_cluster(h, k, K + 1), particle.stats, at) -
+                _log_marginal(pair, _at_cluster(h, k, K), particle.stats, at)
+        end
     end
     return total
 end
@@ -593,7 +801,7 @@ function _add_observation!(particle, problem, k, i, sign)
     problem.pairs === nothing && return nothing
     for (j, pair) in enumerate(problem.pairs)
         at = (k - 1) * problem.nstats + problem.offsets[j]
-        _add!(particle.stats, at, pair, particle.hyper[j],
+        _add!(particle.stats, at, pair, _at_cluster(particle.hyper[j], k, length(particle.counts)),
             _observed(problem, pair.observation, i), i, sign)
     end
     return nothing
@@ -612,7 +820,8 @@ function _options!(logw, scratch, problem, particle, rng, p; opened = nothing)
         for k in 1:K
             logw[k] = log(particle.counts[k]) - norm + _conjugate_term(problem, particle, k, p)
         end
-        logw[K + 1] = opening + _conjugate_term(problem, particle, K + 1, p)
+        logw[K + 1] = opening + _conjugate_term(problem, particle, K + 1, p) +
+            _opening_term(problem, particle)
         return logw
     end
     m = problem.candidates
@@ -627,7 +836,7 @@ function _options!(logw, scratch, problem, particle, rng, p; opened = nothing)
             opened
         else
             draw = _cluster_draw(problem, rng, particle.theta)
-            draw, _cluster_terms(problem, particle.theta, draw)
+            draw, _cluster_terms(problem, particle.theta, draw, K + 1)
         end
         scratch.candidates[j], scratch.terms[j] = phi, terms
         logw[K + j] = opening - log(m) + terms[p]
@@ -757,18 +966,12 @@ end
 function _set_state!(particle, problem, q, theta, clusters)
     _set_shared!(particle, problem, theta)
     if problem.pairs === nothing
-        cs = problem.structure.clusters
-        names = Tuple(c.name for c in cs)
-        K = length(particle.counts)
-        resize!(particle.phi, K)
-        resize!(particle.terms, K)
-        for k in 1:K
-            phi = NamedTuple{names}(Tuple(_extract_cluster(c, getproperty(clusters, c.name), k)
-                for c in cs))
-            particle.phi[k] = phi
-            particle.terms[k] = _cluster_terms(problem, theta, phi)
-        end
+        particle.phi = _split_clusters(problem, clusters, length(particle.counts))
+        # A complete partition is weighed afresh in each update.
+        particle.terms = Vector{Float64}[problem.joint ? Float64[] :
+            _cluster_terms(problem, theta, phi, k) for (k, phi) in enumerate(particle.phi)]
     else
+        _label_hyper!(particle, problem)
         fill!(particle.stats, 0.0)
         for i in 1:q
             _add_observation!(particle, problem, particle.z[i], i, 1)
@@ -787,11 +990,110 @@ function _adapt_stepsize!(problem)
     return problem.stepsize
 end
 
+# ── Complete partitions (`proposal = :joint`) ───────────────────────────────
+
+# Weigh the partition `z` of every observation at the particle's shared values
+# by the density of the observations at its labels: conjugate cluster
+# parameters integrated out one observation after another, or the average over
+# `candidates` draws of all clusters' parameters from the base law, one of them
+# kept. `own` holds a reference's parameters, the first of its candidates.
+function _weigh_partition!(particle, problem, rng, z::Vector{Int}; own = nothing)
+    K = PPL.nclusters(z)
+    particle.p = problem.n
+    particle.z = z
+    particle.counts = zeros(Int, K)
+    foreach(k -> particle.counts[k] += 1, z)
+    particle.stats = zeros(K * problem.nstats)
+    if problem.pairs !== nothing
+        _label_hyper!(particle, problem)
+        particle.logweight = 0.0
+        for (i, k) in enumerate(z)
+            particle.logweight += _conjugate_term(problem, particle, k, i)
+            _add_observation!(particle, problem, k, i, 1)
+        end
+        return particle
+    end
+    drawn = [j == 1 && own !== nothing ? own :
+        NamedTuple[_cluster_draw(problem, rng, particle.theta) for _ in 1:K]
+        for j in 1:problem.candidates]
+    logw = [sum(_observation_terms(problem, z, particle.theta, phis)) for phis in drawn]
+    total = logsumexp(logw)
+    particle.phi = drawn[isfinite(total) ? _categorical(rng, logw, total) : 1]
+    particle.terms = [Float64[] for _ in 1:K]
+    particle.logweight = total - log(problem.candidates)
+    return particle
+end
+
+function _prior_partition(problem, rng, theta)
+    particle = _set_shared!(_CRPParticle(), problem, theta)
+    law = PPL.ChineseRestaurantProcess(particle.alpha, problem.n)
+    return _weigh_partition!(particle, problem, rng, PPL.sampling_draw(rng, law))
+end
+
+# The particles' log weights and their log sum.
+function _joint_weights(cloud)
+    logw = [p.logweight for p in cloud]
+    total = logsumexp(logw)
+    isfinite(total) || throw(ArgumentError("the observations' log density is not finite " *
+        "($total) over $(length(cloud)) partitions drawn from their prior; use more `particles`"))
+    return logw, total
+end
+
+function _joint_smc(problem, rng, particles)
+    cloud = [_prior_partition(problem, rng, _shared_draw(problem, rng)) for _ in 1:particles]
+    logw, total = _joint_weights(cloud)
+    weights = exp.(logw .- total)
+    return (; partitions = [p.z for p in cloud],
+        parameters = [merge(p.theta, _cluster_arrays(problem, p, rng)) for p in cloud],
+        weights, logevidence = total - log(particles),
+        ess = [1 / (particles * sum(abs2, weights))], resampled = Bool[],
+        stepsize = problem.stepsize)
+end
+
+# One update of the partition at fixed shared values: the reference among
+# `particles - 1` draws from the prior, one kept in proportion to its weight.
+function _joint_update(problem, rng, z, theta, clusters, particles)
+    reference = _set_shared!(_CRPParticle(), problem, theta)
+    own = problem.pairs === nothing ? _split_clusters(problem, clusters, PPL.nclusters(z)) : nothing
+    _weigh_partition!(reference, problem, rng, z; own)
+    cloud = [j == 1 ? reference : _prior_partition(problem, rng, theta) for j in 1:particles]
+    return cloud[_categorical(rng, _joint_weights(cloud)...)]
+end
+
 # ── Setup ──────────────────────────────────────────────────────────────────
 
+# Whether `ex` is a number at the shared values `theta`. An expression that the
+# evaluator cannot read there counts as one value per row, which at most asks
+# for weights of complete partitions.
+function _is_number_value(model, ex, theta, n)
+    return try
+        _model_value(model, ex, theta; labels = _ClusterLabels(1, 1, n)) isa Number
+    catch err
+        err isa InterruptException && rethrow()
+        false
+    end
+end
+
+# Weighing one observation at a time needs the density of the observations
+# already in to stand, or to change by a term the clusters' statistics give.
+function _check_increments(s::PPL._PartitionStructure, reads, pairs)
+    for (o, read) in zip(s.observations, reads)
+        what = read.coupled !== nothing ? read.coupled :
+            read.count && pairs === nothing ? :(nclusters($(s.partition))) : continue
+        throw(ArgumentError("the law of observation `$(o.name)` reads `$what`, so a later " *
+            "label changes the density of earlier observations and they cannot be weighed " *
+            "one at a time. Pass `proposal = :joint` to draw complete partitions from " *
+            "their prior and weigh each by all observations together"))
+    end
+    return nothing
+end
+
 function _partition_problem(binding::PPL.RKPPLBoundModel, observations::NamedTuple;
-        candidates::Integer, moves::Integer, stepsize::Real, max_tree_depth::Integer,
-        backend)
+        proposal::Symbol, candidates::Integer, moves::Integer, stepsize::Real,
+        max_tree_depth::Integer, backend)
+    proposal in (:sequential, :joint) || throw(ArgumentError(
+        "proposal is `:sequential` or `:joint`, got `$(repr(proposal))`"))
+    joint = proposal === :joint
     isempty(observations) && throw(ArgumentError(
         "the partition samplers need the observations, as a NamedTuple"))
     lengths = unique(size(v, 1) for v in values(observations))
@@ -804,9 +1106,18 @@ function _partition_problem(binding::PPL.RKPPLBoundModel, observations::NamedTup
     stepsize > 0 || throw(ArgumentError("stepsize must be positive, got $stepsize"))
     partition = PPL._partition_name(binding.model)
     plan = binding | merge(observations, NamedTuple{(partition,)}((ones(Int, n),)))
-    structure = PPL._partition_structure(plan, partition, Set(keys(observations)))
+    structure = PPL._partition_structure(plan, partition, Set(keys(observations)); joint)
     layout = PPL.assign_layout(plan)
-    pairs = _conjugate_pairs(structure, layout)
+    shared_prior = PPL.prepare_prior(plan)
+    start = shared_prior(Xoshiro(0))
+    given = NamedTuple{Tuple(structure.shared)}(Tuple(getproperty(start, s)
+        for s in structure.shared))
+    model = (; plan, structure, observations)
+    reader = PPL._PartitionReader(structure, ex -> _is_number_value(model, ex, given, n))
+    PPL._check_cluster_laws(reader)
+    pairs = _conjugate_pairs(reader, layout, joint)
+    reads = [PPL._observation_read(reader, o) for o in structure.observations]
+    joint || _check_increments(structure, reads, pairs)
     offsets = Int[]
     nstats = 0
     for pair in something(pairs, ())
@@ -814,24 +1125,17 @@ function _partition_problem(binding::PPL.RKPPLBoundModel, observations::NamedTup
         nstats += _nstats(pair)
     end
     built = PPL.build_kernel(plan)
-    shared_prior = PPL.prepare_prior(plan)
-    cluster_prior = nothing
-    pointwise = nothing
-    if pairs === nothing
-        # The cluster's generation law with the shared values given (replaced
-        # per draw), and its terms of every observation.
-        start = shared_prior(Xoshiro(0))
-        given = NamedTuple{Tuple(structure.shared)}(Tuple(getproperty(start, s)
-            for s in structure.shared))
-        cluster_prior = PPL.prepare_prior(isempty(given) ? plan : plan | given)
-        pointwise = PPL.prepare_query(built, plan, :pointwise)
-    end
+    # The cluster's generation law with the shared values given (replaced per
+    # draw).
+    cluster_prior = pairs !== nothing ? nothing :
+        PPL.prepare_prior(isempty(given) ? plan : plan | given)
     sliced = PPL._per_observation_names(plan, structure, n)
     problem = _PartitionProblem(plan, Dict{Symbol,Any}(binding.data), observations, sliced,
-        n, structure, pairs, offsets,
+        n, structure, joint, any(r -> r.label, reads), pairs, offsets,
         nstats, built, backend, Int(candidates), Int(moves), Int(max_tree_depth),
-        shared_prior, cluster_prior, pointwise, layout, false, (;), Float64(stepsize),
-        Float64[], Dict{Vector{Int},Any}(), -1)
+        shared_prior, cluster_prior, Dict{Vector{Int},_TermsQuery}(), false, (;),
+        Float64(stepsize),
+        Float64[], Dict{Vector{Int},Any}(), -1, (nothing, Any[]))
     _needs_moves(problem) && backend === nothing && throw(ArgumentError(
         "moving the continuous parameters needs `backend`, a gradient backend of " *
         "`prepare_sampler` such as `AutoEnzyme(; mode = Enzyme.Reverse)`; " *
@@ -877,13 +1181,17 @@ function _in_task(f, rng)
 end
 
 function PPL.partition_smc(rng::AbstractRNG, binding::PPL.RKPPLBoundModel,
-        observations::NamedTuple; particles::Integer = 1000, candidates::Integer = 3,
+        observations::NamedTuple; proposal::Symbol = :sequential,
+        particles::Integer = 1000, candidates::Integer = 3,
         moves::Integer = 2, stepsize::Real = 0.25, max_tree_depth::Integer = 8,
         ess_threshold::Real = 0.5, backend = nothing)
     particles >= 2 || throw(ArgumentError("partition_smc needs at least two particles"))
     0 <= ess_threshold <= 1 || throw(ArgumentError("ess_threshold is a fraction in [0, 1]"))
-    problem = _partition_problem(binding, observations; candidates, moves, stepsize,
-        max_tree_depth, backend)
+    # Complete partitions have one weight and no resampling for moves to follow.
+    problem = _partition_problem(binding, observations; proposal, candidates,
+        moves = proposal === :joint ? 0 : moves, stepsize, max_tree_depth, backend)
+    problem.joint && return _in_task(() -> _joint_smc(problem, Random.default_rng(),
+        Int(particles)), rng)
     io = Ref{Any}()
     model = _smc_model(problem, io)
     return _in_task(rng) do
@@ -905,12 +1213,9 @@ end
 # The reference path of a partition at the shared values and cluster arrays:
 # one particle per step, holding the partition of 1:p.
 function _reference_path!(path, problem, z, theta, clusters)
-    cs = problem.structure.clusters
-    names = Tuple(c.name for c in cs)
-    carried = problem.pairs === nothing ? [NamedTuple{names}(Tuple(
-        _extract_cluster(c, getproperty(clusters, c.name), k) for c in cs))
-        for k in 1:PPL.nclusters(z)] : NamedTuple[]
-    terms = [_cluster_terms(problem, theta, phi) for phi in carried]
+    carried = problem.pairs === nothing ?
+        _split_clusters(problem, clusters, PPL.nclusters(z)) : NamedTuple[]
+    terms = [_cluster_terms(problem, theta, phi, k) for (k, phi) in enumerate(carried)]
     particle = _CRPParticle()
     _set_shared!(particle, problem, theta)
     for p in 1:problem.n
@@ -934,24 +1239,24 @@ function _reference_path!(path, problem, z, theta, clusters)
 end
 
 function PPL.partition_gibbs(rng::AbstractRNG, binding::PPL.RKPPLBoundModel,
-        observations::NamedTuple; sweeps::Integer = 1000, warmup::Integer = 200,
+        observations::NamedTuple; proposal::Symbol = :sequential,
+        sweeps::Integer = 1000, warmup::Integer = 200,
         particles::Integer = 32, candidates::Integer = 3, moves::Integer = 1,
         stepsize::Real = 0.25, max_tree_depth::Integer = 8, backend = nothing, init = nothing)
     particles >= 2 || throw(ArgumentError("partition_gibbs needs at least two particles"))
     sweeps >= 0 && warmup >= 0 || throw(ArgumentError("sweeps and warmup must be nonnegative"))
-    problem = _partition_problem(binding, observations; candidates, moves, stepsize,
-        max_tree_depth, backend)
+    problem = _partition_problem(binding, observations; proposal, candidates, moves,
+        stepsize, max_tree_depth, backend)
     problem.conditional = true
     io = Ref{Any}()
     model = _smc_model(problem, io)
     return _in_task(rng) do
         task_rng = Random.default_rng()
-        z, theta, clusters = _gibbs_start(problem, task_rng, init)
+        z, theta, clusters = _gibbs_start(problem, task_rng, init, Int(particles))
         # Resampling at every step can leave all particles descended from
         # the reference for early labels. Use partition_smc's default ESS threshold.
         io[] = SMCIO{_CRPParticle,_CRPScratch}(Int(particles), problem.n, 1, true, 0.5)
-        path = [_CRPParticle() for _ in 1:problem.n]
-        _reference_path!(path, problem, z, theta, clusters)
+        path = [_CRPParticle() for _ in 1:(problem.joint ? 0 : problem.n)]
         partitions = Vector{Vector{Int}}(undef, sweeps)
         parameters = Vector{NamedTuple}(undef, sweeps)
         for sweep in 1:(warmup + sweeps)
@@ -959,15 +1264,18 @@ function PPL.partition_gibbs(rng::AbstractRNG, binding::PPL.RKPPLBoundModel,
             # values, then NUTS on the shared and cluster parameters given the
             # partition. The step size adapts during warm-up only.
             problem.theta = theta
-            csmc!(model, io[], path, path)
-            particle = _CRPParticle()
-            particleCopy!(particle, path[end])
+            particle = if problem.joint
+                _joint_update(problem, task_rng, z, theta, clusters, Int(particles))
+            else
+                _reference_path!(path, problem, z, theta, clusters)
+                csmc!(model, io[], path, path)
+                particleCopy!(_CRPParticle(), path[end])
+            end
             z = copy(particle.z)
             _move!(particle, problem, task_rng, problem.n)
             sweep <= warmup ? _adapt_stepsize!(problem) : nothing
             theta = particle.theta
             clusters = _cluster_arrays(problem, particle, task_rng)
-            _reference_path!(path, problem, z, theta, clusters)
             if sweep > warmup
                 partitions[sweep - warmup] = z
                 parameters[sweep - warmup] = merge(theta, clusters)
@@ -979,9 +1287,9 @@ function PPL.partition_gibbs(rng::AbstractRNG, binding::PPL.RKPPLBoundModel,
     end
 end
 
-# The starting partition, shared values and cluster arrays: `init`'s, or one
-# SMC pass of a single particle.
-function _gibbs_start(problem, rng, init)
+# The starting partition, shared values and cluster arrays: `init`'s, one SMC
+# pass of a single particle, or one of `particles` complete partitions.
+function _gibbs_start(problem, rng, init, particles)
     if init !== nothing
         z = collect(Int, init.partition)
         theta = NamedTuple{Tuple(problem.structure.shared)}(Tuple(getproperty(init, n)
@@ -992,6 +1300,11 @@ function _gibbs_start(problem, rng, init)
         return z, theta, clusters
     end
     theta = _shared_draw(problem, rng)
+    if problem.joint
+        cloud = [_prior_partition(problem, rng, theta) for _ in 1:particles]
+        particle = cloud[_categorical(rng, _joint_weights(cloud)...)]
+        return copy(particle.z), theta, _cluster_arrays(problem, particle, rng)
+    end
     particle = _CRPParticle()
     _set_shared!(particle, problem, theta)
     scratch = _CRPScratch()

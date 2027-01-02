@@ -516,6 +516,290 @@ end
     @test maximum(abs, cluster_counts(g, 8) .- reference) < 0.06
 end
 
+# ── Laws that read the partition beside their cluster's parameters ─────────
+
+const EXT = Base.get_extension(ReactiveKernelsPPL, :ReactiveKernelsPPLSMCExt)
+const NONE = (;)
+
+problem_for(model, y; proposal = :sequential, backend = nothing, moves = 0, candidates = 3) =
+    EXT._partition_problem(model, (; y); proposal, candidates, moves, stepsize = 0.25,
+        max_tree_depth = 8, backend)
+
+# The log weight the sampler gives the partition `z`, one observation after
+# another: the prior and predictive of each label's option at its step. Each
+# reference weight is the total of the options the particle had at that step.
+function sequential_weight(problem, z, theta = NONE)
+    particle = EXT._set_shared!(EXT._CRPParticle(), problem, theta)
+    scratch = EXT._CRPScratch()
+    total = 0.0
+    for p in eachindex(z)
+        logw = copy(EXT._options!(scratch.logw, scratch, problem, particle, Xoshiro(1), p))
+        total += logw[z[p]]
+        K = length(particle.counts)
+        if z[p] == K + 1
+            push!(particle.counts, 0)
+            append!(particle.stats, zeros(problem.nstats))
+        end
+        particle.counts[z[p]] += 1
+        EXT._add_observation!(particle, problem, z[p], p, 1)
+        push!(particle.z, z[p])
+        particle.p = p
+        @test EXT._reference_logweight(problem, particle, p, scratch) ≈ logsumexp(logw)
+    end
+    return total
+end
+joint_weight(problem, z, theta = NONE) = EXT._weigh_partition!(
+    EXT._set_shared!(EXT._CRPParticle(), problem, theta), problem, Xoshiro(1), z).logweight
+
+# log p(y | z) with Normal(0, s0) means integrated out and scale `s[i]` at row i.
+normal_given(y, s0, z, s) = logpdf(MvNormal(zeros(length(y)),
+    [s0^2 * (z[i] == z[j]) + s[i]^2 * (i == j) for i in eachindex(y), j in eachindex(y)]), y)
+enumerate_partitions(loglik, alpha, n) = (zs = partitions(n);
+    lp = [ewens(alpha, z) + loglik(z) for z in zs]; logZ = logsumexp(lp);
+    (; zs, w = exp.(lp .- logZ), logZ))
+splits(r::NamedTuple) = haskey(r, :weights) ? weighted(r, z -> maximum(z) == 2) :
+    mean(maximum(z) == 2 for z in r.partitions)
+
+module Qualified
+    using ReactiveKernelsPPL, Distributions
+    const RK = ReactiveKernelsPPL
+    const LABELED = @rkppl begin
+        z ~ ReactiveKernelsPPL.ChineseRestaurantProcess(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], sd[z])
+    end
+    const ALIASED = @rkppl begin
+        z ~ RK.ChineseRestaurantProcess(1.0, length(y))
+        mu[1:nclusters(z)] .~ Normal(0, 1)
+        y .~ Normal.(mu[z], sd[z])
+    end
+end
+
+const LABELED = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], sd[z])
+end
+const LABELED_PLATE = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ Normal(mu[z[i]], sd[z[i]])
+    end
+end
+const LABELED_ROWS = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], sd[z] .* w)
+end
+const LABELED_POSITIONS = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    @plate for i in eachindex(y)
+        y[i] ~ Normal(mu[z[i]], sd[position[z[i]]])
+    end
+end
+const COUNT_CUBED = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], 1.0 * nclusters(z)^3)
+end
+const COUNT_DEFINITION = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    K = nclusters(z)
+    mu[1:K] .~ Normal(0, 1)
+    scale = sqrt(K)
+    @plate for i in eachindex(y)
+        y[i] ~ Normal(mu[z[i]], scale)
+    end
+end
+const COUNT_LABELED = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], sd[z] .* nclusters(z))
+end
+const COUNT_ROWS = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], w .* nclusters(z))
+end
+const LABEL_SUM = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], 0.25 * sum(z))
+end
+
+const READ_Y = [0.3, -1.1, 2.0, 0.4, -0.7]
+const READ_SD = [1.0, 2.5, 0.5, 3.0, 1.7]
+const READ_W = [0.5, 1.0, 2.0, 1.5, 0.8]
+
+@testset "every partition's weight is its exact density" begin
+    sd, w, position = READ_SD, READ_W, [3, 1, 5, 2, 4]
+    for (name, model, scale, sequential) in (
+            (:labeled, LABELED(; sd), z -> sd[z], true),
+            (:plate, LABELED_PLATE(; sd), z -> sd[z], true),
+            (:rows, LABELED_ROWS(; sd, w), z -> sd[z] .* w, true),
+            (:positions, LABELED_POSITIONS(; sd, position), z -> sd[position[z]], true),
+            (:count, COUNT_CUBED(), z -> fill(maximum(z)^3, 5), true),
+            (:count_definition, COUNT_DEFINITION(), z -> fill(sqrt(maximum(z)), 5), true),
+            (:count_labeled, COUNT_LABELED(; sd), z -> sd[z] .* maximum(z), true),
+            (:count_rows, COUNT_ROWS(; w), z -> w .* maximum(z), false),
+            (:label_sum, LABEL_SUM(), z -> fill(0.25 * sum(z), 5), false))
+        @testset "$name" begin
+            exact_weight(z) = normal_given(READ_Y, 1.0, z, scale(z))
+            joint = problem_for(model, READ_Y; proposal = :joint)
+            @test joint.pairs !== nothing
+            @test all(z -> joint_weight(joint, z) ≈ exact_weight(z), partitions(5))
+            sequential || continue
+            problem = problem_for(model, READ_Y)
+            @test all(z -> sequential_weight(problem, z) ≈ ewens(1.0, z) + exact_weight(z),
+                partitions(5))
+        end
+    end
+end
+
+const LABELED_TRIALS = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    p[1:nclusters(z)] .~ Beta(a, b)
+    @plate for i in eachindex(y)
+        y[i] ~ Binomial(N[z[i]], p[z[i]])
+    end
+end
+
+@testset "trials read by label" begin
+    y, N, (a, b) = [3, 1, 0, 2], [4, 6, 3, 5], (1.5, 2.0)
+    logbeta(a, b) = loggamma(a) + loggamma(b) - loggamma(a + b)
+    marginal(z) = sum(1:maximum(z)) do k
+        members = findall(==(k), z)
+        hits = sum(y[members])
+        sum(i -> log(binomial(N[k], y[i])), members) - logbeta(a, b) +
+            logbeta(a + hits, b + N[k] * length(members) - hits)
+    end
+    model = LABELED_TRIALS(; a, b, N)
+    sequential, joint = problem_for(model, y), problem_for(model, y; proposal = :joint)
+    for z in partitions(4)
+        # Three trials of the third cluster cannot give more successes.
+        expected = all(i -> y[i] <= N[z[i]], eachindex(y)) ? marginal(z) : -Inf
+        @test sequential_weight(sequential, z) ≈ ewens(1.0, z) + expected
+        @test joint_weight(joint, z) ≈ expected
+    end
+end
+
+const LABELED_CAUCHY = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Cauchy(0, 1)
+    y .~ Normal.(mu[z], sd[z])
+end
+const CENTERED = @rkppl begin
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    center = sum(mu)
+    y .~ Normal.(mu[z] .- center, 1.0)
+end
+
+@testset "carried clusters are scored at their own label" begin
+    problem = problem_for(LABELED_CAUCHY(; sd = READ_SD), READ_Y)
+    @test problem.pairs === nothing && problem.labeled
+    for k in 1:5
+        terms = EXT._cluster_terms(problem, NONE, (; mu = 0.7), k)
+        # Label k first occurs at row k or later.
+        @test terms[k:5] ≈ logpdf.(Normal(0.7, READ_SD[k]), READ_Y[k:5])
+    end
+    # Without another read of the label one binding serves every cluster.
+    plain = problem_for(LAPLACE(; alpha = 1.0, s0 = 3.0, s = 1.0), FIVE)
+    EXT._cluster_terms(plain, NONE, (; mu = 0.1), 3)
+    @test !plain.labeled && collect(keys(plain.queries)) == [ones(Int, 5)]
+end
+
+# Two observations at zero, as in the report: joined or split.
+@testset "reported models: both samplers against integration" begin
+    y, sd = [0.0, 0.0], [1.0, 100.0]
+    grid = range(-400, 400; length = 400001)
+    cauchy(ks) = logsumexp([logpdf(Cauchy(0, 1), m) + sum(k -> logpdf(Normal(m, sd[k]), 0.0), ks)
+        for m in grid]) + log(step(grid))
+    conjugate(scale) = enumerate_partitions(z -> normal_given(y, 1.0, z, scale(z)), 1.0, 2)
+    for (name, model, e, known) in (
+            (:labeled, LABELED(; sd), conjugate(z -> sd[z]), (-3.068158, 0.012099)),
+            (:plate, LABELED_PLATE(; sd), conjugate(z -> sd[z]), (-3.068158, 0.012099)),
+            (:qualified, Qualified.LABELED(; sd), conjugate(z -> sd[z]), (-3.068158, 0.012099)),
+            (:aliased, Qualified.ALIASED(; sd), conjugate(z -> sd[z]), (-3.068158, 0.012099)),
+            (:count, COUNT_CUBED(), conjugate(z -> fill(maximum(z)^3, 2)), (-3.054032, 0.025955)),
+            (:cauchy, LABELED_CAUCHY(; sd), enumerate_partitions(z -> z == [1, 1] ?
+                cauchy([1, 1]) : cauchy([1]) + cauchy([2]), 1.0, 2), (-3.368565, 0.011993)))
+        @testset "$name, $proposal" for proposal in (:sequential, :joint)
+            split = e.w[findfirst(==([1, 2]), e.zs)]
+            @test e.logZ ≈ known[1] atol = 1e-3
+            @test split ≈ known[2] atol = 1e-4
+            r = partition_smc(Xoshiro(1), model, (; y); proposal, particles = 4000, moves = 0)
+            @test r.logevidence ≈ e.logZ atol = 0.08
+            @test splits(r) ≈ split atol = 0.01
+            g = partition_gibbs(Xoshiro(2), model, (; y); proposal, sweeps = 3000, warmup = 0,
+                particles = 8, moves = 0)
+            @test splits(g) ≈ split atol = 0.01
+        end
+    end
+end
+
+@testset "a law that combines the clusters needs complete partitions" begin
+    # `y` given the partition is Normal with mean zero: the means enter as
+    # A * mu, with the sum of all of them taken off every row.
+    y = [0.6, -0.9, 1.4]
+    function given(z)
+        A = [(z[i] == k) - 1.0 for i in 1:3, k in 1:maximum(z)]
+        return logpdf(MvNormal(zeros(3), A * A' + I(3)), y)
+    end
+    e = enumerate_partitions(given, 1.0, 3)
+    r = partition_smc(Xoshiro(3), CENTERED(), (; y); proposal = :joint, particles = 4000)
+    @test r.logevidence ≈ e.logZ atol = 0.08
+    @test maximum(abs, [weighted(r, ==(z)) for z in e.zs] .- e.w) < 0.04
+    @test length(r.ess) == 1 && isempty(r.resampled) && sum(r.weights) ≈ 1
+    g = partition_gibbs(Xoshiro(4), CENTERED(), (; y); proposal = :joint, sweeps = 3000,
+        warmup = 200, particles = 8, backend = BACKEND)
+    @test maximum(abs, [mean(==(z), g.partitions) for z in e.zs] .- e.w) < 0.04
+    @test all(((p, z),) -> length(p.mu) == nclusters(z), zip(g.parameters, g.partitions))
+end
+
+const SHARED_SCALE = @rkppl begin
+    tau ~ Gamma(3, 0.5)
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], tau .* sd[z])
+end
+const SHARED_COUNT = @rkppl begin
+    tau ~ Gamma(3, 0.5)
+    z ~ ChineseRestaurantProcess(1.0, length(y))
+    mu[1:nclusters(z)] .~ Normal(0, 1)
+    y .~ Normal.(mu[z], tau * sqrt(nclusters(z)))
+end
+
+@testset "moves and weights share one density" begin
+    sd = READ_SD
+    taus = range(0.005, 12; length = 2400)
+    for (name, model, scale) in (
+            (:labeled, SHARED_SCALE(; sd), z -> sd[z]),
+            (:count, SHARED_COUNT(), z -> fill(sqrt(maximum(z)), 5)))
+        @testset "$name" begin
+            e = enumerate_partitions(1.0, 5) do z
+                logsumexp([logpdf(Gamma(3, 0.5), t) + normal_given(READ_Y, 1.0, z, t .* scale(z))
+                    for t in taus]) + log(step(taus))
+            end
+            PK(f) = [f(z -> maximum(z) == k) for k in 1:5]
+            # Resampling at every step runs the moves on every prefix.
+            r = partition_smc(Xoshiro(5), model, (; y = READ_Y); particles = 2000, moves = 2,
+                ess_threshold = 1.0, backend = BACKEND)
+            @test all(r.resampled)
+            @test r.logevidence ≈ e.logZ atol = 0.1
+            @test maximum(abs, PK(f -> weighted(r, f)) .- PK(f -> sum(e.w .* f.(e.zs)))) < 0.05
+            for proposal in (:sequential, :joint)
+                g = partition_gibbs(Xoshiro(6), model, (; y = READ_Y); proposal, sweeps = 3000,
+                    warmup = 300, particles = 16, backend = BACKEND)
+                @test maximum(abs, PK(f -> mean(f, g.partitions)) .-
+                    PK(f -> sum(e.w .* f.(e.zs)))) < 0.05
+            end
+        end
+    end
+end
+
 @testset "refusals" begin
     # Moving parameters differentiates the model's density, and which gradient
     # backend does that is the caller's choice, as for `prepare_sampler`.
@@ -551,6 +835,27 @@ end
     end
     @test_throws "definition `center` reads a cluster array" partition_smc(Xoshiro(1),
         couples_clusters(), (; y = SIX); backend = BACKEND)
+    # A later label would change the density of earlier observations.
+    for sampler in (partition_smc, partition_gibbs)
+        @test_throws "reads `sum(z)`" sampler(Xoshiro(1), LABEL_SUM(), (; y = READ_Y))
+        @test_throws "proposal = :joint" sampler(Xoshiro(1), COUNT_ROWS(; w = READ_W), (; y = READ_Y))
+        @test_throws "proposal is `:sequential` or `:joint`" sampler(Xoshiro(1), LABEL_SUM(),
+            (; y = READ_Y); proposal = :prior)
+    end
+    # Clusters are drawn one at a time, so none's law reads the others.
+    pooled = @rkppl begin
+        z ~ ChineseRestaurantProcess(1.0, length(y))
+        tau[1:nclusters(z)] .~ Gamma(2, 1)
+        mu[1:nclusters(z)] .~ Normal(0, sum(tau))
+        y .~ Normal.(mu[z], 1)
+    end
+    for proposal in (:sequential, :joint)
+        @test_throws "reads other clusters in `sum(tau)`" partition_smc(Xoshiro(1), pooled(),
+            (; y = SIX); proposal, backend = BACKEND)
+    end
+    # Data read by label needs an entry for every cluster that opens.
+    @test_throws "up to 5 clusters" partition_smc(Xoshiro(1), LABELED(; sd = [1.0, 2.0]),
+        (; y = [-40.0, 0.0, 40.0, 80.0, 120.0]))
 end
 
 end
