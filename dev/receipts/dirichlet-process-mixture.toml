@@ -5,8 +5,8 @@ reactivekernels_version = "0.2.417"
 julia_version = "1.13.6"
 
 [checks]
-largest_last_weight = 0.026285798814936773
-divergent = 37
+largest_last_weight = 0.0070655519856144015
+divergent = 76
 admitted = 4
-percentile_99_last_weight = 5.249473033828273e-5
+percentile_99_last_weight = 3.482952975873965e-5
 mode = 5
