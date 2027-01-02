@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.2.198
+
+- **Added:** `lower_rkppl(…; keep = (:b,))` holds sampled sites that no
+  observation reads in the graph, so a query can compute from them at given
+  draws. Each named site is a coordinate with its prior, together with the
+  parameters it is drawn from. A whole-number site is integer state, passed
+  beside the coordinates as `q(u, (; n = 2))`. Names are those `generated_sampled_sites` lists. `authored_roles`
+  lists a kept site as `fitted`. Such a graph is only read: `prepare_sampler`,
+  `prepare_gibbs` and the cell and partition sampler preparations refuse it.
+  Without `keep` nothing changes.
+
 ## 0.2.197
 
 - **Added:** Partitioned `jax_source(built, plan, observations; ...)` accepts

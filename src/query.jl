@@ -328,6 +328,23 @@ function _refuse_absent_cells(plan::StructuralPlan, names)
     return nothing
 end
 
+# A graph that keeps a site no observation reads (`lower_rkppl(…; keep)`) is for
+# reading values at draws. Such a site is never a sampler coordinate under its
+# prior (user rule `cv-prediction-only`, brief `1yl7d97`). Once a value is
+# conditioned on, its site is an observation.
+function _refuse_kept_sampling(caller::Symbol, plan::StructuralPlan)
+    src = plan.draw_source
+    src === nothing && return nothing
+    kept = setdiff(src.kept, plan.conditioned)
+    isempty(kept) && return nothing
+    paths = _scope_name_paths(src.scopes)
+    throw(ContractValidationError("[query] $caller: this plan keeps " *
+        join(("`$(_draw_site_name(paths, n))`" for n in kept), ", ", " and ") *
+        " for reading (`keep`), and no observation informs " *
+        (length(kept) == 1 ? "it" : "them") * ". Sample the plan lowered without `keep`, and " *
+        "draw the generated quantities with `prepare_generated`"))
+end
+
 function _refuse_absent(plan::StructuralPlan, names)
     quoted(ns) = join(("`$n`" for n in ns), ", ", " and ")
     them = quoted(names)
@@ -1066,6 +1083,7 @@ function _prepare_sampler(built, plan::StructuralPlan, u0::AbstractVector{<:Real
         choice, nonallocating::Bool; backend, on_error, retain::Tuple, warm::Bool,
         native_forward_batch::Bool, discrete, progress)
     _check_gradient_backend(:prepare_sampler, backend)
+    _refuse_kept_sampling(:prepare_sampler, plan)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
         "[query] exemplar length $(length(u0)) ≠ layout total $(layout.total)"))
@@ -1802,6 +1820,7 @@ function prepare_cell_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; backend, on_error = nothing, locality = nothing,
         discrete = nothing)
     _check_gradient_backend(:prepare_cell_sampler, backend)
+    _refuse_kept_sampling(:prepare_cell_sampler, plan)
     built = _binding_build(built, plan)
     layout = built.layout::LayoutTable
     length(u0) == layout.total || throw(ContractValidationError(
@@ -2035,6 +2054,7 @@ function prepare_compact_cell_sampler(built, plan::StructuralPlan, observations,
         base0::AbstractVector{Float64}, indices0::AbstractVector{Int};
         backend, on_error = nothing, locality = nothing, discrete = nothing)
     _check_gradient_backend(:prepare_compact_cell_sampler, backend)
+    _refuse_kept_sampling(:prepare_compact_cell_sampler, plan)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     c = _prepare_compact_cell(:prepare_compact_cell_sampler, built, plan, observations,
@@ -2957,6 +2977,7 @@ function prepare_partition_sampler(built, plan::StructuralPlan, observations,
         u0::AbstractVector{<:Real}; by, backend, compact::Bool = true, partitioned = (),
         locality = :error, on_error = nothing, discrete = nothing)
     _check_gradient_backend(:prepare_partition_sampler, backend)
+    _refuse_kept_sampling(:prepare_partition_sampler, plan)
     built = _binding_build(built, plan)
     plan = _fixed_integer_query(plan, built.layout, discrete)
     layout = built.layout::LayoutTable

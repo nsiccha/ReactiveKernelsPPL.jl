@@ -327,12 +327,13 @@ struct _KeyedRelower
     mod::Module
     conditioned::Any
     frozen::Union{FrozenValues,Nothing}
+    keep::Vector{Symbol}
 end
 (r::_KeyedRelower)() = _keyed_relower(r.source, r)
 _keyed_relower(m::RKPPLModel, r::_KeyedRelower) =
-    first(_lower_model(m, r.data; r.conditioned, r.frozen))
+    first(_lower_model(m, r.data; r.conditioned, r.frozen, r.keep))
 _keyed_relower(ast, r::_KeyedRelower) =
-    lower_rkppl(ast, r.data; r.mod, r.conditioned, r.frozen)
+    lower_rkppl(ast, r.data; r.mod, r.conditioned, r.frozen, r.keep)
 Base.deepcopy_internal(r::_KeyedRelower, stackdict::IdDict) =
     ReactiveKernels._deepcopy_code_fields(r, stackdict)
 
@@ -343,7 +344,7 @@ function _with_keyed_lowering(plan::StructuralPlan, relower::_KeyedRelower)
     (src === nothing || _keyed_request() !== nothing) && return plan
     return _with(plan; draw_source = _DrawSource(src.model, src.mod, src.inputs, src.observed,
         src.scopes, src.generated, src.generated_sites, src.generated_readers, src.draws,
-        src.fitted, src.unreached, src.scoped_edits, src.bindings, relower))
+        src.fitted, src.unreached, src.scoped_edits, src.bindings, src.kept, relower))
 end
 
 # The model a recipe lowers again, without the original's builds: a keyed

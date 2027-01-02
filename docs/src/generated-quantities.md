@@ -2,8 +2,8 @@
 
 An unobserved sampled site is a parameter if its value reaches a likelihood
 term, even indirectly. Otherwise it is a generated quantity, as is any
-definition that reads it. Generated quantities have no sampler coordinates
-and contribute nothing to the fitted density or gradient.
+definition that reads it. Unless [kept](kept-parameters.md), generated
+quantities have no sampler coordinates and no term in the fitted density.
 
 ```@example generated
 using ReactiveKernelsPPL, Random, Distributions

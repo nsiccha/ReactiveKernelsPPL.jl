@@ -1449,7 +1449,8 @@ end
 
 # Through activity analysis, flat programs use only the names and scalar/array
 # distinction of the supplied columns. Scoped edits can introduce actual values.
-function _prepare_model_source(m, values, observing, scoped_values, documentation, used, cache)
+function _prepare_model_source(m, values, observing, scoped_values, documentation, used, cache,
+        keep::Vector{Symbol})
     # Typed as `values` is: the keys of a table whose value type inference
     # cannot tell are read through an `iterate` that other packages extend.
     scoped = Dict{Symbol,ColumnData}(k => pop!(values, k) for k in collect(keys(values))
@@ -1460,7 +1461,7 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
     source, _ = _documentation_source(m.ast)
     scalars = Set{Symbol}(k for (k, v) in values if v isa Number)
     # The saved source compares syntax and module globals, never captured values.
-    reusable = cache isa _BindingCache && isempty(scoped) && isempty(scoped_observed) &&
+    reusable = cache isa _BindingCache && isempty(keep) && isempty(scoped) && isempty(scoped_observed) &&
         isempty(m.rewrites) && isempty(m.marginalized) && isempty(m.marginal_values) &&
         isempty(m.bindings) && _lowering_named_module(m.mod)
     if reusable
@@ -1518,7 +1519,7 @@ function _prepare_model_source(m, values, observing, scoped_values, documentatio
     ast, draw_source, scopes = _draw_source(ast, m.mod, data, observing, scopes;
         omitted = unsupplied, response_args, scoped_edits = Union{Symbol,Expr}[
             sort!(collect(keys(scoped)))...; m.rewrites...; sort!(collect(keys(scoped_observed)))...],
-        bindings = captures)
+        bindings = captures, keep)
     if reusable && isempty(draw_source.scopes) && isempty(scoped_values) && isempty(partitions)
         _remember_source!(cache, key, source, ast, draw_source, names.count)
     end
@@ -1534,15 +1535,15 @@ end
 # `kernel_expr`, and two builds of one binding share their types (snags
 # `gensym-in-kernel-54164b85`, `kernel-expr-of-a-26ed1e5c`).
 function _lower_model(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
-        frozen = nothing, cache = nothing)
+        frozen = nothing, cache = nothing, keep::Vector{Symbol} = Symbol[])
     plan, values, world = ReactiveKernels._within_kernel_names(m.ast) do
-        Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache)
+        Base.invokelatest(_lower_model_latest, m, supplied; conditioned, frozen, cache, keep)
     end
     # A keyed generated query lowers the same call again (`_prepare_keyed`).
     _keyed_request() === nothing || return plan, values, world
     model, columns = _keyed_model(m), Dict{Symbol,Any}(pairs(supplied))
     plan = _with_keyed_lowering(plan,
-        _KeyedRelower(model, columns, model.mod, conditioned, frozen))
+        _KeyedRelower(model, columns, model.mod, conditioned, frozen, keep))
     return plan, values, world
 end
 
@@ -1564,7 +1565,8 @@ end
 
 function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.conditioned),
         frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,_BindingCache,Nothing} = nothing)
+        cache::Union{LoweringCache,_BindingCache,Nothing} = nothing,
+        keep::Vector{Symbol} = Symbol[])
     values = merge(copy(m.fixed), Dict{Symbol,ColumnData}(pairs(supplied)), m.conditioned)
     # Each input the frozen record describes and no value supplies is data of
     # its recorded type and size, as in `lower_rkppl(ast, data; frozen)`.
@@ -1575,7 +1577,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     scoped_values = Dict{Symbol,ColumnData}()
     used = Set{Symbol}()
     ast, draw_source, scopes, ctx, data, observing = _prepare_model_source(
-        m, values, observing, scoped_values, documentation, used, cache)
+        m, values, observing, scoped_values, documentation, used, cache, keep)
     _check_conditioned_names(m, ast)
     captures = draw_source.bindings
     ast = _named_scan_bounds(ast, union(data, observing))
@@ -1588,8 +1590,9 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     # A recurrence a submodel holds is named by its author path (`z.x`) and
     # lowers under the local's private identifier.
     marginalized = Symbol[_marginalized_identifier(x, ctx) for x in m.marginalized]
-    # A latent that reaches no likelihood term is drawn, not integrated out.
-    setdiff!(marginalized, draw_source.generated)
+    # A latent that reaches no likelihood term is drawn, not integrated out,
+    # and one that `keep` names is held at its value.
+    setdiff!(marginalized, draw_source.generated, draw_source.kept)
     integer_marginals = _integer_marginal_names(ast, marginalized)
     marginalized = setdiff(marginalized, integer_marginals)
     # Filter values a `marginalize` call names (`predictive`, `filtered`).
@@ -1642,12 +1645,24 @@ end
 for D in (:NamedTuple, :AbstractDict)
     @eval lower_rkppl(m::RKPPLModel, data::$D; conditioned = keys(m.conditioned),
             frozen::Union{FrozenValues,Nothing} = nothing,
-            cache::Union{LoweringCache,Nothing} = nothing) =
-        _with_frozen(first(_lower_model(m, data; conditioned, frozen, cache)), frozen)
+            cache::Union{LoweringCache,Nothing} = nothing, keep = ()) =
+        _with_frozen(first(_lower_model(m, data; conditioned, frozen, cache,
+            keep = _keep_names(keep))), frozen)
 end
 
 _conditioned_names(data::Union{NamedTuple,AbstractDict}) = keys(data)
 _conditioned_names(names) = names
+
+# The names `keep` lists: one Symbol, a collection of them, or the keys of a
+# NamedTuple or dict, as `conditioned` takes them.
+Base.@nospecializeinfer function _keep_names(@nospecialize(keep))::Vector{Symbol}
+    out = Symbol[]
+    for name in (keep isa Symbol ? (keep,) : _conditioned_names(keep))
+        name isa Symbol || _sfail("`keep` names must be Symbols, got $(repr(name))")
+        name in out || push!(out, name)
+    end
+    return out
+end
 
 # Conditioned names are model names, validated like data names.
 function _observing_names(conditioned)
@@ -1838,9 +1853,9 @@ _mentions_symbol(ex, s::Symbol) = ex === s ||
     (ex isa Expr && any(a -> _mentions_symbol(a, s), ex.args))
 
 """
-    lower_rkppl(ast, data_names; mod=Main, conditioned=(), frozen=nothing, cache=nothing) -> StructuralPlan
-    lower_rkppl(ast, data; mod=Main, conditioned=(), frozen=nothing, cache=nothing) -> StructuralPlan
-    lower_rkppl(model::RKPPLModel, data; conditioned=keys(model.conditioned), frozen=nothing, cache=nothing) -> StructuralPlan
+    lower_rkppl(ast, data_names; mod=Main, conditioned=(), frozen=nothing, cache=nothing, keep=()) -> StructuralPlan
+    lower_rkppl(ast, data; mod=Main, conditioned=(), frozen=nothing, cache=nothing, keep=()) -> StructuralPlan
+    lower_rkppl(model::RKPPLModel, data; conditioned=keys(model.conditioned), frozen=nothing, cache=nothing, keep=()) -> StructuralPlan
 
 Lower a captured `@rkppl` block AST to an unbound plan.
 A captured model lowers in its own module, with its pins, conditioned values
@@ -1854,6 +1869,15 @@ at its constrained value, with no sampled coordinate or transform Jacobian.
 Unconditioned supplied names must be inputs; remove a sampling declaration
 with a merge pin to supply it as an input instead. Runs `validate_structure`
 before returning. The BRM emitter calls this entry point directly with ASTs.
+
+`keep` names sampled sites that no likelihood term reads, as
+[`generated_sampled_sites`](@ref) lists them: one Symbol or a collection. The
+graph then holds each as a coordinate with its prior (a whole-number site as
+integer state), with the parameters it is drawn from, and a query computes what
+reads it from a supplied draw. Such a graph is only read: `prepare_sampler` and
+the other sampler preparations refuse it. A name that is no generated sampled
+site is refused, and so is a response the data omit, which `conditioned` holds
+as an input.
 
 `mod` is the module against which `latent ~ sm(args...)` call heads are
 resolved to [`RKPPLSubmodel`](@ref)s; a resolving call is expanded inline
@@ -1932,14 +1956,15 @@ types match the workload. See [`LoweringCache`](@ref).
 """
 lower_rkppl(ast, data::NamedTuple; mod::Module = Main, conditioned=(),
         frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,Nothing} = nothing) =
-    lower_rkppl(ast, Dict{Symbol,Any}(pairs(data)); mod, conditioned, frozen, cache)
+        cache::Union{LoweringCache,Nothing} = nothing, keep=()) =
+    lower_rkppl(ast, Dict{Symbol,Any}(pairs(data)); mod, conditioned, frozen, cache, keep)
 
 Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
         mod::Module = Main, conditioned=(),
         frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,Nothing} = nothing)
-    @nospecialize conditioned
+        cache::Union{LoweringCache,Nothing} = nothing, keep=())
+    @nospecialize conditioned keep
+    keep = _keep_names(keep)
     frozen === nothing || (data = _with_frozen_inputs(data, frozen))
     names = Symbol[]
     scalars = Set{Symbol}()
@@ -1949,24 +1974,25 @@ Base.@nospecializeinfer function lower_rkppl(ast, data::AbstractDict;
         v isa Number && push!(scalars, k)
     end
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, scalars, mod,
-        conditioned, data, cache)::StructuralPlan
+        conditioned, data, cache, keep)::StructuralPlan
     columns = Dict{Symbol,Any}(data)
     return _with_keyed_lowering(_with_frozen(plan, frozen),
-        _KeyedRelower(ast, columns, mod, conditioned, frozen))
+        _KeyedRelower(ast, columns, mod, conditioned, frozen, keep))
 end
 
 Base.@nospecializeinfer function lower_rkppl(ast, data_names;
         mod::Module = Main, conditioned=(),
         frozen::Union{FrozenValues,Nothing} = nothing,
-        cache::Union{LoweringCache,Nothing} = nothing)
-    @nospecialize conditioned
+        cache::Union{LoweringCache,Nothing} = nothing, keep=())
+    @nospecialize conditioned keep
+    keep = _keep_names(keep)
     names = collect(data_names)
     frozen === nothing || union!(names, keys(_with_frozen_inputs(Dict{Symbol,Any}(), frozen)))
     plan = Base.invokelatest(_lower_rkppl_latest, ast, names, Set{Symbol}(), mod,
-        conditioned, nothing, cache)::StructuralPlan
+        conditioned, nothing, cache, keep)::StructuralPlan
     given = collect(data_names)
     return _with_keyed_lowering(_with_frozen(plan, frozen),
-        _KeyedRelower(ast, given, mod, conditioned, frozen))
+        _KeyedRelower(ast, given, mod, conditioned, frozen, keep))
 end
 
 # The data a lowering with `frozen` reads: `data`, plus each input the record
@@ -1992,11 +2018,12 @@ _with_frozen(plan::StructuralPlan, frozen::FrozenValues) = _with(plan; frozen)
 # so one source lowers to one set of names (`ReactiveKernels._kernel_gensym`; snag
 # `gensym-in-kernel-54164b85`).
 Base.@nospecializeinfer function _lower_rkppl_latest(ast, data_names, scalars::Set{Symbol},
-        mod::Module, @nospecialize(conditioned), values, cache)::StructuralPlan
+        mod::Module, @nospecialize(conditioned), values, cache,
+        keep::Vector{Symbol})::StructuralPlan
     # Keep the number of observed names out of the lowering closure's type.
     observing = _observing_names(conditioned)
     return ReactiveKernels._within_kernel_names(ast) do
-        _lower_rkppl(ast, data_names, scalars, mod, observing, values, cache)
+        _lower_rkppl(ast, data_names, scalars, mod, observing, values, cache, keep)
     end
 end
 
@@ -2019,7 +2046,7 @@ function _authored_statements(source, data, observing, mod)
 end
 
 function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
-        observing::Set{Symbol}, values, cache)::StructuralPlan
+        observing::Set{Symbol}, values, cache, keep::Vector{Symbol})::StructuralPlan
     data = Set{Symbol}()
     for n in data_names
         n isa Symbol || _sfail("data names must be Symbols, got $(repr(n))")
@@ -2061,7 +2088,7 @@ function _lower_rkppl(ast, data_names, scalars::Set{Symbol}, mod::Module,
             Set{Symbol}(k for (k, v) in pairs(values) if v isa AbstractArray))
     ast = _split_plate_own_reads(ast, setdiff(data, _conditioned_declarations(ast, observing)))
     ast, draw_source, scopes = _draw_source(ast, mod, data, observing, scopes;
-        response_args, bindings = captures)
+        response_args, bindings = captures, keep)
     ast = _named_scan_bounds(ast, union(data, observing))
     observed_parameters = _conditioned_declarations(ast, observing)
     setdiff!(data, observed_parameters)
